@@ -107,7 +107,10 @@ elif check == "contract-text":
                    "--untracked-files=all` prints nothing", "in any run",
                    "taken before anything is written to <out>",
                    "received a stop request and called kill_tree itself",
-                   "Another process never kills a live", "`git diff --cached --binary`",
+                   "Another process never kills a live",
+                   "`git diff --cached --binary --no-ext-diff --no-textconv`",
+                   "SIGKILL to the process group",
+                   "regular file", "before <out> is filled", "or \"diff\" entry of the manifest",
                    "`tree.after` is taken after kill_tree and cleanup",
                    "the first of KILLED, TIMEOUT, INVALID wins"):
         assert phrase in src, "the schema comment lost: " + phrase

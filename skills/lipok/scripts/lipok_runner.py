@@ -58,12 +58,15 @@ The interface (architecture section 4):
       Returns the root's exit code as the OS reports it (on Windows the process's exit code;
       elsewhere the return code, negative for a signal, as subprocess gives it), or None when
       the timeout passed first; it never kills. Only the process that spawned the tree can read
-      its exit code: a handle without `native` is refused with ValueError. On POSIX it reads
-      the code without reaping the root (`os.waitid` with WNOWAIT) and kill_tree reaps it, so
-      the group id cannot be freed and reused by another group while the handle can still
-      signal it. After kill_tree, wait returns at once the exit status kill_tree reaped and
-      kept in `native` (on Windows the still-open process handle gives it), so a KILLED or
-      TIMEOUT run records the code the OS reported, never a guessed 0.
+      its exit code: a handle without `native` is refused with ValueError. Where `os.waitid`
+      exists (Linux; other POSIX systems from the Python version that exposes it) it reads the
+      code without reaping the root (WNOWAIT) and kill_tree reaps it, so the group id cannot be
+      freed and reused by another group while the handle can still signal it. Where it does
+      not, wait reaps the root, keeps the status in `native`, and kill_tree then signals the
+      group only while `ps -o pgid=` still lists a process in it.
+      After kill_tree, wait returns at once the exit status kill_tree reaped and kept in
+      `native` (on Windows the still-open process handle gives it), so a KILLED or TIMEOUT run
+      records the code the OS reported, never a guessed 0.
 
   usage(handle) -> dict
       {"cpu_seconds": float, "peak_commit_bytes": int or None, "processes": int}
@@ -76,11 +79,13 @@ The interface (architecture section 4):
       read of the closed job handle.
 
   kill_tree(handle) -> None
-      Kill every process in the tree: take a final usage reading into `native`, then
-      TerminateJobObject and close the job handle exactly once, on Windows; signal the process
-      group elsewhere, then reap the root and keep its exit status in `native`. Idempotent:
-      `handle.native` (always set by spawn) records that it is closed, so a second call never
-      closes a handle value the OS may have reused. Never touches a process outside the tree.
+      Kill every process in the tree: on every OS take a final usage reading into `native`
+      first; then TerminateJobObject and close the job handle exactly once, on Windows (the
+      root's process handle stays open until the Handle is dropped, for wait); elsewhere send
+      SIGKILL to the process group, then reap the root and keep its exit status in `native`.
+      Idempotent: `handle.native` (always set by spawn) records that it is closed, so a
+      second call never closes a handle value the OS may have reused. Never touches a process
+      outside the tree.
       A handle rebuilt from a ledger (`native` None, `hub reap` after its owner died): on POSIX
       the group is signalled by its id, which is the root's PID (spawn makes the root a session
       leader), only while alive(handle) is true; once the root has exited, survivors of the
@@ -113,7 +118,9 @@ The interface (architecture section 4):
       unit is the OS's own, and values are compared only on the machine that took them:
         Windows  the creation FILETIME from GetProcessTimes (100 ns intervals since
                  1601-01-01 UTC);
-        Linux    field 22 (`starttime`) of /proc/<pid>/stat (clock ticks since boot);
+        Linux    field 22 (`starttime`) of /proc/<pid>/stat, counted after the last ")" so
+                 a process name with spaces or parentheses cannot shift it (clock ticks since
+                 boot);
         other    the start time `ps -o lstart= -p <pid>` prints when run with LC_ALL=C and
                  TZ=UTC0, as whole seconds since the Unix epoch (a PID reused within the same
                  second is not told apart there).
@@ -137,14 +144,19 @@ from dataclasses import dataclass, field
 # that outlived the root cannot change the tree unseen. The hash is over a manifest of entries,
 # each "<name>\0<sha256 hex of its bytes>\0": first "status" for
 # `git status --porcelain=v1 -z --untracked-files=all`, then "index" for
-# `git diff --cached --binary`, then "diff" for `git diff HEAD --binary`, then
+# `git diff --cached --binary --no-ext-diff --no-textconv`, then "diff" for
+# `git diff HEAD --binary --no-ext-diff --no-textconv` (no user diff driver can hide a change),
+# then
 # every untracked, not-ignored file by its path, in the byte order of the paths as git prints
 # them (a path never holds NUL and every hash is 64 characters, so the manifest reads back one
 # way, and two trees that differ in the index, the worktree or an untracked file never share a
 # hash).
-# `config.sha256` is the sha256 of a manifest of the same form: "cmd" for `config.cmd` as
-# recorded (UTF-8), then every argument of the command that names an existing file, resolved
-# against the job's `cwd`, by that argument as written, in the command's order.
+# `config.cmd` is the gate command string from the profile as written, before <out> is filled
+# in, so the same gate hashes the same in every run; spawn gets `shlex.split` of it with <out>
+# filled in. `config.sha256` is the sha256 of a manifest of the same form: "cmd" for
+# `config.cmd` (UTF-8), then every word of `shlex.split(config.cmd)` that names an existing
+# regular file, resolved against the job's `cwd`, by that word as written, in the command's
+# order.
 # `env.probes` maps a declared probe to its output, `env.vars` a declared variable to its value.
 # A tuple of types means any of them: `exit_code` is null when no process exit was observed (the
 # command could not start, verdict FAIL, last_line ""); a KILLED or TIMEOUT run keeps the exit
@@ -174,7 +186,8 @@ GATE_RESULT_FIELDS = {
 # PASS: exit code and success line agree on success. FAIL: they agree on failure, or the
 # command could not start.
 # RESULT MISMATCH: they disagree (exit 0 with a fail line, or the reverse); counts as a failure.
-# INVALID: HEAD or the tracked files changed during the run (section 9). A run that only leaves
+# INVALID: HEAD or the tracked files changed during the run (section 9): HEAD, or the "index"
+# or "diff" entry of the manifest, differs between before and after. A run that only leaves
 # untracked files keeps its verdict and records them in a dirty `tree.after`; whether that is
 # accepted is verify-pr's rule, not the runner's. KILLED: the owner (the process that spawned the
 # job) received a stop request and called kill_tree itself. Another process never kills a live
