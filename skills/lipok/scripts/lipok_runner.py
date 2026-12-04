@@ -19,10 +19,10 @@ The interface (architecture section 4):
       None inherits the caller's) plus LIPOK_JOB (the runner's value wins), as the root of a new
       process tree that the runner owns. `job` is the job id: the handle carries it, and the
       runner puts it in the child's environment as LIPOK_JOB so the job can pass
-      `--label lipok.job=<job>` to the containers it starts (the runner cannot label them). The child's stdout goes to the file
-      `output` and its stderr to `<output>.err`, kept apart so that a late warning on stderr
-      never becomes the record's `last_line`. Both files are evidence: a reader looking for the
-      failing step reads both.
+      `--label lipok.job=<job>` to the containers it starts (the runner cannot label them).
+      The child's stdout goes to the file `output` and its stderr to `<output>.err`, kept apart
+      so that a late warning on stderr never becomes the record's `last_line`. Both files are
+      evidence: a reader looking for the failing step reads both.
       Windows: the child is created suspended (`_winapi.CreateProcess`, which returns the thread
       handle), assigned to a new Job Object with KILL_ON_JOB_CLOSE and without BREAKAWAY_OK or
       SILENT_BREAKAWAY_OK, then resumed; a process assigned after it started has already let
