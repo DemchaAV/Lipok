@@ -109,6 +109,9 @@ elif check == "contract-text":
                    "received a stop request and called kill_tree itself",
                    "Another process never kills a live",
                    "`git diff --cached --binary --no-ext-diff --no-textconv`",
+                   "`git diff HEAD --binary --no-ext-diff --no-textconv`",
+                   "then \"index\" for", "HEAD, or the \"index\"",
+                   "only\n# then is <out> replaced inside each word",
                    "SIGKILL to the process group",
                    "regular file", "before <out> is filled", "or \"diff\" entry of the manifest",
                    "`tree.after` is taken after kill_tree and cleanup",
@@ -152,7 +155,7 @@ elif check == "example":
     rec = json.loads("""{
       "schema": 1, "job": "j-20261204-201500-ab12", "repo": "owner/name", "job_name": "gate",
       "sha": "0123456789abcdef0123456789abcdef01234567", "tree": {"before": "clean", "after": "clean"},
-      "config": {"cmd": "bash scripts/gate.sh out", "sha256": "ab"},
+      "config": {"cmd": "bash scripts/gate.sh <out>", "sha256": "ab"},
       "env": {"os": "os", "runner": "lipok 1.1.0", "probes": {"tool": "1"}, "vars": {"OPTS": "x"}},
       "exit_code": 0, "last_line": "GATE PASS", "verdict": "PASS",
       "started": "2026-12-04T20:15:00Z", "ended": "2026-12-04T20:16:00Z",

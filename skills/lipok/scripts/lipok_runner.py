@@ -152,11 +152,13 @@ from dataclasses import dataclass, field
 # way, and two trees that differ in the index, the worktree or an untracked file never share a
 # hash).
 # `config.cmd` is the gate command string from the profile as written, before <out> is filled
-# in, so the same gate hashes the same in every run; spawn gets `shlex.split` of it with <out>
-# filled in. `config.sha256` is the sha256 of a manifest of the same form: "cmd" for
-# `config.cmd` (UTF-8), then every word of `shlex.split(config.cmd)` that names an existing
-# regular file, resolved against the job's `cwd`, by that word as written, in the command's
-# order.
+# in, so the same gate hashes the same in every run. The string is split first, with
+# `shlex.split(config.cmd)` (POSIX rules: profile gate strings use forward slashes), and only
+# then is <out> replaced inside each word, so a Windows <out> path with backslashes or spaces
+# stays one argument; spawn gets that list. `config.sha256` is the sha256 of a manifest of the
+# same form: "cmd" for `config.cmd` (UTF-8), then every word of `shlex.split(config.cmd)` that
+# names an existing regular file, resolved against the job's `cwd`, by that word as written, in
+# the command's order.
 # `env.probes` maps a declared probe to its output, `env.vars` a declared variable to its value.
 # A tuple of types means any of them: `exit_code` is null when no process exit was observed (the
 # command could not start, verdict FAIL, last_line ""); a KILLED or TIMEOUT run keeps the exit
