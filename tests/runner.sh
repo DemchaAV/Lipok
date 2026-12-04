@@ -56,20 +56,28 @@ elif check == "no-lipok":
     assert not any(k.startswith("lipok") and k != "lipok_runner" for k in sys.modules), sorted(sys.modules)
     ok()
 elif check == "interface":
-    assert m.INTERFACE == ("spawn", "alive", "usage", "kill_tree", "cleanup"), m.INTERFACE
+    assert m.INTERFACE == ("spawn", "alive", "wait", "usage", "kill_tree", "cleanup",
+                           "process_start"), m.INTERFACE
     sig = inspect.signature(m.spawn).parameters
     assert list(sig) == ["cmd", "cwd", "env", "limits", "job", "output"], list(sig)
     assert [p.kind for p in sig.values()][4:] == [inspect.Parameter.KEYWORD_ONLY] * 2
     for name in ("alive", "usage", "kill_tree"):
         assert list(inspect.signature(getattr(m, name)).parameters) == ["handle"], name
+    sig = inspect.signature(m.wait).parameters
+    assert list(sig) == ["handle", "timeout"] and sig["timeout"].default is None, list(sig)
     assert list(inspect.signature(m.cleanup).parameters) == ["job"]
+    assert list(inspect.signature(m.process_start).parameters) == ["pid"]
     assert m.LIMIT_KEYS == (), m.LIMIT_KEYS
+    t = m.CLEANUP_TIMEOUT_SECONDS
+    assert type(t) is int and t > 0, t
     ok()
 elif check == "stubs":
     h = m.Handle(job="j-1", pid=1, pid_start=2)
     calls = {"spawn": lambda: m.spawn(["x"], ".", None, None, job="j-1", output="o.txt"),
-             "alive": lambda: m.alive(h), "usage": lambda: m.usage(h),
-             "kill_tree": lambda: m.kill_tree(h), "cleanup": lambda: m.cleanup({"id": "j-1"})}
+             "alive": lambda: m.alive(h), "wait": lambda: m.wait(h, timeout=0),
+             "usage": lambda: m.usage(h), "kill_tree": lambda: m.kill_tree(h),
+             "cleanup": lambda: m.cleanup({"id": "j-1"}),
+             "process_start": lambda: m.process_start(os.getpid())}
     for name in m.INTERFACE:
         try:
             calls[name]()
@@ -78,10 +86,25 @@ elif check == "stubs":
         else:
             raise AssertionError(name + " did not raise NotImplementedError")
     ok()
+elif check == "contract-text":
+    # Rules that live only in prose until the runner is built: the merged output, the env
+    # overlay, the cleanup report and timeout, the POSIX setsid gap, the dirty-tree manifest.
+    doc, src = m.__doc__, open(path, encoding="utf-8").read()
+    for phrase in ("stdout and stderr go together", "2>&1", "laid over the caller's environment",
+                   "it never replaces it", '"OK <action>"', '"FAILED <action>: <reason>"',
+                   '"TIMEOUT <action>"', "CLEANUP_TIMEOUT_SECONDS", "never raises", "setsid()",
+                   "holds on Windows only", "has not exited", "LC_ALL=C"):
+        assert phrase in doc, "the docstring lost: " + phrase
+    for phrase in ("untracked, not-ignored", "<sha256 hex of its bytes>", "stdout and stderr together"):
+        assert phrase in src, "the schema comment lost: " + phrase
+    assert ".err" not in src and "stdout only" not in src, "a separate stderr file is back"
+    ok()
 elif check == "handle":
     import dataclasses
     assert [f.name for f in dataclasses.fields(m.Handle)] == ["job", "pid", "pid_start", "native"]
+    # A handle rebuilt from a ledger by another process has no `native`.
     h = m.Handle(job="j-1", pid=1, pid_start=2)
+    assert h.native is None, h.native
     try:
         h.pid = 3
     except dataclasses.FrozenInstanceError:
@@ -147,6 +170,7 @@ t import-alone 0 "OK import-alone" -- python -I "$T/probe.py" "$T/alone/lipok_ru
 t no-lipok 0 "OK no-lipok" -- python -I "$T/probe.py" "$PY" no-lipok
 t interface 0 "OK interface" -- python -I "$T/probe.py" "$PY" interface
 t stubs 0 "OK stubs" -- python -I "$T/probe.py" "$PY" stubs
+t contract-text 0 "OK contract-text" -- python -I "$T/probe.py" "$PY" contract-text
 t handle 0 "OK handle" -- python -I "$T/probe.py" "$PY" handle
 t schema 0 "OK schema" -- python -I "$T/probe.py" "$PY" schema
 t example 0 "OK example" -- python -I "$T/probe.py" "$PY" example

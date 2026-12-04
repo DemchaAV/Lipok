@@ -15,53 +15,92 @@ Importing this module is safe on every OS and under `python -I`:
 The interface (architecture section 4):
 
   spawn(cmd, cwd, env, limits, *, job, output) -> Handle
-      Start `cmd` (a list of arguments, no shell) in `cwd` with the environment `env` (a dict;
-      None inherits the caller's) plus LIPOK_JOB (the runner's value wins), as the root of a new
-      process tree that the runner owns. `job` is the job id: the handle carries it, and the
-      runner puts it in the child's environment as LIPOK_JOB so the job can pass
-      `--label lipok.job=<job>` to the containers it starts (the runner cannot label them).
-      The child's stdout goes to the file `output` and its stderr to `<output>.err`, kept apart
-      so that a late warning on stderr never becomes the record's `last_line`. Both files are
-      evidence: a reader looking for the failing step reads both.
+      Start `cmd` (a list of arguments, no shell) in `cwd` as the root of a new process tree
+      that the runner owns. `env` is a dict of variables laid over the caller's environment
+      (it never replaces it: a child started without SYSTEMROOT, PATH and the like breaks on
+      Windows); None passes the caller's environment as it is. The runner then sets LIPOK_JOB
+      to `job`, over any value in either. `job` is the job id: the handle carries it, and the
+      child can pass `--label lipok.job=<job>` to the containers it starts (the runner cannot
+      label them).
+      The child's stdout and stderr go together, interleaved, into the one file `output`, as a
+      gate run with `> file 2>&1` records them today; the record's `output_sha256` covers all
+      of it and its `last_line` is read from it.
       Windows: the child is created suspended (`_winapi.CreateProcess`, which returns the thread
       handle), assigned to a new Job Object with KILL_ON_JOB_CLOSE and without BREAKAWAY_OK or
       SILENT_BREAKAWAY_OK, then resumed; a process assigned after it started has already let
-      its forked children escape (spike 0.1c). Elsewhere: a new session and process group;
-      running it in a `systemd-run --user --scope` unit where systemd is available
-      (architecture section 2) is deferred until a memory limit needs it.
+      its forked children escape (spike 0.1c). No descendant can leave that job.
+      Elsewhere: a new session and process group. A descendant that calls setsid() itself
+      leaves the group, and kill_tree does not reach it; until the tree runs in a
+      `systemd-run --user --scope` unit (architecture section 2, deferred until a memory limit
+      needs it), "no descendant escapes" holds on Windows only.
       `limits` is a dict or None for limits the OS enforces on the tree. v1 accepts no key yet
       (LIMIT_KEYS) and refuses any with ValueError; a memory limit comes later and opt-in. The
-      job's timeout is not a limit: its caller (`gate-run`, `hub run`) waits and calls
-      kill_tree when the timeout passes. Machine services (a shared server the job uses) are
+      job's timeout is not a limit: its caller (`gate-run`, `hub run`) calls wait with it and
+      calls kill_tree when it passes. Machine services (a shared server the job uses) are
       also the caller's: it starts them before spawn, outside any job, and the runner never
       starts or stops them.
       A tool that demands breakaway fails to start its child; that failure is reported, never
       worked around by granting breakaway.
 
   alive(handle) -> bool
-      True while the root process exists AND its creation time equals `handle.pid_start`.
-      A reused PID is not the same owner.
+      True while process_start(handle.pid) equals `handle.pid_start`: the root has not exited
+      (an exited process whose object or zombie entry still exists counts as gone, see
+      process_start) and a reused PID is not the same owner. Works on a handle another process
+      wrote down and rebuilt as Handle(job, pid, pid_start), with `native` None (a ledger
+      reader, `hub reap`): it needs only the PID and the creation time.
+
+  wait(handle, timeout=None) -> int or None
+      Block until the root process exits, or until `timeout` seconds pass (None: no limit).
+      Returns the root's exit code as the OS reports it (on Windows the process's exit code;
+      elsewhere the return code, negative for a signal, as subprocess gives it), or None when
+      the timeout passed first; it never kills. Only the process that spawned the tree can read
+      its exit code: a handle without `native` is refused with ValueError.
 
   usage(handle) -> dict
       {"cpu_seconds": float, "peak_commit_bytes": int or None, "processes": int}
       for the whole tree. Windows reads the Job Object (peak commit is exact); elsewhere
       `peak_commit_bytes` is None. Working set is not here: it needs sampling by the caller.
+      A handle without `native` is refused with ValueError.
 
   kill_tree(handle) -> None
       Kill every process in the tree: TerminateJobObject, then close the job handle exactly
       once, on Windows; signal the process group elsewhere. Idempotent: `handle.native` (always
-      set by spawn; a handle without one is refused with ValueError) records that it is closed,
-      so a second call never closes a handle value the OS may have reused. Never touches a
-      process outside the tree.
+      set by spawn) records that it is closed, so a second call never closes a handle value the
+      OS may have reused. Never touches a process outside the tree.
+      A handle rebuilt from a ledger (`native` None, `hub reap` after its owner died): on POSIX
+      the group is signalled by its id, which is the root's PID (spawn makes the root a session
+      leader), only while alive(handle) is true; once the root has exited, survivors of the
+      group cannot be told from a reused id and are left alone (reported, not killed). On
+      Windows it is refused with ValueError: KILL_ON_JOB_CLOSE already ended the tree when the
+      owner's last job handle closed.
 
   cleanup(job) -> list[str]
       `job` here is the job's record, a dict: {"id": <the job id given to spawn>,
       "cleanup": [<argument list>, ...]} ("cleanup" may be absent). What the process tree cannot
       hold (spike 0.1h/j): stop containers labelled `lipok.job=<job["id"]>` and run the
-      `job["cleanup"]` commands (for example a process-group kill inside a WSL distro), in
-      order. Returns one line per action taken. Called on every exit path after kill_tree.
-      Never stops anything without that label, and never stops a machine service (a shared
-      server started outside any job).
+      `job["cleanup"]` commands (for example a process-group kill inside a WSL distro), the
+      containers first, then the commands in their order. Every action (each container stop, each command) is given CLEANUP_TIMEOUT_SECONDS
+      and is killed when it runs over. Returns one line per action: "OK <action>",
+      "FAILED <action>: <reason>" or "TIMEOUT <action>". A failing or hanging action is reported
+      there and the next action still runs: cleanup never raises because an action failed, so
+      the caller always reaches the release of its locks after it. Called on every exit path
+      after kill_tree. Never stops anything without that label, and never stops a machine
+      service (a shared server started outside any job).
+
+  process_start(pid) -> int or None
+      The creation time of process `pid`, None when there is no such process or it has exited
+      (Windows: GetExitCodeProcess reports it is no longer STILL_ACTIVE, though its object
+      lives on while a handle is open; Linux: its state is Z, a zombie not yet reaped). The
+      unit is the OS's own, and values are compared only on the machine that took them:
+        Windows  the creation FILETIME from GetProcessTimes (100 ns intervals since
+                 1601-01-01 UTC);
+        Linux    field 22 (`starttime`) of /proc/<pid>/stat (clock ticks since boot);
+        other    the start time `ps -o lstart= -p <pid>` prints when run with LC_ALL=C and
+                 TZ=UTC0, as whole seconds since the Unix epoch (a PID reused within the same
+                 second is not told apart there).
+      spawn records it as `Handle.pid_start`. `hub reserve` and `heartbeat` record it for the
+      process that holds the reservation (the long-lived session that reserved, not the
+      short-lived CLI process), so a ledger entry names its owner exactly.
 
 The gate result record (architecture section 9) is GATE_RESULT_FIELDS below, schema 1.
 """
@@ -69,11 +108,15 @@ from dataclasses import dataclass, field
 
 # --- gate-result.json, schema 1 ---------------------------------------------------------------
 # Written by the runner into <out>/gate-result.json, never by the gate. Timestamps are UTC in
-# `date -u +%FT%TZ` form. `output` is the gate's stdout file name inside <out> (stderr is in
-# `<output>.err` and is not hashed); `output_sha256` is its hash, and `last_line` is the last
-# non-blank line of that stdout, stripped ("" when there is none). `tree.before` and
-# `tree.after` are "clean", or "dirty:<sha256 of `git diff HEAD`>" for an explicit --dirty
-# preflight, which is never accepted as a result. `config.sha256` hashes the command and every
+# `date -u +%FT%TZ` form. `output` is the name, inside <out>, of the file holding the gate's
+# stdout and stderr together; `output_sha256` is the hash of the whole file, and `last_line` is
+# its last non-blank line, stripped ("" when there is none). `tree.before` and `tree.after` are
+# "clean", or, for an explicit --dirty preflight (never accepted as a result), "dirty:<sha256>"
+# over a manifest of entries, each "<name>\0<sha256 hex of its bytes>\0": first
+# "status" for `git status --porcelain=v1 -z --untracked-files=all`, then "diff" for
+# `git diff HEAD --binary`, then every untracked, not-ignored file by its path, in path order
+# (a path never holds NUL and every hash is 64 characters, so the manifest reads back one way
+# and two different trees never share a hash). `config.sha256` hashes the command and every
 # file path in it that exists.
 # `env.probes` maps a declared probe to its output, `env.vars` a declared variable to its value.
 # A tuple of types means any of them: `exit_code` is null when no process exit was observed (the
@@ -108,6 +151,10 @@ GATE_RESULT_VERDICTS = ("PASS", "FAIL", "RESULT MISMATCH", "INVALID", "KILLED", 
 # Keys spawn() accepts in `limits`: none in v1 (see the module docstring).
 LIMIT_KEYS = ()
 
+# Seconds each cleanup action (a container stop, a cleanup command) may run before it is killed
+# and reported as TIMEOUT.
+CLEANUP_TIMEOUT_SECONDS = 60
+
 
 @dataclass(frozen=True)
 class Handle:
@@ -115,11 +162,15 @@ class Handle:
 
     job        the job id passed to spawn()
     pid        the root process id
-    pid_start  the root process's creation time (an opaque, OS-specific number); with `pid` it
-               is the process's identity
-    native     a mutable owner of the OS object that holds the tree (the Job Object handle on
-               Windows, the process group id elsewhere) and whether it is closed; private to
-               this module. The handle itself is frozen; only `native` changes, on kill_tree
+    pid_start  the root process's creation time, as process_start() gives it (its unit is the
+               OS's own); with `pid` it is the process's identity
+    native     a mutable owner of the OS objects that hold the tree and its root (the Job
+               Object handle and the root's process handle on Windows; the process group id
+               and the root's Popen elsewhere, which wait() needs for the exit code) and whether
+               they are closed; private to this module. The handle itself is frozen; only
+               `native` changes, on kill_tree. None in a handle rebuilt from a ledger by
+               another process: alive() works on it, wait() and usage() refuse it, kill_tree()
+               treats it as its docstring says
     """
     job: str
     pid: int
@@ -141,6 +192,11 @@ def alive(handle):
     raise _not_yet("alive")
 
 
+def wait(handle, timeout=None):
+    """The root's exit code, or None when `timeout` seconds pass first; never kills."""
+    raise _not_yet("wait")
+
+
 def usage(handle):
     """CPU seconds, peak commit and process count of the whole tree."""
     raise _not_yet("usage")
@@ -152,8 +208,13 @@ def kill_tree(handle):
 
 
 def cleanup(job):
-    """Stop the job's labelled containers and run its cleanup commands."""
+    """Stop the job's labelled containers and run its cleanup commands; reports, never raises."""
     raise _not_yet("cleanup")
 
 
-INTERFACE = ("spawn", "alive", "usage", "kill_tree", "cleanup")
+def process_start(pid):
+    """The creation time of process `pid` in the OS's own unit, or None when it does not exist."""
+    raise _not_yet("process_start")
+
+
+INTERFACE = ("spawn", "alive", "wait", "usage", "kill_tree", "cleanup", "process_start")

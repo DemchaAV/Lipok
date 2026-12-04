@@ -11,20 +11,22 @@ t() { # t <name> <expected exit> <expected last line> -- cmd...
   if [ "$rc" = "$ex" ] && [ "$(printf '%s\n' "$out" | tail -1 | tr -d '\r')" = "$last" ]; then PASS=$((PASS+1)); else FAIL=$((FAIL+1)); echo "FAIL $name: rc=$rc out=$out"; fi
 }
 cp "$PY" "$T/alone/lipok_hub.py"
-H="python -I $PY"
+# The commands run on a copy in a folder whose name has a space; H is an array, so that path
+# stays one argument.
+mkdir -p "$T/a b"; cp "$PY" "$T/a b/lipok_hub.py"
+H=(python -I "$T/a b/lipok_hub.py")
 
 # The table of docs/resource-hub/architecture.md, "CLI".
 CMDS="run reserve release heartbeat status why sample report mcp reap config-check"
 for c in $CMDS; do
-  t "stub-$c" 2 "NOT IMPLEMENTED hub $c" -- $H "$c"
-  t "stub-$c-args" 2 "NOT IMPLEMENTED hub $c" -- $H "$c" --repo o/r --json
+  t "stub-$c" 2 "NOT IMPLEMENTED hub $c" -- "${H[@]}" "$c"
+  t "stub-$c-args" 2 "NOT IMPLEMENTED hub $c" -- "${H[@]}" "$c" --repo o/r --json
 done
-t no-command 2 "USAGE lipok_hub.py <command> ..." -- $H
-t unknown 2 "USAGE unknown hub command: frob" -- $H frob
-t prefix-is-unknown 2 "USAGE unknown hub command: config" -- $H config
-t case-is-unknown 2 "USAGE unknown hub command: RUN" -- $H RUN
+t no-command 2 "USAGE lipok_hub.py <command> ..." -- "${H[@]}"
+t unknown 2 "USAGE unknown hub command: frob" -- "${H[@]}" frob
+t prefix-is-unknown 2 "USAGE unknown hub command: config" -- "${H[@]}" config
+t case-is-unknown 2 "USAGE unknown hub command: RUN" -- "${H[@]}" RUN
 t alone 2 "NOT IMPLEMENTED hub status" -- python -I "$T/alone/lipok_hub.py" status
-
 # probe.py <module path> <check>: loads the module by path, prints "OK <check>" or raises.
 cat > "$T/probe.py" <<'PYEOF'
 import importlib.util, os, sys
@@ -63,6 +65,8 @@ elif check == "table":
     assert list(m.COMMANDS) == expected, (list(m.COMMANDS), expected)
     for c in expected:
         assert ("\n  " + c + " ") in m.__doc__, "the docstring does not list " + c
+    status = [l for l in m.__doc__.splitlines() if l.startswith("  status ")]
+    assert status and "--orphans" in status[0] and "--unmanaged" in status[0], status
 else:
     raise SystemExit("unknown check " + check)
 print("OK " + check)

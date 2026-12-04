@@ -11,7 +11,11 @@ Commands (a machine-readable result comes with --json; the last line is the one 
                                    reserve for a run the hub does not spawn
   release  --reservation ID        end a reservation
   heartbeat ID                     refresh a reservation's heartbeat
-  status   [--json] [--orphans]    running jobs, reservations, the queue, foreign processes
+  status   [--json] [--orphans] [--unmanaged]
+                                   running jobs, reservations, the queue; --orphans lists
+                                   daemons, emulators and containers that no running job
+                                   owns, --unmanaged heavy processes that belong to no hub
+                                   job (architecture sections 2 and 6)
   why      <job|reservation>       why a job waits, or who holds what it needs
   sample   [--processes] [--gpu]   one machine sample
   report   [--since T] [--html FILE]
