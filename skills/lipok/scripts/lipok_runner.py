@@ -15,16 +15,19 @@ Importing this module is safe on every OS and under `python -I`:
 The interface (architecture section 4):
 
   spawn(cmd, cwd, env, limits, *, job, output) -> Handle
-      Start `cmd` (a list of arguments, no shell) in `cwd` with exactly the environment `env`
-      (a dict; None inherits the caller's), as the root of a new process tree that the runner
-      owns. `job` is the job id: the handle carries it, and the runner puts it in the child's
+      Start `cmd` (a list of arguments, no shell) in `cwd` with the environment `env` (a dict;
+      None inherits the caller's) plus LIPOK_JOB, as the root of a new process tree that the
+      runner owns. `job` is the job id: the handle carries it, and the runner puts it in the child's
       environment as LIPOK_JOB so the job can pass `--label lipok.job=<job>` to the containers
-      it starts (the runner cannot label them itself). The child's stdout and stderr go to the
-      file `output`.
+      it starts (the runner cannot label them itself). The child's stdout goes to the file
+      `output` and its stderr to `<output>.err`, kept apart so that a late warning on stderr
+      never becomes the record's `last_line`.
       Windows: the child is created suspended (`_winapi.CreateProcess`, which returns the thread
       handle), assigned to a new Job Object with KILL_ON_JOB_CLOSE and without BREAKAWAY_OK or
       SILENT_BREAKAWAY_OK, then resumed; a process assigned after it started has already let
-      its forked children escape (spike 0.1c). Elsewhere: a new session and process group.
+      its forked children escape (spike 0.1c). Elsewhere: a new session and process group;
+      running it in a `systemd-run --user --scope` unit where systemd is available
+      (architecture section 2) is deferred until a memory limit needs it.
       `limits` is a dict or None for limits the OS enforces on the tree. v1 accepts no key yet
       (LIMIT_KEYS) and refuses any with ValueError; a memory limit comes later and opt-in. The
       job's timeout is not a limit: its caller (`gate-run`, `hub run`) waits and calls
@@ -60,15 +63,19 @@ The interface (architecture section 4):
 
 The gate result record (architecture section 9) is GATE_RESULT_FIELDS below, schema 1.
 """
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 # --- gate-result.json, schema 1 ---------------------------------------------------------------
 # Written by the runner into <out>/gate-result.json, never by the gate. Timestamps are UTC in
-# `date -u +%FT%TZ` form. `output` is the gate's stdout file name inside <out>; `output_sha256`
-# is its hash. `config.sha256` hashes the command and every file path in it that exists.
+# `date -u +%FT%TZ` form. `output` is the gate's stdout file name inside <out> (stderr is in
+# `<output>.err` and is not hashed); `output_sha256` is its hash, and `last_line` is the last
+# line of that stdout ("" when there is none). `tree.before` and `tree.after` are "clean", or
+# "dirty:<sha256 of `git diff HEAD`>" for an explicit --dirty preflight, which is never accepted
+# as a result. `config.sha256` hashes the command and every file path in it that exists.
 # `env.probes` maps a declared probe to its output, `env.vars` a declared variable to its value.
 # A tuple of types means any of them: `exit_code` is null when no process exit was observed (the
-# command could not start); a KILLED or TIMEOUT run keeps the exit code the OS reported.
+# command could not start, verdict FAIL, last_line ""); a KILLED or TIMEOUT run keeps the exit
+# code the OS reported.
 GATE_RESULT_SCHEMA = 1
 
 GATE_RESULT_FIELDS = {
@@ -113,7 +120,7 @@ class Handle:
     job: str
     pid: int
     pid_start: int
-    native: object = None
+    native: object = field(default=None, compare=False)
 
 
 def _not_yet(name):

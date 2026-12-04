@@ -88,6 +88,9 @@ elif check == "handle":
         pass
     else:
         raise AssertionError("Handle is not frozen")
+    # `native` is a mutable owner: it must not make the handle unhashable or change equality.
+    a, b = m.Handle("j-1", 1, 2, native=[1]), m.Handle("j-1", 1, 2, native=[2])
+    assert hash(a) == hash(b) and a == b
     ok()
 elif check == "schema":
     assert m.GATE_RESULT_SCHEMA == 1
