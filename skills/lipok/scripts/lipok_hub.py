@@ -24,7 +24,8 @@ Commands (a machine-readable result comes with --json; the last line is the one 
   reap     [--dry-run]             end ledger entries whose owner is gone, with proof
   config-check --repo R            check a repository's hub configuration
 
-Exit codes (Lipok's): 0 done, 1 unreadable, 2 usage, 3 not found, 4 refused.
+Exit codes (Lipok's): 0 done, 1 a file could not be read or written, 2 usage, 3 not found,
+4 refused.
 
 Importing this module is safe on every OS and under `python -I`: it imports nothing from
 lipok.py or lipok_runner.py at import time and no Windows-only module.

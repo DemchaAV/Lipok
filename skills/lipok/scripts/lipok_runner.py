@@ -43,6 +43,8 @@ The interface (architecture section 4):
       starts or stops them.
       A tool that demands breakaway fails to start its child; that failure is reported, never
       worked around by granting breakaway.
+      When the root itself cannot start, spawn raises OSError and leaves no process behind;
+      `output` may exist, empty. The caller records that run with a null `exit_code`.
 
   alive(handle) -> bool
       True while process_start(handle.pid) equals `handle.pid_start`: the root has not exited
@@ -59,7 +61,9 @@ The interface (architecture section 4):
       its exit code: a handle without `native` is refused with ValueError. On POSIX it reads
       the code without reaping the root (`os.waitid` with WNOWAIT) and kill_tree reaps it, so
       the group id cannot be freed and reused by another group while the handle can still
-      signal it.
+      signal it. After kill_tree, wait returns at once the exit status kill_tree reaped and
+      kept in `native` (on Windows the still-open process handle gives it), so a KILLED or
+      TIMEOUT run records the code the OS reported, never a guessed 0.
 
   usage(handle) -> dict
       {"cpu_seconds": float, "peak_commit_bytes": int or None, "processes": int}
@@ -74,9 +78,9 @@ The interface (architecture section 4):
   kill_tree(handle) -> None
       Kill every process in the tree: take a final usage reading into `native`, then
       TerminateJobObject and close the job handle exactly once, on Windows; signal the process
-      group elsewhere. Idempotent: `handle.native` (always
-      set by spawn) records that it is closed, so a second call never closes a handle value the
-      OS may have reused. Never touches a process outside the tree.
+      group elsewhere, then reap the root and keep its exit status in `native`. Idempotent:
+      `handle.native` (always set by spawn) records that it is closed, so a second call never
+      closes a handle value the OS may have reused. Never touches a process outside the tree.
       A handle rebuilt from a ledger (`native` None, `hub reap` after its owner died): on POSIX
       the group is signalled by its id, which is the root's PID (spawn makes the root a session
       leader), only while alive(handle) is true; once the root has exited, survivors of the
@@ -91,9 +95,10 @@ The interface (architecture section 4):
       `job["cleanup"]` commands (for example a process-group kill inside a WSL distro), the
       containers first, then the commands in their order. Every action (the listing of the
       labelled containers, each container stop, each command) is given CLEANUP_TIMEOUT_SECONDS
-      and is killed when it runs over. No container CLI, or no labelled container, means no
-      container action and no line. Returns one line per action: "OK <action>",
-      "FAILED <action>: <reason>" or "TIMEOUT <action>". A failing or hanging action is reported
+      and is killed when it runs over. Returns one line per container stop and per command:
+      "OK <action>", "FAILED <action>: <reason>" or "TIMEOUT <action>". The listing writes a
+      line only when it fails or times out; no container CLI, or no labelled container, means
+      no container line at all. A failing or hanging action is reported
       there and the next action still runs: cleanup never raises because an action failed, so
       the caller always reaches the release of its locks after it. Called on every exit path
       after kill_tree. Never stops anything without that label, and never stops a machine
@@ -128,13 +133,18 @@ from dataclasses import dataclass, field
 # in any run, "dirty:<sha256>" (a run that starts dirty needs an explicit --dirty preflight and
 # is never accepted as a result). `tree.before` is taken before anything is written to <out>,
 # and <out> lies outside the worktree or under an ignored path, so the record and the output
-# never make a tree dirty. The hash is over a manifest of entries, each
-# "<name>\0<sha256 hex of its bytes>\0": first "status" for
-# `git status --porcelain=v1 -z --untracked-files=all`, then "diff" for `git diff HEAD --binary`,
-# then every untracked, not-ignored file by its path, in the byte order of the paths as git
-# prints them (a path never holds NUL and every hash is 64 characters, so the manifest reads
-# back one way and two different trees never share a hash). `config.sha256` hashes the command
-# and every file path in it that exists.
+# never make a tree dirty. `tree.after` is taken after kill_tree and cleanup, so a descendant
+# that outlived the root cannot change the tree unseen. The hash is over a manifest of entries,
+# each "<name>\0<sha256 hex of its bytes>\0": first "status" for
+# `git status --porcelain=v1 -z --untracked-files=all`, then "index" for
+# `git diff --cached --binary`, then "diff" for `git diff HEAD --binary`, then
+# every untracked, not-ignored file by its path, in the byte order of the paths as git prints
+# them (a path never holds NUL and every hash is 64 characters, so the manifest reads back one
+# way, and two trees that differ in the index, the worktree or an untracked file never share a
+# hash).
+# `config.sha256` is the sha256 of a manifest of the same form: "cmd" for `config.cmd` as
+# recorded (UTF-8), then every argument of the command that names an existing file, resolved
+# against the job's `cwd`, by that argument as written, in the command's order.
 # `env.probes` maps a declared probe to its output, `env.vars` a declared variable to its value.
 # A tuple of types means any of them: `exit_code` is null when no process exit was observed (the
 # command could not start, verdict FAIL, last_line ""); a KILLED or TIMEOUT run keeps the exit
@@ -159,6 +169,8 @@ GATE_RESULT_FIELDS = {
     "output_sha256": str,
 }
 
+# When several apply, the first of KILLED, TIMEOUT, INVALID wins; otherwise the exit code and
+# the last line decide between PASS, FAIL and RESULT MISMATCH.
 # PASS: exit code and success line agree on success. FAIL: they agree on failure, or the
 # command could not start.
 # RESULT MISMATCH: they disagree (exit 0 with a fail line, or the reverse); counts as a failure.
@@ -175,8 +187,8 @@ GATE_RESULT_VERDICTS = ("PASS", "FAIL", "RESULT MISMATCH", "INVALID", "KILLED", 
 # Keys spawn() accepts in `limits`: none in v1 (see the module docstring).
 LIMIT_KEYS = ()
 
-# Seconds each cleanup action (a container stop, a cleanup command) may run before it is killed
-# and reported as TIMEOUT.
+# Seconds each cleanup action (the container listing, a container stop, a cleanup command) may
+# run before it is killed and reported as TIMEOUT.
 CLEANUP_TIMEOUT_SECONDS = 60
 
 
