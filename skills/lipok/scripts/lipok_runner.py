@@ -16,12 +16,13 @@ The interface (architecture section 4):
 
   spawn(cmd, cwd, env, limits, *, job, output) -> Handle
       Start `cmd` (a list of arguments, no shell) in `cwd` with the environment `env` (a dict;
-      None inherits the caller's) plus LIPOK_JOB, as the root of a new process tree that the
+      None inherits the caller's) plus LIPOK_JOB (the runner's value wins), as the root of a new process tree that the
       runner owns. `job` is the job id: the handle carries it, and the runner puts it in the child's
       environment as LIPOK_JOB so the job can pass `--label lipok.job=<job>` to the containers
       it starts (the runner cannot label them itself). The child's stdout goes to the file
       `output` and its stderr to `<output>.err`, kept apart so that a late warning on stderr
-      never becomes the record's `last_line`.
+      never becomes the record's `last_line`. Both files are evidence: a reader looking for the
+      failing step reads both.
       Windows: the child is created suspended (`_winapi.CreateProcess`, which returns the thread
       handle), assigned to a new Job Object with KILL_ON_JOB_CLOSE and without BREAKAWAY_OK or
       SILENT_BREAKAWAY_OK, then resumed; a process assigned after it started has already let
@@ -48,9 +49,10 @@ The interface (architecture section 4):
 
   kill_tree(handle) -> None
       Kill every process in the tree: TerminateJobObject, then close the job handle exactly
-      once, on Windows; signal the process group elsewhere. Idempotent: `handle.native` records
-      that it is closed, so a second call never closes a handle value the OS may have reused.
-      Never touches a process outside the tree.
+      once, on Windows; signal the process group elsewhere. Idempotent: `handle.native` (always
+      set by spawn; a handle without one is refused with ValueError) records that it is closed,
+      so a second call never closes a handle value the OS may have reused. Never touches a
+      process outside the tree.
 
   cleanup(job) -> list[str]
       `job` here is the job's record, a dict: {"id": <the job id given to spawn>,
@@ -69,7 +71,7 @@ from dataclasses import dataclass, field
 # Written by the runner into <out>/gate-result.json, never by the gate. Timestamps are UTC in
 # `date -u +%FT%TZ` form. `output` is the gate's stdout file name inside <out> (stderr is in
 # `<output>.err` and is not hashed); `output_sha256` is its hash, and `last_line` is the last
-# line of that stdout ("" when there is none). `tree.before` and `tree.after` are "clean", or
+# non-blank line of that stdout, stripped ("" when there is none). `tree.before` and `tree.after` are "clean", or
 # "dirty:<sha256 of `git diff HEAD`>" for an explicit --dirty preflight, which is never accepted
 # as a result. `config.sha256` hashes the command and every file path in it that exists.
 # `env.probes` maps a declared probe to its output, `env.vars` a declared variable to its value.
@@ -96,7 +98,8 @@ GATE_RESULT_FIELDS = {
     "output_sha256": str,
 }
 
-# PASS: exit code and success line agree on success. FAIL: they agree on failure.
+# PASS: exit code and success line agree on success. FAIL: they agree on failure, or the
+# command could not start.
 # RESULT MISMATCH: they disagree (exit 0 with a fail line, or the reverse); counts as a failure.
 # INVALID: HEAD or the tracked files changed during the run. KILLED / TIMEOUT: the run was stopped.
 GATE_RESULT_VERDICTS = ("PASS", "FAIL", "RESULT MISMATCH", "INVALID", "KILLED", "TIMEOUT")
