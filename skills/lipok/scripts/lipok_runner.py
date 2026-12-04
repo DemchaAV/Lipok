@@ -17,9 +17,9 @@ The interface (architecture section 4):
   spawn(cmd, cwd, env, limits, *, job, output) -> Handle
       Start `cmd` (a list of arguments, no shell) in `cwd` with the environment `env` (a dict;
       None inherits the caller's) plus LIPOK_JOB (the runner's value wins), as the root of a new
-      process tree that the runner owns. `job` is the job id: the handle carries it, and the runner puts it in the child's
-      environment as LIPOK_JOB so the job can pass `--label lipok.job=<job>` to the containers
-      it starts (the runner cannot label them itself). The child's stdout goes to the file
+      process tree that the runner owns. `job` is the job id: the handle carries it, and the
+      runner puts it in the child's environment as LIPOK_JOB so the job can pass
+      `--label lipok.job=<job>` to the containers it starts (the runner cannot label them). The child's stdout goes to the file
       `output` and its stderr to `<output>.err`, kept apart so that a late warning on stderr
       never becomes the record's `last_line`. Both files are evidence: a reader looking for the
       failing step reads both.
@@ -59,9 +59,9 @@ The interface (architecture section 4):
       "cleanup": [<argument list>, ...]} ("cleanup" may be absent). What the process tree cannot
       hold (spike 0.1h/j): stop containers labelled `lipok.job=<job["id"]>` and run the
       `job["cleanup"]` commands (for example a process-group kill inside a WSL distro), in
-      order. Returns one line per action
-      taken. Called on every exit path after kill_tree. Never stops anything without that label,
-      and never stops a machine service (a shared server started outside any job).
+      order. Returns one line per action taken. Called on every exit path after kill_tree.
+      Never stops anything without that label, and never stops a machine service (a shared
+      server started outside any job).
 
 The gate result record (architecture section 9) is GATE_RESULT_FIELDS below, schema 1.
 """
@@ -73,7 +73,8 @@ from dataclasses import dataclass, field
 # `<output>.err` and is not hashed); `output_sha256` is its hash, and `last_line` is the last
 # non-blank line of that stdout, stripped ("" when there is none). `tree.before` and
 # `tree.after` are "clean", or "dirty:<sha256 of `git diff HEAD`>" for an explicit --dirty
-# preflight, which is never accepted as a result. `config.sha256` hashes the command and every file path in it that exists.
+# preflight, which is never accepted as a result. `config.sha256` hashes the command and every
+# file path in it that exists.
 # `env.probes` maps a declared probe to its output, `env.vars` a declared variable to its value.
 # A tuple of types means any of them: `exit_code` is null when no process exit was observed (the
 # command could not start, verdict FAIL, last_line ""); a KILLED or TIMEOUT run keeps the exit
