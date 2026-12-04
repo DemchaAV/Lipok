@@ -87,15 +87,51 @@ Commands (each prints its result; the last line is the one to read):
                                                is task.json created..closed (or now); workers are
                                                every lane's worker-dir and earlier workers of the
                                                lane; the Manager counts only with --manager
-  lock acquire <resource> --holder H --repo R  take a machine-wide lock (exit 4 if another holds it;
-                                               the same holder, any attempt, gets it again)
-  lock release <resource> --holder H --repo R  release it (exit 4 if another holder has it)
-  lock show [<resource>]                       who holds what, since when
+  lock acquire <resource> --holder H --repo R  take a machine-wide lock (exit 4 if another holds it,
+                                               or a live lock run does; the same holder, any
+                                               attempt, gets its own lock again; a lock run's lock
+                                               whose owner is provably dead is reclaimed first)
+  lock release <resource> --holder H --repo R  release it (exit 4 if another holder or a live lock
+                                               run has it)
+  lock run <res>[,<res>...] --holder H --repo R [--wait-min N] [--poll-s S] -- <cmd...>
+                                               take every named lock or none, run the command,
+                                               release what this run took (also on Ctrl-C,
+                                               SIGTERM/SIGHUP, console close); exits with the
+                                               command's code (128+N when signal N stopped it),
+                                               or 4 after --wait-min minutes (TIMEOUT waiting for
+                                               <res> held by <holder>); default: wait forever,
+                                               poll every --poll-s seconds (default 10, +-20%).
+                                               Its own lines go to stderr (WAITING ..., STALE ...,
+                                               LOCKED <res,...> <holder>, RELEASED <res,...>), so
+                                               the command's last stdout line stays last.
+                                               LIPOK_LOCKRUN_PIDFILE=F (a test hook) writes its
+                                               pid to F once it holds the locks
+  lock show [<resource>]                       who holds what, since when; a lock taken by lock run
+                                               adds ` pid=<pid> [command=<pid>] alive|unknown`,
+                                               and one whose owner is provably dead reads
+                                               `STALE <res>: ... dead`
   lock break <resource> --by H                 remove a dead holder's lock (the Manager only)
 
 A holder is <repo>:<key>, compared without its `#<attempt>`: o/r:t1/L1/K1/x#1 and o/r:t1/L1/K1/x#2
 are the same holder; o/r:t1/L1/K1/x and o/q:t1/L1/K1/x are not.
 item/bump/set/task-set/task-close serialise on a lock file beside the file they change.
+
+lock run rules. The holder file is the one lock acquire writes; lock run adds
+locks/<res>/meta.json {holder, pid, pid_start, pid_space, since, child_pid, child_start}: the lock
+run process and, once started, its command. An owner is dead only on proof: the same pid_space
+(host, and on Linux the pid namespace), and both pids gone or now with another creation time
+(Windows GetProcessTimes, Linux /proc/<pid>/stat starttime); anything unreadable counts as alive.
+Before its first try a run puts one ticket per resource in locks/.queue/<res>/<ns-time>-<pid> (the
+same name in every queue) and touches it every poll. It takes the locks only when its ticket is
+the oldest live one in every queue, so runs are served first come, first served; and it takes all
+or none: if one is held, it releases what it took in that try and waits, so it never holds one
+lock while waiting for another. A lock this holder (any attempt) took with lock acquire is used
+and left held; a lock another lock run holds is not shared, even with the same holder. A ticket is
+removed when its owner is provably dead, or when it is not provably alive and untouched for 5
+minutes plus ten of its polls. A lock whose meta.json proves its owner dead is removed, logged to
+locks/broken.log ("reclaimed") and reported as STALE; a lock without meta.json (lock acquire) is
+never removed by lock run - only `lock break` by the Manager. A signal is acted on between steps;
+a lock folder is removed holder first, meta.json last.
 
 Exit codes: 0 done, 1 a file could not be read or written, 2 usage, 3 not found, 4 refused.
 """
@@ -1062,25 +1098,502 @@ def read_holder(d):
     return read_text(h).strip() if h.exists() else "? (no holder file)"
 
 
+RES_RE = r"[a-z0-9][a-z0-9-]*"
+UNKNOWN_START = -1   # proc_start: the process exists, its creation time cannot be read
+
+
+def pid_space():
+    """The pid numbering this process lives in. A pid written in another one (another machine,
+    the other side of WSL, a container sharing the folder) proves nothing here, alive or dead."""
+    import socket
+    host = socket.gethostname()
+    if os.name == "nt":
+        return f"nt {host}"
+    try:
+        return f"linux {host} " + os.readlink("/proc/self/ns/pid")
+    except OSError:
+        return f"{sys.platform} {host}"
+
+
+def proc_start(pid):
+    """A stable creation-time value of process `pid`, UNKNOWN_START when it exists but the time
+    cannot be read, or None when there is no such (running) process."""
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        k32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        h = k32.OpenProcess(0x1000, False, pid)   # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            # ACCESS_DENIED: it exists but belongs to someone we may not query
+            return UNKNOWN_START if ctypes.get_last_error() == 5 else None
+        try:
+            code = wintypes.DWORD()
+            if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                return UNKNOWN_START
+            if code.value != 259:   # STILL_ACTIVE
+                return None
+            c, e, k, u = (wintypes.FILETIME() for _ in range(4))
+            if not k32.GetProcessTimes(h, ctypes.byref(c), ctypes.byref(e), ctypes.byref(k),
+                                       ctypes.byref(u)):
+                return UNKNOWN_START
+            return (c.dwHighDateTime << 32) | c.dwLowDateTime
+        finally:
+            k32.CloseHandle(h)
+    if pathlib.Path("/proc/self/stat").exists():
+        try:
+            fields = pathlib.Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        except FileNotFoundError:
+            return None
+        except (OSError, IndexError):
+            return UNKNOWN_START
+        if fields[0] in ("Z", "X"):   # a zombie has exited; only its exit status is left
+            return None
+        return int(fields[19])        # field 22: starttime (fields[0] is field 3)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return None
+    except OSError:
+        return UNKNOWN_START
+    return UNKNOWN_START
+
+
+def me_record(holder):
+    pid = os.getpid()
+    return {"holder": holder, "pid": pid, "pid_start": proc_start(pid), "pid_space": pid_space()}
+
+
+def liveness(m):
+    """'alive', 'dead' or 'unknown' for the process a meta.json or a ticket names. 'dead' is a
+    proof: the pid is gone, or it now belongs to a process with another creation time. Anything
+    that cannot be checked (another pid space, an unreadable time, a broken record) is 'unknown'."""
+    if not isinstance(m, dict) or m.get("pid_space") != pid_space():
+        return "unknown"
+    pid, start = m.get("pid"), m.get("pid_start")
+    if type(pid) is not int or pid <= 0 or not (start is None or type(start) is int):
+        return "unknown"
+    s = proc_start(pid)
+    if s is None:
+        return "dead"
+    if s == UNKNOWN_START or start in (None, UNKNOWN_START):
+        return "unknown"
+    return "alive" if s == start else "dead"
+
+
+def owner_state(m):
+    """liveness() of a lock run's owner: the lock run process and, once it has started, its
+    command (child_pid). Dead only when both are proven dead: a command whose lock run was
+    hard-killed alone still runs inside the resource."""
+    a = liveness(m)
+    if not isinstance(m, dict) or "child_pid" not in m:
+        return a
+    b = liveness({"pid": m.get("child_pid"), "pid_start": m.get("child_start"),
+                  "pid_space": m.get("pid_space")})
+    if a == b == "dead":
+        return "dead"
+    return "alive" if "alive" in (a, b) else "unknown"
+
+
+def remove_lock(d):
+    """Remove a lock folder: holder first, meta.json last. Windows refuses to delete a file
+    another process has open (a waiter reading holder); a removal that stops half-way then leaves
+    a meta.json naming the owner, which later proves it dead, never a folder that looks like a
+    lock acquire lock. True when the folder is gone."""
+    for name in ("holder", "meta.json"):
+        for i in range(100):
+            try:
+                (d / name).unlink()
+                break
+            except FileNotFoundError:
+                break
+            except PermissionError:
+                if i == 99:
+                    return False
+                time.sleep(0.05)
+    shutil.rmtree(d, ignore_errors=True)
+    return not d.exists()
+
+
+def read_meta(d):
+    try:
+        m = json.loads(read_text(d / "meta.json"))
+        return m if isinstance(m, dict) else None
+    except (OSError, ValueError, Broken):
+        return None
+
+
+def reclaim_if_dead(locks, res):
+    """Remove the lock of `res` when its meta.json proves the owner dead; returns the line that
+    says so, or None. Serialised per resource and re-read inside, so two reclaimers never remove
+    a lock a third has just taken."""
+    d = locks / res
+    try:
+        with file_lock(locks / ".queue" / f"{res}.reclaim"):
+            m = read_meta(d) if d.is_dir() else None
+            if m is None or owner_state(m) != "dead":
+                return None
+            was = read_holder(d)
+            with open(locks / "broken.log", "a", encoding="utf-8") as fh:
+                fh.write(f"{now()} {res} held by [{was}] reclaimed: owner pid {m['pid']} dead\n")
+            remove_lock(d)
+            return f"STALE {res}: {was} pid={m['pid']} dead; reclaimed"
+    except Refused:   # another reclaimer holds it: try again on the next poll
+        return None
+
+
+TICKET_QUIET_S = 300   # a waiter touches its ticket every poll; see live_tickets
+
+
+def live_tickets(qdir):
+    """The tickets of one resource queue, oldest first. A ticket is removed when its owner is
+    provably dead, or when its owner is not provably alive (another pid space, an unreadable
+    creation time) and it has not been touched for TICKET_QUIET_S plus ten of its polls."""
+    out = []
+    try:
+        names = sorted(p.name for p in qdir.iterdir() if p.is_file() and not p.name.endswith(".tmp"))
+    except FileNotFoundError:
+        return out
+    for n in names:
+        p = qdir / n
+        try:
+            t = json.loads(read_text(p))
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, Broken):
+            t = None
+        if not isinstance(t, dict):
+            # being written, or broken: it holds the queue a while, then it is dropped
+            try:
+                if time.time() - p.stat().st_mtime > 60:
+                    p.unlink()
+                    continue
+            except OSError:
+                continue
+            out.append((n, {"holder": "? (unreadable ticket)"}))
+            continue
+        state = liveness(t)
+        quiet = TICKET_QUIET_S + 10 * (t.get("poll") if type(t.get("poll")) in (int, float) else 10)
+        try:
+            gone = state == "dead" or (state != "alive" and time.time() - p.stat().st_mtime > quiet)
+        except OSError:
+            continue
+        if gone:
+            try:
+                p.unlink()
+            except OSError:
+                pass
+            continue
+        out.append((n, t))
+    return out
+
+
+def lock_run(args):
+    """lock run <res>[,<res>...] --holder H --repo R [--wait-min N] [--poll-s S] -- <cmd...>"""
+    import math
+    import random
+    import signal
+    import threading
+    usage = "lock run <res>[,<res>...] --holder H --repo R [--wait-min N] [--poll-s S] -- <cmd...>"
+    if "--" not in args:
+        raise Usage(usage)
+    i = args.index("--")
+    args, cmd = args[:i], args[i + 1:]
+    h, r = opt(args, "--holder"), opt(args, "--repo")
+    wait_min, poll_s = opt(args, "--wait-min"), opt(args, "--poll-s", "10")
+    if not args or not h or not r or not cmd:
+        raise Usage(usage)
+    names = args.pop(0)
+    no_rest(args)
+    project_dir(r)
+    check_value("holder", h)
+    holder = f"{r}:{h}"
+    res = sorted({n.strip() for n in names.split(",") if n.strip()})
+    if not res:
+        raise Usage("lock run needs at least one resource")
+    for n in res:
+        if not re.fullmatch(RES_RE, n):
+            raise Usage(f"resource must be lower-case letters, digits and dashes, got {n!r}")
+    try:
+        poll = float(poll_s)
+        deadline = None if wait_min is None else time.time() + float(wait_min) * 60
+    except ValueError:
+        raise Usage("--wait-min and --poll-s must be numbers")
+    if not (math.isfinite(poll) and poll > 0) or (deadline is not None and not math.isfinite(deadline)):
+        raise Usage("--poll-s must be a number above 0 and --wait-min a finite number")
+
+    def say(line):
+        print(line, file=sys.stderr, flush=True)
+
+    locks = HOME / "locks"
+    me = me_record(holder)
+    stamp = f"{time.time_ns():020d}-{os.getpid()}"
+    tickets = []
+    taken = []          # locks this run created; only these are released
+    child = [None]
+    done = [False]
+    guard = threading.Lock()
+
+    def mine(d):
+        """A lock acquire'd by this holder: no meta.json. It is used and left held. A lock another
+        lock run holds is never shared, even with the same holder."""
+        return (not (d / "meta.json").exists()
+                and holder_base(read_holder(d).split(" since ")[0]) == holder_base(holder))
+
+    def ours(d):
+        m = read_meta(d)
+        return (m is not None and m.get("pid") == me["pid"] and m.get("pid_start") == me["pid_start"]
+                and holder_base(read_holder(d).split(" since ")[0]) == holder_base(holder))
+
+    def release(names_):
+        for n in names_:
+            d = locks / n
+            if d.is_dir() and ours(d):
+                remove_lock(d)
+
+    def cleanup():
+        with guard:
+            if done[0]:
+                return
+            done[0] = True
+            release(taken)
+            for p in tickets:
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+
+    class Stop(Exception):
+        pass
+
+    # A signal only sets a flag; it is acted on between steps (each poll slice, each wait slice),
+    # never between creating a lock folder and writing its meta.json.
+    stop = [0]
+
+    def on_signal(signum, frame):
+        stop[0] = stop[0] or signum
+
+    def check():
+        if stop[0]:
+            raise Stop(stop[0])
+
+    sigs = [s for s in ("SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK") if hasattr(signal, s)]
+    old = {}
+    for s in sigs:
+        try:
+            old[s] = signal.signal(getattr(signal, s), on_signal)
+        except (OSError, ValueError):
+            pass
+    win_handler = None
+    if os.name == "nt":
+        # Closing the console, logoff or shutdown reach no Python signal handler: release from the
+        # console control handler (it runs on its own thread; Windows waits for it briefly).
+        import ctypes
+        from ctypes import wintypes
+        HANDLER = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
+
+        def on_ctrl(event):
+            if event in (2, 5, 6):   # CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT
+                c = child[0]
+                if c is not None and c.poll() is None:
+                    try:
+                        c.kill()
+                    except OSError:
+                        pass
+                cleanup()
+            return False             # let the next handler (Python's Ctrl-C) run
+        win_handler = HANDLER(on_ctrl)
+        ctypes.windll.kernel32.SetConsoleCtrlHandler(win_handler, True)
+
+    rc = 0
+    try:
+        # The ticket goes in before the first try: a newcomer never overtakes a waiter that is
+        # asleep between two polls.
+        ticket = json.dumps(dict(me, since=now(), poll=poll)) + "\n"
+        for n in res:
+            p = locks / ".queue" / n / stamp
+            write_atomic(p, ticket)
+            tickets.append(p)
+        told = set()
+        while True:
+            check()
+            for p in tickets:   # the heartbeat that keeps an unprovable ticket in the queue
+                try:
+                    os.utime(p)
+                except FileNotFoundError:
+                    write_atomic(p, ticket)
+                except OSError:
+                    pass
+            blocker = None
+            used = set()       # acquire'd by this holder: neither queued for nor taken
+            for n in res:
+                d = locks / n
+                if d.is_dir():
+                    line = reclaim_if_dead(locks, n)
+                    if line:
+                        say(line)
+                if d.is_dir() and mine(d):
+                    used.add(n)
+                    continue
+                head = live_tickets(locks / ".queue" / n)
+                if head and head[0][0] != stamp:
+                    blocker = blocker or (n, f"{head[0][1].get('holder', '?')} (queued ahead)")
+            if blocker is None:
+                attempt = []
+                for n in res:
+                    if n in used:
+                        continue
+                    d = locks / n
+                    try:
+                        d.mkdir(parents=True)
+                    except FileExistsError:
+                        if mine(d):
+                            used.add(n)
+                            continue
+                        blocker = (n, read_holder(d))
+                        break
+                    attempt.append(n)
+                    taken.append(n)
+                    write_atomic(d / "meta.json", json.dumps(dict(me, since=now())) + "\n")
+                    write_atomic(d / "holder", f"{holder} since {now()}\n")
+                if blocker is None:
+                    break
+                release(attempt)   # all or nothing: never hold one lock while waiting for another
+                for n in attempt:
+                    taken.remove(n)
+            if blocker[0] not in told:
+                told.add(blocker[0])
+                no_meta = (locks / blocker[0]).is_dir() and not (locks / blocker[0] / "meta.json").exists()
+                say(f"WAITING {blocker[0]} held by {blocker[1]}"
+                    + (" (taken by lock acquire; only the Manager may break it)" if no_meta else ""))
+            if deadline is not None and time.time() >= deadline:
+                say(f"TIMEOUT waiting for {blocker[0]} held by {blocker[1]}")
+                rc = 4
+                return rc
+            pause = poll * random.uniform(0.8, 1.2)
+            if deadline is not None:
+                pause = max(0.05, min(pause, deadline - time.time()))
+            end = time.time() + pause
+            while True:
+                check()
+                left = end - time.time()
+                if left <= 0:
+                    break
+                time.sleep(min(0.2, left))
+        for p in tickets:
+            try:
+                p.unlink()
+            except OSError:
+                pass
+        tickets.clear()
+        say(f"LOCKED {','.join(res)} {holder}")
+        pidfile = os.environ.get("LIPOK_LOCKRUN_PIDFILE")
+        if pidfile:   # test hook: where the tests find this process to kill it
+            pathlib.Path(pidfile).write_text(str(os.getpid()), encoding="utf-8")
+        check()
+        if os.name == "nt":
+            # CreateProcess looks in System32 before PATH: `bash` would be WSL's, not the caller's
+            cmd = [shutil.which(cmd[0]) or cmd[0]] + cmd[1:]
+        try:
+            child[0] = subprocess.Popen(cmd)
+        except OSError as e:
+            say(f"ERROR cannot run {cmd[0]!r}: {e}")
+            rc = 1
+            return rc
+        cs = proc_start(child[0].pid)
+        if cs not in (None, UNKNOWN_START):
+            # the command is an owner too: a hard kill of this process alone leaves it running
+            for n in taken:
+                d = locks / n
+                m = read_meta(d)
+                if m is not None and ours(d):
+                    write_atomic(d / "meta.json", json.dumps(dict(m, child_pid=child[0].pid,
+                                                                  child_start=cs)) + "\n")
+        try:
+            while True:
+                try:
+                    rc = child[0].wait(timeout=0.5)   # a short wait keeps signals deliverable
+                    # the command may die of the same signal (one console, one process group)
+                    # before this process acts on it: the run still ends as stopped
+                    if stop[0]:
+                        rc = 128 + int(stop[0])
+                    break
+                except subprocess.TimeoutExpired:
+                    check()
+        except Stop as e:
+            c = child[0]
+            try:
+                if os.name != "nt":
+                    c.send_signal(e.args[0])
+                else:
+                    c.terminate()
+                c.wait(timeout=10)
+            except (OSError, subprocess.TimeoutExpired):
+                c.kill()
+                c.wait()
+            rc = 128 + int(e.args[0])
+        if rc < 0:   # POSIX: killed by a signal
+            rc = 128 - rc
+        return rc
+    except Stop as e:
+        rc = 128 + int(e.args[0])
+        return rc
+    finally:
+        for s in old:
+            try:
+                signal.signal(getattr(signal, s), signal.SIG_IGN)
+            except (OSError, ValueError):
+                pass
+        cleanup()
+        if taken or child[0] is not None:
+            say(f"RELEASED {','.join(taken) or 'none'}")
+        for s, h_ in old.items():
+            try:
+                signal.signal(getattr(signal, s), h_)
+            except (OSError, ValueError, TypeError):
+                pass
+        if win_handler is not None:
+            ctypes.windll.kernel32.SetConsoleCtrlHandler(win_handler, False)
+
+
+def show_lock(locks, n):
+    d = locks / n
+    if not d.is_dir():
+        return f"{n}: free"
+    m = read_meta(d)
+    if m is None or "pid" not in m:
+        return f"{n}: {read_holder(d)}"
+    state = owner_state(m)
+    cmd = f" command={m['child_pid']}" if "child_pid" in m else ""
+    line = f"{n}: {read_holder(d)} pid={m['pid']}{cmd} {state}"
+    return f"STALE {line}" if state == "dead" else line
+
+
 def cmd_lock(args):
     if not args:
-        raise Usage("lock acquire|release|show|break ...")
+        raise Usage("lock acquire|release|run|show|break ...")
     sub = args.pop(0)
     locks = HOME / "locks"
     locks.mkdir(parents=True, exist_ok=True)
+    if sub == "run":
+        return lock_run(args)
     if sub == "show":
-        names = [args.pop(0)] if args else sorted(p.name for p in locks.iterdir() if p.is_dir())
+        names = [args.pop(0)] if args else sorted(
+            p.name for p in locks.iterdir() if p.is_dir() and not p.name.startswith("."))
         no_rest(args)
         if not names:
             print("NO LOCKS")
         for n in names:
-            d = locks / n
-            print(f"{n}: {read_holder(d)}" if d.is_dir() else f"{n}: free")
+            print(show_lock(locks, n))
         return
     if not args:
         raise Usage(f"lock {sub} <resource> ...")
     res = args.pop(0)
-    if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", res):
+    if not re.fullmatch(RES_RE, res):
         raise Usage(f"resource must be lower-case letters, digits and dashes, got {res!r}")
     d = locks / res
     def full_holder(verb):
@@ -1093,11 +1606,25 @@ def cmd_lock(args):
         project_dir(r)
         check_value("holder", h)
         return f"{r}:{h}"
+    def run_owner(verb):
+        # a lock run's lock belongs to that run while it lives, whoever the holder is
+        m = read_meta(d)
+        if m is None or "pid" not in m:
+            return
+        state = owner_state(m)
+        if state != "dead":
+            raise Refused(f"HELD {res} by {read_holder(d)} (lock run pid={m['pid']} {state}; "
+                          f"it releases the lock when its command ends; cannot {verb})")
     if sub == "acquire":
         holder = full_holder("acquire")
+        if d.is_dir():
+            line = reclaim_if_dead(locks, res)
+            if line:
+                print(line)
         try:
             d.mkdir()
         except FileExistsError:
+            run_owner("acquire")
             cur = read_holder(d)
             if holder_base(cur.split(" since ")[0]) == holder_base(holder):
                 write_atomic(d / "holder", f"{holder} since {now()}\n")
@@ -1110,6 +1637,7 @@ def cmd_lock(args):
         holder = full_holder("release")
         if not d.exists():
             raise NotFound(f"NOT HELD {res}")
+        run_owner("release")
         cur = read_holder(d).split(" since ")[0].strip()
         if holder_base(cur) != holder_base(holder):
             raise Refused(f"REFUSED {res} is held by {cur!r}, not {holder!r}")
@@ -1528,8 +2056,8 @@ def main(argv):
         print(__doc__)
         return 2
     try:
-        COMMANDS[argv[1]](list(argv[2:]))
-        return 0
+        rc = COMMANDS[argv[1]](list(argv[2:]))
+        return rc if type(rc) is int else 0
     except Usage as e:
         print(f"USAGE {e}")
         return 2

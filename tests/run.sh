@@ -405,6 +405,189 @@ t lock-no-repo 2 "--holder H --repo R" -- $A lock acquire db --holder t1/L1/K1/a
 t lock-release 0 "RELEASED db" -- $A lock release db --holder t1/L1/K1/a#3 --repo o/r
 t lock-free 0 "db: free" -- $A lock show db
 
+# lock run: all or nothing, first come first served, released whatever happens
+ok() { local name="$1"; shift; if "$@"; then PASS=$((PASS+1)); else FAIL=$((FAIL+1)); echo "FAIL $name"; fi; }
+hardkill() { # kill -9 a process (and on Linux its children, found before the kill)
+  case "$(uname -s)" in
+    MINGW*|MSYS*|CYGWIN*) taskkill //F //T //PID "$1" >/dev/null 2>&1 ;;
+    *) local kids; kids=$(pgrep -P "$1" 2>/dev/null); kill -9 "$1"; [ -n "$kids" ] && kill -9 $kids 2>/dev/null ;;
+  esac; return 0
+}
+waitfile() { for i in $(seq 150); do [ -s "$1" ] && return 0; sleep 0.1; done; return 1; }
+waitq() { # waitq <queue dir> <n>: until n tickets wait there
+  for i in $(seq 150); do [ "$(ls "$1" 2>/dev/null | grep -vc '\.tmp$')" -ge "$2" ] && return 0; sleep 0.1; done; return 1; }
+GOW='import os, sys, time
+while not os.path.exists(sys.argv[1]):
+    time.sleep(0.1)'
+LR="$T/lr"; mkdir -p "$LR"
+LOCKS="$LIPOK_HOME/locks"
+out=$($A lock run db,emu --holder t1/L1/K1/a#1 --repo o/r -- python -c "print('hi')" 2>"$LR/err"); rc=$?
+ok lockrun-runs test "$rc:$(printf '%s\n' "$out" | tail -n 1)" = "0:hi"
+ok lockrun-lines-stderr grep -qF "LOCKED db,emu o/r:t1/L1/K1/a#1" "$LR/err"
+t lockrun-released-db 0 "db: free" -- $A lock show db
+t lockrun-released-emu 0 "emu: free" -- $A lock show emu
+t lockrun-exit-code 3 "RELEASED db" -- $A lock run db --holder t1/L1/K1/a#1 --repo o/r -- python -c "import sys; sys.exit(3)"
+t lockrun-exit-released 0 "db: free" -- $A lock show db
+t lockrun-no-command 2 "USAGE" -- $A lock run db --holder t1/L1/K1/a#1 --repo o/r
+t lockrun-bad-name 2 "lower-case" -- $A lock run db,Emu --holder t1/L1/K1/a#1 --repo o/r -- python -c "1"
+$A lock acquire emu --holder t9/L1/K1/z#1 --repo o/r >/dev/null
+# while it waits for emu it holds nothing: db (sorted first, taken first) is given back at once
+$A lock run db,emu --holder t1/L1/K1/a#1 --repo o/r --wait-min 0.05 --poll-s 2.5 -- python -c "print('ran')" >"$LR/to.out" 2>&1 &
+PT=$!; waitq "$LOCKS/.queue/emu" 1; sleep 0.5
+t lockrun-no-hold-while-waiting 0 "db: free" -- $A lock show db
+wait $PT; rc=$?; out=$(cat "$LR/to.out")
+ok lockrun-timeout test "$rc" = 4
+ok lockrun-timeout-line grep -qF "TIMEOUT waiting for emu held by o/r:t9/L1/K1/z#1" <<<"$out"
+ok lockrun-no-meta-not-reclaimed grep -qF "WAITING emu held by o/r:t9/L1/K1/z#1 since" <<<"$out"
+ok lockrun-timeout-not-run test -z "$(grep -x ran <<<"$out")"
+t lockrun-all-or-nothing 0 "db: free" -- $A lock show db
+t lockrun-plain-kept 0 "emu: o/r:t9/L1/K1/z#1 since" -- $A lock show emu
+$A lock release emu --holder t9/L1/K1/z#1 --repo o/r >/dev/null
+# re-entrant: a lock the holder took with lock acquire is used, and left held
+$A lock acquire db --holder t1/L1/K1/a#1 --repo o/r >/dev/null
+t lockrun-reentrant 0 "inside" -- $A lock run db --holder t1/L1/K1/a#2 --repo o/r --wait-min 0.05 -- python -c "print('inside')"
+t lockrun-reentrant-kept 0 "db: o/r:t1/L1/K1/a#1 since" -- $A lock show db
+$A lock release db --holder t1/L1/K1/a#1 --repo o/r >/dev/null
+# ...but a lock another lock run holds is never shared, even with the same holder
+PF="$LR/pid-same"; rm -f "$PF"
+GO="$LR/go-same"; rm -f "$GO"
+LIPOK_LOCKRUN_PIDFILE="$PF" $A lock run db --holder t1/L1/K1/a#1 --repo o/r -- python -c "$GOW" "$GO" 2>/dev/null &
+PS=$!; waitfile "$PF"
+t lockrun-same-holder-waits 4 "TIMEOUT waiting for db" -- $A lock run db --holder t1/L1/K1/a#2 --repo o/r --wait-min 0.02 --poll-s 0.3 -- python -c "print('shared')"
+# lock acquire and lock release leave a live lock run's lock alone, whoever asks
+t lockrun-acquire-refused 4 "HELD db by o/r:t1/L1/K1/a#1 since" -- $A lock acquire db --holder t1/L1/K1/a#2 --repo o/r
+t lockrun-release-refused 4 "lock run pid=$(cat "$PF")" -- $A lock release db --holder t1/L1/K1/a#1 --repo o/r
+t lockrun-run-kept 0 "pid=$(cat "$PF")" -- $A lock show db
+: > "$GO"; wait $PS
+t lockrun-same-holder-freed 0 "db: free" -- $A lock show db
+# the holder file keeps the format of lock acquire; lock show adds the owner pid
+HB='import re, sys; b = open(sys.argv[1], "rb").read(); print("BYTES OK" if re.fullmatch(rb"o/r:t1/L1/K1/b#1 since \d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ\n", b) else repr(b))'
+$A lock acquire db --holder t1/L1/K1/b#1 --repo o/r >/dev/null
+t lockrun-holder-bytes-acquire 0 "BYTES OK" -- python -c "$HB" "$LOCKS/db/holder"
+$A lock release db --holder t1/L1/K1/b#1 --repo o/r >/dev/null
+t lockrun-holder-bytes 0 "BYTES OK" -- $A lock run db --holder t1/L1/K1/b#1 --repo o/r -- python -c "$HB" "$LOCKS/db/holder"
+t lockrun-show-pid 0 "alive" -- $A lock run db --holder t1/L1/K1/b#1 --repo o/r -- $A lock show db
+t lockrun-show-prefix 0 "db: o/r:t1/L1/K1/b#1 since" -- $A lock run db --holder t1/L1/K1/b#1 --repo o/r -- $A lock show db
+# a hard-killed lock run: its owner is provably dead, lock show says STALE, the next lock run reclaims it
+PF="$LR/pid"; rm -f "$PF"
+LIPOK_LOCKRUN_PIDFILE="$PF" $A lock run x --holder t1/L1/K1/s#1 --repo o/r -- python -c "import time; time.sleep(30)" 2>/dev/null &
+PS=$!; waitfile "$PF"
+t lockrun-show-alive 0 "x: o/r:t1/L1/K1/s#1 since" -- $A lock show x
+ok lockrun-show-alive-pid grep -qE "pid=$(cat "$PF") command=[0-9]+ alive$" <<<"$($A lock show x)"
+hardkill "$(cat "$PF")"; wait $PS 2>/dev/null
+t lockrun-show-stale 0 "STALE x: o/r:t1/L1/K1/s#1 since" -- $A lock show x
+ok lockrun-show-dead grep -qE "pid=$(cat "$PF") command=[0-9]+ dead$" <<<"$($A lock show x)"
+out=$($A lock run x --holder t1/L1/K1/s2#1 --repo o/r --wait-min 0.2 --poll-s 1 -- python -c "print('again')" 2>&1); rc=$?
+ok lockrun-reclaim test "$rc:$(printf '%s\n' "$out" | grep -x again)" = "0:again"
+ok lockrun-reclaim-says-stale grep -qF "STALE x: o/r:t1/L1/K1/s#1 since" <<<"$out"
+t lockrun-broken-log 0 "reclaimed: owner pid $(cat "$PF") dead" -- cat "$LOCKS/broken.log"
+t lockrun-reclaimed-free 0 "x: free" -- $A lock show x
+# a hard kill of lock run alone leaves its command running: the lock stays until both are gone
+PF="$LR/pid-parent"; rm -f "$PF"; GO="$LR/go-parent"; rm -f "$GO"
+LIPOK_LOCKRUN_PIDFILE="$PF" $A lock run x --holder t1/L1/K1/p#1 --repo o/r -- python -c "$GOW" "$GO" 2>/dev/null &
+PS=$!; waitfile "$PF"
+for i in $(seq 50); do grep -q child_pid "$LOCKS/x/meta.json" 2>/dev/null && break; sleep 0.1; done
+CH=$(python -c "import json, sys; print(json.load(open(sys.argv[1]))['child_pid'])" "$LOCKS/x/meta.json")
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) taskkill //F //PID "$(cat "$PF")" >/dev/null 2>&1 ;; *) kill -9 "$(cat "$PF")" ;; esac
+wait $PS 2>/dev/null
+t lockrun-orphan-alive 0 "command=$CH alive" -- $A lock show x
+t lockrun-orphan-kept 4 "TIMEOUT waiting for x" -- $A lock run x --holder t1/L1/K1/p2#1 --repo o/r --wait-min 0.02 --poll-s 0.3 -- python -c "1"
+: > "$GO"; for i in $(seq 50); do $A lock show x | grep -q "^STALE" && break; sleep 0.1; done
+t lockrun-orphan-gone-stale 0 "STALE x:" -- $A lock show x
+t lockrun-acquire-reclaims 0 "ACQUIRED x o/r:t1/L1/K1/p3#1" -- $A lock acquire x --holder t1/L1/K1/p3#1 --repo o/r
+$A lock release x --holder t1/L1/K1/p3#1 --repo o/r >/dev/null
+# proof only: a pid reused by another process (other creation time) is dead; a pid from another
+# pid space (WSL, a container) or a record without a pid proves nothing
+LIVEF="$LR/live"; rm -f "$LIVEF"
+python -c "import os, sys, time; open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(20)" "$LIVEF" &
+PL=$!; waitfile "$LIVEF"; LIVE=$(cat "$LIVEF")
+LP='import sys; sys.path.insert(0, sys.argv[1]); import lipok; '
+SPACE=$(python -I -c "${LP}print(lipok.pid_space())" "$SKD")
+fake() { mkdir -p "$LOCKS/$1"; printf 'o/r:t9/L1/K1/old#1 since 2026-01-01T00:00:00Z\n' > "$LOCKS/$1/holder"; printf '%s\n' "$2" > "$LOCKS/$1/meta.json"; }
+fake reuse "{\"holder\": \"o/r:t9/L1/K1/old#1\", \"pid\": $LIVE, \"pid_start\": 12345, \"pid_space\": \"$SPACE\"}"
+fake live "{\"holder\": \"o/r:t9/L1/K1/old#1\", \"pid\": $LIVE, \"pid_start\": $(python -I -c "${LP}print(lipok.proc_start(int(sys.argv[2])))" "$SKD" "$LIVE"), \"pid_space\": \"$SPACE\"}"
+fake elsewhere "{\"holder\": \"o/r:t9/L1/K1/old#1\", \"pid\": 999999, \"pid_start\": 1, \"pid_space\": \"another\"}"
+fake nopid "{\"holder\": \"o/r:t9/L1/K1/old#1\", \"pid_space\": \"$SPACE\"}"
+t lockrun-reuse-stale 0 "STALE reuse:" -- $A lock show reuse
+t lockrun-reuse-reclaimed 0 "reused" -- $A lock run reuse --holder t1/L1/K1/r#1 --repo o/r --wait-min 0.05 -- python -c "print('reused')"
+t lockrun-live-alive 0 "pid=$LIVE alive" -- $A lock show live
+t lockrun-live-kept 4 "TIMEOUT waiting for live" -- $A lock run live --holder t1/L1/K1/r#1 --repo o/r --wait-min 0.02 --poll-s 0.3 -- python -c "1"
+t lockrun-elsewhere-unknown 0 "pid=999999 unknown" -- $A lock show elsewhere
+t lockrun-elsewhere-kept 4 "TIMEOUT waiting for elsewhere" -- $A lock run elsewhere --holder t1/L1/K1/r#1 --repo o/r --wait-min 0.02 --poll-s 0.3 -- python -c "1"
+t lockrun-nopid-kept 4 "TIMEOUT waiting for nopid" -- $A lock run nopid --holder t1/L1/K1/r#1 --repo o/r --wait-min 0.02 --poll-s 0.3 -- python -c "1"
+ok lockrun-proof-only test -d "$LOCKS/live" -a -d "$LOCKS/elsewhere" -a -d "$LOCKS/nopid" -a ! -d "$LOCKS/reuse"
+hardkill "$LIVE"; wait $PL 2>/dev/null
+for n in live elsewhere nopid; do $A lock break $n --by test >/dev/null; done
+# a ticket whose owner cannot be proven dead holds the queue only while it is touched
+QT="$LOCKS/.queue/q"; mkdir -p "$QT"
+printf '{"holder": "o/r:t9/L1/K1/w#1", "pid": 999999, "pid_start": 1, "pid_space": "another", "poll": 1}
+' > "$QT/00000000000000000001-999999"
+t lockrun-unknown-ticket-waits 4 "TIMEOUT waiting for q held by o/r:t9/L1/K1/w#1 (queued ahead)" -- $A lock run q --holder t1/L1/K1/q#1 --repo o/r --wait-min 0.02 --poll-s 0.3 -- python -c "1"
+touch -d "2026-01-01 00:00:00" "$QT/00000000000000000001-999999"
+t lockrun-quiet-ticket-dropped 0 "queue moved" -- $A lock run q --holder t1/L1/K1/q#1 --repo o/r --wait-min 0.05 --poll-s 0.3 -- python -c "print('queue moved')"
+# first come, first served: A queued before B gets the lock first, though B polls far more often
+$A lock acquire x --holder t9/L1/K1/z#1 --repo o/r >/dev/null
+FO="$LR/fifo.txt"; rm -f "$FO"
+W='import sys; open(sys.argv[1], "a").write(sys.argv[2] + "\n")'
+$A lock run x --holder t1/L1/K1/fa#1 --repo o/r --poll-s 3 --wait-min 1 -- python -c "$W" "$FO" A 2>/dev/null &
+PA=$!; waitq "$LOCKS/.queue/x" 1
+$A lock run x --holder t1/L1/K1/fb#1 --repo o/r --poll-s 0.2 --wait-min 1 -- python -c "$W" "$FO" B 2>/dev/null &
+PB=$!; waitq "$LOCKS/.queue/x" 2; sleep 0.5
+$A lock release x --holder t9/L1/K1/z#1 --repo o/r >/dev/null
+wait $PA $PB
+ok lockrun-fifo test "$(tr -d '\r' < "$FO" | tr '\n' ' ')" = "A B "
+t lockrun-queue-empty 0 "" -- test -z "$(ls -A "$LOCKS/.queue/x")"
+# overlapping sets at once: nobody deadlocks, and no two runs are ever inside one resource together
+IN="$LR/inside"; mkdir -p "$IN"
+EX='import os, sys, time
+d = sys.argv[1]
+for r in sys.argv[2:]:
+    os.mkdir(os.path.join(d, r))
+time.sleep(0.3)
+for r in sys.argv[2:]:
+    os.rmdir(os.path.join(d, r))'
+PIDS=""
+for set in a,b b,c c,a a,b,c c,b a b; do
+  $A lock run "$set" --holder "t1/L1/K1/o-${set//,/-}#1" --repo o/r --poll-s 0.2 --wait-min 1 -- python -c "$EX" "$IN" ${set//,/ } >"$LR/ov-${set//,/-}.out" 2>&1 &
+  PIDS="$PIDS $!"
+done
+OVF=0; for p in $PIDS; do wait $p || OVF=$((OVF+1)); done
+ok lockrun-overlap-all-ran test "$OVF" = 0
+ok lockrun-overlap-freed test -z "$(ls "$LOCKS" | grep -xE 'a|b|c')"
+ok lockrun-overlap-queues-empty test "$(find "$LOCKS/.queue/a" "$LOCKS/.queue/b" "$LOCKS/.queue/c" -type f | wc -l | tr -d ' ')" = 0
+# a stop signal (SIGTERM on POSIX, Ctrl-Break on Windows) stops the command and releases the lock
+cat > "$LR/stop.py" <<'P'
+import os, signal, subprocess, sys, time
+lipok, pidfile = sys.argv[1], sys.argv[2]
+nt = os.name == "nt"
+p = subprocess.Popen([sys.executable, "-I", lipok, "lock", "run", "sig", "--holder", "t1/L1/K1/sig#1",
+                      "--repo", "o/r", "--", sys.executable, "-c", "import time; time.sleep(30)"],
+                     env=dict(os.environ, LIPOK_LOCKRUN_PIDFILE=pidfile), stderr=subprocess.DEVNULL,
+                     creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if nt else 0)
+for i in range(150):
+    if os.path.exists(pidfile) and os.path.getsize(pidfile):
+        break
+    time.sleep(0.1)
+try:
+    p.send_signal(signal.CTRL_BREAK_EVENT if nt else signal.SIGTERM)
+except OSError as e:   # no console to send Ctrl-Break through
+    p.kill(); p.wait()
+    print(f"SKIP no console: {e}")
+    sys.exit(0)
+try:
+    rc = p.wait(timeout=20)
+except subprocess.TimeoutExpired:
+    p.kill(); rc = "hung"
+print(f"rc={rc} expect={128 + (signal.SIGBREAK if nt else signal.SIGTERM)}")
+P
+out=$(python "$LR/stop.py" "$PY" "$LR/pid-sig")
+case "$out" in
+  SKIP*) echo "$out (lockrun-signal not run)" ;;
+  *) ok lockrun-signal-exit test "${out% expect=*}" = "rc=${out#* expect=}"
+     t lockrun-signal-released 0 "sig: free" -- $A lock show sig ;;
+esac
+t lockrun-show-hides-queue 0 "NO LOCKS" -- $A lock show
+
 # wait-pr.sh: an unreadable profile or no python is an ERROR, never green; decimal numbers
 NOPY="$T/nopy"; mkdir -p "$NOPY"
 printf '#!/bin/sh\nexit 1\n' > "$NOPY/python"; cp "$NOPY/python" "$NOPY/python3"; chmod +x "$NOPY/python" "$NOPY/python3"

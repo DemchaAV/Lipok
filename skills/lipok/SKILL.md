@@ -62,8 +62,8 @@ absolute path. Always pass absolute paths: a worktree has none of the main check
   - `verify-pr` — checks a PR against GitHub and its report: `VERIFY OK <pr> <sha>` or
     `VERIFY FAIL <pr>: <every failing point>`. `LIPOK_GH` replaces `gh` for tests.
   - `stall-check` — `STALL OK | QUIET | LOOP | IDLE`.
-  - `lock acquire|release|show|break` — machine-wide locks; a holder is `<repo>:<key>` without
-    `#<attempt>`.
+  - `lock acquire|release|run|show|break` — machine-wide locks; a holder is `<repo>:<key>` without
+    `#<attempt>`; `lock run` holds them only while one command runs.
   - `cut-check` — `CUT OK lanes=<n>` or `CUT FAIL <reasons>` (exit 4).
   - `usage` — who spent the tokens, read from the transcripts (no model call).
 - `wait-pr.sh` — the worker's PR watch: `MERGED`, `CLOSED`, `CI-GREEN`, `CI-FAIL`, `CI-MISSING`,
