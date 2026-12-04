@@ -15,7 +15,7 @@ Commands (a machine-readable result comes with --json; the last line is the one 
                                    running jobs, reservations, the queue; --orphans lists
                                    daemons, emulators and containers that no running job
                                    owns, --unmanaged heavy processes that belong to no hub
-                                   job (architecture sections 2 and 6)
+                                   job (architecture sections 1 and 2)
   why      <job|reservation>       why a job waits, or who holds what it needs
   sample   [--processes] [--gpu]   one machine sample
   report   [--since T] [--html FILE]

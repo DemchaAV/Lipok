@@ -93,9 +93,14 @@ elif check == "contract-text":
     for phrase in ("stdout and stderr go together", "2>&1", "laid over the caller's environment",
                    "it never replaces it", '"OK <action>"', '"FAILED <action>: <reason>"',
                    '"TIMEOUT <action>"', "CLEANUP_TIMEOUT_SECONDS", "never raises", "setsid()",
-                   "holds on Windows only", "has not exited", "LC_ALL=C"):
+                   "holds on Windows only", "has not exited", "LC_ALL=C",
+                   "only while alive(handle) is true", "Windows it is refused with ValueError",
+                   "without `native` is refused with ValueError", "final usage reading",
+                   "WaitForSingleObject", "to the caller's working directory (not to `cwd`)",
+                   "the listing of the"):
         assert phrase in doc, "the docstring lost: " + phrase
-    for phrase in ("untracked, not-ignored", "<sha256 hex of its bytes>", "stdout and stderr together"):
+    for phrase in ("untracked, not-ignored", "<sha256 hex of its bytes>", "stdout and stderr together",
+                   "--untracked-files=all` prints nothing", "in any run"):
         assert phrase in src, "the schema comment lost: " + phrase
     assert ".err" not in src and "stdout only" not in src, "a separate stderr file is back"
     ok()

@@ -24,7 +24,9 @@ The interface (architecture section 4):
       label them).
       The child's stdout and stderr go together, interleaved, into the one file `output`, as a
       gate run with `> file 2>&1` records them today; the record's `output_sha256` covers all
-      of it and its `last_line` is read from it.
+      of it and its `last_line` is read from it. `output` is an absolute path, or one relative
+      to the caller's working directory (not to `cwd`); the runner creates the file, or
+      truncates one that exists, before the child starts.
       Windows: the child is created suspended (`_winapi.CreateProcess`, which returns the thread
       handle), assigned to a new Job Object with KILL_ON_JOB_CLOSE and without BREAKAWAY_OK or
       SILENT_BREAKAWAY_OK, then resumed; a process assigned after it started has already let
@@ -60,11 +62,14 @@ The interface (architecture section 4):
       {"cpu_seconds": float, "peak_commit_bytes": int or None, "processes": int}
       for the whole tree. Windows reads the Job Object (peak commit is exact); elsewhere
       `peak_commit_bytes` is None. Working set is not here: it needs sampling by the caller.
-      A handle without `native` is refused with ValueError.
+      A handle without `native` is refused with ValueError. After kill_tree it returns the
+      final reading kill_tree took just before it ended the tree (kept in `native`), never a
+      read of the closed job handle.
 
   kill_tree(handle) -> None
-      Kill every process in the tree: TerminateJobObject, then close the job handle exactly
-      once, on Windows; signal the process group elsewhere. Idempotent: `handle.native` (always
+      Kill every process in the tree: take a final usage reading into `native`, then
+      TerminateJobObject and close the job handle exactly once, on Windows; signal the process
+      group elsewhere. Idempotent: `handle.native` (always
       set by spawn) records that it is closed, so a second call never closes a handle value the
       OS may have reused. Never touches a process outside the tree.
       A handle rebuilt from a ledger (`native` None, `hub reap` after its owner died): on POSIX
@@ -79,8 +84,10 @@ The interface (architecture section 4):
       "cleanup": [<argument list>, ...]} ("cleanup" may be absent). What the process tree cannot
       hold (spike 0.1h/j): stop containers labelled `lipok.job=<job["id"]>` and run the
       `job["cleanup"]` commands (for example a process-group kill inside a WSL distro), the
-      containers first, then the commands in their order. Every action (each container stop, each command) is given CLEANUP_TIMEOUT_SECONDS
-      and is killed when it runs over. Returns one line per action: "OK <action>",
+      containers first, then the commands in their order. Every action (the listing of the
+      labelled containers, each container stop, each command) is given CLEANUP_TIMEOUT_SECONDS
+      and is killed when it runs over. No container CLI, or no labelled container, means no
+      container action and no line. Returns one line per action: "OK <action>",
       "FAILED <action>: <reason>" or "TIMEOUT <action>". A failing or hanging action is reported
       there and the next action still runs: cleanup never raises because an action failed, so
       the caller always reaches the release of its locks after it. Called on every exit path
@@ -89,8 +96,10 @@ The interface (architecture section 4):
 
   process_start(pid) -> int or None
       The creation time of process `pid`, None when there is no such process or it has exited
-      (Windows: GetExitCodeProcess reports it is no longer STILL_ACTIVE, though its object
-      lives on while a handle is open; Linux: its state is Z, a zombie not yet reaped). The
+      (Windows: WaitForSingleObject(process, 0) is signalled, though its object lives on
+      while a handle is open, and never GetExitCodeProcess against STILL_ACTIVE, which a
+      process exiting with 259 fools; Linux: its state is Z, a zombie not yet reaped;
+      other: `ps -o stat=` starts with Z). The
       unit is the OS's own, and values are compared only on the machine that took them:
         Windows  the creation FILETIME from GetProcessTimes (100 ns intervals since
                  1601-01-01 UTC);
@@ -98,9 +107,8 @@ The interface (architecture section 4):
         other    the start time `ps -o lstart= -p <pid>` prints when run with LC_ALL=C and
                  TZ=UTC0, as whole seconds since the Unix epoch (a PID reused within the same
                  second is not told apart there).
-      spawn records it as `Handle.pid_start`. `hub reserve` and `heartbeat` record it for the
-      process that holds the reservation (the long-lived session that reserved, not the
-      short-lived CLI process), so a ledger entry names its owner exactly.
+      spawn records it as `Handle.pid_start`; the hub uses it the same way wherever a ledger
+      entry names a process as its owner.
 
 The gate result record (architecture section 9) is GATE_RESULT_FIELDS below, schema 1.
 """
@@ -111,13 +119,15 @@ from dataclasses import dataclass, field
 # `date -u +%FT%TZ` form. `output` is the name, inside <out>, of the file holding the gate's
 # stdout and stderr together; `output_sha256` is the hash of the whole file, and `last_line` is
 # its last non-blank line, stripped ("" when there is none). `tree.before` and `tree.after` are
-# "clean", or, for an explicit --dirty preflight (never accepted as a result), "dirty:<sha256>"
-# over a manifest of entries, each "<name>\0<sha256 hex of its bytes>\0": first
-# "status" for `git status --porcelain=v1 -z --untracked-files=all`, then "diff" for
-# `git diff HEAD --binary`, then every untracked, not-ignored file by its path, in path order
-# (a path never holds NUL and every hash is 64 characters, so the manifest reads back one way
-# and two different trees never share a hash). `config.sha256` hashes the command and every
-# file path in it that exists.
+# "clean" when `git status --porcelain=v1 --untracked-files=all` prints nothing, and otherwise,
+# in any run, "dirty:<sha256>" (a run that starts dirty needs an explicit --dirty preflight and
+# is never accepted as a result). The hash is over a manifest of entries, each
+# "<name>\0<sha256 hex of its bytes>\0": first "status" for
+# `git status --porcelain=v1 -z --untracked-files=all`, then "diff" for `git diff HEAD --binary`,
+# then every untracked, not-ignored file by its path, in the byte order of the paths as git
+# prints them (a path never holds NUL and every hash is 64 characters, so the manifest reads
+# back one way and two different trees never share a hash). `config.sha256` hashes the command
+# and every file path in it that exists.
 # `env.probes` maps a declared probe to its output, `env.vars` a declared variable to its value.
 # A tuple of types means any of them: `exit_code` is null when no process exit was observed (the
 # command could not start, verdict FAIL, last_line ""); a KILLED or TIMEOUT run keeps the exit
@@ -145,7 +155,11 @@ GATE_RESULT_FIELDS = {
 # PASS: exit code and success line agree on success. FAIL: they agree on failure, or the
 # command could not start.
 # RESULT MISMATCH: they disagree (exit 0 with a fail line, or the reverse); counts as a failure.
-# INVALID: HEAD or the tracked files changed during the run. KILLED / TIMEOUT: the run was stopped.
+# INVALID: HEAD or the tracked files changed during the run (section 9). A run that only leaves
+# untracked files keeps its verdict and records them in a dirty `tree.after`; whether that is
+# accepted is verify-pr's rule, not the runner's. KILLED: the run was stopped from outside
+# (kill_tree by an operator or `hub` action); TIMEOUT: its caller's timeout passed and it called
+# kill_tree.
 GATE_RESULT_VERDICTS = ("PASS", "FAIL", "RESULT MISMATCH", "INVALID", "KILLED", "TIMEOUT")
 
 # Keys spawn() accepts in `limits`: none in v1 (see the module docstring).
