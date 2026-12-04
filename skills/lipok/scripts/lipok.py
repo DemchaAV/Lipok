@@ -1219,6 +1219,18 @@ def remove_lock(d):
     return not d.exists()
 
 
+def acquired_holder(d):
+    """The holder of a lock taken by lock acquire (no meta.json), else None. A lock run writes
+    meta.json before holder and removes holder before meta.json, so while its holder exists its
+    meta.json does too: read holder, then look for meta.json, then check holder is still there."""
+    if not (d / "holder").exists():
+        return None
+    h = read_holder(d)
+    if (d / "meta.json").exists() or not (d / "holder").exists():
+        return None
+    return h
+
+
 def read_meta(d):
     try:
         m = json.loads(read_text(d / "meta.json"))
@@ -1233,14 +1245,15 @@ def reclaim_if_dead(locks, res):
     a lock a third has just taken."""
     d = locks / res
     try:
-        with file_lock(locks / ".queue" / f"{res}.reclaim"):
+        with file_lock(locks / ".queue" / f"{res}.reclaim", timeout=1):
             m = read_meta(d) if d.is_dir() else None
             if m is None or owner_state(m) != "dead":
                 return None
             was = read_holder(d)
             with open(locks / "broken.log", "a", encoding="utf-8") as fh:
                 fh.write(f"{now()} {res} held by [{was}] reclaimed: owner pid {m['pid']} dead\n")
-            remove_lock(d)
+            if not remove_lock(d):
+                return f"STALE {res}: {was} pid={m['pid']} dead; reclaim incomplete, retried next poll"
             return f"STALE {res}: {was} pid={m['pid']} dead; reclaimed"
     except Refused:   # another reclaimer holds it: try again on the next poll
         return None
@@ -1341,8 +1354,8 @@ def lock_run(args):
     def mine(d):
         """A lock acquire'd by this holder: no meta.json. It is used and left held. A lock another
         lock run holds is never shared, even with the same holder."""
-        return (not (d / "meta.json").exists()
-                and holder_base(read_holder(d).split(" since ")[0]) == holder_base(holder))
+        h_ = acquired_holder(d)
+        return h_ is not None and holder_base(h_.split(" since ")[0]) == holder_base(holder)
 
     def ours(d):
         m = read_meta(d)
@@ -1396,6 +1409,8 @@ def lock_run(args):
         from ctypes import wintypes
         HANDLER = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
 
+        # cleanup() here may run while the main thread is still taking locks; a lock taken after
+        # it names this process, which dies within seconds, so it reads STALE and is reclaimed.
         def on_ctrl(event):
             if event in (2, 5, 6):   # CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT
                 c = child[0]
@@ -1456,9 +1471,13 @@ def lock_run(args):
                             continue
                         blocker = (n, read_holder(d))
                         break
+                    try:
+                        write_atomic(d / "meta.json", json.dumps(dict(me, since=now())) + "\n")
+                    except BaseException:
+                        shutil.rmtree(d, ignore_errors=True)   # nothing names an owner yet
+                        raise
                     attempt.append(n)
                     taken.append(n)
-                    write_atomic(d / "meta.json", json.dumps(dict(me, since=now())) + "\n")
                     write_atomic(d / "holder", f"{holder} since {now()}\n")
                 if blocker is None:
                     break
@@ -1511,8 +1530,11 @@ def lock_run(args):
                 d = locks / n
                 m = read_meta(d)
                 if m is not None and ours(d):
-                    write_atomic(d / "meta.json", json.dumps(dict(m, child_pid=child[0].pid,
-                                                                  child_start=cs)) + "\n")
+                    try:
+                        write_atomic(d / "meta.json", json.dumps(dict(m, child_pid=child[0].pid,
+                                                                      child_start=cs)) + "\n")
+                    except OSError as e:
+                        say(f"WARNING {n}: command pid not recorded ({e})")
         try:
             while True:
                 try:
@@ -1548,6 +1570,14 @@ def lock_run(args):
                 signal.signal(getattr(signal, s), signal.SIG_IGN)
             except (OSError, ValueError):
                 pass
+        c = child[0]
+        if c is not None and c.poll() is None:   # an unexpected error: the locks outlive no command
+            try:
+                c.terminate()
+                c.wait(timeout=10)
+            except (OSError, subprocess.TimeoutExpired):
+                c.kill()
+                c.wait()
         cleanup()
         if taken or child[0] is not None:
             say(f"RELEASED {','.join(taken) or 'none'}")
@@ -1624,9 +1654,9 @@ def cmd_lock(args):
         try:
             d.mkdir()
         except FileExistsError:
-            run_owner("acquire")
             cur = read_holder(d)
-            if holder_base(cur.split(" since ")[0]) == holder_base(holder):
+            run_owner("acquire")
+            if acquired_holder(d) and holder_base(cur.split(" since ")[0]) == holder_base(holder):
                 write_atomic(d / "holder", f"{holder} since {now()}\n")
                 print(f"ACQUIRED {res} {holder} (already held by this holder)")
                 return
@@ -1637,8 +1667,8 @@ def cmd_lock(args):
         holder = full_holder("release")
         if not d.exists():
             raise NotFound(f"NOT HELD {res}")
-        run_owner("release")
         cur = read_holder(d).split(" since ")[0].strip()
+        run_owner("release")
         if holder_base(cur) != holder_base(holder):
             raise Refused(f"REFUSED {res} is held by {cur!r}, not {holder!r}")
         shutil.rmtree(d)

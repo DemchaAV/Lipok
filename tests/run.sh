@@ -455,7 +455,7 @@ LIPOK_LOCKRUN_PIDFILE="$PF" $A lock run db --holder t1/L1/K1/a#1 --repo o/r -- p
 PS=$!; waitfile "$PF"
 t lockrun-same-holder-waits 4 "TIMEOUT waiting for db" -- $A lock run db --holder t1/L1/K1/a#2 --repo o/r --wait-min 0.02 --poll-s 0.3 -- python -c "print('shared')"
 # lock acquire and lock release leave a live lock run's lock alone, whoever asks
-t lockrun-acquire-refused 4 "HELD db by o/r:t1/L1/K1/a#1 since" -- $A lock acquire db --holder t1/L1/K1/a#2 --repo o/r
+t lockrun-acquire-refused 4 "lock run pid=$(cat "$PF")" -- $A lock acquire db --holder t1/L1/K1/a#2 --repo o/r
 t lockrun-release-refused 4 "lock run pid=$(cat "$PF")" -- $A lock release db --holder t1/L1/K1/a#1 --repo o/r
 t lockrun-run-kept 0 "pid=$(cat "$PF")" -- $A lock show db
 : > "$GO"; wait $PS
