@@ -97,10 +97,15 @@ elif check == "contract-text":
                    "only while alive(handle) is true", "Windows it is refused with ValueError",
                    "without `native` is refused with ValueError", "final usage reading",
                    "WaitForSingleObject", "to the caller's working directory (not to `cwd`)",
-                   "the listing of the"):
+                   "the listing of the", "The runner then sets LIPOK_JOB",
+                   "KILL_ON_JOB_CLOSE and without BREAKAWAY_OK", "Called on every exit path",
+                   "without reaping the root", "best effort"):
         assert phrase in doc, "the docstring lost: " + phrase
     for phrase in ("untracked, not-ignored", "<sha256 hex of its bytes>", "stdout and stderr together",
-                   "--untracked-files=all` prints nothing", "in any run"):
+                   "--untracked-files=all` prints nothing", "in any run",
+                   "taken before anything is written to <out>",
+                   "received a stop request and called kill_tree itself",
+                   "Another process never kills a live"):
         assert phrase in src, "the schema comment lost: " + phrase
     assert ".err" not in src and "stdout only" not in src, "a separate stderr file is back"
     ok()

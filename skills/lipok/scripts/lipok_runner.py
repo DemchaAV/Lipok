@@ -56,11 +56,16 @@ The interface (architecture section 4):
       Returns the root's exit code as the OS reports it (on Windows the process's exit code;
       elsewhere the return code, negative for a signal, as subprocess gives it), or None when
       the timeout passed first; it never kills. Only the process that spawned the tree can read
-      its exit code: a handle without `native` is refused with ValueError.
+      its exit code: a handle without `native` is refused with ValueError. On POSIX it reads
+      the code without reaping the root (`os.waitid` with WNOWAIT) and kill_tree reaps it, so
+      the group id cannot be freed and reused by another group while the handle can still
+      signal it.
 
   usage(handle) -> dict
       {"cpu_seconds": float, "peak_commit_bytes": int or None, "processes": int}
-      for the whole tree. Windows reads the Job Object (peak commit is exact); elsewhere
+      for the whole tree. Windows reads the Job Object (exact, exited descendants included);
+      elsewhere it is best effort, summed over the group's live processes (/proc on Linux,
+      `ps` otherwise), so time spent by descendants that already exited is missed and
       `peak_commit_bytes` is None. Working set is not here: it needs sampling by the caller.
       A handle without `native` is refused with ValueError. After kill_tree it returns the
       final reading kill_tree took just before it ended the tree (kept in `native`), never a
@@ -121,7 +126,9 @@ from dataclasses import dataclass, field
 # its last non-blank line, stripped ("" when there is none). `tree.before` and `tree.after` are
 # "clean" when `git status --porcelain=v1 --untracked-files=all` prints nothing, and otherwise,
 # in any run, "dirty:<sha256>" (a run that starts dirty needs an explicit --dirty preflight and
-# is never accepted as a result). The hash is over a manifest of entries, each
+# is never accepted as a result). `tree.before` is taken before anything is written to <out>,
+# and <out> lies outside the worktree or under an ignored path, so the record and the output
+# never make a tree dirty. The hash is over a manifest of entries, each
 # "<name>\0<sha256 hex of its bytes>\0": first "status" for
 # `git status --porcelain=v1 -z --untracked-files=all`, then "diff" for `git diff HEAD --binary`,
 # then every untracked, not-ignored file by its path, in the byte order of the paths as git
@@ -157,9 +164,12 @@ GATE_RESULT_FIELDS = {
 # RESULT MISMATCH: they disagree (exit 0 with a fail line, or the reverse); counts as a failure.
 # INVALID: HEAD or the tracked files changed during the run (section 9). A run that only leaves
 # untracked files keeps its verdict and records them in a dirty `tree.after`; whether that is
-# accepted is verify-pr's rule, not the runner's. KILLED: the run was stopped from outside
-# (kill_tree by an operator or `hub` action); TIMEOUT: its caller's timeout passed and it called
-# kill_tree.
+# accepted is verify-pr's rule, not the runner's. KILLED: the owner (the process that spawned the
+# job) received a stop request and called kill_tree itself. Another process never kills a live
+# owner's tree: it asks the owner (a stop flag in the ledger, or a console-control / SIGTERM
+# the owner handles), so the owner still writes the record. TIMEOUT: the owner's timeout passed
+# and it called kill_tree. A child that dies of a signal with no stop request is not KILLED: its
+# exit code (negative on POSIX) and last line decide, as for any run.
 GATE_RESULT_VERDICTS = ("PASS", "FAIL", "RESULT MISMATCH", "INVALID", "KILLED", "TIMEOUT")
 
 # Keys spawn() accepts in `limits`: none in v1 (see the module docstring).
@@ -202,7 +212,7 @@ def spawn(cmd, cwd, env, limits, *, job, output):
 
 
 def alive(handle):
-    """True while the root process exists with the recorded creation time."""
+    """True while the root has not exited and has the recorded creation time."""
     raise _not_yet("alive")
 
 
