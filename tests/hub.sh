@@ -384,6 +384,15 @@ elif check == "launch-fixture":
         ("npx srv --pass x", "runner", "npx srv --pass ***"),
         # podman's own boolean run options do not take the image.
         ("podman run -i --rm --replace img", "container", "podman run img"),
+        ("node s.js --stdio Authorization: Bearer xyz --x", "stdio", "node s.js --stdio Authorization: *** *** --x"),
+        # A header value of several words goes up to the next option.
+        ("npx srv --header X-Api-Key: abc def --flag", "runner", "npx srv --header *** *** *** --flag"),
+        ("npx srv -H Cookie: a=1; sid=abc", "runner", "npx srv -H *** *** ***"),
+        # An apostrophe whose double quotes Linux already dropped does not open a quote in sh -c.
+        ("sh -c npx srv --title it's --token abc", "runner", "npx srv --title it's --token ***"),
+        # uvx on POSIX execs into `uv tool uvx`: the same server as `uvx`.
+        ("/opt/uv/bin/uv tool uvx mcp-server-fetch", "runner", "uvx mcp-server-fetch"),
+        ("uv tool uvx --from x y", "runner", "uvx --from x y"),
     ]
     for cmd, kind, command in cases:
         got = m.mcp_launch(cmd)

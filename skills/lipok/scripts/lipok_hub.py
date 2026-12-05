@@ -51,7 +51,8 @@ mcp: maps agent sessions to their stdio MCP servers. Report only: it starts no p
 `docker ps -q --no-trunc` and `docker inspect` (when docker is on PATH), and writes nothing.
   A server launch is a command line that, once a shell wrapper (`cmd /c`, `sh -c`) is opened,
   runs a package runner (npx, pnpx, bunx, uvx, npm exec|x, pnpm dlx, yarn dlx, bun x, pipx run,
-  uv tool run), runs a container on stdin (`docker|podman [container] run` with -i, without -d),
+  uv tool run, `uv tool uvx`), runs a container on stdin (`docker|podman [container] run`
+  with -i, without -d),
   or passes `--stdio`; a runner shown as its script (`node /usr/bin/npx`, `python3 .../pipx`)
   counts as the runner. A launch whose parents, up to the first process that is neither a launch
   nor a shell, hold another launch belongs to that one (the runner's own children). Processes
@@ -844,6 +845,8 @@ def split_cmdline(cmd, caret=False, single=False):
             cur.append(ch)
             have = True
         i += 1
+    if single and quoted:   # an apostrophe in a word whose quotes are already gone: not a quote
+        return split_cmdline(cmd, caret)
     if have:
         out.append("".join(cur))
     if caret:
@@ -883,28 +886,35 @@ def unwrap(cmd):
 
 def redact(words):
     """Words with secrets replaced by ***: the value of a secret-looking option (--token x,
-    --api-key=x) or NAME=value pair, of a --header / -H option, what follows an
-    `Authorization:` / `Bearer` / `Basic` word (several words when a header was split), and the
-    user and password of a URL (scheme://user:pass@host)."""
-    out, hide = [], False
+    --api-key=x) or NAME=value pair; every word after a --header / -H option up to the next
+    option (Linux shows `--header "X-Key: a b"` as several words); what follows an
+    `Authorization:` / `Bearer` / `Basic` word; and the user and password of a URL
+    (scheme://user:pass@host)."""
+    out, hide = [], None   # None, "one" (the next word, longer for a split header), "header"
     for w in words:
         w = AUTH_IN_URL.sub(r"\1***@", w)
         scheme = AUTH_WORD.match(w)
-        if hide:
+        if hide == "header":
+            if not w.startswith("-"):
+                out.append("***")
+                continue
+            hide = None
+        if hide == "one":
             out.append("***")
-            # `Authorization:` `Bearer` `abc` all go, and so does a header split into words
-            # (`X-Api-Key:` `abc`, as Linux shows `--header "X-Api-Key: abc"`).
-            hide = (bool(scheme) and not scheme.group(2)) or w.endswith(":")
+            hide = "one" if scheme and not scheme.group(2) else None   # `Authorization:` `Bearer` `abc`
             continue
         key, eq, _ = w.partition("=")
         if scheme:
             out.append(scheme.group(1) + " ***" if scheme.group(2) else w)
-            hide = not scheme.group(2)
+            hide = None if scheme.group(2) else "one"
         elif eq and (SECRET_WORD.search(key) or key in HEADER_OPTS):
             out.append(key + "=***")
         else:
             out.append(w)
-            hide = w.startswith("-") and not eq and (bool(SECRET_WORD.search(w)) or w in HEADER_OPTS)
+            if w in HEADER_OPTS:
+                hide = "header"
+            elif w.startswith("-") and not eq and SECRET_WORD.search(w):
+                hide = "one"
     return out
 
 
@@ -955,7 +965,7 @@ def mcp_launch(cmdline):
     """What a command line launches, if it is a stdio MCP server launch, else None:
     {"kind", "command", "image", "name"}. The rule (no client or server is named):
       runner     a package runner (npx, pnpx, bunx, uvx, npm exec|x, pnpm dlx, yarn dlx, bun x,
-                 pipx run, uv tool run) runs a package;
+                 pipx run, uv tool run, and `uv tool uvx`, which uvx execs into) runs a package;
       container  `docker|podman [container] run` with -i and without -d: a container on stdin;
       stdio      any other command with a `--stdio` argument.
     A shell wrapper (`cmd /c`, `sh -c`) is opened first. `command` is the normalised server
@@ -983,6 +993,8 @@ def mcp_launch(cmdline):
         head, args = [p, args[0]], args[1:]
     elif p == "uv" and args[:2] == ["tool", "run"]:
         head, args = ["uv", "tool", "run"], args[2:]
+    elif p == "uv" and args[:2] == ["tool", "uvx"]:   # what uvx execs into on POSIX
+        head, args = ["uvx"], args[2:]
     if head is not None:
         rest = [a for a in args if a not in ("-y", "--yes")]
         return {"kind": "runner", "command": " ".join(head + redact(rest)), "image": None, "name": None}
