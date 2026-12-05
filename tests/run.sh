@@ -704,6 +704,8 @@ GR="$T/gr"; GRR="$GR/repo"; mkdir -p "$GRR/gates"; cp "$P" "$GR/profile.json"
   printf ': > "$1/started"\nsleep 3\necho late > "$1/late"\nsleep 30\n' > gates/slow.sh
   printf '( sleep 3; echo late > "$1/late" ) &\necho GATE PASS\n' > gates/leftover.sh
   printf 'mv .git .git-away\necho GATE PASS\n' > gates/broken.sh
+  # a program path in the gate: a shell script, and on Windows the .cmd beside it (as with mvnw)
+  printf '#!/bin/sh\necho GATE PASS\n' > gates/prog; chmod +x gates/prog; printf '@echo GATE PASS\r\n' > gates/prog.cmd
   git add . && git -c user.name=g -c user.email=g@x commit -qm init )
 export GR_PY="$PY" GR_VAR="v 1"
 cat > "$GR/check.py" <<'P'
@@ -782,6 +784,8 @@ GP "gate=bash gates/lockshow.sh <out>"
 t gr-lock-held 0 "PASS" -- GRUN --out "$GR/o-lock"
 t gr-lock-holder 0 "gtest: o/r:gate-run/$(G o-lock job) since" -- cat "$GR/o-lock/gate.txt"
 t gr-lock-freed 0 "gtest: free" -- $A lock show gtest
+GP "gate=./gates/prog <out>"
+t gr-program-path 0 "GATE-RUN PASS exit=0" -- GRUN --out "$GR/o-prog"
 # a descendant that outlives the gate's root is killed with the tree before the record is written
 GP "gate=bash gates/leftover.sh <out>"
 t gr-leftover 0 "GATE-RUN PASS" -- GRUN --out "$GR/o-leftover"

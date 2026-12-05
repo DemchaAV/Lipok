@@ -2350,7 +2350,7 @@ def gate_run_locked(repo, out, dirty, job, res):
            "--repo", repo, "--"] + inner
     stop = [0]
     old = gate_stop_signals(stop)
-    told = False
+    told = terminated = False
     try:
         with open(os.path.join(control, "stdout"), "wb") as so:
             # lock run and the inner run get no terminal or console signal: a new session on
@@ -2375,13 +2375,15 @@ def gate_run_locked(repo, out, dirty, job, res):
                         # the record, and the lock names it (child_pid) until it exits.
                         # POSIX: SIGTERM, which lock run passes on to an inner run as SIGTERM.
                         p.terminate()
+                        terminated = True
         sys.stdout.flush()
         with open(os.path.join(control, "stdout"), "rb") as f:
             sys.stdout.buffer.write(f.read())
         sys.stdout.flush()
     finally:
         gate_restore_signals(old)
-        shutil.rmtree(control, ignore_errors=True)
+        if not terminated:   # an inner run that started just then still needs the stop file
+            shutil.rmtree(control, ignore_errors=True)
     try:
         record = read_json(pathlib.Path(out) / GATE_RECORD)
     except (OSError, Broken):
@@ -2418,8 +2420,10 @@ def gate_run_job(prof, repo, top, out, runner, job, control):
         argv = gate_words(cmd, out)
         if os.name == "nt":   # CreateProcess searches System32 before PATH (bash there is WSL's)
             mine = os.path.join(top, argv[0])
-            if ("/" in argv[0] or "\\" in argv[0]) and os.path.isfile(mine):
-                argv[0] = mine   # a program path in the gate is the worktree's, as config.sha256 reads it
+            if "/" in argv[0] or "\\" in argv[0]:
+                # a program path in the gate is the worktree's; which() adds PATHEXT, so
+                # ./mvnw runs mvnw.cmd, not the shell script of the same name beside it
+                argv[0] = shutil.which(mine) or mine
             else:
                 argv[0] = shutil.which(argv[0]) or argv[0]
         limit = prof.get("gate_timeout_min")
