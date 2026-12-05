@@ -1,7 +1,8 @@
 """lipok_hub.py - the resource hub's command line. Run with `python -I lipok_hub.py <command> ...`.
 
-Status: `sample` is built. Every other command prints `NOT IMPLEMENTED hub <command>` and exits 2
-until it is built. The table is the contract of docs/resource-hub/architecture.md, "CLI"; it is
+Status: `sample`, `mcp` and `status --unmanaged` / `--orphans` are built. Every other command,
+and `status` without either flag, prints `NOT IMPLEMENTED hub <command>` and exits 2 until it is
+built. The table is the contract of docs/resource-hub/architecture.md, "CLI"; it is
 meant to be reached as `lipok.py hub <command>` once that entry exists.
 
 Commands (a machine-readable result comes with --json; the last line is the one to read):
@@ -11,7 +12,7 @@ Commands (a machine-readable result comes with --json; the last line is the one 
                                    reserve for a run the hub does not spawn
   release  --reservation ID        end a reservation
   heartbeat ID                     refresh a reservation's heartbeat
-  status   [--json] [--orphans] [--unmanaged]
+  status   [--json] [--orphans] [--unmanaged [--ws-mb N] [--commit-mb N]]
                                    running jobs, reservations, the queue; --orphans lists
                                    daemons, emulators and containers that no running job
                                    owns, --unmanaged heavy processes that belong to no hub
@@ -20,7 +21,7 @@ Commands (a machine-readable result comes with --json; the last line is the one 
   sample   [--processes] [--gpu]   one machine sample
   report   [--since T] [--html FILE]
                                    history per job and class
-  mcp                              agent sessions, their MCP servers, duplicates, orphans
+  mcp      [--json]                agent sessions, their MCP servers, duplicates, orphans
   reap     [--dry-run]             end ledger entries whose owner is gone, with proof
   config-check --repo R            check a repository's hub configuration
 
@@ -45,6 +46,41 @@ record carries "available"; a section that cannot be read on this OS is
   gpu        (--gpu, Windows PDH) engines (utilisation % per engine type: its busiest
              engine, every process on it added), dedicated, shared, by_util and by_dedicated: the top SAMPLE_TOP
              processes, each with pid, name, util, engines, dedicated, shared
+
+mcp: maps agent sessions to their stdio MCP servers. Report only: it starts no process but
+`docker ps -q --no-trunc` and `docker inspect` (when docker is on PATH), and writes nothing.
+  A server launch is a command line that, once a shell wrapper (`cmd /c`, `sh -c`) is opened,
+  runs a package runner (npx, pnpx, bunx, uvx, npm exec|x, pnpm dlx, yarn dlx, bun x, pipx run,
+  uv tool run), runs a container on stdin (`docker|podman [container] run` with -i, without -d),
+  or passes `--stdio`; a runner shown as its script (`node /usr/bin/npx`, `python3 .../pipx`)
+  counts as the runner. A launch whose parents, up to the first process that is neither a launch
+  nor a shell, hold another launch belongs to that one (the runner's own children).
+  An agent session is the parent of a launch, whatever the client: any process but a shell
+  (sh, bash, zsh, cmd, powershell, ...), since a launch typed in a terminal serves no agent.
+  No client and no server is named in the rule.
+  Each server: pid, kind (runner, container, stdio), command (normalised: the program's bare name
+  and its arguments, -y dropped; a container as `<client> run <image> <args>`, its run options
+  left out; secret-looking option values, NAME=value secrets, headers and URL passwords ***),
+  processes, ws and commit summed over its process tree.
+  Parent links are kept only when the parent did not start after the child (PID reuse).
+  Duplicates: one command under several sessions, with the summed ws and commit.
+  A container started with -i is matched to its client process: by --name, else one to one per
+  image, the newest container to the newest client that started before it (CONTAINER_SKEW_S of
+  clock skew allowed). Its memory lives in the container VM and is not counted. A stdin container
+  with no live client is an orphan. Without docker the report says `docker: not available (...)`
+  and orphans are unknown (null). Last line: `MCP sessions=<n> servers=<n> duplicates=<n>
+  orphans=<n|?>`, or with --json the record (t, sessions, duplicates, docker, orphans).
+
+status: `--unmanaged` lists processes at or above --ws-mb (WS_MB) of working set or --commit-mb
+(COMMIT_MB) of commit, each with its parent chain; `--orphans` lists build daemons and watchers
+(a java, javaw, node, bun or deno process whose command line has a main class ending in `Daemon`
+or a `--daemon` argument; or a `--watch`, `--watchAll` or `watch` argument), emulators (a process
+named qemu-system* or emulator*) and the running containers (docker ps + inspect, read-only; a
+stdin container's MCP client pid where one is found). Both start with "no hub ledger yet: every
+process counts as unmanaged": until the hub keeps a ledger no process belongs to a hub job.
+Report only. Last line: `STATUS unmanaged=<n> processes=<n> containers=<n|?>` (the parts asked
+for), or with --json the record (t, ledger, note, unmanaged, orphans). `status` with neither flag
+stays `NOT IMPLEMENTED hub status`.
 
 Importing this module is safe on every OS and under `python -I`: it imports nothing from
 lipok.py or lipok_runner.py at import time and no Windows-only module.
@@ -744,7 +780,601 @@ def cmd_sample(args):
     return 0
 
 
-IMPLEMENTED = {"sample": cmd_sample}
+# --- command lines: MCP server launches, daemons, emulators -------------------------------------
+
+SHELLS = {"sh", "bash", "dash", "zsh", "ksh", "fish", "tcsh", "csh", "cmd", "powershell", "pwsh",
+          "nu"}
+RUNNERS = {"npx", "pnpx", "bunx", "uvx"}                        # run a package: `npx <pkg> ...`
+SUB_RUNNERS = {"npm": ("exec", "x"), "pnpm": ("dlx",), "yarn": ("dlx",), "bun": ("x",),
+               "pipx": ("run",)}                               # `npm exec <pkg> ...`, ...
+CONTAINER_CLIENTS = {"docker", "podman"}
+RUNTIMES = {"java", "javaw", "node", "bun", "deno"}            # hosts of build daemons and watchers
+WATCH_WORDS = {"--watch", "--watchall", "watch"}
+SECRET_WORD = re.compile(r"(?i)token|secret|passw|key|auth|cred")
+AUTH_WORD = re.compile(r"(?i)^(authorization:?|bearer|basic)(\s+\S.*)?$")
+AUTH_IN_URL = re.compile(r"([A-Za-z][\w+.-]*://)[^/@\s]+@")
+HEADER_OPTS = {"--header", "-H"}
+SCRIPT_HOSTS = re.compile(r"^(?:node|nodejs|bun|deno|python[\d.]*)$")   # run a runner's script
+DAEMON_CLASS = re.compile(r"(?:^|\.)[A-Za-z_$][\w$]*Daemon$")  # a main class: ...GradleDaemon
+EMULATOR = re.compile(r"^(?:qemu-system|emulator)")
+CONTAINER_SKEW_S = 30   # a container is created up to this long before its client's start (clocks)
+WS_MB, COMMIT_MB = 512, 1024   # `hub status --unmanaged` thresholds, MB
+LEDGER_NOTE = "no hub ledger yet: every process counts as unmanaged"
+# docker run options that take no value (every other option takes one)
+_RUN_BOOL_LONG = {"--interactive", "--tty", "--detach", "--rm", "--init", "--privileged",
+                  "--publish-all", "--read-only", "--no-healthcheck", "--oom-kill-disable",
+                  "--quiet", "--help", "--sig-proxy", "--disable-content-trust",
+                  "--use-api-socket"}
+_RUN_BOOL_SHORT = set("itdPq")
+
+
+def prog(path):
+    """A program's bare name: the last path part, lower-case, without .exe/.cmd/.bat/.com/.ps1."""
+    base = re.split(r"[\\/]", path or "")[-1].lower()
+    stem, dot, ext = base.rpartition(".")
+    return stem if dot and ext in ("exe", "cmd", "bat", "com", "ps1") else base
+
+
+def split_cmdline(cmd, caret=False):
+    """Words of a command line: whitespace separates outside double quotes, quotes are removed.
+    caret=True reads cmd.exe's `^` escape (the next character is literal, a space or a quote too);
+    a word that is then wrapped in literal quotes loses them."""
+    out, cur, quoted, have, i = [], [], False, False, 0
+    while i < len(cmd):
+        ch = cmd[i]
+        if caret and ch == "^" and i + 1 < len(cmd):
+            cur.append(cmd[i + 1])
+            have, i = True, i + 2
+            continue
+        if ch == '"':
+            quoted, have = not quoted, True
+        elif ch.isspace() and not quoted:
+            if have:
+                out.append("".join(cur))
+                cur, have = [], False
+        else:
+            cur.append(ch)
+            have = True
+        i += 1
+    if have:
+        out.append("".join(cur))
+    if caret:
+        out = [w[1:-1] if len(w) >= 2 and w[0] == w[-1] == '"' else w for w in out]
+    return out
+
+
+def unwrap(cmd):
+    """The words of the command a shell wrapper runs: `cmd /c "..."` and `sh -c "..."` (any
+    sh-like shell) are opened, up to three deep; anything else is split as it is."""
+    raw, words = cmd, split_cmdline(cmd)
+    for _ in range(3):
+        if not words:
+            return words
+        p = prog(words[0])
+        if p == "cmd":
+            m = re.search(r"(?is)\s/[ck]\s+(.*)$", raw)
+            if not m:
+                return words
+            raw = m.group(1).strip()
+            if len(raw) >= 2 and raw[0] == raw[-1] == '"':   # cmd /s: the outer quotes go
+                raw = raw[1:-1]
+            words = split_cmdline(raw, caret=True)
+        elif p in SHELLS and p not in ("powershell", "pwsh", "nu"):
+            at = next((i for i, w in enumerate(words[1:], 1)
+                       if re.fullmatch(r"-[a-z]*c[a-z]*", w)), None)
+            if at is None:
+                return words
+            raw = " ".join(words[at + 1:])
+            words = split_cmdline(raw)
+            if words[:1] == ["exec"]:
+                words = words[1:]
+        else:
+            return words
+    return words
+
+
+def redact(words):
+    """Words with secrets replaced by ***: the value of a secret-looking option (--token x,
+    --api-key=x) or NAME=value pair, of a --header / -H option, what follows an
+    `Authorization:` / `Bearer` / `Basic` word (several words when a header was split), and the
+    user and password of a URL (scheme://user:pass@host)."""
+    out, hide = [], False
+    for w in words:
+        w = AUTH_IN_URL.sub(r"\1***@", w)
+        scheme = AUTH_WORD.match(w)
+        if hide:
+            out.append("***")
+            hide = bool(scheme) and not scheme.group(2)   # `Authorization:` `Bearer` `abc` all go
+            continue
+        key, eq, _ = w.partition("=")
+        if scheme:
+            out.append(scheme.group(1) + " ***" if scheme.group(2) else w)
+            hide = not scheme.group(2)
+        elif eq and (SECRET_WORD.search(key) or key in HEADER_OPTS):
+            out.append(key + "=***")
+        else:
+            out.append(w)
+            hide = w.startswith("-") and not eq and (bool(SECRET_WORD.search(w)) or w in HEADER_OPTS)
+    return out
+
+
+def _container_run(opts):
+    """(interactive, detached, name, image, args) from the words after `docker run`."""
+    inter = det = False
+    name = None
+    i = 0
+    while i < len(opts):
+        a = opts[i]
+        if a == "--":
+            i += 1
+            break
+        if a.startswith("--"):
+            key, eq, val = a.partition("=")
+            if key in _RUN_BOOL_LONG:
+                on = val.lower() not in ("false", "0") if eq else True
+                inter = on if key == "--interactive" else inter
+                det = on if key == "--detach" else det
+            else:
+                if not eq:   # an option this list misses must not eat the next option (-i)
+                    val = opts[i + 1] if i + 1 < len(opts) else None
+                    if val is not None and val.startswith("-"):
+                        val = None
+                    else:
+                        i += 1
+                if key == "--name":
+                    name = val
+            i += 1
+            continue
+        if a.startswith("-") and len(a) > 1:
+            for j, c in enumerate(a[1:], 1):
+                if c in _RUN_BOOL_SHORT:
+                    inter = inter or c == "i"
+                    det = det or c == "d"
+                    continue
+                if not a[j + 1:]:   # the value is the next word
+                    i += 1
+                break
+            i += 1
+            continue
+        break
+    image = opts[i] if i < len(opts) else None
+    return inter, det, name, image, opts[i + 1:]
+
+
+def mcp_launch(cmdline):
+    """What a command line launches, if it is a stdio MCP server launch, else None:
+    {"kind", "command", "image", "name"}. The rule (no client or server is named):
+      runner     a package runner (npx, pnpx, bunx, uvx, npm exec|x, pnpm dlx, yarn dlx, bun x,
+                 pipx run, uv tool run) runs a package;
+      container  `docker|podman [container] run` with -i and without -d: a container on stdin;
+      stdio      any other command with a `--stdio` argument.
+    A shell wrapper (`cmd /c`, `sh -c`) is opened first. `command` is the normalised server
+    command: the program's bare name and its arguments, -y/--yes dropped; for a container,
+    `<client> run <image> <args>` without the run options (they carry mounts and environment);
+    secret-looking values are ***."""
+    if not cmdline:
+        return None
+    words = unwrap(cmdline)
+    if not words:
+        return None
+    if SCRIPT_HOSTS.match(prog(words[0])):
+        # A runner is often a script: the OS shows `node /usr/bin/npx ...`, `node .../npx-cli.js
+        # ...` or `python3 /usr/bin/pipx run ...`. The script's name is then the program.
+        at = next((i for i, w in enumerate(words[1:], 1) if not w.startswith("-")), None)
+        if at is not None:
+            script = re.sub(r"(?:-cli)?\.(?:js|mjs|cjs|py)$", "", prog(words[at]))
+            if script in RUNNERS or script in SUB_RUNNERS or script == "uv":
+                words = [script] + words[at + 1:]
+    p, args = prog(words[0]), words[1:]
+    head = None
+    if p in RUNNERS:
+        head = [p]
+    elif p in SUB_RUNNERS and args[:1] and args[0] in SUB_RUNNERS[p]:
+        head, args = [p, args[0]], args[1:]
+    elif p == "uv" and args[:2] == ["tool", "run"]:
+        head, args = ["uv", "tool", "run"], args[2:]
+    if head is not None:
+        rest = [a for a in args if a not in ("-y", "--yes")]
+        return {"kind": "runner", "command": " ".join(head + redact(rest)), "image": None, "name": None}
+    if p in CONTAINER_CLIENTS:
+        sub = args[2:] if args[:2] == ["container", "run"] else (args[1:] if args[:1] == ["run"] else None)
+        if sub is not None:
+            inter, det, name, image, rest = _container_run(sub)
+            if inter and not det and image:
+                return {"kind": "container", "command": " ".join([p, "run", image] + redact(rest)),
+                        "image": image, "name": name}
+        return None
+    if "--stdio" in args:
+        return {"kind": "stdio", "command": " ".join([p] + redact(args)), "image": None, "name": None}
+    return None
+
+
+# --- the process tree ---------------------------------------------------------------------------
+
+class Tree:
+    """Parent links of a process table, guarded against PID reuse: a row is the child of its ppid
+    only when that process exists and did not start after it (starts compared when both are
+    known; an unknown start does not break the link)."""
+
+    def __init__(self, table):
+        self.rows = {r["pid"]: r for r in table}
+        self.children = {}
+        for r in table:
+            if self.parent(r) is not None:
+                self.children.setdefault(r["ppid"], []).append(r)
+
+    def parent(self, row):
+        p = self.rows.get(row.get("ppid"))
+        if p is None or p is row or p["pid"] == row["pid"]:
+            return None
+        if p.get("start") and row.get("start") and p["start"] > row["start"]:
+            return None   # a reused pid: that process started after this one
+        return p
+
+    def ancestors(self, row, limit=64):
+        out, seen = [], {row["pid"]}
+        p = self.parent(row)
+        while p is not None and p["pid"] not in seen and len(out) < limit:
+            out.append(p)
+            seen.add(p["pid"])
+            p = self.parent(p)
+        return out
+
+    def subtree(self, row):
+        out, todo, seen = [], [row], set()
+        while todo:
+            r = todo.pop()
+            if r["pid"] in seen:
+                continue
+            seen.add(r["pid"])
+            out.append(r)
+            todo.extend(self.children.get(r["pid"], []))
+        return out
+
+
+def _sum(rows, key):
+    vals = [r[key] for r in rows if r.get(key) is not None]
+    return sum(vals) if vals else None
+
+
+def _epoch(text):
+    """Seconds since 1970 of an ISO UTC time (fractions and zone suffix ignored), or None."""
+    try:
+        return datetime.strptime(text[:19], "%Y-%m-%dT%H:%M:%S").replace(tzinfo=timezone.utc).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def docker_containers(timeout=20):
+    """(running containers, None) or (None, the reason docker cannot be read). Read-only: only
+    `docker ps -q --no-trunc` and `docker inspect <ids>`. Each container: id, name, image (as
+    given to run), created, stdin (attached stdin, kept open, no TTY: how `docker run -i` starts
+    one), labels."""
+    import shutil
+    import subprocess
+    exe = shutil.which("docker")
+    if not exe:
+        return None, "docker: not available (not on PATH)"
+
+    def run(*args):
+        return subprocess.run([exe, *args], capture_output=True, text=True, encoding="utf-8",
+                              errors="replace", timeout=timeout, stdin=subprocess.DEVNULL)
+    try:
+        ps = run("ps", "-q", "--no-trunc")
+        if ps.returncode != 0:
+            why = (ps.stderr.strip().splitlines() or [f"exit {ps.returncode}"])[0]
+            return None, f"docker: not available (docker ps: {why})"
+        ids = ps.stdout.split()
+        if not ids:
+            return [], None
+        # A container that ends between ps and inspect makes inspect exit 1 with the others on stdout.
+        ins = run("inspect", *ids)
+        try:
+            data = json.loads(ins.stdout or "null")
+        except ValueError:
+            data = None
+        if not isinstance(data, list):
+            why = (ins.stderr.strip().splitlines() or [f"exit {ins.returncode}"])[0]
+            return None, f"docker: not available (docker inspect: {why})"
+    except (OSError, subprocess.SubprocessError) as e:
+        return None, f"docker: not available ({type(e).__name__}: {e})"
+    out = []
+    for c in data:
+        if not isinstance(c, dict):
+            continue
+        cfg = c.get("Config") or {}
+        out.append({"id": str(c.get("Id", "")), "name": str(c.get("Name") or "").lstrip("/"),
+                    "image": cfg.get("Image"), "created": c.get("Created"),
+                    "stdin": bool(cfg.get("AttachStdin") and cfg.get("OpenStdin") and not cfg.get("Tty"))})
+    return out, None
+
+
+def match_containers(clients, containers):
+    """{container id: client pid}. clients: [(row, launch)] of container launches. A container is
+    its client's when the client names it (--name); otherwise the stdin containers of one image
+    are matched one to one, newest first, each to the newest unmatched client of that image that
+    started no later than CONTAINER_SKEW_S after the container was created."""
+    out, used = {}, set()
+    for row, launch in clients:
+        for c in containers:
+            if launch["name"] and c["name"] == launch["name"] and c["id"] not in out:
+                out[c["id"]] = row["pid"]
+                used.add(row["pid"])
+    rest = sorted((c for c in containers if c["stdin"] and c["id"] not in out),
+                  key=lambda c: _epoch(c["created"]) or 0, reverse=True)
+    for c in rest:
+        made = _epoch(c["created"])
+        if made is None:
+            continue
+        best = None
+        for row, launch in clients:
+            began = _epoch(row.get("start"))
+            if (row["pid"] in used or launch["image"] != c["image"] or began is None
+                    or began > made + CONTAINER_SKEW_S):
+                continue
+            if best is None or began > _epoch(best.get("start")):
+                best = row
+        if best is not None:
+            out[c["id"]] = best["pid"]
+            used.add(best["pid"])
+    return out
+
+
+def _launches(table, tree):
+    """[(row, launch)] of the outermost MCP server launches: a launch whose ancestors, up to the
+    first process that is neither a launch nor a shell, include another launch belongs to that
+    one (the package runner's own children). A process that is neither stops the walk: an agent
+    that was itself started through a runner keeps its own servers."""
+    found = {r["pid"]: (r, mcp_launch(r.get("cmdline"))) for r in table}
+    found = {pid: v for pid, v in found.items() if v[1] is not None}
+
+    def nested(row):
+        for a in tree.ancestors(row):
+            if a["pid"] in found:
+                return True
+            if prog(a.get("name")) not in SHELLS:
+                return False
+        return False
+    return [v for v in found.values() if not nested(v[0])]
+
+
+def mcp_report(table, containers, docker_reason=None):
+    """The `hub mcp` record from a process table and docker_containers()' result."""
+    tree = Tree(table)
+    launches = _launches(table, tree)
+    clients = [(r, l) for r, l in launches if l["kind"] == "container"]
+    owner = match_containers(clients, containers) if containers is not None else {}
+    by_client = {pid: cid for cid, pid in owner.items()}
+    cinfo = {c["id"]: c for c in containers or []}
+    sessions = {}
+    for row, launch in launches:
+        parent = tree.parent(row)
+        if parent is None or prog(parent.get("name")) in SHELLS:
+            continue   # started from a shell, or its client is gone: not a session's server
+        rows = tree.subtree(row)
+        cid = by_client.get(row["pid"])
+        server = {"pid": row["pid"], "kind": launch["kind"], "command": launch["command"],
+                  "start": row.get("start"), "processes": len(rows),
+                  "ws": _sum(rows, "ws"), "commit": _sum(rows, "commit"),
+                  "container": ({"id": cid, "name": cinfo[cid]["name"], "image": cinfo[cid]["image"]}
+                                if cid else None)}
+        s = sessions.setdefault(parent["pid"], {
+            "pid": parent["pid"], "name": parent.get("name"), "start": parent.get("start"),
+            "ws": parent.get("ws"), "commit": parent.get("commit"), "servers": []})
+        s["servers"].append(server)
+    groups = {}
+    for s in sessions.values():
+        s["servers"].sort(key=lambda v: v["pid"])
+        for v in s["servers"]:
+            groups.setdefault(v["command"], []).append((s["pid"], v))
+    dups = []
+    for command, members in groups.items():
+        if len({pid for pid, _ in members}) < 2:   # one session's own copies are not duplicates
+            continue
+        servers = [v for _, v in members]
+        dups.append({"command": command, "count": len(members),
+                     "sessions": sorted({pid for pid, _ in members}),
+                     "servers": sorted(v["pid"] for v in servers),
+                     "ws": _sum(servers, "ws"), "commit": _sum(servers, "commit")})
+    dups.sort(key=lambda d: (-d["count"], d["command"]))
+    orphans = None
+    if containers is not None:
+        orphans = [{"id": c["id"], "name": c["name"], "image": c["image"], "created": c["created"]}
+                   for c in containers if c["stdin"] and c["id"] not in owner]
+    return {"t": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "sessions": sorted(sessions.values(), key=lambda s: s["pid"]),
+            "duplicates": dups,
+            "docker": {"available": True} if containers is not None else _off(docker_reason),
+            "orphans": orphans}
+
+
+def _mb(n):
+    return "?" if n is None else f"{n / 1024 ** 2:.0f} MB"
+
+
+def _mcp_lines(rec):
+    lines = []
+    for s in rec["sessions"]:
+        lines.append(f"session {s['pid']} {s['name'] or '?'}  ws {_mb(s['ws'])}, commit {_mb(s['commit'])}")
+        for v in s["servers"]:
+            c = v["container"]
+            where = f"  container {c['id'][:12]} {c['name']}" if c else ""
+            lines.append(f"  {v['pid']:>7} {v['command']}  [{v['processes']} proc, ws {_mb(v['ws'])},"
+                         f" commit {_mb(v['commit'])}]{where}")
+    if rec["duplicates"]:
+        lines.append("duplicates (one server command under several sessions):")
+        for d in rec["duplicates"]:
+            lines.append(f"  {d['count']}x {d['command']}  ws {_mb(d['ws'])}, commit {_mb(d['commit'])}")
+    if rec["orphans"] is None:
+        lines.append(rec["docker"]["reason"])
+    else:
+        for o in rec["orphans"]:
+            lines.append(f"orphan container {o['id'][:12]} {o['name']} {o['image']} created"
+                         f" {(o['created'] or '?')[:19]}: no live client process")
+    n = sum(len(s["servers"]) for s in rec["sessions"])
+    orph = "?" if rec["orphans"] is None else len(rec["orphans"])
+    lines.append(f"MCP sessions={len(rec['sessions'])} servers={n} duplicates={len(rec['duplicates'])}"
+                 f" orphans={orph}")
+    return lines
+
+
+def _table():
+    try:
+        return process_table()
+    except (OSError, RuntimeError, ValueError, IndexError) as e:
+        raise Broken(f"ERROR cannot read the process table: {type(e).__name__}: {e}")
+
+
+def help_text(command):
+    """The module docstring's paragraph for `command` (the rule it applies), for --help."""
+    m = re.search(rf"(?ms)^{re.escape(command)}: .*?(?=\n\n\S)", __doc__)
+    return m.group(0) if m else command
+
+
+def cmd_mcp(args):
+    if args in (["--help"], ["-h"]):
+        print(help_text("mcp"))
+        return 0
+    as_json = False
+    for a in args:
+        if a != "--json":
+            raise Usage(f"hub mcp [--json]: unknown argument {a}")
+        as_json = True
+    table = _table()
+    containers, why = docker_containers()
+    rec = mcp_report(table, containers, why)
+    print(json.dumps(rec) if as_json else "\n".join(_mcp_lines(rec)))
+    return 0
+
+
+def orphan_kind(row):
+    """("daemon" | "watcher" | "emulator", the word that matched) or None. The rule:
+      daemon    a runtime (java, javaw, node, bun, deno) whose command line has a main class
+                ending in `Daemon` (GradleDaemon, KotlinCompileDaemon) or a `--daemon` argument;
+      watcher   such a runtime with a `--watch`, `--watchAll` or `watch` argument;
+      emulator  a process named qemu-system* or emulator*."""
+    name = prog(row.get("name"))
+    if EMULATOR.match(name):
+        return "emulator", name
+    if name not in RUNTIMES or not row.get("cmdline"):
+        return None
+    words = split_cmdline(row["cmdline"])
+    for w in words[1:]:
+        if w == "--daemon" or DAEMON_CLASS.search(w):
+            return "daemon", w
+    for w in words[1:]:
+        if w.lower() in WATCH_WORDS or w.lower().startswith("--watch="):
+            return "watcher", w
+    return None
+
+
+def status_report(table, containers, docker_reason=None, unmanaged=False, orphans=False,
+                  ws_min=WS_MB << 20, commit_min=COMMIT_MB << 20):
+    """The `hub status --unmanaged/--orphans` record. Until the hub keeps a ledger, no process
+    and no container belongs to a hub job."""
+    tree = Tree(table)
+    rec = {"t": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "ledger": False,
+           "note": LEDGER_NOTE}
+
+    def chain(row):
+        return [{"pid": a["pid"], "name": a.get("name")} for a in tree.ancestors(row, limit=8)]
+    if unmanaged:
+        def over(r, key, least):   # an unread number is never heavy
+            return r.get(key) is not None and r[key] >= least
+        heavy = [r for r in table if over(r, "ws", ws_min) or over(r, "commit", commit_min)]
+        heavy.sort(key=lambda r: (-(r.get("commit") or 0), -(r.get("ws") or 0), r["pid"]))
+        rec["unmanaged"] = {"ws_min": ws_min, "commit_min": commit_min, "processes": [
+            {"pid": r["pid"], "ppid": r.get("ppid"), "name": r.get("name"), "ws": r.get("ws"),
+             "commit": r.get("commit"), "start": r.get("start"), "parents": chain(r)} for r in heavy]}
+    if orphans:
+        procs = []
+        for r in sorted(table, key=lambda r: r["pid"]):
+            k = orphan_kind(r)
+            if k:
+                procs.append({"pid": r["pid"], "kind": k[0], "marker": k[1], "name": r.get("name"),
+                              "ws": r.get("ws"), "commit": r.get("commit"), "start": r.get("start"),
+                              "parents": chain(r)})
+        conts = None
+        if containers is not None:
+            clients = [(r, l) for r, l in _launches(table, tree) if l["kind"] == "container"]
+            owner = match_containers(clients, containers)
+            conts = [{"id": c["id"], "name": c["name"], "image": c["image"], "created": c["created"],
+                      "mcp_client": owner.get(c["id"])} for c in containers]
+        rec["orphans"] = {
+            "processes": procs, "containers": conts,
+            "docker": {"available": True} if containers is not None else _off(docker_reason)}
+    return rec
+
+
+def _status_lines(rec):
+    lines = [rec["note"]]
+    tail = ["STATUS"]
+    u = rec.get("unmanaged")
+    if u is not None:
+        lines.append(f"unmanaged: ws >= {_mb(u['ws_min'])} or commit >= {_mb(u['commit_min'])}")
+        for p in u["processes"]:
+            via = " <- ".join(f"{a['name']} {a['pid']}" for a in p["parents"][:4])
+            lines.append(f"  {p['pid']:>7} ws {_mb(p['ws'])}, commit {_mb(p['commit'])}  {p['name']}"
+                         + (f"  <- {via}" if via else ""))
+        tail.append(f"unmanaged={len(u['processes'])}")
+    o = rec.get("orphans")
+    if o is not None:
+        lines.append("orphans: daemons, watchers, emulators and containers no hub job owns")
+        for p in o["processes"]:
+            lines.append(f"  {p['pid']:>7} {p['kind']} {p['marker']}  ws {_mb(p['ws'])},"
+                         f" commit {_mb(p['commit'])}  {p['name']}")
+        if o["containers"] is None:
+            lines.append(o["docker"]["reason"])
+        else:
+            for c in o["containers"]:
+                by = f"  (MCP server of {c['mcp_client']})" if c["mcp_client"] else ""
+                lines.append(f"  container {c['id'][:12]} {c['name']} {c['image']}{by}")
+        tail.append(f"processes={len(o['processes'])}")
+        tail.append(f"containers={'?' if o['containers'] is None else len(o['containers'])}")
+    lines.append(" ".join(tail))
+    return lines
+
+
+def cmd_status(args):
+    if args in (["--help"], ["-h"]):
+        print(help_text("status"))
+        return 0
+    if "--unmanaged" not in args and "--orphans" not in args:
+        print("NOT IMPLEMENTED hub status")   # jobs, reservations and the queue come with the ledger
+        return 2
+    use = "hub status --unmanaged [--ws-mb N] [--commit-mb N] | --orphans [--json]"
+    flags = {"--unmanaged": False, "--orphans": False, "--json": False}
+    mb = {"--ws-mb": WS_MB, "--commit-mb": COMMIT_MB}
+    i = 0
+    while i < len(args):
+        a = args[i]
+        key, eq, val = a.partition("=")
+        if a in flags:
+            flags[a] = True
+        elif key in mb:
+            if not eq:
+                if i + 1 >= len(args):
+                    raise Usage(f"{use}: {a} needs a number")
+                i += 1
+                val = args[i]
+            if not re.fullmatch(r"[0-9]+", val):
+                raise Usage(f"{use}: {key} needs a whole number of MB, not {val}")
+            mb[key] = int(val)
+        else:
+            raise Usage(f"{use}: unknown argument {a}")
+        i += 1
+    if not flags["--unmanaged"] and any(a.split("=")[0] in mb for a in args):
+        raise Usage(f"{use}: --ws-mb and --commit-mb go with --unmanaged")
+    table = _table()
+    containers, why = docker_containers() if flags["--orphans"] else (None, None)
+    rec = status_report(table, containers, why, unmanaged=flags["--unmanaged"],
+                        orphans=flags["--orphans"], ws_min=mb["--ws-mb"] << 20,
+                        commit_min=mb["--commit-mb"] << 20)
+    print(json.dumps(rec) if flags["--json"] else "\n".join(_status_lines(rec)))
+    return 0
+
+
+IMPLEMENTED = {"sample": cmd_sample, "mcp": cmd_mcp, "status": cmd_status}
 
 
 def main(argv):
