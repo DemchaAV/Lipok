@@ -73,6 +73,8 @@ COMMANDS = (
 
 SAMPLE_INTERVAL = 0.5   # seconds over which CPU %, the paging rate and GPU utilisation are measured
 SAMPLE_TOP = 10         # processes listed per ranking
+# A process_table() row. The sample keeps every field but cmdline (it can hold secrets).
+PROCESS_FIELDS = ("pid", "ppid", "name", "cmdline", "ws", "private_ws", "commit", "start")
 
 
 class Usage(Exception):
@@ -139,9 +141,8 @@ def _linux_process_table(proc):
         try:
             stat = _read(os.path.join(base, "stat"), "rb").decode("utf-8", "replace")
             rest = stat[stat.rfind(")") + 2:].split()
-            row = {"pid": int(entry), "ppid": int(rest[1]),
-                   "name": stat[stat.find("(") + 1:stat.rfind(")")], "cmdline": None, "ws": None,
-                   "private_ws": None, "commit": None, "start": None}
+            row = dict(dict.fromkeys(PROCESS_FIELDS), pid=int(entry), ppid=int(rest[1]),
+                       name=stat[stat.find("(") + 1:stat.rfind(")")])
             if btime is not None:
                 row["start"] = _iso(btime + int(rest[19]) / tick)
         except (OSError, ValueError, IndexError):
@@ -256,8 +257,7 @@ def _win_process_table():
 
     out = []
     for pid, (ppid, name) in _win_snapshot().items():
-        row = {"pid": pid, "ppid": ppid, "name": name, "cmdline": None, "ws": None,
-               "private_ws": None, "commit": None, "start": None}
+        row = dict(dict.fromkeys(PROCESS_FIELDS), pid=pid, ppid=ppid, name=name)
         out.append(row)
         handle = k32.OpenProcess(0x1000, False, pid) if pid else None   # QUERY_LIMITED_INFORMATION
         if not handle:
@@ -335,7 +335,9 @@ def _linux_counters(interval, proc="/proc"):
     """The cpu, memory, commit, pagefile and paging sections from a /proc root."""
     cpu0, cpu_err = _guard(_linux_cpu, proc)
     swp0, swp_err = _guard(_linux_swapped, proc)
+    began = time.monotonic()
     time.sleep(interval)
+    elapsed = time.monotonic() - began   # the rate is over the time that passed, not the one asked
     cpu1, cpu_err1 = _guard(_linux_cpu, proc) if cpu0 is not None else (None, cpu_err)
     swp1, swp_err1 = _guard(_linux_swapped, proc) if swp0 is not None else (None, swp_err)
     out = {}
@@ -361,7 +363,7 @@ def _linux_counters(interval, proc="/proc"):
     elif interval <= 0:
         out["paging"] = _off("no interval to measure a rate over")
     else:
-        out["paging"] = {"available": True, "pages_per_s": round((swp1 - swp0) / interval, 1)}
+        out["paging"] = {"available": True, "pages_per_s": round((swp1 - swp0) / elapsed, 1)}
     return out
 
 
@@ -604,7 +606,7 @@ def _other_counters(interval):
 
 def top_processes(table, n=SAMPLE_TOP):
     """The processes section: the top n by private working set and by commit, without cmdline."""
-    keep = ("pid", "ppid", "name", "ws", "private_ws", "commit", "start")
+    keep = [f for f in PROCESS_FIELDS if f != "cmdline"]
     slim = [{k: p.get(k) for k in keep} for p in table]
 
     def size(p, key):   # by_ws ranks the private working set, or the working set where unread
@@ -679,6 +681,44 @@ def _summary(rec):
     return lines
 
 
+def append_line(path, line):
+    """Append `line` and a newline to `path` in one write that concurrent writers cannot split or
+    overwrite. POSIX: one write(2) on an O_APPEND descriptor. Windows: the C runtime's O_APPEND
+    seeks and then writes, two steps that race, so the file is opened with FILE_APPEND_DATA
+    alone, and the kernel puts each WriteFile at the end of the file."""
+    data = (line + "\n").encode("utf-8")
+    if sys.platform != "win32":
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+        try:
+            os.write(fd, data)
+        finally:
+            os.close(fd)
+        return
+    import ctypes
+    from ctypes import wintypes as w
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    k32.CreateFileW.argtypes = [w.LPCWSTR, w.DWORD, w.DWORD, ctypes.c_void_p, w.DWORD, w.DWORD,
+                                w.HANDLE]
+    k32.CreateFileW.restype = w.HANDLE
+    k32.WriteFile.argtypes = [w.HANDLE, ctypes.c_char_p, w.DWORD, ctypes.POINTER(w.DWORD),
+                              ctypes.c_void_p]
+    k32.CloseHandle.argtypes = [w.HANDLE]
+    # FILE_APPEND_DATA; share read, write and delete; OPEN_ALWAYS; FILE_ATTRIBUTE_NORMAL
+    handle = k32.CreateFileW(str(path), 0x0004, 0x7, None, 4, 0x80, None)
+    if handle is None or handle == ctypes.c_void_p(-1).value:
+        err = ctypes.get_last_error()
+        raise OSError(None, ctypes.FormatError(err).strip(), str(path), err)
+    try:
+        done = w.DWORD(0)
+        if not k32.WriteFile(handle, data, len(data), ctypes.byref(done), None):
+            err = ctypes.get_last_error()
+            raise OSError(None, ctypes.FormatError(err).strip(), str(path), err)
+        if done.value != len(data):
+            raise OSError(f"short write: {done.value} of {len(data)} bytes")
+    finally:
+        k32.CloseHandle(handle)
+
+
 def cmd_sample(args):
     flags = {"--processes": False, "--gpu": False, "--json": False}
     for a in args:
@@ -686,17 +726,12 @@ def cmd_sample(args):
             raise Usage(f"hub sample [--processes] [--gpu] [--json]: unknown argument {a}")
         flags[a] = True
     rec = take_sample(processes=flags["--processes"], gpu=flags["--gpu"])
-    line = json.dumps(rec, ensure_ascii=False)
+    # ASCII escapes: a process name may hold an unpaired UTF-16 surrogate, which UTF-8 cannot carry.
+    line = json.dumps(rec)
     path = lipok_home() / "hub" / "samples" / f"{rec['t'][:10]}.jsonl"
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        # One write on an O_APPEND descriptor, so a concurrent sample does not split the line.
-        mode = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)
-        fd = os.open(path, mode, 0o644)
-        try:
-            os.write(fd, (line + "\n").encode("utf-8"))
-        finally:
-            os.close(fd)
+        append_line(path, line)
     except OSError as e:
         raise Broken(f"ERROR cannot write {path}: {e}")
     if flags["--json"]:

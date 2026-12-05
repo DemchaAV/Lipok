@@ -191,7 +191,8 @@ elif check == "linux-fixture":
         put("stat", "cpu  85 0 85 140 30 0 0 0 999 999\nbtime 1700000000\n")
         put("vmstat", "pgpgin 9\npswpin 130\npswpout 70\n")
     real_time = m.time
-    m.time = types.SimpleNamespace(sleep=tick)
+    clock = iter([10.0, 10.25])   # the sleep took 0.25 s, not the 0.5 asked: the rate uses 0.25
+    m.time = types.SimpleNamespace(sleep=tick, monotonic=lambda: next(clock))
     try:
         out = m._linux_counters(0.5, proc)
     finally:
@@ -200,7 +201,7 @@ elif check == "linux-fixture":
     assert out["memory"] == {"available": True, "physical_total": 1024000, "physical_available": 409600}, out
     assert out["commit"] == {"available": True, "total": 921600, "limit": 819200, "peak": None}, out
     assert out["pagefile"] == {"available": True, "total": 307200, "used": 102400, "peak": None}, out
-    assert out["paging"] == {"available": True, "pages_per_s": 100.0}, out
+    assert out["paging"] == {"available": True, "pages_per_s": 200.0}, out
     put("meminfo", mem.replace("Committed_AS: 900 kB\n", ""))
     put("vmstat", "pgpgin 9\n")
     out = m._linux_counters(0.0, proc)
@@ -275,6 +276,41 @@ elif check == "top-fixture":
     assert [r["pid"] for r in p["by_commit"]] == [3, 1], p["by_commit"]
     assert all("cmdline" not in r for r in p["by_ws"] + p["by_commit"]), p
     assert [r["pid"] for r in m.top_processes(table, n=2)["by_ws"]] == [1, 3]
+elif check == "append-writer":   # <file> <tag> <n>: one of the concurrent writers below
+    import json
+    for i in range(int(expected[2])):
+        m.append_line(expected[0], json.dumps({"w": expected[1], "i": i, "pad": "x" * 9000}))
+elif check == "append-concurrent":
+    # Four processes append 9 KB lines to one file at once: every line arrives whole, none lost.
+    import json, subprocess
+    f, n = os.path.join(expected[0], "concurrent.jsonl"), 300
+    if os.path.exists(f):
+        os.remove(f)
+    procs = [subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), path, "append-writer",
+                               f, str(w), str(n)], stdout=subprocess.DEVNULL) for w in range(4)]
+    assert all(p.wait() == 0 for p in procs)
+    got = {}
+    for line in open(f, encoding="utf-8").read().splitlines():
+        rec = json.loads(line)
+        got.setdefault(rec["w"], set()).add(rec["i"])
+    assert {w: len(v) for w, v in got.items()} == {str(w): n for w in range(4)}, {w: len(v) for w, v in got.items()}
+elif check == "surrogate":
+    # A process name with an unpaired surrogate (Windows allows it in file names) is still written.
+    import io, json
+    from datetime import datetime, timezone
+    name = "a" + chr(0xDC80) + "b"
+    t = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    m.take_sample = lambda **k: {"t": t, "os": "test", "interval_s": 0, "processes": {"available": True,
+                                 "count": 1, "by_ws": [{"name": name}], "by_commit": []}}
+    real, sys.stdout = sys.stdout, io.StringIO()
+    try:
+        rc = m.main(["lipok_hub.py", "sample", "--json"])
+    finally:
+        out, sys.stdout = sys.stdout.getvalue(), real
+    assert rc == 0, out
+    f = os.path.join(os.environ["LIPOK_HOME"], "hub", "samples", t[:10] + ".jsonl")
+    last = open(f, encoding="utf-8").read().splitlines()[-1]
+    assert json.loads(last)["processes"]["by_ws"][0]["name"] == name, last
 elif check == "gpu-missing":
     # A missing GPU counter set is a clean skip with a reason, and the rest of the sample stays.
     m.GPU_ENGINE = r"\No Such GPU Set(*)\Utilization Percentage"
@@ -334,4 +370,6 @@ t linux-fixture 0 "OK linux-fixture" -- "${P[@]}" linux-fixture "$T/fixture"
 t gpu-fixture 0 "OK gpu-fixture" -- "${P[@]}" gpu-fixture
 t top-fixture 0 "OK top-fixture" -- "${P[@]}" top-fixture
 t gpu-missing 0 "OK gpu-missing" -- "${P[@]}" gpu-missing
+t append-concurrent 0 "OK append-concurrent" -- "${P[@]}" append-concurrent "$T"
+t surrogate 0 "OK surrogate" -- "${P[@]}" surrogate
 echo "PASS=$PASS FAIL=$FAIL"
