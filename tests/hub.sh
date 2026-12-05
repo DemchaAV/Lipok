@@ -392,6 +392,10 @@ elif check == "launch-fixture":
         ("npx srv -HX-Key:s3cret", "runner", "npx srv -H***"),
         ("npx srv -H X-Key: -s3cret", "runner", "npx srv -H *** ***"),
         ("npx srv --header X: a https://one", "runner", "npx srv --header *** *** https://one"),
+        ("npx srv -HX-Key: -s3cret", "runner", "npx srv -H*** ***"),
+        ("npx srv --header=X-Key: -s3cret", "runner", "npx srv --header=*** ***"),
+        ("node s.js --stdio Bearer -xyz", "stdio", "node s.js --stdio Bearer ***"),
+        ("node s.js --stdio Authorization: Bearer -xyz", "stdio", "node s.js --stdio Authorization: *** ***"),
         # A flag that only looks secret (--skip-auth) does not take the next option as its value.
         ("npx srv --skip-auth --token s3cret", "runner", "npx srv --skip-auth --token ***"),
         ("npx srv --no-auth --header X-Api-Key: s3cret", "runner", "npx srv --no-auth --header *** ***"),

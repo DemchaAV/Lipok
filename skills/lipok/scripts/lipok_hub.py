@@ -891,7 +891,9 @@ def redact(words):
     next option or URL (Linux shows `--header "X-Key: a b"` as several words); what follows an
     `Authorization:` / `Bearer` / `Basic` word; and the user and password of a URL
     (scheme://user:pass@host)."""
-    out, hide = [], None   # None, "one" (the next word), "first" + "header" (a header's words)
+    # hide: None; "one" (a flag's value, unless the next word is an option); "value" (the word
+    # after Authorization: / Bearer / Basic, always); "first" + "header" (a header's words)
+    out, hide = [], None
     for w in words:
         w = AUTH_IN_URL.sub(r"\1***@", w)
         scheme = AUTH_WORD.match(w)
@@ -901,23 +903,22 @@ def redact(words):
             continue
         if hide == "header":
             hide = None
-        if hide == "one":
-            if w.startswith("-") and len(w) > 1:   # a flag (--no-auth) had no value: this is an option
-                hide = None
-            else:
-                out.append("***")
-                hide = "one" if scheme and not scheme.group(2) else None   # `Authorization:` `Bearer` `abc`
-                continue
+        if hide == "one" and w.startswith("-") and len(w) > 1:
+            hide = None   # a flag (--no-auth) had no value: this word is an option
+        if hide in ("one", "value"):
+            out.append("***")
+            hide = "value" if scheme and not scheme.group(2) else None   # `Authorization:` `Bearer` `abc`
+            continue
         key, eq, _ = w.partition("=")
         if scheme:
             out.append(scheme.group(1) + " ***" if scheme.group(2) else w)
-            hide = None if scheme.group(2) else "one"
+            hide = None if scheme.group(2) else "value"
         elif eq and (SECRET_WORD.search(key) or key in HEADER_OPTS):
             out.append(key + "=***")
-            hide = "header" if key in HEADER_OPTS else None
+            hide = ("first" if w.endswith(":") else "header") if key in HEADER_OPTS else None
         elif w.startswith("-H") and len(w) > 2:   # -HName:value
             out.append("-H***")
-            hide = "header"
+            hide = "first" if w.endswith(":") else "header"
         else:
             out.append(w)
             if w in HEADER_OPTS:
