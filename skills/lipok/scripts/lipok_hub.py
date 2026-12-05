@@ -1,6 +1,6 @@
 """lipok_hub.py - the resource hub's command line. Run with `python -I lipok_hub.py <command> ...`.
 
-Status: `run` (record-only), `sample`, `mcp`, `status --unmanaged` / `--orphans`, `why <lock>`
+Status: `run` (record-only, or under admission with "schedule": true), `sample`, `mcp`, `status --unmanaged` / `--orphans`, `why <lock>`
 and `config-check` are built. Every other command, `status` without either flag and `why` for a name that cannot
 be a lock print `NOT IMPLEMENTED hub <command>` and exit 2 until they are built. The table is the contract of docs/resource-hub/architecture.md, "CLI"; it is
 meant to be reached as `lipok.py hub <command>` once that entry exists.
@@ -8,7 +8,7 @@ meant to be reached as `lipok.py hub <command>` once that entry exists.
 Commands (a machine-readable result comes with --json; the last line is the one to read):
   run      --repo R --job J [--out DIR] [--priority P] [--sha-check|--dirty] [-- cmd...]
                                    run a job as its parent, under admission (built:
-                                   record-only, without --priority, --sha-check, --dirty)
+                                   without --priority, --sha-check, --dirty)
   reserve  --repo R --class C [--resources a,b] --holder H
                                    reserve for a run the hub does not spawn
   release  --reservation ID        end a reservation
@@ -30,13 +30,14 @@ Exit codes (Lipok's): 0 done, 1 a file could not be read or written, 2 usage, 3 
 4 refused.
 
 run: `run --repo R --job J [--out DIR] [-- cmd...]` runs one job of R's hub.json (load_job,
-below) in the current folder as its parent, and records it. Record-only: no admission, no
-budget, no queue - it never waits for the machine (only for the job's own locks, as lock run
-does). A repository without hub.json is untouched: `NO HUB CONFIG <path>` (exit 3); `NO JOB
-<job> ...` (exit 3); a hub.json that fails config-check is refused with its reasons, last line
-`CONFIG FAIL <reasons>` (exit 4); a job whose backend is not this machine's (windows on
-Windows, posix elsewhere) is REFUSED (exit 4). --priority, --sha-check and --dirty come with
-admission and are a usage error until then.
+below) in the current folder as its parent, and records it. Without `"schedule": true` in
+hub.json it is record-only: no admission, no budget, no queue - it never waits for the machine
+(only for the job's own locks, as lock run does). With it, the run waits for admission first
+(schedule, below). A repository without hub.json is untouched: `NO HUB CONFIG <path>` (exit 3);
+`NO JOB <job> ...` (exit 3); a hub.json that fails config-check is refused with its reasons,
+last line `CONFIG FAIL <reasons>` (exit 4); a job whose backend is not this machine's (windows
+on Windows, posix elsewhere) is REFUSED (exit 4). --priority, --sha-check and --dirty are not
+built yet and are a usage error.
   command  the job's cmd split as gate-run splits the profile gate (as lipok.py gate_words:
            shlex.split, POSIX rules, then <out> replaced by --out inside each word; a cmd naming
            <out> needs --out); on Windows the program is found as gate-run finds it (lipok.py
@@ -85,6 +86,67 @@ admission and are a usage error until then.
            the job's result rule (exit_code: the code is 0; last_line: the last non-blank output
            line equals it, both stripped): all pass PASS, all fail FAIL, a split RESULT
            MISMATCH.
+  schedule with `"schedule": true` (off by default; false is record-only again) the run is
+           admitted first (architecture section 1). machine.json must exist and pass
+           config-check (else CONFIG FAIL, exit 4); a job that needs more than the budget or its
+           pool has at all is `REFUSED job J can never be admitted: ...` (exit 4). Each attempt
+           reads the live counters (take_sample, no interval: memory and commit, only when
+           machine.json has a guard) and the owners of the ledger, the hub locks and the queue
+           (process_start may start `ps` where there is no /proc), then takes
+           <LIPOK_HOME>/hub/admit.lock (file_lock's rule: O_EXCL, taken over when older than
+           ADMIT_STALE_S = 120 s, LIPOK_HUB_ADMIT_STALE_S; with an owner token, so it is removed
+           only by its holder) and, starting no process and touching no network inside it:
+    1 reap  a ledger entry whose owner is provably dead - hub run's process and, once spawned,
+           the job's root are gone or carry another creation time, in this pid_space - and
+           whose heartbeat is older than REAP_STALE_S = 120 s (LIPOK_HUB_REAP_STALE_S); an owner
+           that cannot be checked is never dead. Its locks are released when their meta.json
+           names its job; a hub lock (meta.json with a job) whose job has no ledger entry is
+           released on the same proof (its pid and child_pid, its heartbeat). A lock taken by
+           lock acquire or lock run is never released here. Every reap is a line in
+           locks/broken.log. A reaped entry whose job was spawned gets its history line from
+           what the entry knew, with "recovered": true (reason parent-died and verdict KILLED
+           when the job had not ended), unless the month's history already has one (two
+           holders racing through a takeover could both write it). A ledger file that cannot be
+           read holds admission (`ledger entry <id>.json cannot be read`) until it is fixed.
+    2 sum   the live reservations: the ledger entries with "admitted": true (a record-only run's
+           entry is not counted and never reaped).
+    3 fit   per cpu, ws_gb and commit_gb the reservations plus the job stay within machine.json's
+           budget ("all" is the whole budget; null is 0), and within its pool's for a job in a
+           pool; the guard holds with the job on top: physical_available minus its ws_gb at
+           least guard.min_available_gb, commit total plus its commit_gb at most
+           guard.max_commit_pct of the limit (a counter that cannot be read is not checked).
+           bench (the resource `machine`) is admitted only when no admitted entry is live, and
+           while it runs nothing else is admitted (record-only runs are not counted). A guard
+           that can never hold (min_available_gb above the machine's memory) is not refused: the
+           job waits, and holds the line. Linux under memory overcommit routinely commits past
+           CommitLimit, so max_commit_pct there blocks every job.
+    4 line  no live waiter in queue/ comes before it: priority (its index in machine.json
+           priorities; none yet comes after every listed one), then the time it was first
+           queued, then its job id. No backfill yet.
+    5 locks the job's resources, sorted, all or none, as lock run takes them (lipok.py
+           reclaim_if_dead, mkdir, meta.json before holder): like lock run, a lock whose owner is
+           proven dead is reclaimed on that proof alone (no heartbeat rule), checked inside
+           admit.lock with no process started; a resource a lock run waits for (a live ticket)
+           is not taken. meta.json is {job, pid, pid_start, pid_space,
+           heartbeat, since}, child_pid and child_start once the job runs; holder is
+           `R:hub/<job id> since <time>`, lipok.py's format.
+    6 enter the ledger entry: the record-only fields plus admitted (true), pid_space, locks,
+           priority, enqueued; then, if admit.lock was taken over meanwhile, the entry and the
+           locks are removed again and the attempt fails.
+           A job that does not fit writes queue/<job id>.json (schema 1, job, repo, job_name,
+           class, priority, enqueued, vector, reason, pid, pid_start, pid_space, heartbeat),
+           says `HUB RUN queued job <id>: <reason>` on stderr when the reason changes, and tries
+           again after ADMIT_POLL_S..2*ADMIT_POLL_S seconds (15..30; LIPOK_HUB_ADMIT_POLL_S
+           sets the low end). A waiter that is provably dead, or not provably alive and quiet
+           for QUEUE_QUIET_S = 300 s, is dropped from the queue. A stop request while queued:
+           `HUB RUN job <id> did not start (stopped while queued)` (exit 4). Admitted, the run
+           goes on as above with the entry admission wrote; it adds sha, wait_s, spawned,
+           peak_ws at each heartbeat and, when the job ends, ended, duration_s, cpu_s,
+           peak_commit, peak_ws, exit, verdict and reason, before the history line; the heartbeat
+           is also written to its locks' meta.json, which are released before the entry is
+           removed. Test knobs: LIPOK_HUB_TEST_CRASH=after-lock|after-ledger|after-start|after-end
+           ends the process at once at that point (as a kill would); LIPOK_HUB_TEST_HOLD_S
+           stalls an admission inside admit.lock before it writes its entry.
   Exit code: 0 PASS, 4 FAIL or RESULT MISMATCH, 5 TIMEOUT, 6 KILLED, 1 when the history line
   could not be written. hub run's own summary on stderr is `HUB RUN <verdict> exit=<code>
   reason=<reason> job=<id> history=<file>` (lock run's RELEASED may follow it). A run stopped
@@ -180,7 +242,8 @@ cannot be read (a folder, no access): exit 1. Files are UTF-8 JSON, a
 BOM allowed; an unknown key anywhere, or a key twice in one object, is refused (a misspelt key
 would otherwise be ignored).
   hub.json   repo (equal to R), checkout and ci {mode: cloud-first|hybrid|local-only,
-             status_context_prefix} (both without secrets), daemon_idle_env, jobs (at least one; a name is letters,
+             status_context_prefix} (both without secrets), daemon_idle_env, schedule (true or
+             false: run under admission; true needs machine.json), jobs (at least one; a name is letters,
              digits, - and _). Each job:
     class          heavy-emulator, build-gate, build-quick, office, vm-gate or bench: a preset of
                    cpu, ws_gb, commit_gb, pool and resources (CLASSES; placeholder numbers until
@@ -224,7 +287,7 @@ would otherwise be ignored).
   reasons), jobs mapping each job of a passing hub.json to its resolved form.
   load_job(repo, job, home=None), for `hub run`: the resolved job {repo, job, class, backend,
   cmd, checkout, vector {cpu, ws_gb, commit_gb, pool, resources}, env, timeout_min, result,
-  cleanup, probes, daemon_policy, publish_status}: the class preset with the job's numbers
+  cleanup, probes, daemon_policy, publish_status, schedule}: the class preset with the job's numbers
   over it, the class's and the job's resources sorted, and for idle:<min> the idle table added
   to env (after the job's own value of a variable). Raises ConfigNotFound (no hub.json or no
   such job), ConfigInvalid (.reasons: the file fails this check), Usage (a bad repo or job
@@ -1883,7 +1946,7 @@ CPU_MAX = 1024          # logical threads
 GB_MAX = 4096           # ws_gb, commit_gb
 TIMEOUT_MAX = 10080     # timeout_min: a week
 IDLE_MAX = 1440         # idle:<min>: a day
-TOP_KEYS = ("repo", "checkout", "ci", "jobs", "daemon_idle_env")
+TOP_KEYS = ("repo", "checkout", "ci", "jobs", "daemon_idle_env", "schedule")
 JOB_KEYS = ("class", "backend", "cmd", "resources", "env", "timeout_min", "result", "cleanup",
             "probes", "daemon_policy", "daemon_idle_env", "publish_status", "cpu", "ws_gb",
             "commit_gb", "pool")
@@ -2158,6 +2221,8 @@ def check_hub(data, repo):
         elif "status_context_prefix" in ci:
             for why in secret_findings(ci["status_context_prefix"]):
                 reasons.append(f"ci.status_context_prefix: looks like a secret ({why})")
+    if "schedule" in data and not isinstance(data["schedule"], bool):
+        reasons.append(f"schedule: true or false, not {_val(data['schedule'])}")
     has_top_idle = "daemon_idle_env" in data   # a broken table is refused once, here
     if has_top_idle:
         _idle_template("daemon_idle_env", data["daemon_idle_env"], reasons)
@@ -2269,6 +2334,7 @@ def resolve_job(data, repo, name):
         "cleanup": {"container_label": job.get("cleanup", {}).get("container_label", False)},
         "probes": dict(job.get("probes", {})), "daemon_policy": policy,
         "publish_status": job.get("publish_status", False),
+        "schedule": data.get("schedule") is True,
     }
 
 
@@ -2276,7 +2342,7 @@ def load_job(repo, job, home=None):
     """The job `job` of `repo`'s hub.json under `home` (default <LIPOK_HOME>), resolved:
     {repo, job, class, backend, cmd, checkout, vector {cpu, ws_gb, commit_gb, pool, resources},
     env, timeout_min, result {exit_code, last_line}, cleanup {container_label}, probes,
-    daemon_policy, publish_status}. The vector is the class's preset with the job's own numbers
+    daemon_policy, publish_status, schedule (hub.json's, false when absent)}. The vector is the class's preset with the job's own numbers
     over it; resources are the class's and the job's, sorted. daemon_policy idle:<min> adds the
     job's daemon_idle_env table (else the file's) to env, each template's {min}, {s} and {ms}
     filled in, after the job's own value of that variable when it has one. Raises Usage (bad
@@ -2314,6 +2380,8 @@ def config_check(repo, home=None):
         mdata, mbad = _load_json(mpath, "machine.json")
         pools = [j["vector"]["pool"] for j in jobs.values() if j["vector"]["pool"]]
         reasons += [mbad] if mbad else check_machine(mdata, pools)
+    elif not reasons and data.get("schedule") is True:
+        reasons.append(f"schedule: true needs {mpath.as_posix()} (the machine budget)")
     return {"t": _iso(time.time()), "repo": repo, "hub": path.as_posix(), "machine": machine,
             "jobs": jobs, "ok": not reasons, "reasons": reasons}
 
@@ -2373,7 +2441,7 @@ def cmd_config_check(args):
     return 0 if rec["ok"] else 4
 
 
-# --- hub run: record-only (no admission, no budget, no queue yet) -------------------------------
+# --- hub run: record-only (a repository without "schedule": true) -------------------------------
 
 RUN_SCHEMA = 1          # the ledger entry and the history line
 HEARTBEAT_S = 30        # the parent rewrites its ledger entry this often (LIPOK_HUB_HEARTBEAT_S)
@@ -2381,7 +2449,7 @@ WS_FIRST_S = 1          # the first working-set sample, after the spawn
 WS_SAMPLE_S = 5         # then one every this many seconds, and one at every heartbeat
 RUN_EXIT = {"PASS": 0, "FAIL": 4, "RESULT MISMATCH": 4, "TIMEOUT": 5, "KILLED": 6}
 RUN_USE = "hub run --repo R --job J [--out DIR] [-- cmd...]"
-RUN_LATER = ("--priority", "--sha-check", "--dirty")   # come with admission
+RUN_LATER = ("--priority", "--sha-check", "--dirty")   # not built yet
 RUN_INNER = ("--job-id", "--control", "--output", "--since")
 RUN_JOB_ID = re.compile(r"h-[0-9]{8}-[0-9]{6}-[0-9a-f]{6}")
 
@@ -2504,7 +2572,7 @@ def _run_args(args):
                 val = args[i]
             opts[key] = val
         elif key in RUN_LATER:
-            raise Usage(f"{RUN_USE}: {key} comes with admission (not built yet)")
+            raise Usage(f"{RUN_USE}: {key} is not built yet")
         else:
             raise Usage(f"{RUN_USE}: unknown argument {a}")
         i += 1
@@ -2584,10 +2652,27 @@ def cmd_run(args):
     timeout_s = None if job["timeout_min"] is None else job["timeout_min"] * 60
     timeout_s = _env_seconds("LIPOK_HUB_TIMEOUT_S", timeout_s)
     heartbeat_s = _env_seconds("LIPOK_HUB_HEARTBEAT_S", HEARTBEAT_S)
+    machine = None
+    if job["schedule"] and not inner:
+        try:
+            machine = load_machine(job)
+        except ConfigInvalid as e:
+            for r in e.reasons:
+                print(f"  - {r}")
+            print("CONFIG FAIL " + "; ".join(e.reasons))
+            return 4
+        except OSError as e:
+            raise Broken(f"ERROR cannot read the hub configuration: {type(e).__name__}: {e}")
+        never = never_fits(job["vector"], machine)
+        if never:
+            print(f"REFUSED job {name} can never be admitted: {never}")
+            return 4
     try:
         if inner:
             return run_job(job, argv, opts["--output"], opts["--job-id"], opts["--control"],
                            float(opts["--since"]), timeout_s, heartbeat_s)
+        if machine is not None:
+            return _run_scheduled(job, name, out, argv, timeout_s, heartbeat_s, machine)
         return _run_new(job, name, repo, out, cmd, argv, timeout_s, heartbeat_s)
     except OSError as e:
         raise Broken(f"ERROR {type(e).__name__}: {e}")
@@ -2702,16 +2787,559 @@ def _last_line(path, tail=1 << 20):
     return lines[-1] if lines else ""
 
 
-def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s):
+# --- hub run under admission (hub.json "schedule": true) -----------------------------------------
+
+ADMIT_STALE_S = 120     # admit.lock older than this is taken over (lipok.py file_lock's rule)
+REAP_STALE_S = 120      # a reservation or a hub lock is reaped only with a heartbeat this old
+ADMIT_POLL_S = 15       # a waiting job tries again after ADMIT_POLL_S..2*ADMIT_POLL_S seconds
+QUEUE_QUIET_S = 300     # a queue entry whose owner is not provably alive is dropped this stale
+CRASH_POINTS = ("after-lock", "after-ledger", "after-start", "after-end")   # LIPOK_HUB_TEST_CRASH
+DIMENSIONS = ("cpu", "ws_gb", "commit_gb")
+GB = 1024 ** 3
+
+
+class _Stopped(Exception):
+    """A stop request arrived while hub run waited for admit.lock."""
+
+
+def _crash(point):
+    """Test knob: LIPOK_HUB_TEST_CRASH=<point> ends this process at that point of admission or of
+    the run at once (os._exit: no finally, no cleanup), as a kill would."""
+    if os.environ.get("LIPOK_HUB_TEST_CRASH") == point:
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(70)
+
+
+def admit_lock(path, stale_s, stopped=lambda: False):
+    """lipok.py file_lock's rule for <LIPOK_HOME>/hub/admit.lock (created with O_EXCL, taken over
+    when older than `stale_s`), with an owner token: the context yields (owned, took_over), where
+    owned() says whether the file still holds this holder's token. The file is removed on exit only
+    while it does, so a holder that was taken over never removes its successor's lock."""
+    import contextlib
+
+    @contextlib.contextmanager
+    def held():
+        token = f"{os.getpid()} {_iso(time.time())} {os.urandom(6).hex()}\n"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        took_over, refused = False, None
+        while True:
+            if stopped():
+                raise _Stopped()
+            try:
+                fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                try:
+                    os.write(fd, token.encode("utf-8"))
+                finally:
+                    os.close(fd)
+                break
+            except (FileExistsError, PermissionError) as e:
+                # PermissionError: Windows, while another process is deleting the file; for a
+                # minute with no file there at all, the folder refuses it (read-only): give up
+                if isinstance(e, PermissionError) and not path.exists():
+                    refused = refused or time.time()
+                    if time.time() - refused > 60:
+                        raise
+                else:
+                    refused = None
+                try:
+                    if time.time() - path.stat().st_mtime > stale_s:
+                        path.unlink()
+                        took_over = True
+                        continue
+                except (FileNotFoundError, PermissionError):
+                    pass
+                time.sleep(0.02)
+
+        def owned():
+            try:
+                return _text(path) == token
+            except (OSError, ValueError):
+                return False
+        try:
+            yield owned, took_over
+        finally:
+            if owned():
+                for _ in range(100):
+                    try:
+                        path.unlink()
+                        break
+                    except FileNotFoundError:
+                        break
+                    except PermissionError:
+                        time.sleep(0.05)
+    return held()
+
+
+def _record(path):
+    """(text, dict) of a JSON record file, or (None, None) when it is missing, unreadable or not
+    a JSON object."""
+    try:
+        text = _text(path)
+        data = json.loads(text)
+    except (OSError, ValueError):
+        return None, None
+    return (text, data) if isinstance(data, dict) else (None, None)
+
+
+def _stale(stamp, now, limit):
+    t = _epoch(stamp) if isinstance(stamp, str) else None
+    return t is not None and now - t > limit
+
+
+def entry_dead(m, runner, space):
+    """True only on proof that a ledger entry's owner is gone: hub run's process (owner) is dead
+    and, once the job was spawned, so is its root (pid). Dead means the pid is gone or carries
+    another creation time, in this pid_space (liveness); unknown is never dead."""
+    owner = m.get("owner") if isinstance(m.get("owner"), dict) else {}
+    a = liveness({"pid": owner.get("pid"), "pid_start": owner.get("pid_start"),
+                  "pid_space": m.get("pid_space")}, runner, space)
+    if a != "dead":
+        return False
+    if m.get("pid") is None:
+        return True
+    return liveness({"pid": m.get("pid"), "pid_start": m.get("pid_start"),
+                     "pid_space": m.get("pid_space")}, runner, space) == "dead"
+
+
+def _lock_dirs(locks):
+    try:
+        return sorted(d for d in locks.iterdir() if d.is_dir() and not d.name.startswith("."))
+    except OSError:
+        return []
+
+
+def survey(home, now, runner, space, stale_s):
+    """Read before admit.lock is taken, since process_start may start `ps` on a POSIX without
+    /proc: (reapable, droppable), the exact texts of the ledger entries and hub lock meta.json files
+    whose owner is provably dead (entry_dead; owner_state for a lock) with a heartbeat older than
+    `stale_s`, and of the queue entries whose owner is provably dead, or not provably alive and
+    quiet for QUEUE_QUIET_S. A dead identity never comes back, and a file whose text is unchanged
+    has the same heartbeat, so admission acts on a file only while its text is still one of these."""
+    hub = home / "hub"
+    reapable, droppable = set(), set()
+    for p in sorted((hub / "ledger").glob("*.json")):
+        text, m = _record(p)
+        if m is not None and _stale(m.get("heartbeat"), now, stale_s) and entry_dead(m, runner, space):
+            reapable.add(text)
+    for d in _lock_dirs(home / "locks"):
+        text, m = _record(d / "meta.json")
+        if (m is not None and isinstance(m.get("job"), str) and _stale(m.get("heartbeat"), now, stale_s)
+                and owner_state(m, runner, space)[0] == "dead"):
+            reapable.add(text)
+    for p in sorted((hub / "queue").glob("*.json")):
+        text, q = _record(p)
+        if q is None:
+            continue
+        state = liveness({"pid": q.get("pid"), "pid_start": q.get("pid_start"),
+                          "pid_space": q.get("pid_space")}, runner, space)
+        quiet = not isinstance(q.get("heartbeat"), str) or _stale(q["heartbeat"], now, QUEUE_QUIET_S)
+        if state == "dead" or (state != "alive" and quiet):
+            droppable.add(text)
+    return reapable, droppable
+
+
+def recover_history(hub, m):
+    """The history line of a reaped entry whose job was spawned, written from what the entry knew
+    and marked "recovered": true; None (nothing written) when it was never spawned, when its id is
+    not a job id, or when the month's history already has a line for it."""
+    if m.get("pid") is None or not RUN_JOB_ID.fullmatch(str(m.get("job"))):
+        return None
+    started = m.get("started") if isinstance(m.get("started"), str) else _iso(time.time())
+    path = hub / "history" / f"{started[:7]}.jsonl"
+    try:
+        if f'"job": "{m["job"]}"' in _text(path):
+            return None
+    except FileNotFoundError:
+        pass
+    except (OSError, ValueError):   # unreadable: whether it has the line is unknown, so none
+        return None
+    ended = m.get("ended") or m.get("heartbeat") or started
+    t0, t1 = _epoch(m.get("spawned") or started), _epoch(ended)
+    duration = m.get("duration_s")
+    if duration is None:
+        duration = float(max(0, t1 - t0)) if t0 is not None and t1 is not None else 0.0
+    rec = {"schema": RUN_SCHEMA, "job": m["job"], "repo": m.get("repo"), "job_name": m.get("job_name"),
+           "class": m.get("class"), "wait_s": m.get("wait_s", 0), "started": started, "ended": ended,
+           "duration_s": duration, "cpu_s": m.get("cpu_s", 0.0), "peak_commit": m.get("peak_commit"),
+           "peak_ws": m.get("peak_ws"), "exit": m.get("exit"), "verdict": m.get("verdict") or "KILLED",
+           "sha": m.get("sha"), "reason": m.get("reason") or "parent-died", "recovered": True}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    append_line(path, json.dumps(rec))
+    return rec
+
+
+def release_hub_locks(L, locks, names, job_id, pid=None):
+    """Remove the locks in `names` whose meta.json names job `job_id` (and `pid`, when given); a
+    lock without hub metadata, or another job's, is left alone."""
+    for n in names:
+        if not isinstance(n, str) or not LOCK_NAME.fullmatch(n):
+            continue
+        d = locks / n
+        m = L.read_meta(d) if d.is_dir() else None
+        if m is not None and m.get("job") == job_id and (pid is None or m.get("pid") == pid):
+            L.remove_lock(d)
+
+
+def reap(L, home, reapable, say):
+    """Admission step 1, under admit.lock: end every ledger entry and every hub lock whose text is
+    in `reapable` (survey). A reaped entry's locks are released when their meta.json names its job;
+    a hub lock with no ledger entry for its job (an admission that died before writing one) is
+    released by itself. Each reap is a line in locks/broken.log. Returns the ledger entries left."""
+    hub, locks = home / "hub", home / "locks"
+    stamp = _iso(time.time())
+    left = []
+
+    def log(line):
+        locks.mkdir(parents=True, exist_ok=True)
+        append_line(locks / "broken.log", f"{stamp} {line}")
+
+    for p in sorted((hub / "ledger").glob("*.json")):
+        text, m = _record(p)
+        if m is None:   # unknown reservation: counted as the whole machine until someone looks
+            left.append({"job": p.name[:-5], "admitted": True, "unreadable": True})
+            continue
+        if text not in reapable:
+            left.append(m)
+            continue
+        job = str(m.get("job"))
+        owner = m.get("owner") if isinstance(m.get("owner"), dict) else {}
+        rec = recover_history(hub, m)
+        names = m.get("locks") if isinstance(m.get("locks"), list) else []
+        release_hub_locks(L, locks, names, m.get("job"))
+        log(f"ledger {job} reaped by hub: owner pid {owner.get('pid')} and job pid {m.get('pid')} "
+            f"dead, heartbeat {m.get('heartbeat')}; locks {','.join(map(str, names)) or 'none'}"
+            + (" (history recovered)" if rec else ""))
+        try:
+            p.unlink()
+        except OSError as e:   # left for the next admission: same text, and its history is there
+            say(f"WARNING cannot remove {p.as_posix()}: {e}")
+            continue
+        say(f"HUB RUN reaped job {job} (owner dead)" + (", history recovered" if rec else ""))
+    jobs = {m.get("job") for m in left}
+    for d in _lock_dirs(locks):
+        text, m = _record(d / "meta.json")
+        if m is None or text not in reapable or m.get("job") in jobs:
+            continue
+        was = L.read_holder(d)
+        if L.remove_lock(d):
+            log(f"{d.name} held by [{was}] reaped by hub: job {m.get('job')} pid {m.get('pid')} dead, "
+                f"heartbeat {m.get('heartbeat')}")
+            say(f"HUB RUN reaped lock {d.name} of job {m.get('job')} (owner dead)")
+    return left
+
+
+def _amount(vector, dim, machine):
+    """What a vector reserves of one dimension: "all" is the machine's whole budget; null, or
+    anything that is not a number, is 0."""
+    x = (vector or {}).get(dim)
+    if x == "all":
+        return machine[dim]
+    return x if isinstance(x, (int, float)) and not isinstance(x, bool) else 0
+
+
+def never_fits(vector, machine):
+    """Why a job could never be admitted on this budget (it needs more than the machine or its
+    pool has at all), or None."""
+    for dim in DIMENSIONS:
+        need = _amount(vector, dim, machine)
+        if need > machine[dim]:
+            return f"{dim} {need:g} is more than the machine budget {machine[dim]:g}"
+    pool = vector.get("pool")
+    for dim, cap in ((machine.get("pools") or {}).get(pool) or {}).items():
+        need = _amount(vector, dim, machine)
+        if need > cap:
+            return f"{dim} {need:g} is more than pool {pool}'s budget {cap:g}"
+    return None
+
+
+def fit_reason(vector, live, machine, counters):
+    """Why `vector` does not fit now, or None: bench closes admission while it runs and needs an
+    empty ledger itself; the sum of the live reservations plus the job stays within the budget,
+    and within its pool's; the live guard holds with the job's own working set and commit on top
+    (counters from take_sample; a counter that could not be read is not checked)."""
+    broken = [m for m in live if m.get("unreadable")]
+    if broken:
+        return f"ledger entry {broken[0]['job']}.json cannot be read: admission waits until it is fixed"
+    closing = [m for m in live if "machine" in ((m.get("vector") or {}).get("resources") or [])]
+    if closing:
+        return f"bench job {closing[0].get('job')} is running: admission is closed"
+    if "machine" in vector["resources"] and live:
+        return f"bench needs an empty ledger: {len(live)} job(s) running"
+    for dim in DIMENSIONS:
+        used = sum(_amount(m.get("vector"), dim, machine) for m in live)
+        need = _amount(vector, dim, machine)
+        if used + need > machine[dim] + 1e-9:
+            return f"{dim} {used:g}/{machine[dim]:g} reserved, needs {need:g}"
+    pool = vector.get("pool")
+    for dim, cap in ((machine.get("pools") or {}).get(pool) or {}).items():
+        used = sum(_amount(m.get("vector"), dim, machine) for m in live
+                   if (m.get("vector") or {}).get("pool") == pool)
+        need = _amount(vector, dim, machine)
+        if used + need > cap + 1e-9:
+            return f"pool {pool} {dim} {used:g}/{cap:g} reserved, needs {need:g}"
+    guard = machine.get("guard") or {}
+    mem, com = counters.get("memory") or {}, counters.get("commit") or {}
+    if "min_available_gb" in guard and mem.get("available") and mem.get("physical_available") is not None:
+        avail, need = mem["physical_available"] / GB, _amount(vector, "ws_gb", machine)
+        if avail - need < guard["min_available_gb"]:
+            return (f"guard: {avail:.1f} GB available, needs {need:g} GB plus "
+                    f"{guard['min_available_gb']:g} GB headroom")
+    if "max_commit_pct" in guard and com.get("available") and com.get("limit"):
+        pct = (com["total"] + _amount(vector, "commit_gb", machine) * GB) * 100 / com["limit"]
+        if pct > guard["max_commit_pct"]:
+            return f"guard: commit would be {pct:.0f}% of its limit, at most {guard['max_commit_pct']:g}%"
+    return None
+
+
+def queue_key(q, priorities):
+    """A waiter's place in line: its priority's index in machine.json priorities (none, or one not
+    listed, comes after every listed one), then the time it was queued, then its job id."""
+    ranks = {p: i for i, p in enumerate(priorities)}
+    return (ranks.get(q.get("priority"), len(ranks)), str(q.get("enqueued")), str(q.get("job")))
+
+
+def queue_ahead(me, others, priorities):
+    """The first waiter in `others` that comes before `me` in line, or None. No backfill yet: a
+    job waits while any live waiter is ahead of it, whether or not that one fits."""
+    mine = queue_key(me, priorities)
+    ahead = sorted((q for q in others if queue_key(q, priorities) < mine),
+                   key=lambda q: queue_key(q, priorities))
+    return ahead[0] if ahead else None
+
+
+def take_locks(L, locks, names, meta, holder):
+    """Admission step 5: every lock in `names` (sorted), all or none, as lipok.py's lock run takes
+    them: a lock whose owner is proven dead is reclaimed (reclaim_if_dead: lock run's own rule,
+    on proof alone, without the heartbeat rule of reap), a resource with a live
+    lock run ticket waiting for it is not taken over it, the folder is created with mkdir, meta.json
+    is written before holder. Returns (taken, None) or ([], (name, holder)) after releasing what
+    this call took."""
+    import shutil
+    taken = []
+    try:
+        for n in names:
+            d = locks / n
+            if d.is_dir():
+                line = L.reclaim_if_dead(locks, n)
+                if line:
+                    _say(line)
+            head = L.live_tickets(locks / ".queue" / n)
+            if head:
+                blocker = (n, f"{head[0][1].get('holder', '?')} (a lock run waits for it)")
+            else:
+                try:
+                    d.mkdir(parents=True)
+                    blocker = None
+                except FileExistsError:
+                    try:
+                        blocker = (n, L.read_holder(d))
+                    except (OSError, L.Broken):   # gone or unreadable as it was read
+                        blocker = (n, "? (holder unreadable)")
+            if blocker:
+                release_hub_locks(L, locks, taken, meta["job"], meta["pid"])
+                return [], blocker
+            try:
+                L.write_atomic(d / "meta.json", json.dumps(dict(meta, since=L.now())) + "\n")
+            except BaseException:
+                shutil.rmtree(d, ignore_errors=True)   # nothing names an owner yet
+                raise
+            taken.append(n)
+            L.write_atomic(d / "holder", f"{holder} since {L.now()}\n")
+            _crash("after-lock")
+    except BaseException:
+        release_hub_locks(L, locks, taken, meta["job"], meta["pid"])
+        raise
+    return taken, None
+
+
+def admit(job, job_id, ident, machine, counters, surveyed, enqueued, output, say):
+    """One admission attempt (architecture section 1) under admit.lock: reap, sum the live
+    reservations, fit (budget, pool, live guard), the line, the locks, the ledger entry. Returns
+    (entry, None) when admitted, or (None, reason) after writing queue/<job>.json with the reason.
+    Nothing in here starts a process or touches the network. The entry is written and then
+    admit.lock's ownership is checked: a holder taken over meanwhile (it held the lock past
+    LIPOK_HUB_ADMIT_STALE_S) removes its entry and its locks and tries again, so a successor that
+    read the ledger before the entry existed never shares the budget with it."""
+    L = _lipok()
+    home = lipok_home()
+    hub, locks = home / "hub", home / "locks"
+    reapable, droppable = surveyed
+    stale_s = _env_seconds("LIPOK_HUB_ADMIT_STALE_S", ADMIT_STALE_S)
+    hold = _env_seconds("LIPOK_HUB_TEST_HOLD_S", None)
+    ledger = hub / "ledger" / f"{job_id}.json"
+    qfile = hub / "queue" / f"{job_id}.json"
+    with admit_lock(hub / "admit.lock", stale_s, ident["stopped"]) as (owned, took_over):
+        if took_over:
+            say(f"HUB RUN took over admit.lock (older than {stale_s:g}s)")
+        live = [m for m in reap(L, home, reapable, say) if m.get("admitted") is True]
+        others = []
+        for p in sorted((hub / "queue").glob("*.json")):
+            text, q = _record(p)
+            if q is None or q.get("job") == job_id:
+                continue
+            if text in droppable:
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+                continue
+            others.append(q)
+        me = {"job": job_id, "priority": None, "enqueued": enqueued}
+        reason = fit_reason(job["vector"], live, machine, counters)
+        if reason is None:
+            ahead = queue_ahead(me, others, machine.get("priorities", ["default"]))
+            if ahead is not None:
+                reason = f"queued behind job {ahead.get('job')} ({ahead.get('job_name')})"
+        if reason is None:
+            meta = {"job": job_id, "pid": ident["pid"], "pid_start": ident["pid_start"],
+                    "pid_space": ident["pid_space"], "heartbeat": _iso(time.time())}
+            holder = f"{job['repo']}:hub/{job_id}"
+            taken, blocker = take_locks(L, locks, job["vector"]["resources"], meta, holder)
+            if blocker is not None:
+                reason = f"lock {blocker[0]} held by {blocker[1]}"
+        if reason is None:
+            try:
+                if hold:
+                    time.sleep(hold)   # test knob: a holder that stalls inside admission
+                now = _iso(time.time())
+                entry = {"schema": RUN_SCHEMA, "job": job_id, "repo": job["repo"],
+                         "job_name": job["job"], "class": job["class"], "vector": job["vector"],
+                         "owner": {"pid": ident["pid"], "pid_start": ident["pid_start"]},
+                         "pid": None, "pid_start": None, "started": now, "heartbeat": now,
+                         "output": pathlib.Path(output).as_posix(), "output_size": 0, "cpu_s": 0.0,
+                         "admitted": True, "pid_space": ident["pid_space"], "locks": taken,
+                         "priority": None, "enqueued": enqueued}
+                L.write_atomic(ledger, json.dumps(entry, indent=2) + "\n")
+                if not owned():
+                    ledger.unlink()
+                    release_hub_locks(L, locks, taken, job_id, ident["pid"])
+                    return None, "admit.lock was taken over during this admission; trying again"
+            except BaseException:
+                try:
+                    ledger.unlink()
+                except OSError:
+                    pass
+                release_hub_locks(L, locks, taken, job_id, ident["pid"])
+                raise
+            try:
+                qfile.unlink()
+            except FileNotFoundError:
+                pass
+            return entry, None
+        L.write_atomic(qfile, json.dumps({
+            "schema": RUN_SCHEMA, "job": job_id, "repo": job["repo"], "job_name": job["job"],
+            "class": job["class"], "priority": None, "enqueued": enqueued, "vector": job["vector"],
+            "reason": reason, "pid": ident["pid"], "pid_start": ident["pid_start"],
+            "pid_space": ident["pid_space"], "heartbeat": _iso(time.time())}, indent=2) + "\n")
+        return None, reason
+
+
+def load_machine(job, home=None):
+    """machine.json for a job under admission: its data, checked by config-check's rules with the
+    job's pool. Raises ConfigInvalid when it is missing or fails, OSError when unreadable."""
+    _, mpath = hub_paths(job["repo"], home)
+    if not mpath.exists():
+        raise ConfigInvalid([f"schedule: true needs {mpath.as_posix()} (the machine budget)"])
+    data, bad = _load_json(mpath, "machine.json")
+    pool = job["vector"]["pool"]
+    reasons = [bad] if bad else check_machine(data, [pool] if pool else [])
+    if reasons:
+        raise ConfigInvalid(reasons)
+    return data
+
+
+def _live_counters(machine):
+    """The memory and commit sections of a `hub sample` reading (take_sample, no interval), read
+    before admit.lock is taken; {} when machine.json has no guard or the reading fails."""
+    if not (machine.get("guard") or {}):
+        return {}
+    try:
+        return take_sample(interval=0)
+    except Exception as e:   # a counter API failing must not end the run: the guard is skipped
+        _say(f"WARNING live counters not read ({type(e).__name__}: {e}); the guard is not checked")
+        return {}
+
+
+def _run_scheduled(job, name, out, argv, timeout_s, heartbeat_s, machine):
+    """A run under admission: wait in this process until admit() takes the job, then run it
+    (run_job) with the admitted ledger entry and the locks admission took."""
+    import random
+    import shutil
+    import tempfile
+    L, runner = _lipok(), _runner()
+    job_id = f"h-{datetime.now(timezone.utc):%Y%m%d-%H%M%S}-{os.urandom(3).hex()}"
+    since = time.time()
+    home = lipok_home()
+    if out:
+        os.makedirs(out, exist_ok=True)
+    poll = _env_seconds("LIPOK_HUB_ADMIT_POLL_S", ADMIT_POLL_S)
+    stale_s = _env_seconds("LIPOK_HUB_REAP_STALE_S", REAP_STALE_S)
+    stop = [0]
+    old = L.gate_stop_signals(stop)
+    control = tempfile.mkdtemp(prefix="lipok-hub-run-")
+    output = os.path.join(out, f"{name}.txt") if out else os.path.join(control, "output.txt")
+    space = pid_space()
+    ident = {"pid": os.getpid(), "pid_start": runner.process_start(os.getpid()), "pid_space": space,
+             "stopped": lambda: bool(stop[0])}
+    enqueued = _iso(since)[:-1] + f".{int(since * 1000) % 1000:03d}Z"   # FIFO within a second
+    told, entry = None, None
+    qfile = home / "hub" / "queue" / f"{job_id}.json"
+    try:
+        while True:
+            if stop[0]:
+                print(f"HUB RUN job {job_id} did not start (stopped while queued)")
+                return 4
+            counters = _live_counters(machine)
+            surveyed = survey(home, time.time(), runner, space, stale_s)
+            try:
+                entry, reason = admit(job, job_id, ident, machine, counters, surveyed, enqueued,
+                                      output, _say)
+            except _Stopped:
+                continue
+            if entry is not None:
+                break
+            if reason != told:
+                _say(f"HUB RUN queued job {job_id}: {reason}")
+                told = reason
+            end = time.time() + random.uniform(poll, 2 * poll)
+            while not stop[0] and time.time() < end:
+                time.sleep(min(0.2, max(0.0, end - time.time())))
+        _say(f"HUB RUN admitted job {job_id} after {int(time.time() - since)}s")
+        _crash("after-ledger")
+        return run_job(job, argv, output, job_id, None, since, timeout_s, heartbeat_s,
+                       admission=entry, stop=stop)
+    finally:
+        paths = [qfile] + ([home / "hub" / "ledger" / f"{job_id}.json"] if entry is not None else [])
+        for p in paths:   # run_job removes the entry itself; it is left only by an error before
+            try:
+                p.unlink()
+            except OSError:
+                pass
+        if entry is not None:
+            release_hub_locks(L, home / "locks", entry.get("locks") or [], job_id, os.getpid())
+        L.gate_restore_signals(old)
+        shutil.rmtree(control, ignore_errors=True)
+
+
+def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s, admission=None,
+            stop=None):
     """Run the job once as its parent: the ledger entry, the spawn, the heartbeat, the timeout,
-    the working-set samples, the history line; the job's output echoed to stdout last."""
+    the working-set samples, the history line; the job's output echoed to stdout last. Under
+    admission, `admission` is the ledger entry admit() wrote and `stop` the stop flag the caller's
+    signal handlers set: the entry gets the additive fields, the locks admission took get the
+    job's root and every heartbeat in their meta.json, and they are released at the end."""
     import shutil
     L, runner = _lipok(), _runner()
     cwd = os.getcwd()
     hub = lipok_home() / "hub"
+    locks = lipok_home() / "locks"
     ledger = hub / "ledger" / f"{job_id}.json"
-    stop = [0]
-    old = L.gate_stop_signals(stop)
+    own_signals = stop is None
+    if own_signals:
+        stop = [0]
+        old = L.gate_stop_signals(stop)
+    held = list(admission.get("locks") or []) if admission else []
     stop_file = os.path.join(control, "stop") if control else None
     members = {}
 
@@ -2738,6 +3366,17 @@ def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s):
         except OSError as e:
             _say(f"WARNING cannot rewrite {ledger.as_posix()}: {e}")
 
+    def touch_locks(**fields):
+        """Rewrite the meta.json of each lock admission took for this job; a failure is reported."""
+        for n in held:
+            d = locks / n
+            m = L.read_meta(d)
+            if m is not None and m.get("job") == job_id and m.get("pid") == os.getpid():
+                try:
+                    L.write_atomic(d / "meta.json", json.dumps(dict(m, **fields)) + "\n")
+                except OSError as e:
+                    _say(f"WARNING cannot rewrite {(d / 'meta.json').as_posix()}: {e}")
+
     def cpu_now(handle, cpu):
         try:
             return max(cpu, runner.usage(handle)["cpu_seconds"])
@@ -2753,11 +3392,16 @@ def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s):
             pathlib.Path(control, "started").write_text("started\n", encoding="utf-8")
         sha = _head_sha(cwd)
         os.makedirs(os.path.dirname(os.path.abspath(output)), exist_ok=True)
-        entry = {"schema": RUN_SCHEMA, "job": job_id, "repo": job["repo"], "job_name": job["job"],
-                 "class": job["class"], "vector": job["vector"],
-                 "owner": {"pid": os.getpid(), "pid_start": runner.process_start(os.getpid())},
-                 "pid": None, "pid_start": None, "started": _iso(began), "heartbeat": _iso(began),
-                 "output": pathlib.Path(output).as_posix(), "output_size": 0, "cpu_s": 0.0}
+        if admission is None:
+            entry = {"schema": RUN_SCHEMA, "job": job_id, "repo": job["repo"],
+                     "job_name": job["job"], "class": job["class"], "vector": job["vector"],
+                     "owner": {"pid": os.getpid(), "pid_start": runner.process_start(os.getpid())},
+                     "pid": None, "pid_start": None, "started": _iso(began),
+                     "heartbeat": _iso(began), "output": pathlib.Path(output).as_posix(),
+                     "output_size": 0, "cpu_s": 0.0}
+        else:   # what a recovered history line needs, should this process die
+            entry = dict(admission, started=_iso(began), heartbeat=_iso(began), sha=sha,
+                         wait_s=max(0, int(began - since)))
         L.write_atomic(ledger, json.dumps(entry, indent=2) + "\n")   # the reservation: must exist
         try:
             try:
@@ -2771,7 +3415,12 @@ def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s):
             start = time.monotonic()
             if handle is not None:
                 entry.update(pid=handle.pid, pid_start=handle.pid_start)
+                if admission is not None:
+                    entry["spawned"] = _iso(time.time())
                 note(entry)
+                if admission is not None:   # the job's root owns the locks too, as in lock run
+                    touch_locks(child_pid=handle.pid, child_start=handle.pid_start)
+                    _crash("after-start")
             next_ws, next_hb = start + WS_FIRST_S, start + heartbeat_s
             while handle is not None:
                 code = runner.wait(handle, 0.2)
@@ -2793,6 +3442,9 @@ def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s):
                 if beat:
                     entry.update(heartbeat=_iso(time.time()), output_size=output_size(),
                                  cpu_s=round(cpu, 3))
+                    if admission is not None:
+                        entry["peak_ws"] = peak_ws
+                        touch_locks(heartbeat=entry["heartbeat"])
                     note(entry)
                     next_hb = now + heartbeat_s
             duration = time.monotonic() - start
@@ -2825,6 +3477,11 @@ def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s):
                "exit": code, "verdict": verdict, "sha": sha, "reason": reason}
         path = hub / "history" / f"{rec['started'][:7]}.jsonl"
         rc = RUN_EXIT[verdict]
+        if admission is not None:   # the end, kept until the history line is written
+            entry.update({k: rec[k] for k in ("ended", "duration_s", "cpu_s", "peak_commit",
+                                              "peak_ws", "exit", "verdict", "reason")})
+            note(entry)
+            _crash("after-end")   # admission only, as every crash point
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             append_line(path, json.dumps(rec))
@@ -2842,6 +3499,8 @@ def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s):
             pass
         return rc
     finally:
+        if held:
+            release_hub_locks(L, locks, held, job_id, os.getpid())
         # Windows refuses the unlink while a reader has the entry open: retry briefly, as
         # write_atomic retries its replace.
         for i in range(100):
@@ -2857,7 +3516,8 @@ def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s):
             except OSError as e:
                 _say(f"ERROR cannot remove {ledger.as_posix()}: {e}")
                 break
-        L.gate_restore_signals(old)
+        if own_signals:
+            L.gate_restore_signals(old)
 
 
 IMPLEMENTED = {"run": cmd_run, "sample": cmd_sample, "mcp": cmd_mcp, "status": cmd_status,

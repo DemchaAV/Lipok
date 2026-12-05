@@ -2,7 +2,9 @@
 # Tests for lipok_hub.py: the command table, the stubs of the commands not built yet, `hub sample`,
 # `hub mcp` and `hub status --unmanaged/--orphans` (live on the running OS, plus fixtures and a
 # fake docker for the parts CI cannot reach), `hub why <lock>` on lock folders in the temp
-# LIPOK_HOME, and `hub config-check` with load_job on hub.json and machine.json files there.
+# LIPOK_HOME, `hub config-check` with load_job on hub.json and machine.json files there, `hub run`
+# record-only and under admission ("schedule": true): budget, bench, guard, queue, crash recovery,
+# admit.lock takeover, concurrent runs.
 # Usage: bash tests/hub.sh <path to lipok_hub.py> <empty test dir>
 set -u
 PY="$1"; T="$2"
@@ -1182,6 +1184,213 @@ elif check == "config-fixture":
         m.load_job("o/r", "gate", home); raise AssertionError("non-UTF-8 loaded")
     except m.ConfigInvalid as e:
         assert e.reasons[0].startswith("hub.json: not valid JSON"), e.reasons
+elif check == "admit-fixture":
+    # <dir>: the pieces of admission on files in <dir> (a home of its own): who is provably dead,
+    # what survey() lets admission reap or drop, reap() itself, the fit, the line, admit.lock's
+    # owner token and takeover, and recovered history lines.
+    import json, pathlib, subprocess, time
+    home = pathlib.Path(os.path.abspath(expected[0]))
+    os.environ["LIPOK_HOME"] = str(home)
+    L, R, sp = m._lipok(), m._runner(), m.pid_space()
+    sleep = [sys.executable, "-c", "import time; time.sleep(60)"]
+    live = subprocess.Popen(sleep)
+    gone = subprocess.Popen(sleep)
+    gone_start = R.process_start(gone.pid)
+    gone.kill(); gone.wait()
+    try:
+        live_start = R.process_start(live.pid)
+        assert live_start is not None and gone_start is not None
+        now = time.time()
+        old, fresh = m._iso(now - 600), m._iso(now)
+
+        def entry(job, owner, start, pid=None, pstart=None, hb=old, space=sp, **k):
+            return dict({"schema": 1, "job": job, "repo": "o/r", "job_name": "j", "class": "office",
+                         "vector": {"cpu": 1, "ws_gb": 1, "commit_gb": 1, "pool": None, "resources": []},
+                         "owner": {"pid": owner, "pid_start": start}, "pid": pid, "pid_start": pstart,
+                         "started": old, "heartbeat": hb, "admitted": True, "pid_space": space,
+                         "locks": []}, **k)
+        dead = lambda m_: m.entry_dead(m_, R, sp)
+        # proof: owner gone (and, once spawned, the job's root too); unknown is never dead
+        assert dead(entry("a", gone.pid, gone_start))
+        assert dead(entry("a", live.pid, live_start + 1))                    # pid reused
+        assert not dead(entry("a", live.pid, live_start))                    # alive
+        assert not dead(entry("a", gone.pid, gone_start, space="nt elsewhere"))
+        assert not dead(entry("a", live.pid, None))                          # start unknown
+        assert not dead(entry("a", live.pid, -1))
+        assert not dead(entry("a", gone.pid, gone_start, live.pid, live_start))   # its job runs on
+        assert not dead(entry("a", gone.pid, gone_start, live.pid, None))         # job unknown
+        assert dead(entry("a", gone.pid, gone_start, gone.pid, gone_start))
+        assert not dead(dict(entry("a", gone.pid, gone_start), owner="x"))        # broken record
+        # survey: reapable needs dead AND a stale heartbeat; queue entries dead, or unprovable and quiet
+        ids = ["h-20260101-000000-%06x" % i for i in range(20)]
+        hub, locks = home / "hub", home / "locks"
+        led, que = hub / "ledger", hub / "queue"
+        led.mkdir(parents=True); que.mkdir(parents=True); locks.mkdir(parents=True)
+        def put(path, rec):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(rec, indent=2) + "\n", encoding="utf-8")
+            return path.read_text(encoding="utf-8")
+        t_dead = put(led / (ids[0] + ".json"), entry(ids[0], gone.pid, gone_start, gone.pid, gone_start,
+                                                      exit=0, verdict="PASS", reason="exit", ended=old,
+                                                      duration_s=1.5, sha="abc", wait_s=2, locks=["hold-a", "hold-b"]))
+        t_fresh = put(led / (ids[1] + ".json"), entry(ids[1], gone.pid, gone_start, hb=fresh))
+        t_alive = put(led / (ids[2] + ".json"), entry(ids[2], live.pid, live_start))
+        t_unk = put(led / (ids[3] + ".json"), entry(ids[3], gone.pid, gone_start, space="nt elsewhere"))
+        t_rec = put(led / (ids[4] + ".json"), {k: v for k, v in entry(ids[4], gone.pid, gone_start).items()
+                                               if k not in ("admitted", "pid_space")})   # record-only
+        def lock(name, meta=None, holder="o/r:hub/x since 2026-01-01T00:00:00Z"):
+            d = locks / name
+            d.mkdir()
+            t = put(d / "meta.json", meta) if meta is not None else None
+            (d / "holder").write_text(holder + "\n", encoding="utf-8")
+            return t
+        hm = lambda job, pid, start, hb=old, **k: dict({"job": job, "pid": pid, "pid_start": start,
+                                                        "pid_space": sp, "heartbeat": hb}, **k)
+        lock("hold-a", hm(ids[0], gone.pid, gone_start))      # the reaped entry's: released with it
+        lock("hold-b", hm(ids[9], live.pid, live_start))      # names another job: not with ids[0]
+        t_orph = lock("orph", hm(ids[5], gone.pid, gone_start))   # no ledger entry, dead: released
+        lock("orph-fresh", hm(ids[6], gone.pid, gone_start, hb=fresh))
+        lock("orph-child", hm(ids[7], gone.pid, gone_start, child_pid=live.pid, child_start=live_start))
+        lock("orph-live", hm(ids[8], live.pid, live_start))
+        lock("acquired")                                       # lock acquire: never the hub's
+        lock("run-dead", {"holder": "o/r:x", "pid": gone.pid, "pid_start": gone_start, "pid_space": sp})
+        q = lambda job, pid, start, hb=fresh, space=sp: {"job": job, "job_name": job, "priority": None,
+                                                        "enqueued": old, "pid": pid, "pid_start": start,
+                                                        "pid_space": space, "heartbeat": hb}
+        q_dead = put(que / "qd.json", q("qd", gone.pid, gone_start))
+        q_live = put(que / "ql.json", q("ql", live.pid, live_start, hb=old))
+        q_unk_quiet = put(que / "qu.json", q("qu", gone.pid, gone_start, hb=old, space="nt elsewhere"))
+        q_unk_fresh = put(que / "qf.json", q("qf", gone.pid, gone_start, space="nt elsewhere"))
+        reapable, droppable = m.survey(home, time.time(), R, sp, 120)
+        assert t_dead in reapable and t_orph in reapable, (reapable,)
+        for t in (t_fresh, t_alive, t_unk, t_rec):
+            assert t not in reapable, t
+        assert len(reapable) == 3, len(reapable)   # the entry, orph and hold-a
+        assert droppable == {q_dead, q_unk_quiet}, droppable
+        # reap(): only what survey proved; a file rewritten since (a heartbeat) is left
+        put(led / (ids[2] + ".json"), json.loads(t_alive))
+        said = []
+        left = m.reap(L, home, reapable, said.append)
+        assert sorted(x["job"] for x in left) == sorted(ids[1:5]), [x["job"] for x in left]
+        assert not (led / (ids[0] + ".json")).exists()
+        names = sorted(p.name for p in locks.iterdir() if p.is_dir())
+        assert names == ["acquired", "hold-b", "orph-child", "orph-fresh", "orph-live", "run-dead"], names
+        log = (locks / "broken.log").read_text(encoding="utf-8").splitlines()
+        assert len(log) == 2 and ("ledger %s reaped by hub" % ids[0]) in log[0] and "hold-a,hold-b" in log[0], log
+        assert "orph held by [o/r:hub/x since" in log[1] and "reaped by hub" in log[1], log
+        assert any("reaped job " + ids[0] in s for s in said) and any("reaped lock orph" in s for s in said), said
+        # the reaped entry's history line, from what it knew, marked recovered; never twice
+        hist = list((hub / "history").glob("*.jsonl"))
+        recs = [json.loads(x) for f in hist for x in f.read_text(encoding="utf-8").splitlines()]
+        assert len(recs) == 1, recs
+        r = recs[0]
+        assert r["recovered"] is True and r["job"] == ids[0] and r["verdict"] == "PASS" and r["exit"] == 0, r
+        assert r["reason"] == "exit" and r["sha"] == "abc" and r["wait_s"] == 2 and r["duration_s"] == 1.5, r
+        assert m.recover_history(hub, json.loads(t_dead)) is None   # the month already has it
+        # a spawned job that never ended: KILLED, parent-died; one never spawned: no line
+        k = m.recover_history(hub, entry(ids[10], gone.pid, gone_start, gone.pid, gone_start,
+                                         spawned=m._iso(now - 700)))
+        assert k["verdict"] == "KILLED" and k["reason"] == "parent-died" and k["exit"] is None and k["duration_s"] == 100.0, k
+        assert m.recover_history(hub, entry(ids[11], gone.pid, gone_start)) is None
+        assert m.recover_history(hub, entry("../x", gone.pid, gone_start, gone.pid, gone_start)) is None
+        # the fit: budget per dimension, pools, bench, the guard (an unread counter is not checked)
+        mach = {"cpu": 4, "ws_gb": 8, "commit_gb": 8, "pools": {"wsl-vm": {"ws_gb": 3}},
+                "guard": {"min_available_gb": 2, "max_commit_pct": 80}}
+        v = lambda cpu=1, ws=1, commit=1, pool=None, res=(): {"cpu": cpu, "ws_gb": ws, "commit_gb": commit,
+                                                              "pool": pool, "resources": list(res)}
+        run = lambda vec, job="r": {"job": job, "vector": vec}
+        fit = lambda vec, live, counters={}: m.fit_reason(vec, live, mach, counters)
+        assert fit(v(), []) is None
+        assert fit(v(cpu=2), [run(v(cpu=2))]) is None                         # exactly full
+        assert fit(v(cpu=2), [run(v(cpu=2.5))]) == "cpu 2.5/4 reserved, needs 2"
+        assert fit(v(ws=None, commit=None), [run(v(cpu=3))]) is None             # null is 0
+        assert fit(v(commit=4), [run(v(commit=5))]) == "commit_gb 5/8 reserved, needs 4"
+        assert fit(v(ws=2, pool="wsl-vm"), [run(v(ws=2, pool="wsl-vm"))]) == "pool wsl-vm ws_gb 2/3 reserved, needs 2"
+        assert fit(v(ws=2, pool="wsl-vm"), [run(v(ws=2))]) is None              # outside the pool
+        bench = v(cpu="all", ws=None, commit=None, res=["machine"])
+        assert fit(bench, []) is None
+        assert fit(bench, [run(v())]) == "bench needs an empty ledger: 1 job(s) running"
+        assert fit(v(), [run(bench, "b1")]) == "bench job b1 is running: admission is closed"
+        assert fit(v(cpu=0.1), [run(v(cpu="x"))]) is None                         # a broken vector is 0
+        mem = lambda avail: {"memory": {"available": True, "physical_available": avail * m.GB},
+                             "commit": {"available": True, "total": 50 * m.GB, "limit": 100 * m.GB}}
+        assert fit(v(ws=1), [], mem(3)) is None
+        assert fit(v(ws=1.5), [], mem(3)) == "guard: 3.0 GB available, needs 1.5 GB plus 2 GB headroom"
+        hi = {"memory": {"available": True, "physical_available": 64 * m.GB},
+              "commit": {"available": True, "total": 78 * m.GB, "limit": 100 * m.GB}}
+        assert fit(v(commit=3), [], hi) == "guard: commit would be 81% of its limit, at most 80%"
+        assert fit(v(commit=2), [], hi) is None
+        off = {"memory": {"available": False, "reason": "x"}, "commit": {"available": False, "reason": "x"}}
+        assert fit(v(ws=7), [], off) is None
+        assert m.never_fits(v(cpu=5), mach) == "cpu 5 is more than the machine budget 4"
+        assert m.never_fits(v(ws=4, pool="wsl-vm"), mach) == "ws_gb 4 is more than pool wsl-vm's budget 3"
+        assert m.never_fits(bench, mach) is None and m.never_fits(v(), mach) is None
+        assert fit(v(), [{"job": "h-x", "admitted": True, "unreadable": True}]) == \
+            "ledger entry h-x.json cannot be read: admission waits until it is fixed"
+        bad = led / "h-20260101-000000-ffffff.json"
+        bad.write_bytes(b"{not json")
+        left = m.reap(L, home, set(), said.append)
+        assert any(x.get("unreadable") and x["job"] == bad.name[:-5] for x in left), left
+        bad.unlink()
+        # the line: priority, then the time queued, then the job id; no backfill
+        pr = ["interactive", "gate"]
+        w = lambda job, prio, t: {"job": job, "priority": prio, "enqueued": t}
+        me = w("h-me", None, "2026-01-01T00:00:05.000Z")
+        assert m.queue_ahead(me, [], pr) is None
+        assert m.queue_ahead(me, [w("x", None, "2026-01-01T00:00:06.000Z")], pr) is None
+        assert m.queue_ahead(me, [w("x", None, "2026-01-01T00:00:04.000Z")], pr)["job"] == "x"
+        assert m.queue_ahead(me, [w("x", "gate", "2026-01-01T00:00:09.000Z")], pr)["job"] == "x"
+        assert m.queue_ahead(w("h-me", "interactive", "2026-01-01T00:00:09.000Z"),
+                             [w("x", "gate", "2026-01-01T00:00:01.000Z")], pr) is None
+        assert m.queue_ahead(me, [w("x", "nope", "2026-01-01T00:00:01.000Z")], pr)["job"] == "x"   # unlisted = none
+        assert m.queue_ahead(me, [w("h-a", None, me["enqueued"]), w("y", "interactive", "2026-01-01T00:00:08.000Z")],
+                             pr)["job"] == "y"
+        # admit.lock: an owner token; a holder taken over never removes its successor's file
+        al = home / "t" / "admit.lock"
+        with m.admit_lock(al, 120) as (owned, took):
+            assert owned() and not took and al.exists()
+        assert not al.exists()
+        with m.admit_lock(al, 120) as (owned, took):
+            al.write_text("12345 2026-01-01T00:00:00Z other\n", encoding="utf-8")   # a successor's
+            assert not owned()
+        assert al.read_text(encoding="utf-8").endswith(" other\n")
+        os.utime(al, (time.time() - 5, time.time() - 5))
+        with m.admit_lock(al, 2) as (owned, took):                               # older than 2 s
+            assert owned() and took
+        assert not al.exists()
+        # a stop request while waiting for it
+        al.write_text("held\n", encoding="utf-8")
+        try:
+            with m.admit_lock(al, 120, lambda: True):
+                raise AssertionError("entered a held lock")
+        except m._Stopped:
+            pass
+        assert al.read_text(encoding="utf-8") == "held\n"
+        # take_locks: all or none in sorted order; a held one releases what this call took
+        meta = {"job": ids[12], "pid": os.getpid(), "pid_start": R.process_start(os.getpid()),
+                "pid_space": sp, "heartbeat": fresh}
+        taken, blocker = m.take_locks(L, locks, ["aa-1", "acquired", "zz-1"], meta, "o/r:hub/" + ids[12])
+        assert taken == [] and blocker == ("acquired", "o/r:hub/x since 2026-01-01T00:00:00Z"), blocker
+        assert not (locks / "aa-1").exists() and not (locks / "zz-1").exists()
+        taken, blocker = m.take_locks(L, locks, ["aa-1", "run-dead", "zz-1"], meta, "o/r:hub/" + ids[12])
+        assert blocker is None and taken == ["aa-1", "run-dead", "zz-1"], (taken, blocker)   # dead one reclaimed
+        mm = json.loads((locks / "aa-1" / "meta.json").read_text(encoding="utf-8"))
+        assert {k: mm[k] for k in meta} == meta and "since" in mm, mm
+        assert (locks / "aa-1" / "holder").read_text(encoding="utf-8").startswith("o/r:hub/%s since " % ids[12])
+        assert L.owner_state(mm) == "alive"       # lipok.py reads a hub lock's owner as its own
+        # a lock run waiting for a resource (a live ticket) is not overtaken
+        tq = locks / ".queue" / "tick-1"
+        put(tq / "0001", dict(L.me_record("o/r:waiter"), since=fresh, poll=10))
+        taken2, blocker = m.take_locks(L, locks, ["tick-1"], dict(meta, job=ids[13]), "o/r:hub/" + ids[13])
+        assert taken2 == [] and blocker[0] == "tick-1" and "a lock run waits for it" in blocker[1], blocker
+        m.release_hub_locks(L, locks, taken, ids[13])                            # another job's: kept
+        assert all((locks / n).exists() for n in taken)
+        m.release_hub_locks(L, locks, taken, ids[12], os.getpid() + 1)           # another pid: kept
+        assert all((locks / n).exists() for n in taken)
+        m.release_hub_locks(L, locks, taken + ["acquired", "../x"], ids[12])
+        assert not any((locks / n).exists() for n in taken) and (locks / "acquired").exists()
+    finally:
+        live.kill(); live.wait()
 else:
     raise SystemExit("unknown check " + check)
 print("OK " + check)
@@ -1414,7 +1623,7 @@ t run-no-job 2 "$RU: --job is required" -- "${H[@]}" run --repo o/r
 t run-bad-repo 2 "$RU: --repo must be owner/name, got 'o'" -- "${H[@]}" run --repo o --job pass
 t run-bad-job 2 "$RU: --job is letters, digits, - and _, got '../x'" -- "${H[@]}" run --repo o/r --job ../x
 t run-twice 2 "$RU: --job given twice" -- "${H[@]}" run --repo o/r --job pass --job=fail
-t run-priority 2 "$RU: --priority comes with admission (not built yet)" -- "${H[@]}" run --repo o/r --job pass --priority 1
+t run-priority 2 "$RU: --priority is not built yet" -- "${H[@]}" run --repo o/r --job pass --priority 1
 t run-unknown 2 "$RU: unknown argument --json" -- "${H[@]}" run --repo o/r --job pass --json
 t run-empty-cmd 2 "$RU: nothing after --" -- "${H[@]}" run --repo o/r --job pass --
 t run-inner-alone 2 "$RU" -- "${H[@]}" run --repo o/r --job pass --job-id x
@@ -1602,4 +1811,269 @@ t run-locked-pass-free 0 "hubtest: free" -- python -I "$LP" lock show hubtest
 # hub sample records carry their schema
 s sample-schema 0 "${H[@]}" sample --json
 t sample-schema-1 0 "" -- python -I -c "import json, sys; assert json.loads(open(sys.argv[1]).read().splitlines()[-1])['schema'] == 1" "$T/sample-schema.out"
+# hub run under admission: a repository with "schedule": true. The record-only runs above left
+# no admission state behind.
+t sched-record-only-untouched 0 "" -- test ! -e "$LIPOK_HOME/hub/admit.lock" -a ! -e "$LIPOK_HOME/hub/queue"
+t sched-pieces 0 "OK admit-fixture" -- "${P[@]}" admit-fixture "$T/admit"
+AJ="$T/adm"; mkdir -p "$AJ"
+# adm.py <name> <seconds> <dir>: <dir>/<name>-<pid>.s and .e hold the job's start and end time
+cat > "$J/adm.py" <<'PYEOF'
+import os, sys, time
+name, secs, d = sys.argv[1], float(sys.argv[2]), sys.argv[3]
+os.makedirs(d, exist_ok=True)
+tag = os.path.join(d, "%s-%d" % (name, os.getpid()))
+open(tag + ".s", "w").write(repr(time.time()))
+time.sleep(secs)
+open(tag + ".e", "w").write(repr(time.time()))
+print("GATE PASS")
+PYEOF
+# overlap.py <dir> [<exclusive name>]: how many jobs ran at once at most, the order they started
+# in, and how many runs overlapped a run of the exclusive name
+cat > "$T/overlap.py" <<'PYEOF'
+import glob, os, sys
+d, excl = sys.argv[1], (sys.argv[2] if len(sys.argv) > 2 else None)
+iv = []
+for s in glob.glob(os.path.join(d, "*.s")):
+    tag = s[:-2]
+    e = float(open(tag + ".e").read()) if os.path.exists(tag + ".e") else None
+    iv.append((os.path.basename(tag).rsplit("-", 1)[0], float(open(s).read()), e))
+ev = sorted([(a, 1) for _, a, _ in iv] + [(b, -1) for _, _, b in iv if b is not None])
+cur = mx = 0
+for _, k in ev:
+    cur += k; mx = max(mx, cur)
+bad = [1 for x in iv for y in iv if excl and x is not y and x[0] == excl and x[1] < (y[2] or 1e18) and y[1] < (x[2] or 1e18)]
+order = ",".join(n for n, _, _ in sorted(iv, key=lambda x: x[1]))
+print("n=%d ended=%d max=%d excl=%d order=%s" % (len(iv), sum(1 for x in iv if x[2] is not None), mx, len(bad), order))
+PYEOF
+AP="python -I '$J/adm.py'"
+SD="$LIPOK_HOME/projects/o-s"; mkdir -p "$SD"
+Z='"ws_gb": 0, "commit_gb": 0'
+cat > "$SD/hub.json" <<JEOF
+{"repo": "o/s", "schedule": true, "jobs": {
+ "p": {"class": "office", "backend": "$BE", "cmd": "$JP pass", "cpu": 0.5, $Z},
+ "c": {"class": "office", "backend": "$BE", "cmd": "$AP c 1.5 '$AJ/conc'", $Z},
+ "x": {"class": "office", "backend": "$BE", "cmd": "$AP x 0.7 '$AJ/excl'", "cpu": 0.1, $Z, "resources": ["hubadm-x"]},
+ "lk": {"class": "office", "backend": "$BE", "cmd": "$JP sleep 2", "cpu": 0.5, $Z, "resources": ["hubtest"]},
+ "long": {"class": "office", "backend": "$BE", "cmd": "$AP long 3 '$AJ/bench'", $Z},
+ "bench": {"class": "bench", "backend": "$BE", "cmd": "$AP bench 1.5 '$AJ/bench'"},
+ "short": {"class": "office", "backend": "$BE", "cmd": "$AP short 0.5 '$AJ/bench'", $Z},
+ "big": {"class": "office", "backend": "$BE", "cmd": "$JP pass", "cpu": 5, $Z},
+ "slow": {"class": "office", "backend": "$BE", "cmd": "$JP sleep 2", $Z},
+ "cr2": {"class": "office", "backend": "$BE", "cmd": "$JP pass", $Z, "resources": ["hubcr-b", "hubcr-a"]},
+ "ta": {"class": "office", "backend": "$BE", "cmd": "$AP ta 1 '$AJ/take'", "cpu": 2, $Z},
+ "tb": {"class": "office", "backend": "$BE", "cmd": "$AP tb 4 '$AJ/take'", "cpu": 2, $Z},
+ "g": {"class": "office", "backend": "$BE", "cmd": "$JP pass", "ws_gb": 1, "commit_gb": 0}}}
+JEOF
+SCH=(env LIPOK_HUB_ADMIT_POLL_S=0.2 "${H[@]}")
+MJ="$LIPOK_HOME/hub/machine.json"
+QD="$LIPOK_HOME/hub/queue"; LK="$LIPOK_HOME/locks"
+# schedule is a bool, and needs machine.json; without it nothing runs and nothing is written
+mkdir -p "$LIPOK_HOME/projects/o-sx"
+echo '{"repo": "o/sx", "schedule": "yes", "jobs": {"p": {"class": "office", "backend": "posix", "cmd": "x"}}}' > "$LIPOK_HOME/projects/o-sx/hub.json"
+t sched-config-bool 4 "CONFIG FAIL schedule: true or false, not 'yes'" -- "${H[@]}" config-check --repo o/sx
+rm -f "$MJ"
+t sched-config-machine 4 "CONFIG FAIL schedule: true needs $CH/hub/machine.json (the machine budget)" -- "${H[@]}" config-check --repo o/s
+t sched-run-machine 4 "CONFIG FAIL schedule: true needs $CH/hub/machine.json (the machine budget)" -- inrepo "${SCH[@]}" run --repo o/s --job p
+t sched-run-machine-nothing 0 "" -- test ! -e "$QD" -a ! -e "$LIPOK_HOME/hub/admit.lock"
+echo '{"cpu": 2, "ws_gb": 8, "commit_gb": 8}' > "$MJ"
+t sched-config-ok 0 "CONFIG OK" -- "${H[@]}" config-check --repo o/s
+t sched-never 4 "REFUSED job big can never be admitted: cpu 5 is more than the machine budget 2" -- inrepo "${SCH[@]}" run --repo o/s --job big
+# admitted at once on an empty ledger; the history line keeps its keys; nothing is left behind
+s sched-pass 0 inrepo "${SCH[@]}" run --repo o/s --job p
+t sched-pass-last 0 "GATE PASS" -- tail -1 "$T/sched-pass.out"
+t sched-pass-said 0 "" -- grep -q "^HUB RUN admitted job h-.* after 0s" "$T/sched-pass.out"
+t sched-pass-history 0 "OK" -- python -I -c "import json, sys; r = json.loads(sys.argv[1]); k = {'schema', 'job', 'repo', 'job_name', 'class', 'wait_s', 'started', 'ended', 'duration_s', 'cpu_s', 'peak_commit', 'peak_ws', 'exit', 'verdict', 'sha', 'reason'}; assert set(r) == k and r['verdict'] == 'PASS' and r['repo'] == 'o/s' and r['sha'] == sys.argv[2], r; print('OK')" "$(HR . p)" "$SHA"
+t sched-pass-clean 0 "" -- python -I -c "import os, sys; h = sys.argv[1]; assert not os.listdir(os.path.join(h, 'ledger')), 'ledger'; assert not os.path.exists(os.path.join(h, 'admit.lock')), 'admit.lock'; assert not os.path.exists(os.path.join(h, 'queue')), 'queue'" "$LIPOK_HOME/hub"
+# the ledger entry and the lock while the job runs: the additive fields, meta.json naming the job
+# and its root, the holder in lipok.py's format, lock show reading the owner as alive
+LIPOK_HUB_ADMIT_POLL_S=0.2 LIPOK_HUB_HEARTBEAT_S=0.3 inrepo python -I "$T/runprobe.py" "$T/sched-beat.json" wait "$LP" "${H[@]}" run --repo o/s --job lk
+cat > "$T/sched-beat-check.py" <<'PYEOF'
+import json, sys
+r = json.load(open(sys.argv[1], encoding="utf-8"))
+assert r["rc"] == 0 and r["out"].rstrip().splitlines()[-1] == "GATE PASS", r
+spawned = [e for e in r["seen"] if e["pid"] is not None]
+assert spawned and r["seen"], r["seen"]
+for e in r["seen"]:
+    assert e["admitted"] is True and e["locks"] == ["hubtest"] and e["priority"] is None, e
+    assert e["owner"]["pid"] == r["probe_pid"] and e["pid_space"] and e["enqueued"].endswith("Z"), e
+    assert e["vector"] == {"cpu": 0.5, "ws_gb": 0, "commit_gb": 0, "pool": None, "resources": ["hubtest"]}, e
+e = spawned[-1]
+assert e["sha"] == sys.argv[2] and "spawned" in e and e["wait_s"] == 0 and "peak_ws" in e, e
+assert len(r["beats"]) >= 2, r["beats"]
+lock = r["lock"]
+assert lock.startswith("hubtest: o/s:hub/%s since " % e["job"]) and " pid=%d command=" % r["probe_pid"] in lock and lock.endswith(" alive"), lock
+print("OK")
+PYEOF
+t sched-entry 0 "OK" -- python -I "$T/sched-beat-check.py" "$T/sched-beat.json" "$SHA"
+t sched-entry-lock-free 0 "hubtest: free" -- python -I "$LP" lock show hubtest
+t sched-entry-ledger-gone 0 "" -- ledger_empty
+# several hub runs at once never over-admit: by the budget (cpu 2, each needs 1) and by a lock
+pids=()
+for i in 1 2 3 4 5; do inrepo "${SCH[@]}" run --repo o/s --job c > "$T/conc-$i.out" 2>&1 & pids+=($!); done
+rcs=""; for p in "${pids[@]}"; do wait "$p"; rcs="$rcs$?"; done
+t sched-conc-rc 0 "00000" -- echo "$rcs"
+t sched-conc-max 0 "n=5 ended=5 max=2 excl=0" -- python -I -c "import subprocess, sys; print(subprocess.run([sys.executable, '-I'] + sys.argv[1:], capture_output=True, text=True).stdout.split(' order=')[0])" "$T/overlap.py" "$AJ/conc"
+t sched-conc-queued 0 "" -- grep -q "^HUB RUN queued job h-.*: cpu 2/2 reserved, needs 1$" "$T"/conc-*.out
+pids=()
+for i in 1 2 3 4; do inrepo "${SCH[@]}" run --repo o/s --job x > "$T/excl-$i.out" 2>&1 & pids+=($!); done
+rcs=""; for p in "${pids[@]}"; do wait "$p"; rcs="$rcs$?"; done
+t sched-excl-rc 0 "0000" -- echo "$rcs"
+t sched-excl-max 0 "n=4 ended=4 max=1 excl=0" -- python -I -c "import subprocess, sys; print(subprocess.run([sys.executable, '-I'] + sys.argv[1:], capture_output=True, text=True).stdout.split(' order=')[0])" "$T/overlap.py" "$AJ/excl"
+t sched-excl-held 0 "" -- grep -q "^HUB RUN queued job h-.*: \(lock hubadm-x held by o/s:hub/h-\|queued behind job h-\)" "$T"/excl-*.out
+t sched-excl-free 0 "hubadm-x: free" -- python -I "$LP" lock show hubadm-x
+t sched-excl-ledger-gone 0 "" -- ledger_empty
+# waitfor.py <seconds> <glob> [<text>]: until a file matching the glob (holding the text) exists
+cat > "$T/waitfor.py" <<'PYEOF'
+import glob, sys, time
+end = time.time() + float(sys.argv[1])
+while time.time() < end:
+    for f in glob.glob(sys.argv[2]):
+        try:
+            if len(sys.argv) < 4 or sys.argv[3] in open(f, encoding="utf-8").read():
+                print("OK"); sys.exit(0)
+        except OSError:
+            pass
+    time.sleep(0.05)
+print("TIMEOUT " + " ".join(sys.argv[2:])); sys.exit(1)
+PYEOF
+# bench needs an empty ledger, and nothing is admitted while it runs
+inrepo "${SCH[@]}" run --repo o/s --job long > "$T/bench-long.out" 2>&1 & b1=$!
+python -I "$T/waitfor.py" 20 "$LIPOK_HOME/hub/ledger/*.json" > /dev/null
+inrepo "${SCH[@]}" run --repo o/s --job bench > "$T/bench-bench.out" 2>&1 & b2=$!
+python -I "$T/waitfor.py" 20 "$QD/*.json" "bench needs an empty ledger" > /dev/null
+inrepo "${SCH[@]}" run --repo o/s --job short > "$T/bench-short.out" 2>&1 & b3=$!
+wait $b1; r1=$?; wait $b2; r2=$?; wait $b3; r3=$?
+t sched-bench-rc 0 "000" -- echo "$r1$r2$r3"
+t sched-bench-order 0 "n=3 ended=3 max=1 excl=0 order=long,bench,short" -- python -I "$T/overlap.py" "$AJ/bench" bench
+t sched-bench-waited 0 "" -- grep -q "^HUB RUN queued job h-.*: bench needs an empty ledger: 1 job(s) running$" "$T/bench-bench.out"
+t sched-bench-closed 0 "" -- grep -q "^HUB RUN queued job h-.*: \(bench job h-.* is running: admission is closed\|queued behind job h-.* (bench)\)$" "$T/bench-short.out"
+t sched-bench-lock-free 0 "machine: free" -- python -I "$LP" lock show machine
+# killq.py <stop|kill> <hub cmd...>: waits until the run is queued with a guard reason, then sends a
+# stop request (SIGTERM; Ctrl-Break on Windows) or kills it by its own pid
+cat > "$T/killq.py" <<'PYEOF'
+import glob, json, os, signal, subprocess, sys, time
+action, cmd = sys.argv[1], sys.argv[2:]
+nt = os.name == "nt"
+qd = os.path.join(os.environ["LIPOK_HOME"], "hub", "queue")
+p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                     creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if nt else 0)
+end, reason = time.time() + 30, None
+while reason is None and time.time() < end and p.poll() is None:
+    for f in glob.glob(os.path.join(qd, "*.json")):
+        try:
+            q = json.load(open(f, encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if q.get("pid") == p.pid and str(q.get("reason")).startswith("guard: "):
+            reason = q["reason"]
+    time.sleep(0.05)
+skip = None
+if action == "kill":
+    p.kill()
+else:
+    try:
+        p.send_signal(signal.CTRL_BREAK_EVENT if nt else signal.SIGTERM)
+    except OSError as e:
+        p.kill(); skip = "SKIP no console: %s" % e
+out = p.communicate(timeout=30)[0].decode("utf-8", "replace")
+left = [f for f in glob.glob(os.path.join(qd, "*.json")) if json.load(open(f, encoding="utf-8")).get("pid") == p.pid]
+print(json.dumps({"rc": p.returncode, "reason": reason, "out": out, "left": len(left), "skip": skip}))
+PYEOF
+echo '{"cpu": 2, "ws_gb": 8, "commit_gb": 8, "guard": {"min_available_gb": 4000}}' > "$MJ"
+LIPOK_HUB_ADMIT_POLL_S=0.2 inrepo python -I "$T/killq.py" stop "${H[@]}" run --repo o/s --job g > "$T/guard-stop.json"
+gs=$(python -I -c "import json, sys; r = json.load(open(sys.argv[1], encoding='utf-8')); print(r['skip'] or '')" "$T/guard-stop.json")
+[ -n "$gs" ] && echo "$gs (hub run stopped while queued not run)"
+[ -z "$gs" ] && t sched-guard-stop 0 "OK" -- python -I -c "
+import json, sys
+r = json.load(open(sys.argv[1], encoding='utf-8'))
+assert r['reason'] and r['reason'].endswith(' GB available, needs 1 GB plus 4000 GB headroom'), r
+assert r['rc'] == 4 and r['out'].rstrip().splitlines()[-1].endswith('did not start (stopped while queued)') and r['left'] == 0, r
+print('OK')" "$T/guard-stop.json"
+LIPOK_HUB_ADMIT_POLL_S=0.2 inrepo python -I "$T/killq.py" kill "${H[@]}" run --repo o/s --job g > "$T/guard-kill.json"
+t sched-guard-kill-left 0 "1" -- python -I -c "import json, sys; r = json.load(open(sys.argv[1], encoding='utf-8')); assert r['reason'], r; print(r['left'])" "$T/guard-kill.json"
+echo '{"cpu": 2, "ws_gb": 8, "commit_gb": 8, "guard": {"min_available_gb": 0}}' > "$MJ"
+# the dead waiter's queue entry is dropped: the next run is not queued behind it
+s sched-guard-after 0 inrepo "${SCH[@]}" run --repo o/s --job p
+t sched-guard-not-behind 0 "" -- test -z "$(grep 'queued' "$T/sched-guard-after.out")"
+t sched-guard-queue-empty 0 "" -- test -z "$(ls -A "$QD")"
+echo '{"cpu": 2, "ws_gb": 8, "commit_gb": 8}' > "$MJ"
+# crash recovery, one test per row of the crash table: the process ends at once at that point
+# (LIPOK_HUB_TEST_CRASH), the next admission reaps what it left once its owner is provably dead
+# and its heartbeat is older than LIPOK_HUB_REAP_STALE_S
+CR=(env LIPOK_HUB_REAP_STALE_S=1 LIPOK_HUB_ADMIT_STALE_S=1 LIPOK_HUB_ADMIT_POLL_S=0.2 "${H[@]}")
+jid() { grep -o "admitted job h-[0-9]*-[0-9]*-[0-9a-f]*" "$1" | head -1 | cut -d' ' -f3; }
+hist_of() { python -I -c "
+import glob, json, os, sys
+f = glob.glob(os.path.join(os.environ['LIPOK_HOME'], 'hub', 'history', '*.jsonl'))
+r = [json.loads(l) for x in f for l in open(x, encoding='utf-8').read().splitlines() if json.loads(l)['job'] == sys.argv[1]]
+print(json.dumps(r))" "$1"; }
+# 1. after taking some locks, before the ledger entry (inside admit.lock)
+s sched-crash-lock 70 inrepo env LIPOK_HUB_TEST_CRASH=after-lock "${CR[@]}" run --repo o/s --job cr2
+t sched-crash-lock-left 0 "" -- test -f "$LK/hubcr-a/meta.json" -a ! -e "$LK/hubcr-b" -a -e "$LIPOK_HOME/hub/admit.lock"
+t sched-crash-lock-meta 0 "OK" -- python -I -c "import json, sys; m = json.load(open(sys.argv[1], encoding='utf-8')); assert set(m) == {'job', 'pid', 'pid_start', 'pid_space', 'heartbeat', 'since'}, m; print('OK')" "$LK/hubcr-a/meta.json"
+sleep 2.5
+s sched-crash-lock-recover 0 inrepo "${CR[@]}" run --repo o/s --job p
+t sched-crash-lock-takeover 0 "" -- grep -q "^HUB RUN took over admit.lock (older than 1s)" "$T/sched-crash-lock-recover.out"
+t sched-crash-lock-reaped 0 "" -- grep -q "^HUB RUN reaped lock hubcr-a of job h-" "$T/sched-crash-lock-recover.out"
+t sched-crash-lock-free 0 "hubcr-a: free" -- python -I "$LP" lock show hubcr-a
+t sched-crash-lock-log 0 "" -- grep -q " hubcr-a held by \[o/s:hub/h-.* since .*\] reaped by hub: job h-.* dead" "$LK/broken.log"
+# 2. after the ledger entry, before the job started: reaped, no history line (nothing ran)
+s sched-crash-ledger 70 inrepo env LIPOK_HUB_TEST_CRASH=after-ledger "${CR[@]}" run --repo o/s --job p
+J2=$(jid "$T/sched-crash-ledger.out")
+t sched-crash-ledger-left 0 "null" -- python -I -c "import json, sys; print(json.dumps(json.load(open(sys.argv[1], encoding='utf-8'))['pid']))" "$LIPOK_HOME/hub/ledger/$J2.json"
+sleep 2.5
+s sched-crash-ledger-recover 0 inrepo "${CR[@]}" run --repo o/s --job p
+t sched-crash-ledger-reaped 0 "" -- grep -q "^HUB RUN reaped job $J2 (owner dead)$" "$T/sched-crash-ledger-recover.out"
+t sched-crash-ledger-nohist 0 "[]" -- hist_of "$J2"
+t sched-crash-ledger-log 0 "" -- grep -q " ledger $J2 reaped by hub: owner pid [0-9]* and job pid None dead" "$LK/broken.log"
+# 3. after the job started: the tree ends (Job Object; on POSIX the job runs out), then reaped by
+# pid, with a recovered history line
+s sched-crash-start 70 inrepo env LIPOK_HUB_TEST_CRASH=after-start "${CR[@]}" run --repo o/s --job slow
+J3=$(jid "$T/sched-crash-start.out")
+t sched-crash-start-left 0 "OK" -- python -I -c "import json, sys; e = json.load(open(sys.argv[1], encoding='utf-8')); assert type(e['pid']) is int and 'spawned' in e, e; print('OK')" "$LIPOK_HOME/hub/ledger/$J3.json"
+sleep 3.5
+s sched-crash-start-recover 0 inrepo "${CR[@]}" run --repo o/s --job p
+t sched-crash-start-reaped 0 "" -- grep -q "^HUB RUN reaped job $J3 (owner dead), history recovered$" "$T/sched-crash-start-recover.out"
+t sched-crash-start-hist 0 "OK" -- python -I -c "import json, sys; r = json.loads(sys.argv[1]); assert len(r) == 1 and r[0]['recovered'] is True and r[0]['verdict'] == 'KILLED' and r[0]['reason'] == 'parent-died' and r[0]['exit'] is None and r[0]['job_name'] == 'slow', r; print('OK')" "$(hist_of "$J3")"
+# 4. after the job ended, before its history line and the release: the line from the entry
+s sched-crash-end 70 inrepo env LIPOK_HUB_TEST_CRASH=after-end "${CR[@]}" run --repo o/s --job p
+J4=$(jid "$T/sched-crash-end.out")
+sleep 2.5
+s sched-crash-end-recover 0 inrepo "${CR[@]}" run --repo o/s --job p
+t sched-crash-end-reaped 0 "" -- grep -q "^HUB RUN reaped job $J4 (owner dead), history recovered$" "$T/sched-crash-end-recover.out"
+t sched-crash-end-hist 0 "OK" -- python -I -c "import json, sys; r = json.loads(sys.argv[1]); assert len(r) == 1 and r[0]['recovered'] is True and r[0]['verdict'] == 'PASS' and r[0]['reason'] == 'exit' and r[0]['exit'] == 0 and r[0]['sha'] == sys.argv[2], r; print('OK')" "$(hist_of "$J4")" "$SHA"
+t sched-crash-clean 0 "" -- python -I -c "import os, sys; h = sys.argv[1]; assert not os.listdir(os.path.join(h, 'hub', 'ledger')) and not os.path.exists(os.path.join(h, 'hub', 'admit.lock')), os.listdir(os.path.join(h, 'hub', 'ledger')); assert not [d for d in os.listdir(os.path.join(h, 'locks')) if d.startswith('hubcr')]" "$LIPOK_HOME"
+# admit.lock held past its takeover time: the stalled holder (LIPOK_HUB_TEST_HOLD_S) is taken over,
+# finds that out after writing its entry, removes it and tries again; the two jobs (each needs the
+# whole cpu budget) never run at once, and the successor's lock is never removed by the stalled one.
+# With LIPOK_HUB_SLOW_TESTS=1 the same runs once more on the real 120 s threshold (a 121 s hold).
+takeover() { # takeover <tag> <hold s> [<stale s>]
+  local tag="$1" hold="$2" st=(); [ -n "${3:-}" ] && st=(LIPOK_HUB_ADMIT_STALE_S="$3")
+  rm -rf "$AJ/take"
+  inrepo env LIPOK_HUB_TEST_HOLD_S="$hold" "${st[@]}" "${SCH[@]}" run --repo o/s --job ta > "$T/take-$tag-a.out" 2>&1 & local a=$!
+  python -I "$T/waitfor.py" 20 "$LIPOK_HOME/hub/admit.lock" > /dev/null
+  inrepo env "${st[@]}" "${SCH[@]}" run --repo o/s --job tb > "$T/take-$tag-b.out" 2>&1 & local b=$!
+  wait $a; local ra=$?; wait $b; local rb=$?
+  t "sched-take-$tag-rc" 0 "00" -- echo "$ra$rb"
+  t "sched-take-$tag-lost" 0 "" -- grep -q "^HUB RUN queued job h-.*: admit.lock was taken over during this admission; trying again$" "$T/take-$tag-a.out"
+  t "sched-take-$tag-took" 0 "" -- grep -q "^HUB RUN took over admit.lock" "$T/take-$tag-b.out"
+  t "sched-take-$tag-order" 0 "n=2 ended=2 max=1 excl=0 order=tb,ta" -- python -I "$T/overlap.py" "$AJ/take"
+  t "sched-take-$tag-clean" 0 "" -- test ! -e "$LIPOK_HOME/hub/admit.lock"
+}
+takeover knob 3 1
+if [ "${LIPOK_HUB_SLOW_TESTS:-}" = 1 ]; then takeover real 121; fi
+t sched-ledger-gone 0 "" -- ledger_empty
+# a repository with "schedule": false stays record-only: no admission state, the record-only entry
+mkdir -p "$LIPOK_HOME/projects/o-f"
+sed -e 's/"repo": "o\/s", "schedule": true/"repo": "o\/f", "schedule": false/' "$SD/hub.json" > "$LIPOK_HOME/projects/o-f/hub.json"
+rm -rf "$QD" "$LIPOK_HOME/hub/admit.lock"
+LIPOK_HUB_HEARTBEAT_S=0.3 inrepo python -I "$T/runprobe.py" "$T/off-beat.json" wait "$LP" "${H[@]}" run --repo o/f --job lk
+t sched-off-record-only 0 "OK" -- python -I -c "
+import json, sys
+r = json.load(open(sys.argv[1], encoding='utf-8'))
+keys = {'schema', 'job', 'repo', 'job_name', 'class', 'vector', 'owner', 'pid', 'pid_start', 'started', 'heartbeat', 'output', 'output_size', 'cpu_s'}
+assert r['rc'] == 0 and r['seen'] and all(set(e) == keys for e in r['seen']), r
+assert r['lock'].startswith('hubtest: o/f:hub/h-') and ' command=' in r['lock'], r['lock']
+print('OK')" "$T/off-beat.json"
+t sched-off-untouched 0 "" -- test ! -e "$QD" -a ! -e "$LIPOK_HOME/hub/admit.lock"
 echo "PASS=$PASS FAIL=$FAIL"
