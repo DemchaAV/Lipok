@@ -56,7 +56,9 @@ Commands (each prints its result; the last line is the one to read):
                                                check a PR the worker calls ready against GitHub
                                                and the report: VERIFY OK <pr> <sha> (exit 0) or
                                                VERIFY FAIL <pr> <reasons> (exit 4); the profile's
-                                               required_checks must all be registered; with --lane
+                                               required_checks must all be registered; the
+                                               report's GATE: evidence is checked by "verify-pr
+                                               gate rules"; with --lane
                                                OK sets pr, pr-status=READY and opens the merge
                                                wait, FAIL sets pr-status=REDIRECTED
   required-checks --repo R                     the profile's required_checks, one per line
@@ -158,9 +160,31 @@ it); a DIR inside the worktree that git does not ignore. Profile fields: gate_re
 names), gate_timeout_min (minutes, a fraction allowed, after which the run is killed;
 gate_minutes stays the expected duration), gate_probes (name -> one command; its first non-blank
 output line goes to env.probes), gate_vars (variable names; the set ones go to env.vars with
-their values, unset ones are left out). With gate_resources the run re-enters itself under `lock
+their values, unset ones are left out), gate_cleanup (a list of commands, each one string split
+with shlex.split, "{job}" replaced by the job id in each word; run after every end of the gate,
+from the worktree's top folder, by the runner's cleanup, which gives each one 60 seconds; each
+reports "CLEANUP OK|FAILED|TIMEOUT command ..." on stderr; gate.txt is not touched, a failing
+command does not change the verdict, and the tree after the run is read after them, so one that
+changes tracked files makes the run INVALID). With gate_resources the run re-enters itself under `lock
 run --holder gate-run/<job>`, so the record is written while the locks are held; a stop request
-reaches that inner run through a file, never as a signal.
+reaches that inner run through a file, never as a signal. config.sha256: on Windows a word that
+is an MSYS path (/c/Users/... as Git Bash writes it) is hashed as the file it names (C:/Users/...;
+other /... words, the MSYS mounts, through Git for Windows' cygpath -w, found on PATH or beside
+git, else left as written); the manifest names the word as written.
+
+verify-pr gate rules. The report's GATE: names gate-run's --out folder (it must hold
+gate-result.json), or a file: the record is then gate-result.json beside it (so gate.txt,
+gate-result.json itself, or a redirect of gate-run's stdout kept in that folder). A record found
+must have the schema-1 shape, sha equal to the PR head (40 hex), verdict PASS, tree.before and
+tree.after both clean, config.sha256 equal to the current profile gate's hash, and an output file
+beside it whose sha256 is output_sha256; each failure is its own reason. The current hash is the
+one gate-run would make in a clean worktree at the PR head: words naming a worktree file are read
+at the PR head from the main_checkout's git objects (that commit must be there), absolute paths
+from this machine; a word naming a symbolic link, a path outside the worktree, or a file that is
+not tracked at the head but exists in the main checkout fails with its own reason, since its
+hash cannot be rebuilt. A record found decides alone. A file with no record beside it keeps the older
+rule (its last line is GATE PASS and it is newer than the head commit) while the profile's
+gate_record is "optional" (the default); with "required" it fails.
 
 Exit codes: 0 done, 1 a file could not be read or written, 2 usage, 3 not found, 4 refused.
 """
@@ -168,6 +192,7 @@ import hashlib
 import json
 import os
 import pathlib
+import posixpath
 import re
 import shlex
 import shutil
@@ -478,6 +503,13 @@ def profile_problems(data):
     if gt is not None and not (isinstance(gt, (int, float)) and not isinstance(gt, bool)
                                and 0 < gt < float("inf")):
         bad.append("gate_timeout_min (a positive number of minutes)")
+    gc = data.get("gate_cleanup")
+    if gc is not None and not (isinstance(gc, list)
+                               and all(isinstance(x, str) and split_ok(x) for x in gc)):
+        bad.append("gate_cleanup (a list of commands, each one string)")
+    # verify-pr's
+    if data.get("gate_record") is not None and data["gate_record"] not in GATE_RECORD_MODES:
+        bad.append("gate_record (optional or required)")
     return bad
 
 
@@ -941,13 +973,29 @@ def report_checks(header, files, prof):
     return fails
 
 
-def gate_check(header, last_commit):
+def gate_check(header, last_commit, head, prof):
+    """The report's gate evidence. `GATE:` names gate-run's --out folder, which must hold
+    gate-result.json; or a file: gate.txt or gate-result.json in that folder, or any other file,
+    such as a redirect of gate-run's stdout. The record is gate-result.json in the folder, or
+    beside the file. A record found is checked by gate_record_failures and decides alone (its sha
+    binds the run to the commit, so the file times are not read). A file with no record beside it
+    keeps the older rule - its last line is GATE PASS and it is newer than the head commit - unless
+    the profile's gate_record is "required"."""
     m = re.search(r"^GATE:\s*(\S.*?)\s*$", header, re.M)
     if not m or m.group(1) == "none":
         return ["report names no gate output file ('GATE: <path>')"]
     g = pathlib.Path(m.group(1))
+    if g.is_dir():
+        if not (g / GATE_RECORD).is_file():
+            return [f"gate folder {m.group(1)} holds no {GATE_RECORD}"]
+        return gate_record_failures(g / GATE_RECORD, head, prof)
     if not g.is_file():
         return [f"gate file {m.group(1)} does not exist"]
+    if (g.parent / GATE_RECORD).is_file():
+        return gate_record_failures(g.parent / GATE_RECORD, head, prof)
+    if prof.get("gate_record", "optional") == "required":
+        return [f"no {GATE_RECORD} beside the gate file {m.group(1)} (the profile's gate_record "
+                f"is required)"]
     lines = [l.strip() for l in read_text(g).splitlines() if l.strip()]
     if not lines or lines[-1] != "GATE PASS":
         return [f"gate file ends {lines[-1][:60] if lines else '(empty)'!r}, not GATE PASS"]
@@ -1035,7 +1083,7 @@ def verify_pr(pr, repo, report, area):
     if not m or not head.startswith(m.group(1)):
         fails.append(f"report HEAD {m.group(1) if m else 'missing'} is not the PR head {head[:7]}")
     fails += report_checks(header, files, prof)
-    fails += gate_check(header, last_commit)
+    fails += gate_check(header, last_commit, head, prof)
 
     checks = gh_json(["pr", "checks", pr, "--repo", repo, "--json", "name,bucket"])
     if not checks:
@@ -2128,6 +2176,7 @@ GATE_SUCCESS_LINE = "GATE PASS"   # the line a passing gate ends with; verify-pr
 GATE_OUTPUT = "gate.txt"
 GATE_RECORD = "gate-result.json"
 GATE_PROBE_SECONDS = 30           # each gate_probes command; one that runs over records TIMEOUT
+GATE_RECORD_MODES = ("optional", "required")   # the profile's gate_record; absent = optional
 
 
 def load_runner():
@@ -2154,23 +2203,193 @@ def gate_words(cmd, out):
     return [w.replace("<out>", out) for w in shlex.split(cmd)]
 
 
+def gate_cygpath():
+    """Windows: Git for Windows' cygpath - the one on PATH, else the one in the Git folder of the
+    git on PATH (<Git>/cmd/git.exe or <Git>/mingw64/bin/git.exe -> <Git>/usr/bin/cygpath.exe),
+    so a session without Git Bash's PATH (a PowerShell one) still finds it. None when there is
+    neither."""
+    cyg = shutil.which("cygpath")
+    if cyg:
+        return cyg
+    git = shutil.which("git")
+    if git:
+        for root in pathlib.Path(git).resolve().parents[1:3]:
+            c = root / "usr" / "bin" / "cygpath.exe"
+            if c.is_file():
+                return str(c)
+    return None
+
+
+def gate_native_path(word):
+    """A word of the gate as this OS names the file. On Windows an MSYS path, as Git Bash writes
+    it, becomes a Windows one: /c/Users/... is C:/Users/... by the /<letter>/ rule (no process,
+    so it reads the same in every session), and any other /... word (/tmp/..., /usr/...: the
+    MSYS mounts) goes through Git for Windows' `cygpath -w` (gate_cygpath), left as written when
+    there is none. Every other word, and every word on other systems, is returned as written."""
+    if os.name != "nt" or not word.startswith("/") or word.startswith("//"):
+        return word
+    m = re.fullmatch(r"/([A-Za-z])(/.*)?", word)
+    if m:
+        return f"{m.group(1).upper()}:{m.group(2) or '/'}"
+    cyg = gate_cygpath()
+    if cyg:
+        try:
+            r = subprocess.run([cyg, "-w", word], capture_output=True, timeout=10)
+            native = r.stdout.decode("utf-8", "replace").strip()
+            if r.returncode == 0 and native:
+                return native
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return word
+
+
 def gate_config_sha256(cmd, cwd):
     """`config.sha256` of gate-result.json for the gate string `cmd` run in `cwd`: the sha256 of a
     manifest of "<name>\\0<sha256 hex>\\0" entries, first "cmd" for `cmd` (UTF-8), then every word
     of shlex.split(cmd) that names an existing regular file resolved against `cwd`, by that word
-    as written, in the command's order (the schema comment in lipok_runner.py). `cmd` is the
-    profile's gate as written, before <out> is filled in. The one place this hash is made:
-    whoever compares a record with the current gate calls it with the current profile's gate."""
+    as written, in the command's order (the schema comment in lipok_runner.py). On Windows an
+    MSYS path word (/c/...) is turned into the file's Windows path first (gate_native_path); the
+    manifest still names the word as written. `cmd` is the profile's gate as written, before
+    <out> is filled in. The one place this hash is made: whoever compares a record with the
+    current gate calls it with the current profile's gate (verify-pr: gate_config_at)."""
     def entry(name, data):
         return (name.encode("utf-8", "surrogateescape") + b"\0"
                 + hashlib.sha256(data).hexdigest().encode() + b"\0")
     parts = [entry("cmd", cmd.encode("utf-8"))]
     for word in shlex.split(cmd):
-        path = os.path.join(cwd, word)
+        path = os.path.join(cwd, gate_native_path(word))
         if word and os.path.isfile(path):
             with open(path, "rb") as f:
                 parts.append(entry(word, f.read()))
     return hashlib.sha256(b"".join(parts)).hexdigest()
+
+
+def gate_config_at(prof, sha):
+    """The config.sha256 the profile's current gate gets from gate-run in a clean worktree at
+    commit `sha`, made by gate_config_sha256 itself. verify-pr has no such worktree: a word naming
+    a file inside the worktree (./mvnw, scripts/gate.sh) is read at `sha` from the git objects of
+    the profile's main_checkout, through the checkout filters (line ends) as git writes it into a
+    worktree, with the head's own attributes, into a temporary folder that stands in for the
+    worktree; a word that is an absolute path (an MSYS /c/... one included) names the same file
+    on this machine for both. What cannot be rebuilt that way gets its own reason instead of a
+    wrong hash: a word that is a symbolic link at the head, a word outside the worktree (../x),
+    and a word that is no file at the head but one in the main checkout (ignored or built
+    there, so gate-run's worktree may hold it too). The commit must be in the main checkout.
+    Returns (hash, None), or (None, reason)."""
+    cmd = prof.get("gate")
+    if not isinstance(cmd, str) or not split_ok(cmd):
+        return None, "the profile's gate is not a command string shlex can split"
+    checkout = str(prof.get("main_checkout") or "")
+
+    def git(*args, attr_source=None):
+        env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")
+        if attr_source:
+            env["GIT_ATTR_SOURCE"] = attr_source   # git 2.40+; older git ignores it
+        return subprocess.run(["git", "-C", checkout, *args], capture_output=True, env=env)
+    try:
+        present = bool(checkout) and git("cat-file", "-e", f"{sha}^{{commit}}").returncode == 0
+    except OSError:
+        present = False
+    if not present:
+        return None, (f"the PR head {sha[:12]} is not in the main checkout {checkout or '(none)'}: "
+                      f"fetch it there, then run verify-pr again (the gate's files are read at it)")
+    tmp = tempfile.mkdtemp(prefix="lipok-gate-config-")
+    try:
+        for word in shlex.split(cmd):
+            native = gate_native_path(word)
+            if not word or os.path.isabs(native) or os.path.splitdrive(native)[0]:
+                continue
+            rel = posixpath.normpath(word.replace("\\", "/"))
+            if rel == ".." or rel.startswith("../"):
+                return None, (f"the gate names {word}, outside the worktree: verify-pr cannot read "
+                              f"it at the PR head")
+            if rel == ".":
+                continue
+            entry = git("ls-tree", sha, "--", rel).stdout.split(b"\t", 1)[0].split()
+            if entry[:2] == [b"120000", b"blob"]:
+                return None, (f"the gate names {word}, a symbolic link at the PR head: verify-pr "
+                              f"cannot hash the file it points to")
+            if entry[1:2] != [b"blob"]:
+                if os.path.isfile(os.path.join(checkout, native)):
+                    return None, (f"the gate names {word}, a file not tracked at the PR head "
+                                  f"(ignored or built): verify-pr cannot rebuild its hash; name "
+                                  f"a tracked file or an absolute path in the gate")
+                continue
+            # the attributes (line ends) of the PR head, not of the main checkout's working tree
+            r = git("cat-file", "--filters", f"{sha}:{rel}", attr_source=sha)
+            if r.returncode != 0:
+                return None, (f"cannot read {word} at {sha[:12]} in the main checkout: "
+                              f"{r.stderr.decode('utf-8', 'replace').strip()[:120]}")
+            dest = os.path.join(tmp, rel)
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            with open(dest, "wb") as f:
+                f.write(r.stdout)
+        return gate_config_sha256(cmd, tmp), None
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def gate_record_failures(path, head, prof):
+    """What keeps gate-result.json at `path` from proving the gate passed on PR head `head` under
+    the current profile: the shape of lipok_runner.GATE_RESULT_FIELDS and its schema; sha equal
+    to the head, 40 hex; verdict PASS; tree.before and tree.after both clean; config.sha256 equal
+    to gate_config_at(the current gate, head); output a file name in the record's folder whose
+    sha256 is output_sha256. One failure string each; [] when the record holds."""
+    try:
+        record = read_json(path)
+    except (OSError, Broken) as e:
+        return [f"gate record {show_path(path)} cannot be read: {e}"]
+    runner = load_runner()
+    bad = gate_record_problems(record, runner.GATE_RESULT_FIELDS)
+    if not bad and record["schema"] != runner.GATE_RESULT_SCHEMA:
+        bad = [f"schema {record['schema']}"]
+    if bad:
+        return [f"gate record {show_path(path)} is not a schema-{runner.GATE_RESULT_SCHEMA} "
+                f"record: {', '.join(bad[:4])}"]
+    fails = []
+    sha = record["sha"]
+    if not (re.fullmatch(r"[0-9a-f]{40}", sha) and sha == head):
+        fails.append(f"gate record is for {sha[:12] or '(no sha)'}, not the PR head {head[:12]}")
+    if record["verdict"] != "PASS":
+        fails.append(f"gate record verdict is {record['verdict']}, not PASS")
+    for side in ("before", "after"):
+        if record["tree"][side] != "clean":
+            fails.append(f"gate record tree.{side} is {record['tree'][side][:20]}, not clean")
+    current, why = gate_config_at(prof, head)
+    if why:
+        fails.append(why)
+    elif record["config"]["sha256"] != current:
+        what = ("the gate command changed" if record["config"]["cmd"] != prof.get("gate")
+                else "a file the gate names changed")
+        fails.append(f"gate record config {record['config']['sha256'][:12]} is not the current "
+                     f"gate's {current[:12]} ({what})")
+    name = record["output"]
+    if name in ("", ".", "..") or "/" in name or "\\" in name or os.path.basename(name) != name:
+        fails.append(f"gate record output {name!r} is not a file name in its folder")
+    else:
+        out = pathlib.Path(path).parent / name
+        try:
+            digest = hashlib.sha256(out.read_bytes()).hexdigest()
+        except OSError:
+            fails.append(f"gate output {show_path(out)} is missing")
+        else:
+            if digest != record["output_sha256"]:
+                fails.append(f"gate output {show_path(out)} does not match the record's "
+                             f"output_sha256 (changed after the run)")
+    return fails
+
+
+def gate_cleanup_commands(prof, job, top):
+    """The profile's gate_cleanup as argument lists for runner.cleanup: each string split with
+    shlex.split, then "{job}" replaced by the job id inside each word; on Windows the program is
+    found as the gate's is (gate_program)."""
+    cmds = []
+    for command in prof.get("gate_cleanup") or []:
+        argv = [w.replace("{job}", job) for w in shlex.split(command)]
+        if os.name == "nt":
+            argv[0] = gate_program(argv[0], top)
+        cmds.append(argv)
+    return cmds
 
 
 def gate_record_problems(record, fields):
@@ -2465,7 +2684,24 @@ def gate_run_job(prof, repo, top, out, runner, job, control):
         finally:
             if handle is not None:
                 runner.kill_tree(handle)   # descendants that outlived the root; idempotent
-            for line in runner.cleanup({"id": job}):
+            # The runner's cleanup plus the profile's gate_cleanup commands, run from the
+            # worktree's top folder as the gate was. Each command is time-boxed by the runner and
+            # reported on stderr; gate.txt is not touched, the tree after the run is read after
+            # them, and nothing raised here stops the record or the release of the locks.
+            try:
+                here = os.getcwd()
+            except OSError:   # the gate removed the folder gate-run started in
+                here = top
+            try:
+                os.chdir(top)
+                lines = runner.cleanup({"id": job, "cleanup": gate_cleanup_commands(prof, job, top)})
+            except Exception as e:
+                lines = [f"FAILED cleanup: {type(e).__name__}: {e}"]
+            try:
+                os.chdir(here)
+            except OSError:
+                pass
+            for line in lines:
                 print(f"CLEANUP {line}", file=sys.stderr)
         ended = now()
         try:

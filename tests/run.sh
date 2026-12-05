@@ -898,6 +898,133 @@ case "$out" in
      t gr-stop-waiting-kept 0 "gtest: o/r:t9/L1/K1/w#1" -- $A lock show gtest ;;
 esac
 $A lock release gtest --holder t9/L1/K1/w#1 --repo o/r >/dev/null
+# verify-pr reads gate-run's record: bound to the PR head, a PASS, clean trees, the current gate's
+# config and an unedited output. A fake gh that gives the PR the test repository's real HEAD.
+cat > "$GR/ghhead.py" <<'P'
+import json, os, subprocess, sys
+r = subprocess.run([sys.executable, "-I", os.environ["FAKE_GH_REAL"]] + sys.argv[1:], capture_output=True, text=True)
+out = r.stdout
+if sys.argv[1:3] == ["pr", "view"] and r.returncode == 0:
+    d = json.loads(out); d["headRefOid"] = os.environ["FAKE_GH_HEAD"]; out = json.dumps(d)
+sys.stdout.write(out); sys.stderr.write(r.stderr); sys.exit(r.returncode)
+P
+VH=$(git -C "$GRR" rev-parse HEAD)
+VP() { local head="${VHEAD:-$VH}"; mk REVIEWED "${head:0:7}" 12 3 0 "$1"
+  env LIPOK_GH="python -I $GR/ghhead.py" FAKE_GH_REAL="$HERE/fakegh.py" FAKE_GH_HEAD="$head" FAKE_GH_CASE=good \
+    $A verify-pr 7 --repo o/r --report "$R"; }
+printf 'echo ext\necho GATE PASS\n' > "$GR/ext-gate.sh"
+GP "main_checkout=$GRR" 'gate_resources=[]' "gate=bash $GR/ext-gate.sh <out>"
+GRUN --out "$GR/v-ok" >/dev/null 2>&1
+t vr-ok-folder 0 "VERIFY OK 7 ${VH:0:7}" -- VP "$GR/v-ok"
+t vr-ok-gate-txt 0 "VERIFY OK 7" -- VP "$GR/v-ok/gate.txt"
+t vr-ok-record 0 "VERIFY OK 7" -- VP "$GR/v-ok/gate-result.json"
+# a valid record decides alone: the old mtime rule is not applied to it
+touch -d '2025-01-01' "$GR/v-ok/gate.txt"; t vr-ok-old-mtime 0 "VERIFY OK 7" -- VP "$GR/v-ok/gate.txt"
+VHEAD=0123456789abcdef0123456789abcdef01234567
+t vr-other-sha 4 "gate record is for ${VH:0:12}, not the PR head 0123456789ab" -- VP "$GR/v-ok"
+unset VHEAD
+# the relative files the gate names are read at the PR head, not from the main checkout's working tree
+GP "gate=bash gates/pass.sh <out>"; GRUN --out "$GR/v-rel" >/dev/null 2>&1
+echo 'echo changed' >> "$GRR/gates/pass.sh"
+t vr-reads-at-sha 0 "VERIFY OK 7" -- VP "$GR/v-rel"
+git -C "$GRR" checkout -q -- gates/pass.sh
+# stale config: the gate command changed, or a file it names outside the repository changed
+GP "gate=bash gates/pass.sh <out> x"; t vr-stale-cmd 4 "(the gate command changed)" -- VP "$GR/v-rel"
+GP "gate=bash $GR/ext-gate.sh <out>"
+echo 'echo edited' >> "$GR/ext-gate.sh"; t vr-stale-file 4 "(a file the gate names changed)" -- VP "$GR/v-ok"
+printf 'echo ext\necho GATE PASS\n' > "$GR/ext-gate.sh"; t vr-stale-file-back 0 "VERIFY OK 7" -- VP "$GR/v-ok"
+# not a PASS, a dirty tree before (--dirty) or after (an untracked file left), an edited output
+GP "gate=bash gates/fail.sh <out>"; GRUN --out "$GR/v-fail" >/dev/null 2>&1
+t vr-verdict 4 "gate record verdict is FAIL, not PASS" -- VP "$GR/v-fail"
+GP "gate=bash gates/pass.sh <out>"; echo b >> "$GRR/t.txt"; GRUN --out "$GR/v-dirty" --dirty >/dev/null 2>&1
+git -C "$GRR" checkout -q -- t.txt
+t vr-dirty-before 4 "gate record tree.before is dirty:" -- VP "$GR/v-dirty"
+GP "gate=bash gates/untracked.sh <out>"; GRUN --out "$GR/v-untracked" >/dev/null 2>&1; rm -f "$GRR/new.txt"
+t vr-dirty-after 4 "gate record tree.after is dirty:" -- VP "$GR/v-untracked"
+GP "gate=bash $GR/ext-gate.sh <out>"
+mkdir -p "$GR/v-edit"; cp "$GR/v-ok/gate.txt" "$GR/v-ok/gate-result.json" "$GR/v-edit/"; echo GATE PASS >> "$GR/v-edit/gate.txt"
+t vr-output-edited 4 "does not match the record's output_sha256" -- VP "$GR/v-edit"
+rm -f "$GR/v-edit/gate.txt"; t vr-output-missing 4 "gate.txt is missing" -- VP "$GR/v-edit"
+python -I -c "import json,sys;p=sys.argv[1];d=json.load(open(p));d['extra']=1;json.dump(d,open(p,'w'))" "$GR/v-edit/gate-result.json"
+t vr-shape 4 "is not a schema-1 record: extra extra" -- VP "$GR/v-edit"
+# a folder must hold a record; a file with none beside it keeps the old rule only under optional
+t vr-folder-empty 4 "gate folder" -- VP "$GR/nogit"
+printf 'step\nGATE PASS\n' > "$GR/nogit/redirect.txt"
+t vr-no-record-optional 0 "VERIFY OK 7" -- VP "$GR/nogit/redirect.txt"
+GP gate_record=required
+t vr-no-record-required 4 "the profile's gate_record is required" -- VP "$GR/nogit/redirect.txt"
+t vr-required-record 0 "VERIFY OK 7" -- VP "$GR/v-ok"
+t vr-profile-record 4 "gate_record (optional or required)" -- $A profile-set --repo o/r gate_record=maybe
+GP gate_record=optional
+# the PR head must be readable in the main checkout (the gate's repository files are read there)
+GP "main_checkout=$GR/nogit"; t vr-no-checkout 4 "is not in the main checkout" -- VP "$GR/v-ok"
+GP "main_checkout=$GRR"
+# words whose hash cannot be rebuilt at the PR head get their own reason
+GP "gate=bash ../x.sh <out>"; t vr-outside 4 "outside the worktree" -- VP "$GR/v-ok"
+mkdir -p "$GRR/out"; echo 'echo GATE PASS' > "$GRR/out/tool.sh"
+GP "gate=bash out/tool.sh <out>"; t vr-untracked-word 4 "a file not tracked at the PR head" -- VP "$GR/v-ok"
+rm -f "$GRR/out/tool.sh"
+# line ends: a script git checks out with CRLF is hashed as checked out, not as stored
+( cd "$GRR" && printf 'gates/crlf.sh text eol=crlf\n' > .gitattributes && printf 'echo GATE PASS\n' > gates/crlf.sh \
+  && git add .gitattributes gates/crlf.sh 2>/dev/null && git -c user.name=g -c user.email=g@x commit -qm crlf \
+  && rm gates/crlf.sh && git checkout -q -- gates/crlf.sh )
+VH=$(git -C "$GRR" rev-parse HEAD)
+ok vr-crlf-checked-out grep -qU $'\r' "$GRR/gates/crlf.sh"
+GP "gate=bash gates/crlf.sh <out>"; GRUN --out "$GR/v-crlf" >/dev/null 2>&1
+t vr-crlf 0 "VERIFY OK 7 ${VH:0:7}" -- VP "$GR/v-crlf"
+GP "gate=bash $GR/ext-gate.sh <out>"; GRUN --out "$GR/v-ok" >/dev/null 2>&1
+# config.sha256 hashes a script named by an MSYS path (/c/Users/..., as Git Bash writes it) on
+# Windows: by the /<letter>/ rule without cygpath, and a mount path (/tmp/...) through cygpath
+cat > "$GR/msys.py" <<'P'
+import hashlib, importlib.util, os, sys
+lipok, word, path, want = sys.argv[1:5]
+spec = importlib.util.spec_from_file_location("lipok_t", lipok); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+e = lambda n, b: n.encode() + b"\0" + hashlib.sha256(b).hexdigest().encode() + b"\0"
+cmd = "bash " + word + " <out>"
+parts = [e("cmd", cmd.encode())] + ([e(word, open(path, "rb").read())] if want == "hashed" else [])
+print("MSYS OK" if m.gate_config_sha256(cmd, os.getcwd()) == hashlib.sha256(b"".join(parts)).hexdigest() else "MSYS BAD")
+P
+PYEXE=$(command -v python)
+case "$(uname -s)" in
+  MINGW*|MSYS*|CYGWIN*)
+    W=$(cygpath -u "$GR/ext-gate.sh")
+    t msys-letter 0 "MSYS OK" -- env MSYS2_ARG_CONV_EXCL="*" python -I "$GR/msys.py" "$PY" "$W" "$GR/ext-gate.sh" hashed
+    t msys-letter-no-cygpath 0 "MSYS OK" -- env MSYS2_ARG_CONV_EXCL="*" PATH=/nonexistent "$PYEXE" -I "$GR/msys.py" "$PY" "$W" "$GR/ext-gate.sh" hashed
+    MT=$(mktemp); echo mount > "$MT"
+    t msys-mount 0 "MSYS OK" -- env MSYS2_ARG_CONV_EXCL="*" python -I "$GR/msys.py" "$PY" "$MT" "$(cygpath -m "$MT")" hashed
+    t msys-mount-no-cygpath 0 "MSYS OK" -- env MSYS2_ARG_CONV_EXCL="*" PATH=/nonexistent "$PYEXE" -I "$GR/msys.py" "$PY" "$MT" "$(cygpath -m "$MT")" not
+    # a session without Git Bash's PATH finds cygpath beside git
+    t msys-mount-beside-git 0 "MSYS OK" -- env MSYS2_ARG_CONV_EXCL="*" PATH="$(dirname "$(command -v git)")" "$PYEXE" -I "$GR/msys.py" "$PY" "$MT" "$(cygpath -m "$MT")" hashed
+    rm -f "$MT"
+    # end to end: a record made with an MSYS gate path goes stale when that script changes
+    MSYS2_ARG_CONV_EXCL="*" GP "gate=bash $W <out>"
+    t msys-gate-as-written 0 "\"gate\": \"bash /" -- $A profile --repo o/r
+    GRUN --out "$GR/v-msys" >/dev/null 2>&1
+    t vr-msys-ok 0 "VERIFY OK 7" -- VP "$GR/v-msys"
+    echo 'echo edited' >> "$GR/ext-gate.sh"; t vr-msys-stale 4 "(a file the gate names changed)" -- VP "$GR/v-msys"
+    printf 'echo ext\necho GATE PASS\n' > "$GR/ext-gate.sh" ;;
+  *) echo "msys tests skipped: MSYS drive paths exist only on Windows"
+     t msys-posix-abs 0 "MSYS OK" -- python -I "$GR/msys.py" "$PY" "$GR/ext-gate.sh" "$GR/ext-gate.sh" hashed ;;
+esac
+# gate_cleanup: each command runs after the gate with {job} filled in; a failing one is reported
+# on stderr and changes neither the verdict nor gate.txt
+printf 'printf "%%s %%s\\n" "$1" "$(pwd -W 2>/dev/null || pwd)" > "$(dirname "$0")/cleanup-mark"\n' > "$GR/mark.sh"
+printf 'echo cleanup broke\nexit 3\n' > "$GR/cfail.sh"
+GP "gate=bash gates/pass.sh <out>" "gate_cleanup=[\"bash $GR/mark.sh {job}\",\"bash $GR/cfail.sh\"]"
+# started from a subfolder: the cleanup still runs from the worktree's top folder
+(cd "$GRR/gates" && $A gate-run --repo o/r --out "$GR/c-run" > "$GR/c-out.txt" 2> "$GR/c-err.txt"); rc=$?
+ok gc-exit test "$rc" = 0
+t gc-verdict 0 "PASS" -- G c-run verdict
+ok gc-job test "$(tr -d '\r' < "$GR/cleanup-mark")" = "$(G c-run job) $GRR"
+t gc-ok-line 0 "CLEANUP OK command" -- cat "$GR/c-err.txt"
+t gc-fail-line 0 "CLEANUP FAILED command" -- cat "$GR/c-err.txt"
+t gc-fail-reason 0 "exit 3: cleanup broke" -- cat "$GR/c-err.txt"
+t gc-output 0 "OUTPUT OK" -- CK output "$GR/c-run"
+ok gc-gate-txt test "$(tr -d '\r' < "$GR/c-run/gate.txt")" = "step
+GATE PASS"
+t gc-profile 4 "gate_cleanup (a list of commands, each one string)" -- $A profile-set --repo o/r 'gate_cleanup=[["bash","x"]]'
+t gc-profile-empty 4 "gate_cleanup (a list of commands, each one string)" -- $A profile-set --repo o/r 'gate_cleanup=[""]'
+GP 'gate_cleanup=[]'
 cp "$GR/profile.json" "$P"
 
 # the reset list names every path this script creates in the test dir, so a rerun starts clean
