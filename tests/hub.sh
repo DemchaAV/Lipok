@@ -1273,7 +1273,7 @@ elif check == "admit-fixture":
         left = m.reap(L, home, reapable, said.append)
         assert sorted(x["job"] for x in left) == sorted(ids[1:5]), [x["job"] for x in left]
         assert not (led / (ids[0] + ".json")).exists()
-        names = sorted(p.name for p in locks.iterdir() if p.is_dir())
+        names = sorted(p.name for p in locks.iterdir() if p.is_dir() and not p.name.startswith("."))
         assert names == ["acquired", "hold-b", "orph-child", "orph-fresh", "orph-live", "run-dead"], names
         log = (locks / "broken.log").read_text(encoding="utf-8").splitlines()
         assert len(log) == 2 and ("ledger %s reaped by hub" % ids[0]) in log[0] and "hold-a,hold-b" in log[0], log

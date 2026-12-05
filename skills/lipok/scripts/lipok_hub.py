@@ -140,8 +140,8 @@ built yet and are a usage error.
            sets the low end). A waiter that is provably dead, or not provably alive and quiet
            for QUEUE_QUIET_S = 300 s, is dropped from the queue. A stop request while queued:
            `HUB RUN job <id> did not start (stopped while queued)` (exit 4). Admitted, the run
-           goes on as above with the entry admission wrote; it adds sha, wait_s, spawned,
-           peak_ws at each heartbeat and, when the job ends, ended, duration_s, cpu_s,
+           goes on as above with the entry admission wrote; it adds sha and wait_s at the
+           start, spawned at the spawn, peak_ws at each heartbeat and, when the job ends, ended, duration_s, cpu_s,
            peak_commit, peak_ws, exit, verdict and reason, before the history line; the heartbeat
            is also written to its locks' meta.json, which are released before the entry is
            removed. Test knobs: LIPOK_HUB_TEST_CRASH=after-lock|after-ledger|after-start|after-end
@@ -2871,6 +2871,21 @@ def admit_lock(path, stale_s, stopped=lambda: False):
     return held()
 
 
+def _unlink(path):
+    """Remove a file, retrying for a moment while Windows refuses it (another process, a survey
+    or a reader, has it open), as run_job removes its ledger entry; FileNotFoundError is done."""
+    for i in range(100):
+        try:
+            path.unlink()
+            return
+        except FileNotFoundError:
+            return
+        except PermissionError:
+            if i == 99:
+                raise
+            time.sleep(0.05)
+
+
 def _record(path):
     """(text, dict) of a JSON record file, or (None, None) when it is missing, unreadable or not
     a JSON object."""
@@ -2973,12 +2988,23 @@ def release_hub_locks(L, locks, names, job_id, pid=None):
     """Remove the locks in `names` whose meta.json names job `job_id` (and `pid`, when given); a
     lock without hub metadata, or another job's, is left alone."""
     for n in names:
-        if not isinstance(n, str) or not LOCK_NAME.fullmatch(n):
-            continue
-        d = locks / n
-        m = L.read_meta(d) if d.is_dir() else None
-        if m is not None and m.get("job") == job_id and (pid is None or m.get("pid") == pid):
-            L.remove_lock(d)
+        if isinstance(n, str) and LOCK_NAME.fullmatch(n):
+            _remove_hub_lock(L, locks, n, lambda m: m.get("job") == job_id
+                             and (pid is None or m.get("pid") == pid))
+
+
+def _remove_hub_lock(L, locks, n, check):
+    """Remove lock `n` when its meta.json passes check(meta), under lipok.py's per-resource reclaim
+    lock (locks/.queue/<n>.reclaim) and read again inside it, so a lock run that has just
+    reclaimed and retaken the resource never loses its new lock. True when removed; a reclaim
+    lock held by another reclaimer for a second leaves it to the next admission."""
+    d = locks / n
+    try:
+        with L.file_lock(locks / ".queue" / f"{n}.reclaim", timeout=1):
+            m = L.read_meta(d) if d.is_dir() else None
+            return m is not None and check(m) and L.remove_lock(d)
+    except L.Refused:
+        return False
 
 
 def reap(L, home, reapable, say):
@@ -3007,22 +3033,25 @@ def reap(L, home, reapable, say):
         rec = recover_history(hub, m)
         names = m.get("locks") if isinstance(m.get("locks"), list) else []
         release_hub_locks(L, locks, names, m.get("job"))
-        log(f"ledger {job} reaped by hub: owner pid {owner.get('pid')} and job pid {m.get('pid')} "
-            f"dead, heartbeat {m.get('heartbeat')}; locks {','.join(map(str, names)) or 'none'}"
-            + (" (history recovered)" if rec else ""))
         try:
-            p.unlink()
+            _unlink(p)
         except OSError as e:   # left for the next admission: same text, and its history is there
             say(f"WARNING cannot remove {p.as_posix()}: {e}")
             continue
+        log(f"ledger {job} reaped by hub: owner pid {owner.get('pid')} and job pid {m.get('pid')} "
+            f"dead, heartbeat {m.get('heartbeat')}; locks {','.join(map(str, names)) or 'none'}"
+            + (" (history recovered)" if rec else ""))
         say(f"HUB RUN reaped job {job} (owner dead)" + (", history recovered" if rec else ""))
     jobs = {m.get("job") for m in left}
     for d in _lock_dirs(locks):
         text, m = _record(d / "meta.json")
         if m is None or text not in reapable or m.get("job") in jobs:
             continue
-        was = L.read_holder(d)
-        if L.remove_lock(d):
+        try:
+            was = L.read_holder(d)
+        except (OSError, L.Broken):
+            was = "? (holder unreadable)"
+        if _remove_hub_lock(L, locks, d.name, lambda cur: cur == m):
             log(f"{d.name} held by [{was}] reaped by hub: job {m.get('job')} pid {m.get('pid')} dead, "
                 f"heartbeat {m.get('heartbeat')}")
             say(f"HUB RUN reaped lock {d.name} of job {m.get('job')} (owner dead)")
@@ -3212,19 +3241,19 @@ def admit(job, job_id, ident, machine, counters, surveyed, enqueued, output, say
                          "priority": None, "enqueued": enqueued}
                 L.write_atomic(ledger, json.dumps(entry, indent=2) + "\n")
                 if not owned():
-                    ledger.unlink()
+                    _unlink(ledger)
                     release_hub_locks(L, locks, taken, job_id, ident["pid"])
                     return None, "admit.lock was taken over during this admission; trying again"
             except BaseException:
                 try:
-                    ledger.unlink()
+                    _unlink(ledger)
                 except OSError:
                     pass
                 release_hub_locks(L, locks, taken, job_id, ident["pid"])
                 raise
-            try:
-                qfile.unlink()
-            except FileNotFoundError:
+            try:   # best effort: _run_scheduled removes it again at the end
+                _unlink(qfile)
+            except OSError:
                 pass
             return entry, None
         L.write_atomic(qfile, json.dumps({
