@@ -1,7 +1,7 @@
 """lipok_runner.py - the job runner shared by `gate-run` and the resource hub. Run with `python -I`.
 
-Status: interface only. Every function below raises NotImplementedError until the runner is
-built; the names, arguments and return values documented here are the contract that build fills.
+The names, arguments and return values documented here are the contract; tests/runner.sh holds
+each rule as a behaviour test on the OS it applies to.
 Design: docs/resource-hub/architecture.md (section 2 "Process Lifecycle Manager", section 4
 "Execution Backends", section 9 "Quality Gates") and docs/resource-hub/spikes.md (spike 0.1).
 
@@ -129,6 +129,16 @@ The interface (architecture section 4):
 
 The gate result record (architecture section 9) is GATE_RESULT_FIELDS below, schema 1.
 """
+import calendar
+import hashlib
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
 from dataclasses import dataclass, field
 
 # --- gate-result.json, schema 1 ---------------------------------------------------------------
@@ -229,43 +239,531 @@ class Handle:
     native: object = field(default=None, compare=False)
 
 
-def _not_yet(name):
-    return NotImplementedError(f"NOT IMPLEMENTED runner {name}")
+_WINDOWS = os.name == "nt"
+_HAS_WAITID = hasattr(os, "waitid")
+_POLL = 0.2          # seconds between checks while waiting with a timeout
+_REAP_SECONDS = 10   # how long kill_tree waits for a terminated Windows root to be signalled
+
+
+class _Native:
+    """The OS objects behind a Handle; private to this module.
+
+    Windows: `job` (the Job Object handle, None once kill_tree closed it) and `process` (the
+    root's process handle, closed when this object is dropped). Dropping it also closes a job
+    handle kill_tree never closed, and KILL_ON_JOB_CLOSE then ends the tree, as it would when
+    the owner exits. Elsewhere: `pgid` (the group id, the root's PID), `popen` (the root's
+    Popen) and, once known, `status` (its exit status) and `reaped`. `final` is the usage
+    reading kill_tree took; `closed` is True once kill_tree ran.
+    """
+
+    def __init__(self, **values):
+        self.closed = False
+        self.final = None
+        self.status = None
+        self.reaped = False
+        self.job = None
+        self.process = None
+        self.__dict__.update(values)
+
+    def __del__(self):
+        if not _WINDOWS:
+            return
+        try:
+            w = _win()
+            if self.job:
+                w.k32.CloseHandle(self.job)
+                self.job = None
+            if self.process:
+                w.k32.CloseHandle(self.process)
+                self.process = None
+        except Exception:
+            pass
+
+
+# --- Windows ---------------------------------------------------------------------------------
+
+_W = None
+
+
+def _win():
+    """kernel32 functions and job structures, built on first use (Windows only)."""
+    global _W
+    if _W is not None:
+        return _W
+    import ctypes
+    from ctypes import wintypes as w
+    from types import SimpleNamespace
+
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+
+    def fn(name, res, *args):
+        f = getattr(k32, name)
+        f.restype, f.argtypes = res, list(args)
+
+    H, D, B, P = w.HANDLE, w.DWORD, w.BOOL, ctypes.c_void_p
+    fn("CreateJobObjectW", H, P, w.LPCWSTR)
+    fn("SetInformationJobObject", B, H, ctypes.c_int, P, D)
+    fn("QueryInformationJobObject", B, H, ctypes.c_int, P, D, P)
+    fn("AssignProcessToJobObject", B, H, H)
+    fn("TerminateJobObject", B, H, ctypes.c_uint)
+    fn("TerminateProcess", B, H, ctypes.c_uint)
+    fn("ResumeThread", D, H)
+    fn("CloseHandle", B, H)
+    fn("OpenProcess", H, D, B, D)
+    fn("WaitForSingleObject", D, H, D)
+    fn("GetProcessTimes", B, H, P, P, P, P)
+
+    class Io(ctypes.Structure):
+        _fields_ = [(n, ctypes.c_ulonglong) for n in ("ReadOps", "WriteOps", "OtherOps",
+                                                       "ReadBytes", "WriteBytes", "OtherBytes")]
+
+    class BasicLimit(ctypes.Structure):
+        _fields_ = [("PerProcessUserTimeLimit", ctypes.c_longlong),
+                    ("PerJobUserTimeLimit", ctypes.c_longlong), ("LimitFlags", D),
+                    ("MinimumWorkingSetSize", ctypes.c_size_t),
+                    ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", D),
+                    ("Affinity", ctypes.c_size_t), ("PriorityClass", D), ("SchedulingClass", D)]
+
+    class ExtendedLimit(ctypes.Structure):
+        _fields_ = [("BasicLimitInformation", BasicLimit), ("IoInfo", Io),
+                    ("ProcessMemoryLimit", ctypes.c_size_t), ("JobMemoryLimit", ctypes.c_size_t),
+                    ("PeakProcessMemoryUsed", ctypes.c_size_t),
+                    ("PeakJobMemoryUsed", ctypes.c_size_t)]
+
+    class BasicAccounting(ctypes.Structure):
+        _fields_ = [("TotalUserTime", ctypes.c_longlong), ("TotalKernelTime", ctypes.c_longlong),
+                    ("ThisPeriodTotalUserTime", ctypes.c_longlong),
+                    ("ThisPeriodTotalKernelTime", ctypes.c_longlong),
+                    ("TotalPageFaultCount", D), ("TotalProcesses", D), ("ActiveProcesses", D),
+                    ("TotalTerminatedProcesses", D)]
+
+    _W = SimpleNamespace(
+        ctypes=ctypes, w=w, k32=k32, ExtendedLimit=ExtendedLimit, BasicAccounting=BasicAccounting,
+        BASIC_ACCOUNTING=1, EXTENDED_LIMIT=9, KILL_ON_JOB_CLOSE=0x2000,
+        CREATE_SUSPENDED=0x4, CREATE_NEW_PROCESS_GROUP=0x200,
+        QUERY_LIMITED=0x1000, SYNCHRONIZE=0x100000, WAIT_OBJECT_0=0, KILLED_EXIT_CODE=1)
+    return _W
+
+
+def _win_error(what):
+    w = _win()
+    err = w.ctypes.get_last_error()
+    return OSError(None, "%s failed: %s" % (what, w.ctypes.FormatError(err).strip()), None, err)
+
+
+def _win_created(process):
+    """The creation FILETIME of an open process handle, as an int."""
+    w = _win()
+    times = [w.w.FILETIME() for _ in range(4)]
+    if not w.k32.GetProcessTimes(process, *[w.ctypes.byref(t) for t in times]):
+        return None
+    return (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+
+
+def _spawn_windows(argv, cwd, merged, job, output):
+    import _winapi
+    import msvcrt
+    w = _win()
+    out = open(output, "wb")
+    nul = open(os.devnull, "rb")
+    inherited = []
+    job_handle = process = thread = None
+    try:
+        me = _winapi.GetCurrentProcess()
+        for f in (nul, out):
+            inherited.append(_winapi.DuplicateHandle(me, msvcrt.get_osfhandle(f.fileno()), me, 0,
+                                                     True, _winapi.DUPLICATE_SAME_ACCESS))
+        info = subprocess.STARTUPINFO()
+        info.dwFlags |= _winapi.STARTF_USESTDHANDLES
+        info.hStdInput, info.hStdOutput, info.hStdError = inherited[0], inherited[1], inherited[1]
+        info.lpAttributeList = {"handle_list": list(inherited)}
+
+        job_handle = w.k32.CreateJobObjectW(None, None)
+        if not job_handle:
+            raise _win_error("CreateJobObject")
+        limit = w.ExtendedLimit()
+        limit.BasicLimitInformation.LimitFlags = w.KILL_ON_JOB_CLOSE   # never a breakaway flag
+        if not w.k32.SetInformationJobObject(job_handle, w.EXTENDED_LIMIT, w.ctypes.byref(limit),
+                                             w.ctypes.sizeof(limit)):
+            raise _win_error("SetInformationJobObject")
+
+        process, thread, pid, _tid = _winapi.CreateProcess(
+            None, subprocess.list2cmdline(argv), None, None, True,
+            w.CREATE_SUSPENDED | w.CREATE_NEW_PROCESS_GROUP, merged, cwd, info)
+        if not w.k32.AssignProcessToJobObject(job_handle, process):
+            raise _win_error("AssignProcessToJobObject")
+        start = _win_created(process)
+        if start is None:
+            raise _win_error("GetProcessTimes")
+        if w.k32.ResumeThread(thread) == 0xFFFFFFFF:
+            raise _win_error("ResumeThread")
+        native = _Native(job=job_handle, process=process)
+        job_handle = process = None   # owned by `native` from here
+        return Handle(job=job, pid=pid, pid_start=start, native=native)
+    finally:
+        if process:   # the root never ran: end it, so nothing is left behind
+            w.k32.TerminateProcess(process, w.KILLED_EXIT_CODE)
+            w.k32.WaitForSingleObject(process, 5000)
+            w.k32.CloseHandle(process)
+        if thread:
+            w.k32.CloseHandle(thread)
+        if job_handle:
+            w.k32.CloseHandle(job_handle)
+        for h in inherited:
+            _winapi.CloseHandle(h)
+        nul.close()
+        out.close()
+
+
+def _usage_windows(native):
+    w = _win()
+    acct, ext = w.BasicAccounting(), w.ExtendedLimit()
+    for cls, buf in ((w.BASIC_ACCOUNTING, acct), (w.EXTENDED_LIMIT, ext)):
+        if not w.k32.QueryInformationJobObject(native.job, cls, w.ctypes.byref(buf),
+                                               w.ctypes.sizeof(buf), None):
+            raise _win_error("QueryInformationJobObject")
+    return {"cpu_seconds": (acct.TotalUserTime + acct.TotalKernelTime) / 1e7,
+            "peak_commit_bytes": int(ext.PeakJobMemoryUsed),
+            "processes": int(acct.ActiveProcesses)}
+
+
+def _process_start_windows(pid):
+    w = _win()
+    process = w.k32.OpenProcess(w.QUERY_LIMITED | w.SYNCHRONIZE, False, pid)
+    if not process:
+        # Access denied as well: the process belongs to another account (services, System), so
+        # it cannot be one this user's runner started, and a recorded identity on that PID is gone.
+        return None
+    try:
+        if w.k32.WaitForSingleObject(process, 0) == w.WAIT_OBJECT_0:
+            return None   # exited; the object lives on only while someone holds a handle
+        return _win_created(process)
+    finally:
+        w.k32.CloseHandle(process)
+
+
+# --- POSIX -----------------------------------------------------------------------------------
+
+def _stat_fields(pid):
+    """Fields 3.. of /proc/<pid>/stat (after the last ")"), or None."""
+    try:
+        with open("/proc/%d/stat" % pid, "rb") as f:
+            raw = f.read().decode("ascii", "replace")
+    except OSError:
+        return None
+    return raw[raw.rindex(")") + 2:].split()
+
+
+def _ps(*args):
+    env = dict(os.environ, LC_ALL="C", TZ="UTC0")
+    r = subprocess.run(["ps", *args], capture_output=True, text=True, env=env)
+    return r.stdout if r.returncode == 0 else ""
+
+
+def _start_posix(pid, zombie_ok):
+    """The start time of `pid`; a zombie counts only with `zombie_ok`."""
+    if os.path.isdir("/proc/self"):
+        fields = _stat_fields(pid)
+        if not fields or (fields[0] == "Z" and not zombie_ok):
+            return None
+        return int(fields[19])   # field 22, starttime
+    stat = _ps("-o", "stat=", "-p", str(pid)).strip()
+    if not stat or (stat.startswith("Z") and not zombie_ok):
+        return None
+    started = _ps("-o", "lstart=", "-p", str(pid)).strip()
+    try:
+        return calendar.timegm(time.strptime(" ".join(started.split()), "%a %b %d %H:%M:%S %Y"))
+    except ValueError:
+        return None
+
+
+def _cpu_text_seconds(text):
+    """`ps -o time=` ([[dd-]hh:]mm:ss[.ff]) as seconds."""
+    days, _, rest = text.strip().rpartition("-")
+    total = 0.0
+    for part in rest.split(":"):
+        total = total * 60 + float(part)
+    return total + (int(days) * 86400 if days else 0)
+
+
+def _usage_posix(pgid):
+    cpu, count = 0.0, 0
+    if os.path.isdir("/proc/self"):
+        ticks = os.sysconf("SC_CLK_TCK")
+        for name in os.listdir("/proc"):
+            if not name.isdigit():
+                continue
+            fields = _stat_fields(int(name))
+            # field 5, pgrp; a zombie (the root `wait` keeps with WNOWAIT) is not live
+            if fields and fields[0] != "Z" and int(fields[2]) == pgid:
+                cpu += (int(fields[11]) + int(fields[12])) / ticks   # utime + stime
+                count += 1
+    else:
+        for line in _ps("-A", "-o", "pgid=,stat=,time=").splitlines():
+            parts = line.split()
+            if len(parts) == 3 and parts[0] == str(pgid) and not parts[1].startswith("Z"):
+                cpu += _cpu_text_seconds(parts[2])
+                count += 1
+    return {"cpu_seconds": cpu, "peak_commit_bytes": None, "processes": count}
+
+
+def _group_listed(pgid):
+    return str(pgid) in _ps("-A", "-o", "pgid=").split()
+
+
+def _waitid_code(pid, block):
+    flags = os.WEXITED | os.WNOWAIT | (0 if block else os.WNOHANG)
+    r = os.waitid(os.P_PID, pid, flags)
+    if r is None or r.si_pid == 0:
+        return None
+    return r.si_status if r.si_code == os.CLD_EXITED else -r.si_status
+
+
+# --- the interface ---------------------------------------------------------------------------
+
+def _need_native(handle, name):
+    if handle.native is None:
+        raise ValueError("%s needs the handle spawn returned (this one has no native part)" % name)
+    return handle.native
 
 
 def spawn(cmd, cwd, env, limits, *, job, output):
     """Start `cmd` as a new owned process tree; see the module docstring."""
-    raise _not_yet("spawn")
+    if limits:
+        bad = sorted(k for k in limits if k not in LIMIT_KEYS)
+        if bad:
+            raise ValueError("unknown limit %s (accepted: %s)" % (", ".join(bad),
+                                                                 ", ".join(LIMIT_KEYS) or "none"))
+    argv = [os.fspath(a) for a in cmd]
+    if not argv:
+        raise ValueError("spawn needs a command")
+    if not isinstance(job, str) or not job:
+        raise ValueError("spawn needs a job id")
+    for name, value in (env or {}).items():
+        if not isinstance(name, str) or not isinstance(value, str):
+            raise TypeError("env names and values are strings: %r=%r" % (name, value))
+    output = os.path.abspath(output)   # against the caller's working directory, not `cwd`
+    cwd = os.fspath(cwd)
+    # Laid over the caller's environment; on Windows _winapi.CreateProcess drops names that
+    # differ only in case and keeps the last, so an overlay "Path" replaces "PATH".
+    merged = dict(os.environ)
+    merged.update(env or {})
+    merged.pop("LIPOK_JOB", None)   # re-added last, so no other spelling stands after it
+    merged["LIPOK_JOB"] = job
+    if _WINDOWS:
+        return _spawn_windows(argv, cwd, merged, job, output)
+    with open(output, "wb") as out:
+        popen = subprocess.Popen(argv, cwd=cwd, env=merged, stdin=subprocess.DEVNULL, stdout=out,
+                                 stderr=subprocess.STDOUT, start_new_session=True)
+    start = _start_posix(popen.pid, zombie_ok=True)
+    if start is None:   # no /proc entry and no `ps` answer: never record a guessed identity
+        os.killpg(popen.pid, signal.SIGKILL)
+        popen.wait()
+        raise OSError("no start time for the root process %d" % popen.pid)
+    return Handle(job=job, pid=popen.pid, pid_start=start,
+                  native=_Native(pgid=popen.pid, popen=popen))
 
 
 def alive(handle):
     """True while the root has not exited and has the recorded creation time."""
-    raise _not_yet("alive")
+    start = process_start(handle.pid)
+    return start is not None and start == handle.pid_start
 
 
 def wait(handle, timeout=None):
     """The root's exit code, or None when `timeout` seconds pass first; never kills."""
-    raise _not_yet("wait")
+    native = _need_native(handle, "wait")
+    deadline = None if timeout is None else time.monotonic() + timeout
+    if _WINDOWS:
+        import _winapi
+        while True:
+            left = None if deadline is None else max(0.0, deadline - time.monotonic())
+            step = _POLL if left is None else min(_POLL, left)
+            if _winapi.WaitForSingleObject(native.process, int(step * 1000)) == 0:
+                return _winapi.GetExitCodeProcess(native.process)
+            if left is not None and left <= step:
+                return None
+    if native.status is not None:
+        return native.status
+    if not _HAS_WAITID:
+        try:
+            native.status = native.popen.wait(timeout)
+        except subprocess.TimeoutExpired:
+            return None
+        native.reaped = True
+        return native.status
+    if deadline is None:
+        return _waitid_code(handle.pid, block=True)
+    while True:
+        code = _waitid_code(handle.pid, block=False)
+        if code is not None:
+            return code
+        left = deadline - time.monotonic()
+        if left <= 0:
+            return None
+        time.sleep(min(_POLL / 4, left))
 
 
 def usage(handle):
     """CPU seconds, peak commit and process count of the whole tree."""
-    raise _not_yet("usage")
+    native = _need_native(handle, "usage")
+    if native.closed:
+        return dict(native.final)
+    return _usage_windows(native) if _WINDOWS else _usage_posix(native.pgid)
 
 
 def kill_tree(handle):
     """Kill the whole tree and nothing else; idempotent."""
-    raise _not_yet("kill_tree")
+    native = handle.native
+    if native is None:
+        if _WINDOWS:
+            raise ValueError("kill_tree on Windows needs the handle spawn returned; the job "
+                             "ended with its owner's last handle (KILL_ON_JOB_CLOSE)")
+        if alive(handle):
+            try:
+                os.killpg(handle.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+        else:
+            sys.stderr.write("kill_tree: job %s: root %d has exited; group %d left alone\n"
+                             % (handle.job, handle.pid, handle.pid))
+        return
+    if native.closed:
+        return
+    if _WINDOWS:
+        w = _win()
+        native.final = _usage_windows(native)
+        native.closed = True
+        try:
+            if not w.k32.TerminateJobObject(native.job, w.KILLED_EXIT_CODE):
+                raise _win_error("TerminateJobObject")
+            w.k32.WaitForSingleObject(native.process, _REAP_SECONDS * 1000)
+        finally:
+            job_handle, native.job = native.job, None
+            w.k32.CloseHandle(job_handle)
+        return
+    native.final = _usage_posix(native.pgid)
+    native.closed = True
+    if not native.reaped or _group_listed(native.pgid):
+        try:
+            os.killpg(native.pgid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):   # some systems: EPERM on a zombie-only group
+            pass
+    if not native.reaped:
+        native.status = native.popen.wait()
+        native.reaped = True
+
+
+_CONTAINER_ID = re.compile(r"[0-9a-f]{64}")   # full ids only: `docker stop` also takes prefixes
+
+
+def _boxed(argv, action, job_id):
+    """Run one cleanup action as its own tree, time-boxed; one report line."""
+    folder = handle = None
+    try:
+        folder = tempfile.mkdtemp(prefix="lipok-cleanup-")
+        out = os.path.join(folder, "output.txt")
+        handle = spawn(argv, os.getcwd(), None, None, job=job_id, output=out)
+        code = wait(handle, CLEANUP_TIMEOUT_SECONDS)
+        kill_tree(handle)
+        if code is None:
+            return "TIMEOUT " + action, ""
+        with open(out, "rb") as f:
+            text = f.read().decode("utf-8", "replace")
+        if code != 0:
+            last = [l.strip() for l in text.splitlines() if l.strip()]
+            return "FAILED %s: exit %d%s" % (action, code, ": " + last[-1] if last else ""), text
+        return "OK " + action, text
+    except Exception as e:   # an action that cannot run is reported, never raised
+        if handle is not None:
+            try:
+                kill_tree(handle)
+            except Exception:
+                pass
+        return "FAILED %s: %s" % (action, e), ""
+    finally:
+        handle = None
+        if folder:
+            shutil.rmtree(folder, ignore_errors=True)
 
 
 def cleanup(job):
     """Stop the job's labelled containers and run its cleanup commands; reports, never raises."""
-    raise _not_yet("cleanup")
+    job_id = job.get("id") if isinstance(job, dict) else None
+    if not isinstance(job_id, str) or not job_id:
+        raise ValueError("cleanup needs the job record {\"id\": ..., \"cleanup\": [...]}")
+    lines = []
+    docker = shutil.which("docker")
+    if docker:
+        label = "lipok.job=" + job_id
+        line, text = _boxed([docker, "ps", "-q", "--no-trunc", "--filter", "label=" + label],
+                            "list containers " + label, job_id)
+        if not line.startswith("OK "):
+            lines.append(line)
+        else:
+            # The output file holds stderr too: only words shaped like container ids are ids.
+            for cid in [w for w in text.split() if _CONTAINER_ID.fullmatch(w)]:
+                lines.append(_boxed([docker, "stop", cid], "stop container " + cid, job_id)[0])
+    for cmd in job.get("cleanup") or []:
+        argv = [str(a) for a in cmd]
+        lines.append(_boxed(argv, "command " + subprocess.list2cmdline(argv), job_id)[0])
+    return lines
 
 
 def process_start(pid):
     """The creation time of process `pid` in the OS's own unit, or None when it does not exist."""
-    raise _not_yet("process_start")
+    pid = int(pid)
+    if pid <= 0:
+        return None
+    return _process_start_windows(pid) if _WINDOWS else _start_posix(pid, zombie_ok=False)
+
+
+# --- the tree state of gate-result.json (the manifest in the schema comment above) ------------
+
+def _git(cwd, *args):
+    # A read never takes the index lock a concurrent git command in the same tree may need.
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, check=True,
+                          env=dict(os.environ, GIT_OPTIONAL_LOCKS="0")).stdout
+
+
+def _tree_manifest(cwd):
+    """[(name, sha256 hex)] for the worktree at `cwd`, in manifest order."""
+    sha = lambda b: hashlib.sha256(b).hexdigest()
+    status = _git(cwd, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+    entries = [("status", sha(status)),
+               ("index", sha(_git(cwd, "diff", "--cached", "--binary", "--no-ext-diff",
+                                  "--no-textconv"))),
+               ("diff", sha(_git(cwd, "diff", "HEAD", "--binary", "--no-ext-diff",
+                                 "--no-textconv")))]
+    top = _git(cwd, "rev-parse", "--show-toplevel").decode("utf-8").strip()
+    untracked, words, i = [], status.split(b"\0"), 0
+    while i < len(words):
+        word = words[i]
+        if word[:3] == b"?? ":
+            untracked.append(word[3:])
+        elif b"R" in word[:2] or b"C" in word[:2]:
+            i += 1   # a rename or copy carries its source path as the next word
+        i += 1
+    for path in sorted(untracked):
+        full = os.path.join(top, os.fsdecode(path))
+        if os.path.islink(full):
+            data = os.fsencode(os.readlink(full))
+        elif os.path.isfile(full):
+            with open(full, "rb") as f:
+                data = f.read()
+        else:
+            data = b""   # a nested repository git lists as a folder
+        entries.append((os.fsdecode(path), sha(data)))
+    return entries
+
+
+def _tree_state(cwd):
+    """`tree.before` / `tree.after`: "clean", or "dirty:<sha256 of the manifest>"."""
+    if not _git(cwd, "status", "--porcelain=v1", "--untracked-files=all"):
+        return "clean"
+    manifest = b"".join(name.encode("utf-8", "surrogateescape") + b"\0" + digest.encode() + b"\0"
+                        for name, digest in _tree_manifest(cwd))
+    return "dirty:" + hashlib.sha256(manifest).hexdigest()
 
 
 INTERFACE = ("spawn", "alive", "wait", "usage", "kill_tree", "cleanup", "process_start")
