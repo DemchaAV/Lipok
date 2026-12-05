@@ -1,8 +1,8 @@
 """lipok_hub.py - the resource hub's command line. Run with `python -I lipok_hub.py <command> ...`.
 
-Status: `sample`, `mcp` and `status --unmanaged` / `--orphans` are built. Every other command,
-and `status` without either flag, prints `NOT IMPLEMENTED hub <command>` and exits 2 until it is
-built. The table is the contract of docs/resource-hub/architecture.md, "CLI"; it is
+Status: `sample`, `mcp`, `status --unmanaged` / `--orphans` and `why <lock>` are built. Every
+other command, `status` without either flag and `why` for a name that cannot be a lock
+print `NOT IMPLEMENTED hub <command>` and exit 2 until they are built. The table is the contract of docs/resource-hub/architecture.md, "CLI"; it is
 meant to be reached as `lipok.py hub <command>` once that entry exists.
 
 Commands (a machine-readable result comes with --json; the last line is the one to read):
@@ -85,6 +85,29 @@ process counts as unmanaged": until the hub keeps a ledger no process belongs to
 Report only. Last line: `STATUS unmanaged=<n> processes=<n> containers=<n|?>` (the parts asked
 for), or with --json the record (t, ledger, note, unmanaged, orphans). `status` with neither flag
 stays `NOT IMPLEMENTED hub status`.
+
+why: `why <lock> [--json]` explains a lock under <LIPOK_HOME>/locks/<lock>/, the folder lipok.py
+writes. Report only: it reads the lock and its queue and writes, reclaims or removes nothing.
+  holder   the holder file (`<repo>:<key> since <time>`), and the age since then.
+  owner    a lock taken by `lock run` has meta.json {pid, pid_start, pid_space, child_pid,
+           child_start}. Each pid is `alive`, `dead` or `unknown` by lipok.py's rule (liveness):
+           dead only on proof, in the same pid_space, when the pid is gone or now has another
+           creation time (lipok_runner.process_start); anything unreadable is unknown. The owner
+           is `STALE (owner dead)` only when the run and its command are both dead, as
+           lipok.py's own reclaim decides. A lock without meta.json was taken by `lock acquire`:
+           "no owner pid (lock acquire)"; only the Manager or the user breaks it. A meta.json
+           without a pid reads the same way, as lipok.py's lock show reads it. Files are read
+           as lipok.py reads them (UTF-8, a BOM allowed).
+  queue    the tickets in locks/.queue/<lock>/ (lock runs waiting for it), oldest first, each
+           with its holder, age and pid state; one that lipok.py drops on its next poll (owner
+           dead; not provably alive and quiet for TICKET_QUIET_S plus ten of its polls;
+           unreadable for more than a minute) is marked stale.
+  A lock name is lipok.py's: lower-case letters, digits and dashes. A name with a path
+  separator or `..` is a usage error (exit 2). A lock name with no lock folder is `NOT FOUND
+  <name>` (exit 3). Any other name may be a job or a reservation, which come with the hub
+  ledger: `NOT IMPLEMENTED hub why` (exit 2).
+  Last line: `WHY <lock> owner=<alive|STALE|unknown|none> queued=<n>`, or with --json the
+  record (t, lock, holder, since, age_s, owner, queue).
 
 Importing this module is safe on every OS and under `python -I`: it imports nothing from
 lipok.py or lipok_runner.py at import time and no Windows-only module.
@@ -1409,7 +1432,303 @@ def cmd_status(args):
     return 0
 
 
-IMPLEMENTED = {"sample": cmd_sample, "mcp": cmd_mcp, "status": cmd_status}
+# --- hub why <lock> ----------------------------------------------------------------------------
+
+# lipok.py's lock layout, read-only here: its RES_RE, TICKET_QUIET_S and UNKNOWN_START. tests/hub.sh
+# checks these against lipok.py itself.
+LOCK_NAME = re.compile(r"[a-z0-9][a-z0-9-]*")
+TICKET_QUIET_S = 300
+UNKNOWN_START = -1
+
+
+def _runner():
+    """lipok_runner.py from this file's folder, loaded by path on first use, as lipok.py's
+    load_runner() loads it (registered in sys.modules: its dataclasses look themselves up)."""
+    import importlib.util
+    if "lipok_runner" in sys.modules:
+        return sys.modules["lipok_runner"]
+    path = pathlib.Path(__file__).resolve().parent / "lipok_runner.py"
+    try:
+        spec = importlib.util.spec_from_file_location("lipok_runner", path)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["lipok_runner"] = mod
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception as e:   # any failure of its module code: the file is not usable
+        sys.modules.pop("lipok_runner", None)
+        raise Broken(f"ERROR cannot load {path}: {type(e).__name__}: {e}")
+
+
+def pid_space():
+    """lipok.py's pid_space(), the same text: a pid recorded under another one proves nothing."""
+    import socket
+    host = socket.gethostname()
+    if os.name == "nt":
+        return f"nt {host}"
+    try:
+        return f"linux {host} " + os.readlink("/proc/self/ns/pid")
+    except OSError:
+        return f"{sys.platform} {host}"
+
+
+def _pid_present(pid):
+    """False only when no running process has `pid`: the proof process_start's None needs before
+    it means dead. process_start also says None for a process it may not open (another account's,
+    on Windows), where lipok.py's proc_start says UNKNOWN_START; this keeps the two agreeing."""
+    if sys.platform == "win32":
+        try:
+            return pid in _win_snapshot()
+        except OSError:
+            return True
+    if os.path.isdir("/proc/self"):
+        try:
+            with open(f"/proc/{pid}/stat", "rb") as f:
+                state = f.read().decode("ascii", "replace").rsplit(")", 1)[1].split()[0]
+        except FileNotFoundError:
+            return False
+        except (OSError, IndexError):
+            return True
+        return state not in ("Z", "X")   # a zombie has exited
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def liveness(m, runner, space):
+    """'alive', 'dead' or 'unknown' for the pid a meta.json or a ticket names: lipok.py's
+    liveness(), with lipok_runner.process_start as the clock."""
+    if not isinstance(m, dict) or m.get("pid_space") != space:
+        return "unknown"
+    pid, start = m.get("pid"), m.get("pid_start")
+    if type(pid) is not int or pid <= 0 or not (start is None or type(start) is int):
+        return "unknown"
+    try:
+        s = runner.process_start(pid)
+    except (OSError, ValueError, OverflowError):
+        return "unknown"
+    if s is None:
+        return "unknown" if _pid_present(pid) else "dead"
+    if start in (None, UNKNOWN_START):
+        return "unknown"
+    return "alive" if s == start else "dead"
+
+
+def owner_state(m, runner, space):
+    """lipok.py's owner_state(): the lock run and its command (child_pid); dead only when both
+    are proven dead, alive when either is alive."""
+    a = liveness(m, runner, space)
+    if not isinstance(m, dict) or "child_pid" not in m:
+        return a, None
+    b = liveness({"pid": m.get("child_pid"), "pid_start": m.get("child_start"),
+                  "pid_space": m.get("pid_space")}, runner, space)
+    if a == b == "dead":
+        return "dead", b
+    return ("alive" if "alive" in (a, b) else "unknown"), b
+
+
+def _text(path):
+    """A file as lipok.py's read_text() reads it: UTF-8 with or without a BOM (ValueError when it
+    is not UTF-8), PermissionError retried for a moment (Windows refuses a read while another
+    process replaces the file)."""
+    for i in range(100):
+        try:
+            return pathlib.Path(path).read_text(encoding="utf-8-sig")
+        except PermissionError:
+            if i == 99:
+                raise
+            time.sleep(0.05)
+
+
+def _age(since, now):
+    """Seconds from an ISO UTC `since` to `now`, or None when it does not parse."""
+    t = _epoch(since) if isinstance(since, str) else None
+    return None if t is None else max(0, int(now - t))
+
+
+def _ago(s):
+    if s is None:
+        return "?"
+    if s < 60:
+        return f"{s}s"
+    if s < 3600:
+        return f"{s // 60}m"
+    if s < 86400:
+        return f"{s // 3600}h{s % 3600 // 60:02d}m"
+    return f"{s // 86400}d{s % 86400 // 3600:02d}h"
+
+
+def queue_tickets(qdir, runner, space, now):
+    """The tickets in one lock queue, oldest first, as lipok.py's live_tickets() reads them, but
+    without removing any: one it would remove is kept here with "stale" set."""
+    try:
+        names = sorted(p.name for p in qdir.iterdir() if p.is_file() and not p.name.endswith(".tmp"))
+    except (FileNotFoundError, NotADirectoryError):
+        return []
+    out = []
+    for n in names:
+        p = qdir / n
+        try:
+            quiet = max(0.0, now - p.stat().st_mtime)   # compared unrounded, as lipok.py does
+        except OSError:
+            continue
+        try:
+            t = json.loads(_text(p))
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError):
+            t = None
+        stamp = n.split("-")[0]
+        made = int(stamp) / 1e9 if stamp.isdigit() else None
+        e = {"ticket": n, "holder": "? (unreadable ticket)", "pid": None, "since": None,
+             "age_s": None if made is None else max(0, int(now - made)), "quiet_s": int(quiet),
+             "state": "unknown", "stale": None}
+        if not isinstance(t, dict):
+            if quiet > 60:   # lipok.py drops a ticket unreadable for a minute
+                e["stale"] = "unreadable for more than 60 s"
+            out.append(e)
+            continue
+        poll = t.get("poll") if type(t.get("poll")) in (int, float) else 10
+        e.update(holder=str(t.get("holder", "?")), pid=t.get("pid"), since=t.get("since"),
+                 state=liveness(t, runner, space))
+        if isinstance(e["since"], str) and _age(e["since"], now) is not None:
+            e["age_s"] = _age(e["since"], now)
+        if e["state"] == "dead":
+            e["stale"] = "owner dead"
+        elif e["state"] != "alive" and quiet > TICKET_QUIET_S + 10 * poll:
+            e["stale"] = f"not provably alive and quiet for {_ago(int(quiet))}"
+        out.append(e)
+    return out
+
+
+def why_lock(locks, name, now=None):
+    """The record `hub why <lock>` prints, or None when locks/<name>/ is not a lock folder."""
+    now = time.time() if now is None else now
+    d = locks / name
+    runner = None
+    space = pid_space()
+
+    def clock():
+        nonlocal runner
+        runner = runner or _runner()
+        return runner
+
+    def tickets():
+        q = locks / ".queue" / name
+        return queue_tickets(q, clock(), space, now) if q.is_dir() else []
+
+    if not d.is_dir():
+        return None, tickets()
+    try:
+        try:
+            raw = _text(d / "holder").strip()
+        except ValueError:   # not UTF-8: shown as far as it reads
+            raw = (d / "holder").read_bytes().decode("utf-8", "replace").strip()
+    except FileNotFoundError:
+        raw = None
+    except OSError as e:
+        raise Broken(f"ERROR cannot read {d / 'holder'}: {e}")
+    holder, _, since = (raw or "").partition(" since ")
+    rec = {"t": _iso(now), "lock": name,
+           "holder": holder.strip() if raw is not None else "? (no holder file)",
+           "since": since.strip() or None, "age_s": None, "owner": None, "queue": None}
+    if (d / "meta.json").exists():
+        try:
+            m = json.loads(_text(d / "meta.json"))
+        except FileNotFoundError:
+            m = None
+        except (OSError, ValueError):
+            m = "unreadable"
+        if isinstance(m, dict) and "pid" not in m:
+            # lipok.py (show_lock, run_owner) treats it as a lock with no owner pid
+            rec["owner"] = {"meta": True, "pid": None, "state": "none", "child_pid": None,
+                            "child_state": None, "reason": "meta.json names no pid"}
+        elif isinstance(m, dict):
+            state, child = owner_state(m, clock(), space)
+            rec["owner"] = {"meta": True, "pid": m.get("pid"), "state": state,
+                            "child_pid": m.get("child_pid"), "child_state": child}
+            rec["since"] = rec["since"] or (m.get("since") if isinstance(m.get("since"), str) else None)
+        elif m is not None:
+            rec["owner"] = {"meta": True, "pid": None, "state": "unknown", "child_pid": None,
+                            "child_state": None, "reason": "meta.json unreadable"}
+    if rec["owner"] is None:
+        rec["owner"] = {"meta": False, "pid": None, "state": "none", "child_pid": None,
+                        "child_state": None}
+    rec["age_s"] = _age(rec["since"], now)
+    rec["queue"] = tickets()
+    return rec, rec["queue"]
+
+
+OWNER_WORD = {"alive": "alive", "dead": "STALE", "unknown": "unknown", "none": "none"}
+
+
+def _ticket_lines(queue):
+    lines = [f"queue    {len(queue)} waiting" if queue else "queue    none waiting"]
+    for e in queue:
+        pid = "" if e["pid"] is None else f", pid {e['pid']} {e['state']}"
+        mark = f"  stale: {e['stale']}, dropped on lipok.py's next poll" if e["stale"] else ""
+        lines.append(f"  {e['holder']}  queued {_ago(e['age_s'])} ago{pid}{mark}")
+    return lines
+
+
+def _why_lines(rec):
+    o = rec["owner"]
+    lines = [f"lock {rec['lock']}", f"holder   {rec['holder']}",
+             f"since    {rec['since'] or '?'} ({_ago(rec['age_s'])} ago)"]
+    if not o["meta"]:
+        lines.append("owner    no owner pid (lock acquire): only the Manager or the user breaks it")
+    elif o["state"] == "none":
+        lines.append(f"owner    no owner pid ({o['reason']}): only the Manager or the user breaks it")
+    elif o.get("reason"):
+        lines.append(f"owner    unknown ({o['reason']})")
+    else:
+        word = "STALE (owner dead)" if o["state"] == "dead" else o["state"]
+        cmd = "" if o["child_pid"] is None else f", command pid {o['child_pid']} {o['child_state']}"
+        pid = "?" if o["pid"] is None else o["pid"]
+        lines.append(f"owner    pid {pid} {word}{cmd}")
+    lines += _ticket_lines(rec["queue"])
+    lines.append(f"WHY {rec['lock']} owner={OWNER_WORD[o['state']]} queued={len(rec['queue'])}")
+    return lines
+
+
+def cmd_why(args):
+    if args in (["--help"], ["-h"]):
+        print(help_text("why"))
+        return 0
+    use = "hub why <lock> [--json]"
+    as_json = False
+    names = []
+    for a in args:
+        if a == "--json":
+            as_json = True
+        elif a.startswith("-"):
+            raise Usage(f"{use}: unknown argument {a}")
+        else:
+            names.append(a)
+    if len(names) != 1:
+        raise Usage(f"{use}: one name, got {len(names)}")
+    name = names[0]
+    if not name or "\0" in name or "/" in name or "\\" in name or ".." in name or name in (".",):
+        raise Usage(f"{use}: not a lock name: {name!r}")
+    if not LOCK_NAME.fullmatch(name):
+        print(f"{name} is not a lock name; jobs and reservations come with the hub ledger")
+        print("NOT IMPLEMENTED hub why")
+        return 2
+    rec, queue = why_lock(lipok_home() / "locks", name)
+    if rec is None:
+        if queue:
+            lines = _ticket_lines(queue)
+            print("\n".join([f"no lock folder {name}; its queue still holds tickets:"] + lines[1:]))
+        print(f"NOT FOUND {name}")
+        return 3
+    print(json.dumps(rec) if as_json else "\n".join(_why_lines(rec)))
+    return 0
+
+
+IMPLEMENTED = {"sample": cmd_sample, "mcp": cmd_mcp, "status": cmd_status, "why": cmd_why}
 
 
 def main(argv):

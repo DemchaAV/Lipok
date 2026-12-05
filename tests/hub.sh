@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Tests for lipok_hub.py: the command table, the stubs of the commands not built yet, `hub sample`,
 # `hub mcp` and `hub status --unmanaged/--orphans` (live on the running OS, plus fixtures and a
-# fake docker for the parts CI cannot reach).
+# fake docker for the parts CI cannot reach), and `hub why <lock>` on lock folders in the temp
+# LIPOK_HOME.
 # Usage: bash tests/hub.sh <path to lipok_hub.py> <empty test dir>
 set -u
 PY="$1"; T="$2"
@@ -16,11 +17,12 @@ cp "$PY" "$T/alone/lipok_hub.py"
 # The commands run on a copy in a folder whose name has a space; H is an array, so that path
 # stays one argument.
 mkdir -p "$T/a b"; cp "$PY" "$T/a b/lipok_hub.py"
+cp "$(dirname "$PY")/lipok_runner.py" "$T/a b/lipok_runner.py"   # hub why loads it from its own folder
 H=(python -I "$T/a b/lipok_hub.py")
 
 # The table of docs/resource-hub/architecture.md, "CLI".
 CMDS="run reserve release heartbeat status why sample report mcp reap config-check"
-STUBS="run reserve release heartbeat status why report reap config-check"   # status: without --orphans/--unmanaged
+STUBS="run reserve release heartbeat status report reap config-check"   # status: without --orphans/--unmanaged
 for c in $STUBS; do
   t "stub-$c" 2 "NOT IMPLEMENTED hub $c" -- "${H[@]}" "$c"
   t "stub-$c-args" 2 "NOT IMPLEMENTED hub $c" -- "${H[@]}" "$c" --repo o/r --json
@@ -709,6 +711,164 @@ elif check in ("mcp-live", "status-live"):
             assert (p["ws"] or 0) >= rec["unmanaged"]["ws_min"] or (p["commit"] or 0) >= rec["unmanaged"]["commit_min"], p
         assert plain[0] == "no hub ledger yet: every process counts as unmanaged", plain[:2]
         assert re.fullmatch(r"STATUS unmanaged=\d+ processes=\d+ containers=(\d+|\?)", plain[-1]), plain[-1]
+elif check == "why-fixture":
+    # <dir>: lock folders as lipok.py writes them, with a live pid (this test's own child) and
+    # dead ones; hub why must agree with lipok.py's own owner_state and live_tickets, and leave
+    # every byte of the locks folder as it was.
+    import json, pathlib, shutil, subprocess
+    home = os.path.abspath(expected[0])
+    os.environ["LIPOK_HOME"] = home
+    spec = importlib.util.spec_from_file_location("lipok", os.path.join(os.path.dirname(path), "lipok.py"))
+    L = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(L)   # test-only: the hub itself never imports lipok.py
+    R = m._runner()
+    assert m.LOCK_NAME.pattern == L.RES_RE and m.TICKET_QUIET_S == L.TICKET_QUIET_S, "constants drifted"
+    assert m.UNKNOWN_START == L.UNKNOWN_START and m.pid_space() == L.pid_space(), m.pid_space()
+    sleep = [sys.executable, "-c", "import time; time.sleep(60)"]
+    live = subprocess.Popen(sleep)
+    gone = subprocess.Popen(sleep)
+    gone_start = R.process_start(gone.pid)
+    gone.kill(); gone.wait()
+    try:
+        live_start = R.process_start(live.pid)
+        assert live_start is not None and gone_start is not None
+        sp = m.pid_space()
+        locks = os.path.join(home, "locks")
+        def lock(name, holder=None, meta=None):
+            d = os.path.join(locks, name)
+            os.makedirs(d)
+            bom = "\ufeff" if name.startswith("bom") else ""   # written by hand in PowerShell
+            if meta is not None:
+                with open(os.path.join(d, "meta.json"), "w", encoding="utf-8") as f:
+                    f.write(bom + (meta if isinstance(meta, str) else json.dumps(meta)))
+            if holder is not None:
+                with open(os.path.join(d, "holder"), "w", encoding="utf-8") as f:
+                    f.write(bom + holder + "\n")
+        H = "o/r:t1/L1/K1/x since 2026-01-01T10:00:00Z"
+        own = lambda pid, start, **k: dict({"holder": "o/r:t1/L1/K1/x", "pid": pid, "pid_start": start,
+                                            "pid_space": sp, "since": "2026-01-01T09:59:59Z"}, **k)
+        # (lock, holder, meta, expected owner state)
+        cases = [
+            ("live", H, own(live.pid, live_start), "alive"),
+            ("dead", H, own(gone.pid, gone_start), "dead"),
+            ("reused", H, own(live.pid, live_start + 1), "dead"),          # same pid, another start
+            ("child-alive", H, own(gone.pid, gone_start, child_pid=live.pid, child_start=live_start), "alive"),
+            ("child-dead", H, own(gone.pid, gone_start, child_pid=gone.pid, child_start=gone_start), "dead"),
+            ("child-unknown", H, own(gone.pid, gone_start, child_pid=live.pid, child_start=None), "unknown"),
+            ("other-space", H, dict(own(gone.pid, gone_start), pid_space="nt elsewhere"), "unknown"),
+            ("no-start", H, own(live.pid, -1), "unknown"),
+            ("bad-pid", H, own("12", 5), "unknown"),
+            ("broken-meta", H, "{not json", "unknown"),
+            ("acquired", H, None, "none"),
+            ("no-holder", None, own(live.pid, live_start), "alive"),
+            ("bom", H, own(live.pid, live_start), "alive"),
+            ("no-pid", H, {"holder": "o/r:t1/L1/K1/x", "pid_space": sp}, "none"),   # lock show: holder only
+            # pid 4 is Windows' System process, which no user may open: lipok.py says unknown, and
+            # process_start's None must not turn that into dead. Elsewhere pid 1, start mismatched.
+            ("system", H, own(4 if os.name == "nt" else 1, 12345), None),
+        ]
+        for name, holder, meta, _ in cases:
+            lock(name, holder, meta)
+        q = os.path.join(locks, ".queue", "live")
+        os.makedirs(q)
+        old = __import__("time").time() - 10000
+        tick = lambda pid, start, **k: json.dumps(dict({"holder": "o/r:t1/L2/K1/w", "pid": pid,
+                                                        "pid_start": start, "pid_space": sp,
+                                                        "since": "2026-01-01T10:05:00Z", "poll": 10}, **k))
+        tickets = [  # (name, body, mtime or None, expected stale)
+            ("00000000000000000001-1", tick(live.pid, live_start), old, False),   # alive, however quiet
+            ("00000000000000000002-2", tick(gone.pid, gone_start), None, True),   # owner dead
+            ("00000000000000000003-3", tick(gone.pid, gone_start, pid_space="nt elsewhere"), old, True),
+            ("00000000000000000004-4", tick(gone.pid, gone_start, pid_space="nt elsewhere"), None, False),
+            ("00000000000000000005-5", "{half", old, True),                       # unreadable a minute
+            ("00000000000000000006-6", "{half", None, False),
+            # quiet past TICKET_QUIET_S but not past it plus ten polls of 10 s: kept
+            ("00000000000000000008-8", tick(gone.pid, gone_start, pid_space="nt elsewhere"), old + 10000 - 350, False),
+            ("00000000000000000009-9", "﻿" + tick(live.pid, live_start), None, False),   # a BOM
+        ]
+        for n, body, mt, _ in tickets:
+            with open(os.path.join(q, n), "w", encoding="utf-8") as f:
+                f.write(body)
+            if mt:
+                os.utime(os.path.join(q, n), (mt, mt))
+        with open(os.path.join(q, "00000000000000000007-7.tmp"), "w") as f:
+            f.write("{}")
+        def snap():
+            out = {}
+            for root, _, files in os.walk(locks):
+                for f in files:
+                    p = os.path.join(root, f)
+                    out[os.path.relpath(p, locks)] = (open(p, "rb").read(), os.stat(p).st_mtime_ns)
+            return out
+        before = snap()
+        hub = [sys.executable, "-I", path, "why"]
+        run = lambda *a: subprocess.run(hub + list(a), capture_output=True, text=True, env=os.environ)
+        for name, holder, meta, want in cases:
+            ours = m.why_lock(pathlib.Path(locks), name)[0]
+            theirs = L.read_meta(pathlib.Path(locks, name))
+            if want == "none":
+                assert ours["owner"]["state"] == "none", ours
+                assert L.show_lock(pathlib.Path(locks), name) == name + ": " + H, L.show_lock(pathlib.Path(locks), name)
+            else:
+                if want is not None:
+                    assert ours["owner"]["state"] == want, (name, ours)
+                if name != "broken-meta":
+                    assert ours["owner"]["state"] == L.owner_state(theirs), (name, ours, L.owner_state(theirs))
+            r = run(name)
+            word = {"alive": "alive", "dead": "STALE", "unknown": "unknown", "none": "none"}[ours["owner"]["state"]]
+            assert r.returncode == 0, (name, r.stdout, r.stderr)
+            lines = r.stdout.splitlines()
+            assert lines[-1].startswith("WHY %s owner=%s queued=" % (name, word)), (name, lines)
+            if word == "STALE":
+                assert any("STALE (owner dead)" in l for l in lines), lines
+            if name == "acquired":
+                assert not ours["owner"]["meta"] and L.acquired_holder(pathlib.Path(locks, name)) is not None
+                assert "owner    no owner pid (lock acquire): only the Manager or the user breaks it" in lines, lines
+            if name == "no-pid":
+                assert "owner    no owner pid (meta.json names no pid): only the Manager or the user breaks it" in lines, lines
+            if name == "bom":
+                assert ours["holder"] == "o/r:t1/L1/K1/x" and "holder   o/r:t1/L1/K1/x" in lines, (ours, lines)
+            if name == "no-holder":
+                assert "holder   ? (no holder file)" in lines and "since    2026-01-01T09:59:59Z" in lines[2], lines
+        assert m.why_lock(pathlib.Path(locks), "system")[0]["owner"]["state"] == ("unknown" if os.name == "nt" else "dead")
+        # the queue: the same tickets lipok.py's live_tickets keeps (run on a copy: it removes)
+        rec = json.loads(run("live", "--json").stdout)
+        assert set(rec) == {"t", "lock", "holder", "since", "age_s", "owner", "queue"}, sorted(rec)
+        assert rec["holder"] == "o/r:t1/L1/K1/x" and rec["since"] == "2026-01-01T10:00:00Z" and rec["age_s"] > 0, rec
+        assert rec["owner"] == {"meta": True, "pid": live.pid, "state": "alive", "child_pid": None, "child_state": None}, rec
+        assert [e["ticket"] for e in rec["queue"]] == [t[0] for t in tickets], rec["queue"]
+        for e, (n, _, _, stale) in zip(rec["queue"], tickets):
+            assert bool(e["stale"]) == stale, (n, e)
+        assert rec["queue"][0]["state"] == "alive" and rec["queue"][1]["state"] == "dead", rec["queue"]
+        copy = os.path.join(home, "copy")
+        shutil.copytree(q, copy)
+        for n, _, mt, _ in tickets:
+            if mt:
+                os.utime(os.path.join(copy, n), (mt, mt))
+        kept = [n for n, _ in L.live_tickets(pathlib.Path(copy))]
+        assert kept == [n for n, _, _, stale in tickets if not stale], kept
+        shutil.rmtree(copy)
+        lines = run("live").stdout.splitlines()
+        assert lines[-1] == "WHY live owner=alive queued=8", lines
+        assert sum("stale: " in l for l in lines) == 3 and "queue    8 waiting" in lines, lines
+        r = run("free")   # a lock name with no folder
+        assert r.returncode == 3 and r.stdout.splitlines() == ["NOT FOUND free"], r.stdout
+        assert snap() == before, "hub why changed the locks folder"
+        os.makedirs(os.path.join(locks, ".queue", "gone"))
+        shutil.copy(os.path.join(q, tickets[0][0]), os.path.join(locks, ".queue", "gone", tickets[0][0]))
+        before = snap()
+        r = run("gone", "--json")   # no folder, a waiter left: shown, then NOT FOUND
+        assert r.returncode == 3 and r.stdout.splitlines()[-1] == "NOT FOUND gone", r.stdout
+        assert "o/r:t1/L2/K1/w" in r.stdout, r.stdout
+        assert snap() == before, "hub why changed the locks folder"
+        open(os.path.join(locks, "afile"), "w").close()   # a file, not a lock folder
+        assert run("afile").returncode == 3
+    finally:
+        live.kill(); live.wait()
+    # after: every file under locks/ byte-for-byte and mtime as before the runs
+    after = snap()
+    after.pop("afile")
+    assert after == before, sorted(set(after.items()) ^ set(before.items()))
 else:
     raise SystemExit("unknown check " + check)
 print("OK " + check)
@@ -782,4 +942,30 @@ t status-bad-mb 2 "$SU: --ws-mb needs a whole number of MB, not x" -- "${H[@]}" 
 t status-negative-mb 2 "$SU: --commit-mb needs a whole number of MB, not -5" -- "${H[@]}" status --unmanaged --commit-mb=-5
 t status-missing-mb 2 "$SU: --ws-mb needs a number" -- "${H[@]}" status --unmanaged --ws-mb
 t status-mb-alone 2 "$SU: --ws-mb and --commit-mb go with --unmanaged" -- "${H[@]}" status --orphans --ws-mb 5
+
+# hub why <lock>: fixtures against lipok.py's own rules, then the command line.
+t why-fixture 0 "OK why-fixture" -- "${P[@]}" why-fixture "$T/why"
+WU="USAGE hub why <lock> [--json]"
+t why-not-found 3 "NOT FOUND nolock" -- "${H[@]}" why nolock
+t why-not-found-json 3 "NOT FOUND nolock" -- "${H[@]}" why --json nolock
+t why-dotdot 2 "$WU: not a lock name: '..'" -- "${H[@]}" why ..
+t why-dotdot-path 2 "$WU: not a lock name: '../locks'" -- "${H[@]}" why ../locks
+t why-slash 2 "$WU: not a lock name: 'a/b'" -- "${H[@]}" why a/b
+t why-backslash 2 "$WU: not a lock name: 'a\\\\b'" -- "${H[@]}" why 'a\b'
+t why-empty 2 "$WU: not a lock name: ''" -- "${H[@]}" why ""
+t why-job 2 "NOT IMPLEMENTED hub why" -- "${H[@]}" why Job_1
+t why-no-name 2 "$WU: one name, got 0" -- "${H[@]}" why
+t why-two-names 2 "$WU: one name, got 2" -- "${H[@]}" why a b
+t why-bad-flag 2 "$WU: unknown argument --repo" -- "${H[@]}" why --repo o/r --json
+s why-help 0 "${H[@]}" why --help
+t why-help-rule 0 "" -- grep -q "no owner pid (lock acquire)" "$T/why-help.out"
+# A lock run's lock needs lipok_runner.py beside the hub to judge its pid; without it, exit 1.
+mkdir -p "$LIPOK_HOME/locks/held" "$LIPOK_HOME/locks/acq-only"
+echo "o/r:t1/L1/K1/x since 2026-01-01T10:00:00Z" > "$LIPOK_HOME/locks/held/holder"
+echo '{"pid": 1, "pid_start": 1, "pid_space": "x"}' > "$LIPOK_HOME/locks/held/meta.json"
+echo "o/r:t1/L1/K1/x since 2026-01-01T10:00:00Z" > "$LIPOK_HOME/locks/acq-only/holder"
+s why-no-runner 1 python -I "$T/alone/lipok_hub.py" why held
+t why-no-runner-out 0 "" -- grep -q "^ERROR cannot load .*lipok_runner.py" "$T/why-no-runner.out"
+# a lock acquire lock names no pid, so it needs no runner
+t why-acquired-alone 0 "WHY acq-only owner=none queued=0" -- python -I "$T/alone/lipok_hub.py" why acq-only
 echo "PASS=$PASS FAIL=$FAIL"
