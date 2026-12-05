@@ -1,8 +1,31 @@
 #!/usr/bin/env bash
-# Tests for lipok.py and the watch scripts. Usage: bash tests/run.sh <path to lipok.py> <empty test dir>
+# Tests for lipok.py and the watch scripts. Usage: bash tests/run.sh <path to lipok.py> <test dir>
+# The test dir is created if missing. A used one is cleared of this script's own paths first; a
+# non-empty folder without the marker .lipok-tests (never used by this script) is refused.
 set -u
-PY="$1"; T="$2"
-export LIPOK_HOME="$T/home"; rm -rf "$LIPOK_HOME"; mkdir -p "$LIPOK_HOME/projects/o-r"
+# A second safety net under the check-only exit below: a run nested more than one deep stops at
+# once, so even with that exit broken the script never starts itself without end.
+case "${LIPOK_RUNSH_DEPTH:-0}" in *[!0-9]*) LIPOK_RUNSH_DEPTH=0 ;; esac
+[ "${LIPOK_RUNSH_DEPTH:-0}" -ge 2 ] && { echo "refusing: run.sh nested too deep" >&2; exit 4; }
+export LIPOK_RUNSH_DEPTH=$(( ${LIPOK_RUNSH_DEPTH:-0} + 1 ))
+PY="${1:-}"; T="${2:-}"
+if [ -z "$PY" ] || [ -z "$T" ]; then echo "usage: bash tests/run.sh <path to lipok.py> <test dir>" >&2; exit 2; fi
+MARK="$T/.lipok-tests"
+if [ -d "$T" ] && [ ! -e "$MARK" ] && [ -n "$(ls -A "$T")" ]; then
+  echo "refusing: $T is not empty and is not a test folder (no .lipok-tests); pass an empty or new folder" >&2; exit 2
+fi
+# A rerun starts clean: every path this script creates directly in the test dir is removed by
+# its literal name (test reset-covers-all keeps the list complete); nothing else is touched.
+OWNED="cp cut dest-node dest-sh fakebin foreign gate.txt gf.txt home lr nope.txt nopy nowhere pkg profile.bak profile.bak2 proj report.md"
+# only plain names (letters, digits, . _ -; never . or ..): nothing can reach outside the test dir
+case " $OWNED " in *" . "*|*" .. "*|*[!" "A-Za-z0-9._-]*) echo "bad OWNED entry in run.sh" >&2; exit 2 ;; esac
+# The checks above are tested by running this script on itself. Such a nested run sets
+# LIPOK_RUNSH_CHECK_ONLY=1 and stops here with exit 3, before anything is created, removed or
+# tested, so a broken check fails its test instead of starting the whole suite again.
+if [ -n "${LIPOK_RUNSH_CHECK_ONLY:-}" ]; then echo "check only: $T accepted" >&2; exit 3; fi
+mkdir -p "$T" && : > "$MARK" || exit 2
+for n in $OWNED; do rm -rf "${T:?}/$n" || { echo "cannot clear $T/$n (a process from an earlier run may still hold it)" >&2; exit 2; }; done
+export LIPOK_HOME="$T/home"; mkdir -p "$LIPOK_HOME/projects/o-r"
 cat > "$LIPOK_HOME/projects/o-r/project.json" <<'J'
 {"repo":"o/r","main_checkout":"C:/x","base_branch":"main","gate":"g","quiet_window_min":30,
  "author":{"name":"n","email":"e@x"},"progress_window_h":2,"max_attempts":3}
@@ -666,4 +689,29 @@ t pset-repo 4 "repo cannot change" -- $A profile-set --repo o/r repo=x/y
 t pset-string 0 "SET base_branch:" -- $A profile-set --repo o/r base_branch=develop
 t pset-usage 2 "profile-set --repo R" -- $A profile-set --repo o/r
 cp "$T/profile.bak2" "$P"
+
+# the reset list names every path this script creates in the test dir, so a rerun starts clean
+# (paths are always written "$T/<literal name>", never "$T/$var")
+USED=$(grep -oE '\$\{?T\}?"?/[A-Za-z0-9_.-]*' "$0" | sed -E 's|^\$\{?T\}?"?/||; /^$/d; /^\.lipok-tests$/d' | LC_ALL=C sort -u | tr '\n' ' ')
+LISTED=$(printf '%s\n' $OWNED | LC_ALL=C sort -u | tr '\n' ' ')
+t reset-covers-all 0 "" -- test "$USED" = "$LISTED"
+# nested runs only check their arguments and folder (LIPOK_RUNSH_CHECK_ONLY), never run the suite
+chk() { LIPOK_RUNSH_CHECK_ONLY=1 bash "$0" "$@"; }
+t reset-needs-dir 2 "usage:" -- chk "$PY" ""
+t reset-needs-py 2 "usage:" -- chk "" "$T/foreign"
+# a new folder passes the check, and check-only mode creates nothing
+t reset-accepts-new 3 "check only:" -- chk "$PY" "$T/foreign/new"
+t reset-check-creates-nothing 1 "" -- test -e "$T/foreign/new"
+# a run nested two deep stops before anything else, even in check-only mode
+t reset-depth-cap 4 "nested too deep" -- env LIPOK_RUNSH_DEPTH=2 LIPOK_RUNSH_CHECK_ONLY=1 bash "$0" "$PY" "$T/foreign/new"
+# a non-empty folder this script never used is refused and left as it was
+mkdir -p "$T/foreign/proj"; echo keep > "$T/foreign/proj/keep.txt"
+t reset-refuses-foreign 2 "not a test folder" -- chk "$PY" "$T/foreign"
+t reset-foreign-kept 0 "keep" -- cat "$T/foreign/proj/keep.txt"
+t reset-foreign-unmarked 1 "" -- test -e "$T/foreign/.lipok-tests"
+# an OWNED entry that would reach outside the test dir stops the run before anything is removed
+for bad in .. . a/b 'x*'; do
+  sed "s|^OWNED=\"|OWNED=\"$bad |" "$0" > "$T/foreign/bad-owned.sh"
+  t "reset-owned-plain $bad" 2 "bad OWNED entry" -- env LIPOK_RUNSH_CHECK_ONLY=1 bash "$T/foreign/bad-owned.sh" "$PY" "$T/foreign/new"
+done
 echo "PASS=$PASS FAIL=$FAIL"
