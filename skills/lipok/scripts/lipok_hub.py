@@ -1,8 +1,8 @@
 """lipok_hub.py - the resource hub's command line. Run with `python -I lipok_hub.py <command> ...`.
 
-Status: `sample`, `mcp`, `status --unmanaged` / `--orphans` and `why <lock>` are built. Every
-other command, `status` without either flag and `why` for a name that cannot be a lock
-print `NOT IMPLEMENTED hub <command>` and exit 2 until they are built. The table is the contract of docs/resource-hub/architecture.md, "CLI"; it is
+Status: `sample`, `mcp`, `status --unmanaged` / `--orphans`, `why <lock>` and `config-check`
+are built. Every other command, `status` without either flag and `why` for a name that cannot
+be a lock print `NOT IMPLEMENTED hub <command>` and exit 2 until they are built. The table is the contract of docs/resource-hub/architecture.md, "CLI"; it is
 meant to be reached as `lipok.py hub <command>` once that entry exists.
 
 Commands (a machine-readable result comes with --json; the last line is the one to read):
@@ -23,7 +23,7 @@ Commands (a machine-readable result comes with --json; the last line is the one 
                                    history per job and class
   mcp      [--json]                agent sessions, their MCP servers, duplicates, orphans
   reap     [--dry-run]             end ledger entries whose owner is gone, with proof
-  config-check --repo R            check a repository's hub configuration
+  config-check --repo R [--json]   check a repository's hub.json, and machine.json when present
 
 Exit codes (Lipok's): 0 done, 1 a file could not be read or written, 2 usage, 3 not found,
 4 refused.
@@ -109,6 +109,63 @@ writes. Report only: it reads the lock and its queue and writes, reclaims or rem
   Last line: `WHY <lock> owner=<alive|STALE|unknown|none> queued=<n>`, or with --json the
   record (t, lock, holder, since, age_s, owner, queue).
 
+config-check: `config-check --repo R [--json]` checks <LIPOK_HOME>/projects/<owner>-<repo>/hub.json
+and, when present, <LIPOK_HOME>/hub/machine.json (architecture sections 1, 2 and 7). It reads
+them and writes nothing. No hub.json: `NO HUB CONFIG <path>` (exit 3); one that exists but
+cannot be read (a folder, no access): exit 1. Files are UTF-8 JSON, a
+BOM allowed; an unknown key anywhere, or a key twice in one object, is refused (a misspelt key
+would otherwise be ignored).
+  hub.json   repo (equal to R), checkout and ci {mode: cloud-first|hybrid|local-only,
+             status_context_prefix} (both without secrets), daemon_idle_env, jobs (at least one; a name is letters,
+             digits, - and _). Each job:
+    class          heavy-emulator, build-gate, build-quick, office, vm-gate or bench: a preset of
+                   cpu, ws_gb, commit_gb, pool and resources (CLASSES; placeholder numbers until
+                   history measures them). bench takes every CPU and the resource `machine`.
+    backend        posix or windows, the backends lipok_runner.py spawns; wsl, docker and gha
+                   are refused as not built yet.
+    cmd            one line (no line-break character at all), without secrets (below).
+    resources      lock names, as lipok.py takes them (lower-case letters, digits, dashes), once
+                   each; `machine` only for bench.
+    env            NAME: one-line value, without secrets; no two names that differ only in case.
+    timeout_min    a whole number in 1..10080.   publish_status  true or false.
+    result         {exit_code: true|false, last_line: one line}; at least one signal; default
+                   {exit_code: true}.
+    cleanup        {container_label: true|false}: stop the containers labelled with the job.
+    probes         name: one-line command (a tool version), without secrets.
+    cpu ws_gb commit_gb pool   override the class: cpu above 0 up to 1024, GB 0..4096, a pool
+                   name or null.
+    daemon_policy  none (default), keep, or idle:<min> (1..1440). idle needs a daemon_idle_env
+                   table, the job's or the file's: NAME: template, where {min}, {s} and {ms}
+                   become the idle time; a variable the job's env already has gets the
+                   text after its value (a name that differs from it only in case is refused). The hub knows no tool: the variables and the text that
+                   sets a tool's daemon idle timeout are the repository's data.
+  A secret: a NAME=value, -Dname=value, --name=value or `--name value` (words split as a POSIX
+  shell splits them) whose name ends in token, secret, password, api key, private key, access
+  key, secret key or credential(s) after a start, `_`, `.` or `-`, or in pwd after `_`, `.` or
+  `-` (GITHUB_TOKEN, db.password, MYSQL_PWD; not --token-file, --password-stdin,
+  credential.helper, PWD), with a literal value; an env variable with such a name and a
+  literal value; a value shaped like a known token kind, a private key, or a URL with a
+  literal password. $VAR, ${VAR}, ${VAR:-x}, $(cmd), $env:VAR, %VAR% and
+  <placeholder> are not literals and pass; whether they are expanded is the backend's business
+  (the runner spawns without a shell). A pattern check: a literal secret under a neutral name
+  passes, and a harmless value under a secret's name is refused. A reason quotes a value only
+  when it is a number, a bool, null or a short string that is not secret-looking, and escapes
+  every character that is not printable (a key with a line break cannot forge a last line).
+  machine.json  cpu, ws_gb, commit_gb (above 0), guard {min_available_gb 0..4096,
+             max_commit_pct above 0 up to 100}, pools {name: {cpu, ws_gb, commit_gb above 0}},
+             priorities (distinct names), starvation_min (1..10080). Every pool a job resolves
+             to must be one of its pools.
+  Last line: `CONFIG OK` (exit 0) or `CONFIG FAIL <reasons joined by "; ">` (exit 4), each
+  reason also on its own line above; with --json the record (t, repo, hub, machine, jobs, ok,
+  reasons), jobs mapping each job of a passing hub.json to its resolved form.
+  load_job(repo, job, home=None), for `hub run`: the resolved job {repo, job, class, backend,
+  cmd, checkout, vector {cpu, ws_gb, commit_gb, pool, resources}, env, timeout_min, result,
+  cleanup, probes, daemon_policy, publish_status}: the class preset with the job's numbers
+  over it, the class's and the job's resources sorted, and for idle:<min> the idle table added
+  to env (after the job's own value of a variable). Raises ConfigNotFound (no hub.json or no
+  such job), ConfigInvalid (.reasons: the file fails this check), Usage (a bad repo or job
+  name), OSError (unreadable; a folder at once).
+
 Importing this module is safe on every OS and under `python -I`: it imports nothing from
 lipok.py or lipok_runner.py at import time and no Windows-only module.
 """
@@ -116,6 +173,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import sys
 import time
 from datetime import datetime, timezone
@@ -1732,7 +1790,527 @@ def cmd_why(args):
     return 0
 
 
-IMPLEMENTED = {"sample": cmd_sample, "mcp": cmd_mcp, "status": cmd_status, "why": cmd_why}
+# --- hub.json and machine.json: hub config-check, load_job ---------------------------------------
+
+# Classes are named presets of a job's vector (architecture section 1). The numbers are
+# placeholders until measured history replaces them; a job may override any of them. "all" takes
+# every CPU: the class drains the machine, through the reserved resource `machine`.
+CLASSES = {
+    "heavy-emulator": {"cpu": 7, "ws_gb": 6, "commit_gb": 12, "pool": None, "resources": []},
+    "build-gate": {"cpu": 4, "ws_gb": 3, "commit_gb": 5, "pool": None, "resources": []},
+    "build-quick": {"cpu": 2, "ws_gb": 2, "commit_gb": 3, "pool": None, "resources": []},
+    "office": {"cpu": 1, "ws_gb": 1, "commit_gb": 1, "pool": None, "resources": []},
+    "vm-gate": {"cpu": 4, "ws_gb": 4, "commit_gb": 5, "pool": "wsl-vm", "resources": []},
+    "bench": {"cpu": "all", "ws_gb": None, "commit_gb": None, "pool": None, "resources": ["machine"]},
+}
+# The backends lipok_runner.py spawns today: a Job Object on Windows, a process group elsewhere.
+# The architecture's wsl, docker and gha backends are refused until they are built.
+BACKENDS = ("posix", "windows")
+LATER_BACKENDS = ("docker", "gha", "wsl")
+REPO_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")   # lipok.py's project_dir rule
+JOB_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
+ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+PROBE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
+POOL_NAME = LOCK_NAME
+CI_MODES = ("cloud-first", "hybrid", "local-only")
+DAEMON_POLICY = re.compile(r"none|keep|idle:([0-9]{1,5})")
+IDLE_MARKS = {"{min}": 1, "{s}": 60, "{ms}": 60000}   # an idle template's placeholders, per minute
+CPU_MAX = 1024          # logical threads
+GB_MAX = 4096           # ws_gb, commit_gb
+TIMEOUT_MAX = 10080     # timeout_min: a week
+IDLE_MAX = 1440         # idle:<min>: a day
+TOP_KEYS = ("repo", "checkout", "ci", "jobs", "daemon_idle_env")
+JOB_KEYS = ("class", "backend", "cmd", "resources", "env", "timeout_min", "result", "cleanup",
+            "probes", "daemon_policy", "daemon_idle_env", "publish_status", "cpu", "ws_gb",
+            "commit_gb", "pool")
+MACHINE_KEYS = ("cpu", "ws_gb", "commit_gb", "guard", "pools", "priorities", "starvation_min")
+# Secrets: a name that says so, with a literal value; a value shaped like a known token kind.
+# A secret's name ends in one of these words, after a start, `_`, `.` or `-`: GITHUB_TOKEN,
+# db.password, api-key, MYSQL_PWD; not TOKENIZERS_PARALLELISM, credential.helper, --token-file,
+# --password-stdin, PWD.
+SECRET_NAME = re.compile(r"(?i)(?:^|[_.-])(?:token|secret|passw(?:or)?d|passwd|api[_.-]?key|"
+                         r"private[_.-]?key|access[_.-]?key|secret[_.-]?key|credentials?)$|[_.-]pwd$")
+SECRET_SHAPE = re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|glpat-[\w-]{20,}|"
+                          r"xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9_-]{20,}|"
+                          r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
+URL_PASSWORD = re.compile(r"[A-Za-z][\w+.-]*://[^/@\s:]+:([^/@\s]+)@")
+# Not a literal: $VAR, ${VAR}, ${VAR:-default}, $(command), $env:VAR, %VAR%, <placeholder>.
+REFERENCE = re.compile(r"\$[A-Za-z_]\w*|\$\{[A-Za-z_]\w*(?::?[-=?+][^}]*)?\}|\$\(.*\)|"
+                       r"\$env:[A-Za-z_]\w*|%[A-Za-z_]\w*%|<[A-Za-z_][\w-]*>")
+
+
+class ConfigNotFound(Exception):
+    """hub.json is missing, or names no such job (exit 3)."""
+
+
+class ConfigInvalid(Exception):
+    """hub.json does not pass config-check; .reasons lists why (exit 4)."""
+
+    def __init__(self, reasons):
+        super().__init__("; ".join(reasons))
+        self.reasons = reasons
+
+
+def hub_paths(repo, home=None):
+    """(hub.json, machine.json) for `repo` under `home` (default <LIPOK_HOME>)."""
+    if not isinstance(repo, str) or not REPO_NAME.fullmatch(repo):
+        raise Usage(f"--repo must be owner/name, got {_val(repo)}")
+    home = lipok_home() if home is None else pathlib.Path(home)
+    return home / "projects" / repo.replace("/", "-") / "hub.json", home / "hub" / "machine.json"
+
+
+def _number(v, lo, hi, whole=False, above=False):
+    """True when v is a JSON number (not a bool) in lo..hi; `above` makes lo exclusive, `whole`
+    requires an integer. NaN and infinities fail the comparisons (json.loads accepts them)."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return False
+    if whole and not (isinstance(v, int) or float(v).is_integer()):
+        return False
+    return (v > lo if above else v >= lo) and v <= hi
+
+
+def _line(v):
+    return isinstance(v, str) and v.strip() != "" and v.splitlines() == [v] and "\0" not in v
+
+
+def _printable(reasons):
+    """Reasons with every character that is not printable escaped: a key (a job, env or pool
+    name) goes into a reason as it stands, and a line break in it must not forge a last line."""
+    return ["".join(c if c.isprintable() else ascii(c)[1:-1] for c in r) for r in reasons]
+
+
+def _val(v):
+    """A value for a reason: the repr of a number, a bool, null or a short string that
+    secret_findings does not flag; anything else (a long or secret-looking string, a list, an
+    object) is described, so no reason prints a secret held in it."""
+    if isinstance(v, str):
+        if len(v) > 60 or secret_findings(v):
+            return f"a string of {len(v)} characters"
+        return repr(v)
+    if v is None or isinstance(v, (bool, int, float)):
+        return repr(v)
+    return "a list" if isinstance(v, list) else "an object" if isinstance(v, dict) else f"a {type(v).__name__}"
+
+
+def _shape(v):
+    """What a refused value is, without its text (a cmd or an env value may hold a secret)."""
+    if isinstance(v, str):
+        return "an empty string" if not v.strip() else "a string with a line break or NUL"
+    return "an empty object" if v == {} else ("null" if v is None else type(v).__name__)
+
+
+def secret_findings(text):
+    """Why `text` (a cmd, an env or probe value) looks like it holds a secret: a list of short
+    reasons that never repeat the value. A NAME=value, -Dname=value or --name=value word, or
+    `--name value`, whose name says token, secret, password, api key, private key, access key
+    or credential (the last word of the name), with a literal value (REFERENCE: not a literal);
+    or a value shaped like a known token kind or a URL with a literal password. Words are split as a POSIX
+    shell splits them."""
+    out = []
+    if SECRET_SHAPE.search(text) or any(not REFERENCE.fullmatch(p) for p in URL_PASSWORD.findall(text)):
+        out.append("a value shaped like a token, a private key or a URL password")
+    try:
+        words = shlex.split(text)
+    except ValueError:   # an unclosed quote: words as they stand
+        words = [w.strip("\"'") for w in text.split()]
+    for i, w in enumerate(words):
+        m = re.fullmatch(r"(?:-D|--?)?([A-Za-z0-9_.-]+)=(.*)", w, re.S)
+        if m and SECRET_NAME.search(m.group(1)) and m.group(2) and not REFERENCE.fullmatch(m.group(2)):
+            out.append(f"{m.group(1)} is given a literal value")
+            continue
+        m = re.fullmatch(r"--?([A-Za-z0-9_.-]+)", w)
+        if m and SECRET_NAME.search(m.group(1)) and i + 1 < len(words):
+            nxt = words[i + 1]
+            if nxt and not nxt.startswith("-") and not REFERENCE.fullmatch(nxt):
+                out.append(f"{w} is given a literal value")
+    return out
+
+
+def _idle_template(where, table, reasons):
+    if not isinstance(table, dict) or not table:
+        reasons.append(f"{where}: an object of NAME: template, not {_shape(table)}")
+        return
+    if len({k.upper() for k in table}) != len(table):
+        reasons.append(f"{where}: two names differ only in case (one variable on Windows)")
+    for name, tpl in table.items():
+        if not ENV_NAME.fullmatch(name):
+            reasons.append(f"{where}: {_val(name)} is not an environment variable name")
+        if not _line(tpl):
+            reasons.append(f"{where}.{name}: a one-line string, not {_shape(tpl)}")
+            continue
+        rest = tpl
+        for mark in IDLE_MARKS:
+            rest = rest.replace(mark, "")
+        if "{" in rest or "}" in rest:
+            reasons.append(f"{where}.{name}: placeholders are {{min}}, {{s}} and {{ms}} only")
+        elif rest == tpl:
+            reasons.append(f"{where}.{name}: names no placeholder ({{min}}, {{s}} or {{ms}})")
+        for why in secret_findings(tpl):
+            reasons.append(f"{where}.{name}: looks like a secret ({why})")
+
+
+def _check_job(name, job, has_top_idle, reasons, top_table=None):
+    at = f"jobs.{name}"
+    if not JOB_NAME.fullmatch(name):
+        reasons.append(f"{at}: a job name is letters, digits, '-' and '_', starting with a letter or digit")
+    if not isinstance(job, dict):
+        reasons.append(f"{at}: an object, not {type(job).__name__}")
+        return
+    for k in job:
+        if k not in JOB_KEYS:
+            reasons.append(f"{at}: unknown key {_val(k)}")
+    cls = job.get("class")
+    if not isinstance(cls, str) or cls not in CLASSES:
+        reasons.append(f"{at}.class: {_val(cls)} is not a class ({', '.join(CLASSES)})")
+    backend = job.get("backend")
+    if backend in LATER_BACKENDS:
+        reasons.append(f"{at}.backend: {backend} is not built yet ({', '.join(BACKENDS)})")
+    elif backend not in BACKENDS:
+        reasons.append(f"{at}.backend: {_val(backend)} is not a backend ({', '.join(BACKENDS)})")
+    cmd = job.get("cmd")
+    if not _line(cmd):
+        reasons.append(f"{at}.cmd: a one-line command, not {_shape(cmd)}")
+    else:
+        for why in secret_findings(cmd):
+            reasons.append(f"{at}.cmd: looks like a secret ({why})")
+    res = job.get("resources", [])
+    if not isinstance(res, list):
+        reasons.append(f"{at}.resources: a list of lock names, not {type(res).__name__}")
+    else:
+        for r in res:
+            if not isinstance(r, str) or not LOCK_NAME.fullmatch(r):
+                reasons.append(f"{at}.resources: {_val(r)} is not a lock name (lower-case letters, digits, dashes)")
+        if len([r for r in res if isinstance(r, str)]) != len({r for r in res if isinstance(r, str)}):
+            reasons.append(f"{at}.resources: a name is listed twice")
+        if "machine" in res and cls != "bench":
+            reasons.append(f"{at}.resources: machine is reserved for the bench class")
+    env = job.get("env", {})
+    if not isinstance(env, dict):
+        reasons.append(f"{at}.env: an object of NAME: value, not {type(env).__name__}")
+    else:
+        if len({k.upper() for k in env}) != len(env):
+            reasons.append(f"{at}.env: two names differ only in case (one variable on Windows)")
+        for k, v in env.items():
+            if not ENV_NAME.fullmatch(k):
+                reasons.append(f"{at}.env: {_val(k)} is not an environment variable name")
+            if not isinstance(v, str) or (v and v.splitlines() != [v]) or "\0" in v:
+                reasons.append(f"{at}.env.{k}: a one-line string")
+                continue
+            if SECRET_NAME.search(k) and v and not REFERENCE.fullmatch(v):
+                reasons.append(f"{at}.env.{k}: looks like a secret (a secret's name with a literal value)")
+            for why in secret_findings(v):
+                reasons.append(f"{at}.env.{k}: looks like a secret ({why})")
+    if "timeout_min" in job and not _number(job["timeout_min"], 1, TIMEOUT_MAX, whole=True):
+        reasons.append(f"{at}.timeout_min: a whole number of minutes in 1..{TIMEOUT_MAX}, not {_val(job['timeout_min'])}")
+    result = job.get("result", {"exit_code": True})
+    if not isinstance(result, dict):
+        reasons.append(f"{at}.result: an object {{exit_code, last_line}}, not {type(result).__name__}")
+    else:
+        for k in result:
+            if k not in ("exit_code", "last_line"):
+                reasons.append(f"{at}.result: unknown key {_val(k)}")
+        if not isinstance(result.get("exit_code", False), bool):
+            reasons.append(f"{at}.result.exit_code: true or false, not {_val(result['exit_code'])}")
+        if "last_line" in result and not _line(result["last_line"]):
+            reasons.append(f"{at}.result.last_line: a one-line string, not {_val(result['last_line'])}")
+        if result.get("exit_code", False) is False and "last_line" not in result:
+            reasons.append(f"{at}.result: names no signal (exit_code true, or a last_line)")
+    cleanup = job.get("cleanup", {})
+    if not isinstance(cleanup, dict):
+        reasons.append(f"{at}.cleanup: an object {{container_label}}, not {type(cleanup).__name__}")
+    else:
+        for k in cleanup:
+            if k != "container_label":
+                reasons.append(f"{at}.cleanup: unknown key {_val(k)}")
+        if not isinstance(cleanup.get("container_label", False), bool):
+            reasons.append(f"{at}.cleanup.container_label: true or false, not {_val(cleanup['container_label'])}")
+    probes = job.get("probes", {})
+    if not isinstance(probes, dict):
+        reasons.append(f"{at}.probes: an object of name: command, not {type(probes).__name__}")
+    else:
+        for k, v in probes.items():
+            if not PROBE_NAME.fullmatch(k):
+                reasons.append(f"{at}.probes: {_val(k)} is not a probe name")
+            if not _line(v):
+                reasons.append(f"{at}.probes.{k}: a one-line command, not {_shape(v)}")
+                continue
+            for why in secret_findings(v):
+                reasons.append(f"{at}.probes.{k}: looks like a secret ({why})")
+    if "publish_status" in job and not isinstance(job["publish_status"], bool):
+        reasons.append(f"{at}.publish_status: true or false, not {_val(job['publish_status'])}")
+    for k in ("cpu", "ws_gb", "commit_gb"):
+        hi = CPU_MAX if k == "cpu" else GB_MAX
+        if k in job and not _number(job[k], 0, hi, above=(k == "cpu")):
+            span = f"above 0, at most {hi}" if k == "cpu" else f"in 0..{hi}"
+            reasons.append(f"{at}.{k}: a number {span}, not {_val(job[k])}")
+    if "pool" in job and job["pool"] is not None and not (isinstance(job["pool"], str) and POOL_NAME.fullmatch(job["pool"])):
+        reasons.append(f"{at}.pool: a pool name (lower-case letters, digits, dashes) or null, not {_val(job['pool'])}")
+    if "daemon_idle_env" in job:
+        _idle_template(f"{at}.daemon_idle_env", job["daemon_idle_env"], reasons)
+    policy = job.get("daemon_policy", "none")
+    m = DAEMON_POLICY.fullmatch(policy) if isinstance(policy, str) else None
+    if not m:
+        reasons.append(f"{at}.daemon_policy: none, keep or idle:<min>, not {_val(policy)}")
+    elif m.group(1) is not None:
+        if not 1 <= int(m.group(1)) <= IDLE_MAX:
+            reasons.append(f"{at}.daemon_policy: idle minutes in 1..{IDLE_MAX}, not {m.group(1)}")
+        if "daemon_idle_env" not in job and not has_top_idle:
+            reasons.append(f"{at}.daemon_policy: {policy} needs a daemon_idle_env table (the job's or the file's)")
+        table = job.get("daemon_idle_env", top_table)
+        env = job.get("env", {})
+        if isinstance(table, dict) and isinstance(env, dict):
+            for var in table:
+                for k in env:
+                    if k != var and k.upper() == var.upper():
+                        reasons.append(f"{at}.env.{k}: differs only in case from the idle table's {var}")
+
+
+def check_hub(data, repo):
+    """The reasons the parsed hub.json `data` fails, for `repo`; [] when it passes."""
+    if not isinstance(data, dict):
+        return [f"hub.json: a JSON object, not {type(data).__name__}"]
+    reasons = []
+    for k in data:
+        if k not in TOP_KEYS:
+            reasons.append(f"unknown key {_val(k)}")
+    if data.get("repo") != repo:
+        reasons.append(f"repo: {_val(data.get('repo'))} is not {repo}")
+    if "checkout" in data and not _line(data["checkout"]):
+        reasons.append(f"checkout: a one-line path, not {_val(data['checkout'])}")
+    elif "checkout" in data:
+        for why in secret_findings(data["checkout"]):
+            reasons.append(f"checkout: looks like a secret ({why})")
+    ci = data.get("ci", {})
+    if not isinstance(ci, dict):
+        reasons.append(f"ci: an object {{mode, status_context_prefix}}, not {type(ci).__name__}")
+    else:
+        for k in ci:
+            if k not in ("mode", "status_context_prefix"):
+                reasons.append(f"ci: unknown key {_val(k)}")
+        if "mode" in ci and ci["mode"] not in CI_MODES:
+            reasons.append(f"ci.mode: {_val(ci['mode'])} is not one of {', '.join(CI_MODES)}")
+        if "status_context_prefix" in ci and not _line(ci["status_context_prefix"]):
+            reasons.append(f"ci.status_context_prefix: a one-line string, not {_val(ci['status_context_prefix'])}")
+        elif "status_context_prefix" in ci:
+            for why in secret_findings(ci["status_context_prefix"]):
+                reasons.append(f"ci.status_context_prefix: looks like a secret ({why})")
+    has_top_idle = "daemon_idle_env" in data   # a broken table is refused once, here
+    if has_top_idle:
+        _idle_template("daemon_idle_env", data["daemon_idle_env"], reasons)
+    jobs = data.get("jobs")
+    if not isinstance(jobs, dict) or not jobs:
+        reasons.append("jobs: an object with at least one job")
+    else:
+        for name, job in jobs.items():
+            _check_job(name, job, has_top_idle, reasons, data.get("daemon_idle_env"))
+    return _printable(reasons)
+
+
+def check_machine(data, pools_used=()):
+    """The reasons the parsed machine.json `data` fails; [] when it passes. `pools_used` are the
+    pools hub.json's jobs resolve to: each must be one of machine.json's pools."""
+    if not isinstance(data, dict):
+        return [f"machine.json: a JSON object, not {type(data).__name__}"]
+    reasons = []
+    for k in data:
+        if k not in MACHINE_KEYS:
+            reasons.append(f"machine.json: unknown key {_val(k)}")
+    for k in ("cpu", "ws_gb", "commit_gb"):
+        hi = CPU_MAX if k == "cpu" else GB_MAX
+        if not _number(data.get(k), 0, hi, above=True):
+            reasons.append(f"machine.json {k}: a number above 0, at most {hi}, not {_val(data.get(k))}")
+    guard = data.get("guard", {})
+    if not isinstance(guard, dict):
+        reasons.append(f"machine.json guard: an object, not {type(guard).__name__}")
+    else:
+        for k in guard:
+            if k not in ("min_available_gb", "max_commit_pct"):
+                reasons.append(f"machine.json guard: unknown key {_val(k)}")
+        if "min_available_gb" in guard and not _number(guard["min_available_gb"], 0, GB_MAX):
+            reasons.append(f"machine.json guard.min_available_gb: a number in 0..{GB_MAX}, not {_val(guard['min_available_gb'])}")
+        if "max_commit_pct" in guard and not _number(guard["max_commit_pct"], 0, 100, above=True):
+            reasons.append(f"machine.json guard.max_commit_pct: a number above 0, at most 100, not {_val(guard['max_commit_pct'])}")
+    pools = data.get("pools", {})
+    if not isinstance(pools, dict):
+        reasons.append(f"machine.json pools: an object of name: budget, not {type(pools).__name__}")
+        pools, pools_used = {}, ()   # no second reason for the same broken key
+    for name, b in pools.items():
+        if not POOL_NAME.fullmatch(name):
+            reasons.append(f"machine.json pools: {_val(name)} is not a pool name")
+        if not isinstance(b, dict) or not b:
+            reasons.append(f"machine.json pools.{name}: an object of cpu, ws_gb, commit_gb")
+            continue
+        for k, v in b.items():
+            hi = CPU_MAX if k == "cpu" else GB_MAX
+            if k not in ("cpu", "ws_gb", "commit_gb"):
+                reasons.append(f"machine.json pools.{name}: unknown key {_val(k)}")
+            elif not _number(v, 0, hi, above=True):
+                reasons.append(f"machine.json pools.{name}.{k}: a number above 0, at most {hi}, not {_val(v)}")
+    for p in sorted(set(pools_used)):
+        if p not in pools:
+            reasons.append(f"machine.json pools: no pool {_val(p)}, which a job runs in")
+    pr = data.get("priorities", ["default"])
+    if (not isinstance(pr, list) or not pr or not all(isinstance(x, str) and JOB_NAME.fullmatch(x) for x in pr)
+            or len(set(pr)) != len(pr)):
+        reasons.append(f"machine.json priorities: a non-empty list of distinct names, not {_val(pr)}")
+    if "starvation_min" in data and not _number(data["starvation_min"], 1, TIMEOUT_MAX, whole=True):
+        reasons.append(f"machine.json starvation_min: a whole number of minutes in 1..{TIMEOUT_MAX}, not {_val(data['starvation_min'])}")
+    return _printable(reasons)
+
+
+def _no_duplicates(pairs):
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            raise ValueError(f"duplicate key {k!r}")
+        out[k] = v
+    return out
+
+
+def _load_json(path, label):
+    """(data, None), or (None, reason) when the file is not UTF-8 JSON, repeats a key in one
+    object, or nests too deep to parse. OSError propagates (IsADirectoryError at once for a
+    folder: Windows would refuse its read as PermissionError, which _text retries)."""
+    if path.is_dir():
+        raise IsADirectoryError(f"{path.as_posix()} is a folder")
+    try:
+        return json.loads(_text(path), object_pairs_hook=_no_duplicates), None
+    except (ValueError, RecursionError) as e:
+        return None, f"{label}: not valid JSON ({type(e).__name__}: {e})"
+
+
+def resolve_job(data, repo, name):
+    """The job `name` of a hub.json that passed check_hub, resolved (see load_job)."""
+    job = data["jobs"][name]
+    cls = CLASSES[job["class"]]
+    vector = {k: job.get(k, cls[k]) for k in ("cpu", "ws_gb", "commit_gb", "pool")}
+    vector["resources"] = sorted(set(cls["resources"]) | set(job.get("resources", [])))
+    env = dict(job.get("env", {}))
+    policy = job.get("daemon_policy", "none")
+    if policy.startswith("idle:"):
+        minutes = int(policy[5:])
+        table = job.get("daemon_idle_env", data.get("daemon_idle_env"))
+        for var, tpl in table.items():
+            value = tpl
+            for mark, per in IDLE_MARKS.items():
+                value = value.replace(mark, str(minutes * per))
+            # appended to the job's own value with a space, as options variables take it
+            env[var] = f"{env[var]} {value}" if env.get(var) else value
+    result = job.get("result", {"exit_code": True})
+    return {
+        "repo": repo, "job": name, "class": job["class"], "backend": job["backend"],
+        "cmd": job["cmd"], "checkout": data.get("checkout"), "vector": vector, "env": env,
+        "timeout_min": None if job.get("timeout_min") is None else int(job["timeout_min"]),
+        "result": {"exit_code": result.get("exit_code", False), "last_line": result.get("last_line")},
+        "cleanup": {"container_label": job.get("cleanup", {}).get("container_label", False)},
+        "probes": dict(job.get("probes", {})), "daemon_policy": policy,
+        "publish_status": job.get("publish_status", False),
+    }
+
+
+def load_job(repo, job, home=None):
+    """The job `job` of `repo`'s hub.json under `home` (default <LIPOK_HOME>), resolved:
+    {repo, job, class, backend, cmd, checkout, vector {cpu, ws_gb, commit_gb, pool, resources},
+    env, timeout_min, result {exit_code, last_line}, cleanup {container_label}, probes,
+    daemon_policy, publish_status}. The vector is the class's preset with the job's own numbers
+    over it; resources are the class's and the job's, sorted. daemon_policy idle:<min> adds the
+    job's daemon_idle_env table (else the file's) to env, each template's {min}, {s} and {ms}
+    filled in, after the job's own value of that variable when it has one. Raises Usage (bad
+    repo, a job name that is not a string), ConfigNotFound (no hub.json, or no such job), ConfigInvalid (the file fails
+    config-check), OSError (unreadable). machine.json is not read: pools and budgets are
+    checked by config-check and by admission, not here."""
+    if not isinstance(job, str):
+        raise Usage(f"a job name is a string, not {type(job).__name__}")
+    path, _ = hub_paths(repo, home)
+    if not path.exists():
+        raise ConfigNotFound(f"NO HUB CONFIG {path.as_posix()}")
+    data, bad = _load_json(path, "hub.json")
+    reasons = [bad] if bad else check_hub(data, repo)
+    if reasons:
+        raise ConfigInvalid(reasons)
+    if job not in data["jobs"]:
+        raise ConfigNotFound(f"NO JOB {job} in {path.as_posix()}")
+    return resolve_job(data, repo, job)
+
+
+def config_check(repo, home=None):
+    """The record `hub config-check` prints: {t, repo, hub, machine, jobs, ok, reasons}; jobs maps
+    each job of a file that passes to its resolved form. Raises ConfigNotFound with no hub.json."""
+    path, mpath = hub_paths(repo, home)
+    if not path.exists():
+        raise ConfigNotFound(f"NO HUB CONFIG {path.as_posix()}")
+    data, bad = _load_json(path, "hub.json")
+    reasons = [bad] if bad else check_hub(data, repo)
+    jobs = {}
+    if not reasons:
+        jobs = {n: resolve_job(data, repo, n) for n in data["jobs"]}
+    machine = None
+    if mpath.exists():
+        machine = mpath.as_posix()
+        mdata, mbad = _load_json(mpath, "machine.json")
+        pools = [j["vector"]["pool"] for j in jobs.values() if j["vector"]["pool"]]
+        reasons += [mbad] if mbad else check_machine(mdata, pools)
+    return {"t": _iso(time.time()), "repo": repo, "hub": path.as_posix(), "machine": machine,
+            "jobs": jobs, "ok": not reasons, "reasons": reasons}
+
+
+def _config_lines(rec):
+    lines = [f"hub.json      {rec['hub']}",
+             f"machine.json  {rec['machine'] or 'none (not checked)'}"]
+    for n, j in rec["jobs"].items():
+        v = j["vector"]
+        ws, commit = ("-" if x is None else x for x in (v["ws_gb"], v["commit_gb"]))
+        lines.append(f"  {n}: {j['class']} on {j['backend']}, cpu {v['cpu']} ws {ws} GB "
+                     f"commit {commit} GB, resources {','.join(v['resources']) or '-'}, "
+                     f"timeout {j['timeout_min'] or '-'} min, daemon {j['daemon_policy']}")
+    lines += [f"  - {r}" for r in rec["reasons"]]
+    lines.append("CONFIG OK" if rec["ok"] else "CONFIG FAIL " + "; ".join(rec["reasons"]))
+    return lines
+
+
+def cmd_config_check(args):
+    if args in (["--help"], ["-h"]):
+        print(help_text("config-check"))
+        return 0
+    use = "hub config-check --repo R [--json]"
+    repo, as_json = None, False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--json":
+            as_json = True
+        elif a == "--repo" or a.startswith("--repo="):
+            if repo is not None:
+                raise Usage(f"{use}: --repo given twice")
+            if a == "--repo":
+                if i + 1 >= len(args):
+                    raise Usage(f"{use}: --repo needs owner/name")
+                i += 1
+                repo = args[i]
+            else:
+                repo = a[len("--repo="):]
+        else:
+            raise Usage(f"{use}: unknown argument {a}")
+        i += 1
+    if repo is None:
+        raise Usage(f"{use}: --repo is required")
+    try:
+        hub_paths(repo)
+    except Usage as e:
+        raise Usage(f"{use}: {e}")
+    try:
+        rec = config_check(repo)
+    except ConfigNotFound as e:
+        print(str(e))
+        return 3
+    except OSError as e:
+        raise Broken(f"ERROR cannot read the hub configuration: {type(e).__name__}: {e}")
+    print(json.dumps(rec) if as_json else "\n".join(_config_lines(rec)))
+    return 0 if rec["ok"] else 4
+
+
+IMPLEMENTED = {"sample": cmd_sample, "mcp": cmd_mcp, "status": cmd_status, "why": cmd_why,
+               "config-check": cmd_config_check}
 
 
 def main(argv):

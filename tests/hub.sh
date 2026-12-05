@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Tests for lipok_hub.py: the command table, the stubs of the commands not built yet, `hub sample`,
 # `hub mcp` and `hub status --unmanaged/--orphans` (live on the running OS, plus fixtures and a
-# fake docker for the parts CI cannot reach), and `hub why <lock>` on lock folders in the temp
-# LIPOK_HOME.
+# fake docker for the parts CI cannot reach), `hub why <lock>` on lock folders in the temp
+# LIPOK_HOME, and `hub config-check` with load_job on hub.json and machine.json files there.
 # Usage: bash tests/hub.sh <path to lipok_hub.py> <empty test dir>
 set -u
 PY="$1"; T="$2"
@@ -22,7 +22,7 @@ H=(python -I "$T/a b/lipok_hub.py")
 
 # The table of docs/resource-hub/architecture.md, "CLI".
 CMDS="run reserve release heartbeat status why sample report mcp reap config-check"
-STUBS="run reserve release heartbeat status report reap config-check"   # status: without --orphans/--unmanaged
+STUBS="run reserve release heartbeat status report reap"   # status: without --orphans/--unmanaged
 for c in $STUBS; do
   t "stub-$c" 2 "NOT IMPLEMENTED hub $c" -- "${H[@]}" "$c"
   t "stub-$c-args" 2 "NOT IMPLEMENTED hub $c" -- "${H[@]}" "$c" --repo o/r --json
@@ -897,6 +897,290 @@ elif check == "why-fixture":
     after = snap()
     after.pop("afile")
     assert after == before, sorted(set(after.items()) ^ set(before.items()))
+elif check == "config-fixture":
+    # <dir>: hub.json rules on parsed data (one break per rule, each refused with its own
+    # reason), the resolved job, and load_job on files in <dir> (a home of its own).
+    import copy, json, pathlib
+    home = pathlib.Path(expected[0])
+    spec = importlib.util.spec_from_file_location("lipok", os.path.join(os.path.dirname(path), "lipok.py"))
+    L = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(L)   # test-only: the hub itself never imports lipok.py
+    assert m.LOCK_NAME.pattern == L.RES_RE, (m.LOCK_NAME.pattern, L.RES_RE)
+    for repo in ("o/r", "a.b/c_d-e", "o", "o/r/x", "", "o/r s", "/r", "o/"):
+        try:
+            L.project_dir(repo); lip = True
+        except L.Usage:
+            lip = False
+        try:
+            m.hub_paths(repo, home); hub = True
+        except m.Usage:
+            hub = False
+        assert lip == hub, (repo, lip, hub)
+    base = {
+        "repo": "o/r", "checkout": "/c", "ci": {"mode": "hybrid", "status_context_prefix": "local/"},
+        "daemon_idle_env": {"TOOL_OPTS": "-Dtool.idle={ms}", "OTHER_OPTS": "idle={min}m,{s}s"},
+        "jobs": {
+            "gate": {"class": "build-gate", "backend": "windows", "cmd": "bash scripts/gate.sh <out>",
+                     "resources": ["build-install"], "env": {"TOOL_OPTS": "-Xmx2g", "API_TOKEN": "$API_TOKEN"},
+                     "timeout_min": 45, "result": {"exit_code": True, "last_line": "GATE PASS"},
+                     "cleanup": {"container_label": True}, "probes": {"tool": "tool --version"},
+                     "publish_status": True, "daemon_policy": "idle:3"},
+            "quick": {"class": "build-quick", "backend": "posix", "cmd": "sh quick.sh --password %PW%"},
+            "bench_1": {"class": "bench", "backend": "posix", "cmd": "b", "resources": ["gpu"],
+                        "result": {"last_line": "DONE"}, "daemon_policy": "keep"},
+            "vm": {"class": "vm-gate", "backend": "posix", "cmd": "v", "cpu": 2.5, "ws_gb": 0,
+                   "pool": None, "daemon_policy": "idle:1",
+                   "daemon_idle_env": {"JOB_OPTS": "t={s}"}},
+        },
+    }
+    assert m.check_hub(base, "o/r") == [], m.check_hub(base, "o/r")
+    for n in base["jobs"]:
+        m.resolve_job(base, "o/r", n)
+    g = m.resolve_job(base, "o/r", "gate")
+    assert g["vector"] == {"cpu": 4, "ws_gb": 3, "commit_gb": 5, "pool": None, "resources": ["build-install"]}, g
+    assert g["env"] == {"TOOL_OPTS": "-Xmx2g -Dtool.idle=180000", "API_TOKEN": "$API_TOKEN",
+                        "OTHER_OPTS": "idle=3m,180s"}, g["env"]
+    assert g["result"] == {"exit_code": True, "last_line": "GATE PASS"} and g["timeout_min"] == 45
+    assert g["cleanup"] == {"container_label": True} and g["probes"] == {"tool": "tool --version"}
+    assert g["publish_status"] is True and g["daemon_policy"] == "idle:3" and g["checkout"] == "/c"
+    q = m.resolve_job(base, "o/r", "quick")
+    assert q["env"] == {} and q["daemon_policy"] == "none" and q["result"] == {"exit_code": True, "last_line": None}, q
+    assert q["cleanup"] == {"container_label": False} and q["publish_status"] is False and q["timeout_min"] is None
+    b = m.resolve_job(base, "o/r", "bench_1")
+    assert b["vector"] == {"cpu": "all", "ws_gb": None, "commit_gb": None, "pool": None,
+                           "resources": ["gpu", "machine"]}, b
+    assert b["env"] == {} and b["result"] == {"exit_code": False, "last_line": "DONE"}, b
+    v = m.resolve_job(base, "o/r", "vm")
+    assert v["vector"] == {"cpu": 2.5, "ws_gb": 0, "commit_gb": 5, "pool": None, "resources": []}, v
+    assert v["env"] == {"JOB_OPTS": "t=60"}, v["env"]   # the job's table replaces the file's
+    v4 = copy.deepcopy(base); v4["jobs"]["gate"]["timeout_min"] = 5.0
+    assert m.check_hub(v4, "o/r") == [] and type(m.resolve_job(v4, "o/r", "gate")["timeout_min"]) is int
+    v2 = copy.deepcopy(base); del v2["jobs"]["vm"]["pool"]
+    assert m.resolve_job(v2, "o/r", "vm")["vector"]["pool"] == "wsl-vm"
+    # every class resolves, and only the class names of the architecture exist
+    assert sorted(m.CLASSES) == sorted(["heavy-emulator", "build-gate", "build-quick", "office", "vm-gate", "bench"])
+    def J(**kw):
+        return lambda d: d["jobs"]["gate"].update(kw)
+    def drop(k):
+        return lambda d: d["jobs"]["gate"].pop(k)
+    def top(**kw):
+        return lambda d: d.update(kw)
+    cases = [  # (name, mutation, a substring of the one reason expected)
+        ("top-unknown", top(extra=1), "unknown key 'extra'"),
+        ("repo-other", top(repo="o/x"), "repo: 'o/x' is not o/r"),
+        ("checkout-empty", top(checkout=""), "checkout: a one-line path"),
+        ("ci-type", top(ci=[]), "ci: an object"),
+        ("ci-mode", top(ci={"mode": "cloud"}), "ci.mode: 'cloud'"),
+        ("ci-key", top(ci={"mode": "hybrid", "x": 1}), "ci: unknown key 'x'"),
+        ("ci-prefix", top(ci={"status_context_prefix": ""}), "ci.status_context_prefix"),
+        ("jobs-empty", top(jobs={}), "jobs: an object with at least one job"),
+        ("jobs-list", top(jobs=[]), "jobs: an object with at least one job"),
+        ("job-name", lambda d: d["jobs"].update({"a/b": d["jobs"]["quick"]}), "jobs.a/b: a job name"),
+        ("job-type", lambda d: d["jobs"].update({"x": "cmd"}), "jobs.x: an object"),
+        ("job-key", J(prio=1), "jobs.gate: unknown key 'prio'"),
+        ("class", J(**{"class": "huge"}), "jobs.gate.class: 'huge' is not a class"),
+        ("class-missing", drop("class"), "jobs.gate.class: None is not a class"),
+        ("class-list", J(**{"class": ["x"]}), "jobs.gate.class: a list is not a class"),
+        ("class-object", J(**{"class": {}}), "jobs.gate.class: an object is not a class"),
+        ("backend", J(backend="vms"), "jobs.gate.backend: 'vms' is not a backend"),
+        ("backend-later", J(backend="docker"), "jobs.gate.backend: docker is not built yet"),
+        ("backend-missing", drop("backend"), "jobs.gate.backend: None"),
+        ("cmd-missing", drop("cmd"), "jobs.gate.cmd: a one-line command, not null"),
+        ("cmd-lines", J(cmd="a\nb"), "jobs.gate.cmd: a one-line command, not a string with a line break"),
+        ("cmd-secret-eq", J(cmd="run --token=abc123"), "jobs.gate.cmd: looks like a secret (token is given a literal value)"),
+        ("cmd-secret-d", J(cmd="run -Ddb.password=hunter2"), "looks like a secret (db.password is given"),
+        ("cmd-secret-sep", J(cmd="run --api-key abc"), "looks like a secret (--api-key is given"),
+        ("cmd-secret-shape", J(cmd="run ghp_" + "a" * 36), "looks like a secret (a value shaped like a token"),
+        ("cmd-secret-url", J(cmd="git clone https://u:p4ss@host/r"), "a URL password"),
+        ("cmd-secret-env", J(cmd="GITHUB_TOKEN=xyz run"), "GITHUB_TOKEN is given a literal value"),
+        ("res-type", J(resources="a"), "jobs.gate.resources: a list of lock names"),
+        ("res-name", J(resources=["Build"]), "jobs.gate.resources: 'Build' is not a lock name"),
+        ("res-dash", J(resources=["-a"]), "jobs.gate.resources: '-a' is not a lock name"),
+        ("res-int", J(resources=[1]), "jobs.gate.resources: 1 is not a lock name"),
+        ("res-twice", J(resources=["a", "a"]), "jobs.gate.resources: a name is listed twice"),
+        ("res-machine", J(resources=["machine"]), "jobs.gate.resources: machine is reserved for the bench class"),
+        ("env-type", J(env=["A=1"]), "jobs.gate.env: an object"),
+        ("env-name", J(env={"1A": "x"}), "jobs.gate.env: '1A' is not an environment variable name"),
+        ("env-value", J(env={"A": 1}), "jobs.gate.env.A: a one-line string"),
+        ("env-lines", J(env={"A": "x\ny"}), "jobs.gate.env.A: a one-line string"),
+        ("env-case", J(env={"Lang": "a", "LANG": "b"}), "jobs.gate.env: two names differ only in case"),
+        ("idle-case", top(daemon_idle_env={"X": "{ms}", "x": "{s}"}), "daemon_idle_env: two names differ only in case"),
+        ("idle-null", top(daemon_idle_env=None), "daemon_idle_env: an object of NAME: template, not null"),
+        ("timeout-token", J(timeout_min="ghp_" + "a" * 36), "jobs.gate.timeout_min: a whole number of minutes in 1..10080, not a string of 40 characters"),
+        ("ci-mode-long", top(ci={"mode": "x" * 61}), "ci.mode: a string of 61 characters"),
+        ("timeout-list-token", J(timeout_min=["ghp_" + "a" * 36]), "jobs.gate.timeout_min: a whole number of minutes in 1..10080, not a list"),
+        ("publish-object", J(publish_status={"k": "ghp_" + "a" * 36}), "jobs.gate.publish_status: true or false, not an object"),
+        ("job-name-break", lambda d: d["jobs"].update({"a\nCONFIG OK": d["jobs"]["quick"]}), "jobs.a\\nCONFIG OK: a job name"),
+        ("cmd-nel", J(cmd="a" + chr(0x85) + "b"), "jobs.gate.cmd: a one-line command, not a string with a line break"),
+        ("cmd-trailing-break", J(cmd="make test\n"), "jobs.gate.cmd: a one-line command, not a string with a line break"),
+        ("last-line-trailing-break", J(result={"exit_code": True, "last_line": "GATE PASS\n"}), "jobs.gate.result.last_line"),
+        ("env-trailing-break", J(env={"A": "v\r\n"}), "jobs.gate.env.A: a one-line string"),
+        ("env-idle-case", J(env={"Tool_Opts": "-Xmx1g"}), "jobs.gate.env.Tool_Opts: differs only in case from the idle table's TOOL_OPTS"),
+        ("checkout-secret", top(checkout="https://u:hunter2@host/x"), "checkout: looks like a secret"),
+        ("prefix-secret", top(ci={"status_context_prefix": "ghp_" + "a" * 36}), "ci.status_context_prefix: looks like a secret"),
+        ("cmd-secret-pwd", J(cmd="MYSQL_PWD=abc x"), "MYSQL_PWD is given a literal value"),
+        ("policy-digits", J(daemon_policy="idle:" + "9" * 5000), "jobs.gate.daemon_policy: none, keep or idle:<min>, not a string of 5005 characters"),
+        ("env-secret-name", J(env={"DB_PASSWORD": "hunter2"}), "jobs.gate.env.DB_PASSWORD: looks like a secret (a secret's name"),
+        ("env-secret-value", J(env={"OPTS": "-Dapi_key=abc"}), "jobs.gate.env.OPTS: looks like a secret (api_key"),
+        ("timeout-0", J(timeout_min=0), "jobs.gate.timeout_min: a whole number of minutes in 1..10080, not 0"),
+        ("timeout-big", J(timeout_min=10081), "not 10081"),
+        ("timeout-frac", J(timeout_min=1.5), "not 1.5"),
+        ("timeout-bool", J(timeout_min=True), "not True"),
+        ("timeout-str", J(timeout_min="45"), "not '45'"),
+        ("result-type", J(result="GATE PASS"), "jobs.gate.result: an object"),
+        ("result-key", J(result={"exit_code": True, "line": "x"}), "jobs.gate.result: unknown key 'line'"),
+        ("result-exit", J(result={"exit_code": "yes"}), "jobs.gate.result.exit_code: true or false"),
+        ("result-line", J(result={"exit_code": True, "last_line": ""}), "jobs.gate.result.last_line"),
+        ("result-none", J(result={"exit_code": False}), "jobs.gate.result: names no signal"),
+        ("result-empty", J(result={}), "jobs.gate.result: names no signal"),
+        ("cleanup-type", J(cleanup=True), "jobs.gate.cleanup: an object"),
+        ("cleanup-key", J(cleanup={"label": True}), "jobs.gate.cleanup: unknown key 'label'"),
+        ("cleanup-value", J(cleanup={"container_label": "lipok.job"}), "jobs.gate.cleanup.container_label"),
+        ("probes-type", J(probes=["x"]), "jobs.gate.probes: an object"),
+        ("probes-name", J(probes={"a b": "x"}), "jobs.gate.probes: 'a b' is not a probe name"),
+        ("probes-value", J(probes={"a": ""}), "jobs.gate.probes.a: a one-line command"),
+        ("probes-secret", J(probes={"a": "t --secret=s3"}), "jobs.gate.probes.a: looks like a secret"),
+        ("publish", J(publish_status="yes"), "jobs.gate.publish_status: true or false"),
+        ("cpu-0", J(cpu=0), "jobs.gate.cpu: a number above 0, at most 1024, not 0"),
+        ("cpu-big", J(cpu=1025), "jobs.gate.cpu"),
+        ("cpu-all", J(cpu="all"), "jobs.gate.cpu"),
+        ("ws-neg", J(ws_gb=-1), "jobs.gate.ws_gb: a number in 0..4096, not -1"),
+        ("commit-big", J(commit_gb=4097), "jobs.gate.commit_gb"),
+        ("commit-nan", J(commit_gb=float("nan")), "jobs.gate.commit_gb"),
+        ("commit-inf", J(commit_gb=float("inf")), "jobs.gate.commit_gb"),
+        ("pool", J(pool="Wsl VM"), "jobs.gate.pool"),
+        ("policy", J(daemon_policy="idle"), "jobs.gate.daemon_policy: none, keep or idle:<min>, not 'idle'"),
+        ("policy-type", J(daemon_policy=None), "jobs.gate.daemon_policy: none, keep or idle:<min>, not None"),
+        ("policy-0", J(daemon_policy="idle:0"), "jobs.gate.daemon_policy: idle minutes in 1..1440, not 0"),
+        ("policy-big", J(daemon_policy="idle:1441"), "idle minutes in 1..1440, not 1441"),
+        ("policy-no-table", top(daemon_idle_env=None), "jobs.gate.daemon_policy: idle:3 needs a daemon_idle_env table"),
+        ("idle-type", top(daemon_idle_env={}), "daemon_idle_env: an object of NAME: template, not an empty object"),
+        ("idle-name", top(daemon_idle_env={"1X": "{ms}"}), "daemon_idle_env: '1X' is not an environment variable name"),
+        ("idle-value", top(daemon_idle_env={"X": 3}), "daemon_idle_env.X: a one-line string, not int"),
+        ("idle-mark", top(daemon_idle_env={"X": "-Dt={hours}"}), "daemon_idle_env.X: placeholders are {min}, {s} and {ms} only"),
+        ("idle-none", top(daemon_idle_env={"X": "-Dt=5"}), "daemon_idle_env.X: names no placeholder"),
+        ("idle-secret", top(daemon_idle_env={"X": "--token=a {ms}"}), "daemon_idle_env.X: looks like a secret"),
+        ("idle-job", lambda d: d["jobs"]["vm"].update(daemon_idle_env={"X": "-Dt=5"}), "jobs.vm.daemon_idle_env.X: names no placeholder"),
+    ]
+    names = set()
+    for name, mut, want in cases:
+        assert name not in names, name
+        names.add(name)
+        d = copy.deepcopy(base)
+        if name == "policy-no-table":
+            d.pop("daemon_idle_env")
+        else:
+            mut(d)
+        got = m.check_hub(d, "o/r")
+        hits = [r for r in got if want in r]
+        assert all(len(r.splitlines()) == 1 and r.isprintable() for r in got), (name, got)
+        assert not any("ghp_" in r for r in got), (name, got)
+        assert hits, (name, want, got)
+        assert len(got) == 1, (name, got)   # one break, one reason
+        for secret in ("abc123", "hunter2", "p4ss", "xyz", "s3"):
+            assert not any(secret in r for r in got if "secret" in r), (name, got)
+    assert m.check_hub([], "o/r") == ["hub.json: a JSON object, not list"]
+    # references pass: $VAR, ${VAR}, %VAR%, <placeholder>; plain words with secret names do not trip
+    for ok in ("run --token=$T", "run --token ${T}", "run --password %P%", "run --api-key <key>",
+               "keytool -list", "bash tokens.sh", "pass --help", "x --token -v", "x --token",
+               "git -c credential.helper=store fetch", "docker login --password-stdin host",
+               "x --token-file /run/t", 'x --token "$(cat f)"', "x --token=${T:-x}", "x --token=$env:T",
+               "x secret:read", "PWD=/w x", "TOKENIZERS_PARALLELISM=false x", "x --pwd=/w", "x --maxtoken=4096",
+               "git clone https://x-access-token:${GH_TOKEN}@host/r", "curl https://$U:$P@h/x"):
+        assert m.secret_findings(ok) == [], (ok, m.secret_findings(ok))
+    # the secret value never appears in a reason
+    for bad in ("run --token=abc123", "run -Ddb.password=hunter2", "SECRET=s3cr3t x"):
+        got = m.secret_findings(bad)
+        assert got and not any(v in r for r in got for v in ("abc123", "hunter2", "s3cr3t")), (bad, got)
+    # machine.json
+    mach = {"cpu": 9, "ws_gb": 16, "commit_gb": 30, "guard": {"min_available_gb": 3, "max_commit_pct": 85},
+            "pools": {"wsl-vm": {"ws_gb": 10}}, "priorities": ["interactive", "gate"], "starvation_min": 20}
+    assert m.check_machine(mach, ["wsl-vm"]) == [], m.check_machine(mach, ["wsl-vm"])
+    assert m.check_machine({"cpu": 1, "ws_gb": 1, "commit_gb": 1}) == []
+    def M(**kw):
+        return lambda d: d.update(kw)
+    mcases = [
+        ("m-key", M(gpu=1), "machine.json: unknown key 'gpu'"),
+        ("m-cpu-0", M(cpu=0), "machine.json cpu: a number above 0"),
+        ("m-cpu-missing", lambda d: d.pop("cpu"), "machine.json cpu: a number above 0, at most 1024, not None"),
+        ("m-ws-str", M(ws_gb="16"), "machine.json ws_gb"),
+        ("m-commit-neg", M(commit_gb=-1), "machine.json commit_gb"),
+        ("m-commit-nan", M(commit_gb=float("nan")), "machine.json commit_gb"),
+        ("m-guard-type", M(guard=[]), "machine.json guard: an object"),
+        ("m-guard-key", M(guard={"x": 1}), "machine.json guard: unknown key 'x'"),
+        ("m-guard-avail", M(guard={"min_available_gb": -1}), "machine.json guard.min_available_gb"),
+        ("m-guard-pct", M(guard={"max_commit_pct": 101}), "machine.json guard.max_commit_pct"),
+        ("m-guard-pct-0", M(guard={"max_commit_pct": 0}), "machine.json guard.max_commit_pct"),
+        ("m-pools-type", M(pools=[]), "machine.json pools: an object"),
+        ("m-pool-name", lambda d: d["pools"].update({"Big VM": {"ws_gb": 1}}), "machine.json pools: 'Big VM' is not a pool name"),
+        ("m-pool-empty", lambda d: d["pools"].update({"p": {}}), "machine.json pools.p: an object"),
+        ("m-pool-key", lambda d: d["pools"].update({"p": {"disk": 1}}), "machine.json pools.p: unknown key 'disk'"),
+        ("m-pool-0", lambda d: d["pools"].update({"p": {"ws_gb": 0}}), "machine.json pools.p.ws_gb"),
+        ("m-pool-used", lambda d: d["pools"].pop("wsl-vm"), "machine.json pools: no pool 'wsl-vm', which a job runs in"),
+        ("m-prio-type", M(priorities="gate"), "machine.json priorities"),
+        ("m-prio-empty", M(priorities=[]), "machine.json priorities"),
+        ("m-prio-twice", M(priorities=["a", "a"]), "machine.json priorities"),
+        ("m-starve-0", M(starvation_min=0), "machine.json starvation_min"),
+        ("m-starve-frac", M(starvation_min=2.5), "machine.json starvation_min"),
+    ]
+    for name, mut, want in mcases:
+        d = copy.deepcopy(mach)
+        mut(d)
+        got = m.check_machine(d, ["wsl-vm"])
+        assert len(got) == 1 and want in got[0], (name, want, got)
+    assert m.check_machine([], ()) == ["machine.json: a JSON object, not list"]
+    # load_job on files under <dir>
+    pdir = home / "projects" / "o-r"
+    pdir.mkdir(parents=True, exist_ok=True)
+    try:
+        m.load_job("o/r", "gate", home); raise AssertionError("no hub.json loaded")
+    except m.ConfigNotFound as e:
+        assert str(e).startswith("NO HUB CONFIG ") and str(e).endswith("projects/o-r/hub.json"), e
+    (pdir / "hub.json").write_bytes(b"\xef\xbb\xbf" + json.dumps(base).encode())   # a BOM is allowed
+    assert m.load_job("o/r", "gate", home) == g
+    assert m.load_job("o/r", "quick", str(home)) == q
+    try:
+        m.load_job("o/r", "nojob", home); raise AssertionError("a missing job loaded")
+    except m.ConfigNotFound as e:
+        assert str(e).startswith("NO JOB nojob in "), e
+    try:
+        m.load_job("o r", "gate", home); raise AssertionError("a bad repo loaded")
+    except m.Usage:
+        pass
+    try:
+        m.load_job("o/r", ["x"], home); raise AssertionError("a list as job name loaded")
+    except m.Usage:
+        pass
+    import time as _t
+    fold = home / "projects" / "o-f" / "hub.json"
+    fold.mkdir(parents=True)
+    t0 = _t.time()
+    try:
+        m.load_job("o/f", "gate", home); raise AssertionError("a folder loaded")
+    except IsADirectoryError:
+        assert _t.time() - t0 < 2, _t.time() - t0   # at once, not after the PermissionError retries
+    bad = copy.deepcopy(base); bad["jobs"]["quick"]["timeout_min"] = 0
+    (pdir / "hub.json").write_text(json.dumps(bad), encoding="utf-8")
+    try:
+        m.load_job("o/r", "gate", home); raise AssertionError("an invalid file loaded")
+    except m.ConfigInvalid as e:   # another job's error refuses the whole file
+        assert len(e.reasons) == 1 and "jobs.quick.timeout_min" in e.reasons[0], e.reasons
+    (pdir / "hub.json").write_text("{nope", encoding="utf-8")
+    try:
+        m.load_job("o/r", "gate", home); raise AssertionError("broken JSON loaded")
+    except m.ConfigInvalid as e:
+        assert e.reasons[0].startswith("hub.json: not valid JSON"), e.reasons
+    for raw, why in (('{"repo": "o/r", "repo": "o/r"}', "duplicate key 'repo'"), ("[" * 100000, "RecursionError")):
+        (pdir / "hub.json").write_text(raw, encoding="utf-8")
+        try:
+            m.load_job("o/r", "gate", home); raise AssertionError("loaded: " + why)
+        except m.ConfigInvalid as e:
+            assert e.reasons[0].startswith("hub.json: not valid JSON") and why in e.reasons[0], e.reasons
+    (pdir / "hub.json").write_bytes(b'{"repo": "o/r", "x": "\xff"}')
+    try:
+        m.load_job("o/r", "gate", home); raise AssertionError("non-UTF-8 loaded")
+    except m.ConfigInvalid as e:
+        assert e.reasons[0].startswith("hub.json: not valid JSON"), e.reasons
 else:
     raise SystemExit("unknown check " + check)
 print("OK " + check)
@@ -998,4 +1282,60 @@ t why-no-runner-out 0 "" -- grep -q "^ERROR cannot load .*lipok_runner.py" "$T/w
 # lock run leaves behind
 mkdir -p "$LIPOK_HOME/locks/.queue/acq-only"
 t why-acquired-alone 0 "WHY acq-only owner=none queued=0" -- python -I "$T/alone/lipok_hub.py" why acq-only
+# hub config-check: the rules on parsed data and load_job (probe), then the command line on files
+# in the temp LIPOK_HOME.
+t config-fixture 0 "OK config-fixture" -- "${P[@]}" config-fixture "$T/config"
+CU="USAGE hub config-check --repo R [--json]"
+CD="$LIPOK_HOME/projects/o-r"; mkdir -p "$CD"
+# the path as the hub prints it (Python's as_posix), whatever form the test dir was given in
+CH=$(python -I -c "import os, pathlib; print(pathlib.Path(os.environ['LIPOK_HOME']).as_posix())")
+t config-none 3 "NO HUB CONFIG $CH/projects/o-r/hub.json" -- "${H[@]}" config-check --repo o/r
+t config-none-json 3 "NO HUB CONFIG $CH/projects/o-r/hub.json" -- "${H[@]}" config-check --repo o/r --json
+# a hub.json that exists but cannot be read is not "not found"
+mkdir -p "$LIPOK_HOME/projects/o-d/hub.json"
+s config-dir 1 "${H[@]}" config-check --repo o/d
+t config-dir-line 0 "" -- grep -q "^ERROR cannot read the hub configuration" "$T/config-dir.out"
+t config-no-repo 2 "$CU: --repo is required" -- "${H[@]}" config-check
+t config-repo-empty 2 "$CU: --repo needs owner/name" -- "${H[@]}" config-check --repo
+t config-repo-bad 2 "$CU: --repo must be owner/name, got 'o'" -- "${H[@]}" config-check --repo o
+t config-repo-twice 2 "$CU: --repo given twice" -- "${H[@]}" config-check --repo o/r --repo=o/r
+t config-bad-flag 2 "$CU: unknown argument --job" -- "${H[@]}" config-check --repo o/r --job gate
+cat > "$CD/hub.json" <<'JEOF'
+{"repo": "o/r", "daemon_idle_env": {"TOOL_OPTS": "-Dtool.idle={ms}"},
+ "jobs": {"gate": {"class": "build-gate", "backend": "windows", "cmd": "bash gate.sh <out>",
+                   "resources": ["build-install"], "timeout_min": 45, "daemon_policy": "idle:2",
+                   "result": {"exit_code": true, "last_line": "GATE PASS"}},
+          "vm": {"class": "vm-gate", "backend": "posix", "cmd": "sh vm.sh"}}}
+JEOF
+( cd "$LIPOK_HOME" && find . -type f | sort | xargs cksum ) > "$T/config-before.txt"
+t config-ok 0 "CONFIG OK" -- "${H[@]}" config-check --repo=o/r
+s config-ok-json 0 "${H[@]}" config-check --json --repo o/r
+t config-ok-json-rec 0 "" -- python -I -c "import json,sys; r=json.loads(open(sys.argv[1],encoding='utf-8').read().splitlines()[-1]); assert r['ok'] is True and r['reasons']==[] and r['machine'] is None and r['jobs']['gate']['env']=={'TOOL_OPTS':'-Dtool.idle=120000'} and r['jobs']['vm']['vector']['pool']=='wsl-vm', r" "$T/config-ok-json.out"
+# machine.json is checked when present, with the pools the jobs run in
+mkdir -p "$LIPOK_HOME/hub"
+echo '{"cpu": 9, "ws_gb": 16, "commit_gb": 30, "pools": {"wsl-vm": {"ws_gb": 10}}}' > "$LIPOK_HOME/hub/machine.json"
+t config-machine-ok 0 "CONFIG OK" -- "${H[@]}" config-check --repo o/r
+echo '{"cpu": 9, "ws_gb": 16, "commit_gb": 30}' > "$LIPOK_HOME/hub/machine.json"
+t config-machine-pool 4 "CONFIG FAIL machine.json pools: no pool 'wsl-vm', which a job runs in" -- "${H[@]}" config-check --repo o/r
+echo '{"cpu": 9, "ws_gb": 16' > "$LIPOK_HOME/hub/machine.json"
+s config-machine-broken 4 "${H[@]}" config-check --repo o/r
+t config-machine-broken-line 0 "" -- grep -q "^CONFIG FAIL machine.json: not valid JSON" "$T/config-machine-broken.out"
+rm "$LIPOK_HOME/hub/machine.json"
+# a failing hub.json: every reason, last line CONFIG FAIL, exit 4; with --json the record
+printf '\357\273\277{"repo": "o/r", "jobs": {"gate": {"class": "huge", "backend": "windows", "cmd": "run --token=s3cr3tvalue", "timeout_min": 0}}}' > "$CD/hub.json"
+s config-fail 4 "${H[@]}" config-check --repo o/r
+t config-fail-line 0 "" -- python -I -c "import sys; o=open(sys.argv[1],encoding='utf-8').read(); last=o.splitlines()[-1]; assert last.startswith('CONFIG FAIL ') and last.count('; ')==2 and 'jobs.gate.class' in last and 'jobs.gate.timeout_min' in last and 'jobs.gate.cmd: looks like a secret' in last and 's3cr3tvalue' not in o, o" "$T/config-fail.out"
+s config-fail-json 4 "${H[@]}" config-check --repo o/r --json
+t config-fail-json-rec 0 "" -- python -I -c "import json,sys; r=json.loads(open(sys.argv[1],encoding='utf-8').read().splitlines()[-1]); assert r['ok'] is False and len(r['reasons'])==3 and r['jobs']=={}, r" "$T/config-fail-json.out"
+echo '{"repo": "o/r", "jobs": ' > "$CD/hub.json"
+s config-broken 4 "${H[@]}" config-check --repo o/r
+t config-broken-line 0 "" -- grep -q "^CONFIG FAIL hub.json: not valid JSON" "$T/config-broken.out"
+s config-help 0 "${H[@]}" config-check --help
+t config-help-rule 0 "" -- grep -q "load_job(repo, job, home=None)" "$T/config-help.out"
+# config-check writes nothing: the files present before the runs are unchanged, and no new ones
+# but the test's own
+cp "$CD/hub.json" "$T/hub.json.last"
+( cd "$LIPOK_HOME" && find . -type f ! -path ./projects/o-r/hub.json | sort | xargs cksum ) > "$T/config-after.txt"
+grep -v "projects/o-r/hub.json" "$T/config-before.txt" > "$T/config-before-rest.txt"
+t config-writes-nothing 0 "" -- cmp -s "$T/config-before-rest.txt" "$T/config-after.txt"
 echo "PASS=$PASS FAIL=$FAIL"
