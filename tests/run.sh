@@ -17,14 +17,14 @@ fi
 # A rerun starts clean: every path this script creates directly in the test dir is removed by
 # its literal name (test reset-covers-all keeps the list complete); nothing else is touched.
 OWNED="cp cut dest-node dest-sh fakebin foreign gate.txt gf.txt home lr nope.txt nopy nowhere pkg profile.bak profile.bak2 proj report.md"
-# a name that is not a plain child of the test dir would reach outside it
-case " $OWNED " in *" . "*|*" .. "*|*/*) echo "bad OWNED entry in run.sh" >&2; exit 2 ;; esac
+# only plain names (letters, digits, . _ -; never . or ..): nothing can reach outside the test dir
+case " $OWNED " in *" . "*|*" .. "*|*[!" "A-Za-z0-9._-]*) echo "bad OWNED entry in run.sh" >&2; exit 2 ;; esac
 # The checks above are tested by running this script on itself. Such a nested run sets
 # LIPOK_RUNSH_CHECK_ONLY=1 and stops here with exit 3, before anything is created, removed or
 # tested, so a broken check fails its test instead of starting the whole suite again.
 if [ -n "${LIPOK_RUNSH_CHECK_ONLY:-}" ]; then echo "check only: $T accepted" >&2; exit 3; fi
 mkdir -p "$T" && : > "$MARK" || exit 2
-for n in $OWNED; do rm -rf "${T:?}/$n"; done
+for n in $OWNED; do rm -rf "${T:?}/$n" || { echo "cannot clear $T/$n (a process from an earlier run may still hold it)" >&2; exit 2; }; done
 export LIPOK_HOME="$T/home"; mkdir -p "$LIPOK_HOME/projects/o-r"
 cat > "$LIPOK_HOME/projects/o-r/project.json" <<'J'
 {"repo":"o/r","main_checkout":"C:/x","base_branch":"main","gate":"g","quiet_window_min":30,
@@ -710,6 +710,8 @@ t reset-refuses-foreign 2 "not a test folder" -- chk "$PY" "$T/foreign"
 t reset-foreign-kept 0 "keep" -- cat "$T/foreign/proj/keep.txt"
 t reset-foreign-unmarked 1 "" -- test -e "$T/foreign/.lipok-tests"
 # an OWNED entry that would reach outside the test dir stops the run before anything is removed
-sed 's/^OWNED="/OWNED=".. /' "$0" > "$T/foreign/bad-owned.sh"
-t reset-owned-plain 2 "bad OWNED entry" -- env LIPOK_RUNSH_CHECK_ONLY=1 bash "$T/foreign/bad-owned.sh" "$PY" "$T/foreign/new"
+for bad in .. . a/b 'x*'; do
+  sed "s|^OWNED=\"|OWNED=\"$bad |" "$0" > "$T/foreign/bad-owned.sh"
+  t "reset-owned-plain $bad" 2 "bad OWNED entry" -- env LIPOK_RUNSH_CHECK_ONLY=1 bash "$T/foreign/bad-owned.sh" "$PY" "$T/foreign/new"
+done
 echo "PASS=$PASS FAIL=$FAIL"
