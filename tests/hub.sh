@@ -759,6 +759,7 @@ elif check == "why-fixture":
             ("no-start", H, own(live.pid, -1), "unknown"),
             ("bad-pid", H, own("12", 5), "unknown"),
             ("broken-meta", H, "{not json", "unknown"),
+            ("null-meta", H, "null", "unknown"),     # a meta.json, but not a record
             ("acquired", H, None, "none"),
             ("no-holder", None, own(live.pid, live_start), "alive"),
             ("bom", H, own(live.pid, live_start), "alive"),
@@ -812,7 +813,7 @@ elif check == "why-fixture":
             else:
                 if want is not None:
                     assert ours["owner"]["state"] == want, (name, ours)
-                if name != "broken-meta":
+                if name not in ("broken-meta", "null-meta"):
                     assert ours["owner"]["state"] == L.owner_state(theirs), (name, ours, L.owner_state(theirs))
             r = run(name)
             word = {"alive": "alive", "dead": "STALE", "unknown": "unknown", "none": "none"}[ours["owner"]["state"]]
@@ -966,6 +967,8 @@ echo '{"pid": 1, "pid_start": 1, "pid_space": "x"}' > "$LIPOK_HOME/locks/held/me
 echo "o/r:t1/L1/K1/x since 2026-01-01T10:00:00Z" > "$LIPOK_HOME/locks/acq-only/holder"
 s why-no-runner 1 python -I "$T/alone/lipok_hub.py" why held
 t why-no-runner-out 0 "" -- grep -q "^ERROR cannot load .*lipok_runner.py" "$T/why-no-runner.out"
-# a lock acquire lock names no pid, so it needs no runner
+# a lock acquire lock names no pid, so it needs no runner, also with the empty queue folder every
+# lock run leaves behind
+mkdir -p "$LIPOK_HOME/locks/.queue/acq-only"
 t why-acquired-alone 0 "WHY acq-only owner=none queued=0" -- python -I "$T/alone/lipok_hub.py" why acq-only
 echo "PASS=$PASS FAIL=$FAIL"

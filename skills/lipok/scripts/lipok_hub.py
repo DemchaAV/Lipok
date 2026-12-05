@@ -1561,9 +1561,11 @@ def _ago(s):
     return f"{s // 86400}d{s % 86400 // 3600:02d}h"
 
 
-def queue_tickets(qdir, runner, space, now):
+def queue_tickets(qdir, clock, space, now):
     """The tickets in one lock queue, oldest first, as lipok.py's live_tickets() reads them, but
-    without removing any: one it would remove is kept here with "stale" set."""
+    without removing any: one it would remove is kept here with "stale" set. `clock()` gives
+    lipok_runner, loaded only when a ticket names a pid (lipok.py leaves an empty queue folder
+    behind every lock run)."""
     try:
         names = sorted(p.name for p in qdir.iterdir() if p.is_file() and not p.name.endswith(".tmp"))
     except (FileNotFoundError, NotADirectoryError):
@@ -1593,7 +1595,7 @@ def queue_tickets(qdir, runner, space, now):
             continue
         poll = t.get("poll") if type(t.get("poll")) in (int, float) else 10
         e.update(holder=str(t.get("holder", "?")), pid=t.get("pid"), since=t.get("since"),
-                 state=liveness(t, runner, space))
+                 state=liveness(t, clock(), space))
         if isinstance(e["since"], str) and _age(e["since"], now) is not None:
             e["age_s"] = _age(e["since"], now)
         if e["state"] == "dead":
@@ -1618,7 +1620,7 @@ def why_lock(locks, name, now=None):
 
     def tickets():
         q = locks / ".queue" / name
-        return queue_tickets(q, clock(), space, now) if q.is_dir() else []
+        return queue_tickets(q, clock, space, now) if q.is_dir() else []
 
     if not d.is_dir():
         return None, tickets()
@@ -1638,10 +1640,13 @@ def why_lock(locks, name, now=None):
     if (d / "meta.json").exists():
         try:
             m = json.loads(_text(d / "meta.json"))
+            m = m if isinstance(m, dict) else "unreadable"   # null, [], a number: not a record
         except FileNotFoundError:
             m = None
         except (OSError, ValueError):
             m = "unreadable"
+        if isinstance(m, dict) and isinstance(m.get("since"), str):
+            rec["since"] = rec["since"] or m["since"]
         if isinstance(m, dict) and "pid" not in m:
             # lipok.py (show_lock, run_owner) treats it as a lock with no owner pid
             rec["owner"] = {"meta": True, "pid": None, "state": "none", "child_pid": None,
@@ -1650,7 +1655,6 @@ def why_lock(locks, name, now=None):
             state, child = owner_state(m, clock(), space)
             rec["owner"] = {"meta": True, "pid": m.get("pid"), "state": state,
                             "child_pid": m.get("child_pid"), "child_state": child}
-            rec["since"] = rec["since"] or (m.get("since") if isinstance(m.get("since"), str) else None)
         elif m is not None:
             rec["owner"] = {"meta": True, "pid": None, "state": "unknown", "child_pid": None,
                             "child_state": None, "reason": "meta.json unreadable"}
