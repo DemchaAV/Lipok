@@ -206,15 +206,16 @@ the process list, not a continuous watch), so there is no measurement yet. This 
 the method, what the machine's emulator configuration says, and what waits.
 
 Environment: Windows 11, one discrete GPU, Android emulator 37.3.10 with three AVDs for x86_64
-system images (`abi.type` in each `config.ini`). The spike was read-only: it never started, stopped or reconfigured an emulator, an
-AVD or the device-bridge server, and it never ran `adb` or `emulator` (the first `adb` call can
-start the shared server, see 0.1). Window: the process list was checked at irregular intervals, a
-few minutes apart, from 07:18Z to 08:22Z on 2026-12-05. The 0.6 sampler cannot fill the window afterwards: its records
-hold no process names and no GPU counters. Date: 2026-12-05.
+system images (`abi.type` in each `config.ini`). The spike was read-only: it never started,
+stopped or reconfigured an emulator, an AVD or the device-bridge server, and it never ran `adb` or
+`emulator` (the first `adb` call can start the shared server, see 0.1). Window: the process list
+was checked repeatedly, at irregular intervals that were not recorded, from 07:18Z to 08:22Z on
+2026-12-05. The 0.6 sampler cannot fill the window afterwards: its records hold no process names
+and no GPU counters. Date: 2026-12-05.
 
 | # | Question | Run | Seen | Decides |
 |---|---|---|---|---|
-| a | Did an emulator run in the window? | process list by image name (read-only): the image names `emulator` and `qemu-system-x86_64.exe` from 07:18Z to 08:19Z; any name containing `emulator` or `qemu` once, at 08:20Z; the exact name `qemu-system-x86_64.exe` alone at about 08:22Z | none at any check. Only the 08:20Z check would also have matched the headless binary `qemu-system-x86_64-headless.exe` (see below); whether `emulator.exe` stays up as its parent was not seen | nothing to sample; 0.2 stays open. A gate that ran between two checks, or a headless one before 08:20Z, could have been missed |
+| a | Did an emulator run in the window? | process list by name (read-only): the names `emulator` and `qemu-system-x86_64.exe` from 07:18Z to 08:19Z (the tool was not recorded, so whether `emulator` also matched `emulator.exe` is unknown); any name containing `emulator` or `qemu` once, at 08:20Z; the exact name `qemu-system-x86_64.exe` alone at about 08:22Z | none at any check. Only the 08:20Z check would also have matched the headless binary `qemu-system-x86_64-headless.exe` (see below); whether `emulator.exe` stays up as its parent was not seen | nothing to sample; 0.2 stays open. A gate that ran between two checks, or a headless one before 08:20Z, could have been missed: before 08:20Z only `qemu-system-x86_64.exe` is certainly covered |
 | b | Does the method read per-process GPU use? | `hub sample --gpu --processes` under a temporary `LIPOK_HOME` once, then `hub sample --gpu` four times, no emulator; fields read from the JSON line each run appends | each sample has `gpu.engines` (utilisation % per engine type: `3D`, `Copy`, `VideoDecode`, `VideoEncode` and others), total `dedicated` and `shared` bytes, and `by_util` / `by_dedicated` rows of `pid`, `name`, `util`, `engines`, `dedicated`, `shared`. Idle desktop: `3D` 0.0–0.4 %, about 2.1 GiB dedicated, the desktop compositor the largest holder | the method works on this machine. It reads the Windows counter sets `GPU Engine` (`Utilization Percentage`) and `GPU Process Memory` (`Dedicated Usage`, `Shared Usage`) through PDH, over 0.5 s per sample |
 | c | Which GPU mode do the AVDs ask for? | `hw.gpu.enabled` and `hw.gpu.mode` in every AVD's `config.ini` (read-only) | all three: `hw.gpu.enabled=yes`, `hw.gpu.mode=auto` | without a `-gpu` flag the emulator chooses the mode itself |
 | d | Do the recorded launches override it? | each AVD's `emu-launch-params.txt`, the command line of its last launch (read-only) | no `-gpu` flag in any of the three. The newest (2026-12-04) is headless; its flags include `-no-window`, `-no-snapshot-load` and `-read-only` | the recorded headless launch requested the AVD's `auto` (no override in its flags) |
