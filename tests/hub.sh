@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Tests for lipok_hub.py: the command table, the stubs of the commands not built yet, and
-# `hub sample` (live on the running OS, plus fixtures for the parts CI cannot reach).
+# Tests for lipok_hub.py: the command table, the stubs of the commands not built yet, `hub sample`,
+# `hub mcp` and `hub status --unmanaged/--orphans` (live on the running OS, plus fixtures and a
+# fake docker for the parts CI cannot reach).
 # Usage: bash tests/hub.sh <path to lipok_hub.py> <empty test dir>
 set -u
 PY="$1"; T="$2"
@@ -19,7 +20,7 @@ H=(python -I "$T/a b/lipok_hub.py")
 
 # The table of docs/resource-hub/architecture.md, "CLI".
 CMDS="run reserve release heartbeat status why sample report mcp reap config-check"
-STUBS="run reserve release heartbeat status why report mcp reap config-check"
+STUBS="run reserve release heartbeat status why report reap config-check"   # status: without --orphans/--unmanaged
 for c in $STUBS; do
   t "stub-$c" 2 "NOT IMPLEMENTED hub $c" -- "${H[@]}" "$c"
   t "stub-$c-args" 2 "NOT IMPLEMENTED hub $c" -- "${H[@]}" "$c" --repo o/r --json
@@ -334,6 +335,380 @@ elif check == "gpu-missing":
         assert rec["cpu"]["available"] and rec["commit"]["available"], rec
     else:
         assert "Windows" in g["reason"], g
+elif check == "launch-fixture":
+    # Which command lines are stdio MCP server launches, and their normalised command.
+    cases = [
+        ('C:\\WINDOWS\\system32\\cmd.exe /d /s /c "C:\\Program^ Files\\nodejs\\npx.cmd ^"-y^" ^"@scope/server-x^" ^"--stdio^""',
+         "runner", "npx @scope/server-x --stdio"),
+        ('cmd.exe /d /s /c "npx ^"-y^" ^"@scope/server-x^" ^"--stdio^""', "runner", "npx @scope/server-x --stdio"),
+        ("/bin/sh -c npx -y @scope/server-x --stdio", "runner", "npx @scope/server-x --stdio"),
+        ('bash -lc "exec npx --yes @scope/server-x --stdio"', "runner", "npx @scope/server-x --stdio"),
+        ('"C:\\Program Files\\nodejs\\npx.cmd" -y srv', "runner", "npx srv"),
+        ("npm exec -y @scope/server-x", "runner", "npm exec @scope/server-x"),
+        ("pnpm dlx pkg", "runner", "pnpm dlx pkg"), ("pnpm install", None, None),
+        ("uv tool run srv", "runner", "uv tool run srv"), ("uv run app.py", None, None),
+        ("pipx run srv", "runner", "pipx run srv"), ("yarn dlx srv", "runner", "yarn dlx srv"),
+        ("bun x srv", "runner", "bun x srv"), ("bunx srv", "runner", "bunx srv"), ("uvx srv a", "runner", "uvx srv a"),
+        ("docker run --rm -i -v a:/b -e X=1 img:1 --flag", "container", "docker run img:1 --flag"),
+        ("docker run -it img", "container", "docker run img"),
+        ("docker run --rm -i --volume a:/b --env X=1 img:1 --flag", "container", "docker run img:1 --flag"),
+        ("docker run -iv /a:/b img", "container", "docker run img"),
+        ("docker run -d -i img", None, None), ("docker run -di img", None, None),
+        ("docker run --detach=false -i img", "container", "docker run img"),
+        ("podman container run -i img", "container", "podman run img"),
+        ("docker run img", None, None), ("docker ps", None, None),
+        ("docker run -i -e GITHUB_TOKEN=abc img serve --token xyz", "container", "docker run img serve --token ***"),
+        ("node server.js --stdio", "stdio", "node server.js --stdio"),
+        ("node server.js --stdio --api-key=abc PASSWORD=x", "stdio", "node server.js --stdio --api-key=*** PASSWORD=***"),
+        ("agent --permission-prompt-tool=stdio --allowedTools=mcp__x", None, None),
+        ('bash -c "source snap.sh && npx foo"', None, None),
+        ("node index.js", None, None), ("", None, None), (None, None, None),
+        # A runner that is a script, as Linux shows it.
+        ("node /usr/bin/npx -y srv", "runner", "npx srv"),
+        ("/opt/node/bin/node --no-warnings /opt/node/lib/npm/bin/npx-cli.js -y srv", "runner", "npx srv"),
+        ("python3 /usr/bin/pipx run srv", "runner", "pipx run srv"),
+        ("python3.12 server.py", None, None), ("node /usr/bin/npm install", None, None),
+        # Docker options the boolean list misses do not eat -i.
+        ("docker run --disable-content-trust -i img", "container", "docker run img"),
+        ("docker run --some-new-flag -i img", "container", "docker run img"),
+        # Headers and URL passwords.
+        ("npx srv postgresql://u:hunter2@db/x", "runner", "npx srv postgresql://***@db/x"),
+        ('npx remote https://h/x --header "Authorization: Bearer abc123"', "runner", "npx remote https://h/x --header ***"),
+        ("npx remote https://h/x -H Authorization: Bearer abc123", "runner", "npx remote https://h/x -H *** *** ***"),
+        ("npx remote --header=X-Key:abc", "runner", "npx remote --header=***"),
+        ('node s.js --stdio "Authorization: Basic xyz"', "stdio", "node s.js --stdio Authorization: ***"),
+        ("node s.js --stdio Bearer xyz", "stdio", "node s.js --stdio Bearer ***"),
+        # A header split into words, as Linux shows --header "X-Api-Key: s3cret"; single quotes in sh -c.
+        ("npx remote https://h/x --header X-Api-Key: s3cret", "runner", "npx remote https://h/x --header *** ***"),
+        ("sh -c npx srv --header 'X-Key: s3cret'", "runner", "npx srv --header ***"),
+        ("npx srv --pass x", "runner", "npx srv --pass ***"),
+        # podman's own boolean run options do not take the image.
+        ("podman run -i --rm --replace img", "container", "podman run img"),
+        ("node s.js --stdio Authorization: Bearer xyz --x", "stdio", "node s.js --stdio Authorization: *** *** --x"),
+        # A header value of several words goes up to the next option.
+        ("npx srv --header X-Api-Key: abc def --flag", "runner", "npx srv --header *** *** *** --flag"),
+        ("npx srv -H Cookie: a=1; sid=abc", "runner", "npx srv -H *** *** ***"),
+        ("npx remote https://h/x --header=X-Api-Key: s3cret", "runner", "npx remote https://h/x --header=*** ***"),
+        ("npx srv -HX-Key:s3cret", "runner", "npx srv -H***"),
+        ("npx srv -H X-Key: -s3cret", "runner", "npx srv -H *** ***"),
+        ("npx srv --header X: a https://one", "runner", "npx srv --header *** *** https://one"),
+        ("npx srv -HX-Key: -s3cret", "runner", "npx srv -H*** ***"),
+        ("npx srv --header=X-Key: -s3cret", "runner", "npx srv --header=*** ***"),
+        ("node s.js --stdio Bearer -xyz", "stdio", "node s.js --stdio Bearer ***"),
+        ("node s.js --stdio Authorization: Bearer -xyz", "stdio", "node s.js --stdio Authorization: *** ***"),
+        # A flag that only looks secret (--skip-auth) does not take the next option as its value.
+        ("npx srv --skip-auth --token s3cret", "runner", "npx srv --skip-auth --token ***"),
+        ("npx srv --no-auth --header X-Api-Key: s3cret", "runner", "npx srv --no-auth --header *** ***"),
+        # An apostrophe whose double quotes Linux already dropped does not open a quote in sh -c.
+        ("sh -c npx srv --title it's --token abc", "runner", "npx srv --title it's --token ***"),
+        # uvx on POSIX execs into `uv tool uvx`: the same server as `uvx`.
+        ("/opt/uv/bin/uv tool uvx mcp-server-fetch", "runner", "uvx mcp-server-fetch"),
+        ("uv tool uvx --from x y", "runner", "uvx --from x y"),
+    ]
+    for cmd, kind, command in cases:
+        got = m.mcp_launch(cmd)
+        if kind is None:
+            assert got is None, (cmd, got)
+        else:
+            assert got and got["kind"] == kind and got["command"] == command, (cmd, got)
+    assert m.mcp_launch("docker run --interactive --name srv1 img")["name"] == "srv1"
+    assert m.mcp_launch("docker run --name=srv2 -i img")["name"] == "srv2"
+    assert m.mcp_launch("docker run -i --rm img:1")["image"] == "img:1"
+    assert m.split_cmdline('"C:\\Program Files\\x.exe"  "a b" c') == ["C:\\Program Files\\x.exe", "a b", "c"]
+elif check in ("mcp-fixture", "status-fixture", "cli", "match-order"):
+    import io, json
+    MB = 1 << 20
+    def row(pid, ppid, name, cmd=None, ws=None, commit=None, start=None):
+        return {"pid": pid, "ppid": ppid, "name": name, "cmdline": cmd, "ws": ws, "private_ws": None,
+                "commit": commit, "start": start}
+    d = lambda hms: "2026-01-01T" + hms + "Z"
+    TABLE = [
+        row(1, 0, "init", None, None, None, d("09:00:00")),
+        row(10, 1, "agent", "agent --serve", 100, 200, d("10:00:00")),
+        row(11, 10, "cmd.exe", 'C:\\WINDOWS\\system32\\cmd.exe /d /s /c "npx ^"-y^" ^"@scope/server-x^" ^"--stdio^""', 1, 2, d("10:00:01")),
+        row(12, 11, "node.exe", '"C:\\Program Files\\nodejs\\node.exe" "C:\\npm\\npx-cli.js" "-y" "@scope/server-x" "--stdio"', 10, 20, d("10:00:01")),
+        row(13, 12, "cmd.exe", "C:\\WINDOWS\\system32\\cmd.exe /d /s /c server-x --stdio", None, None, d("10:00:02")),
+        row(14, 13, "node.exe", '"node" "C:\\cache\\server-x\\index.js" --stdio', 30, 40, d("10:00:02")),
+        row(15, 10, "docker.exe", "docker run --rm -i -v C:/data:/app/data -e API_TOKEN=s3cret img:1", 5, 6, d("10:00:05")),
+        row(20, 1, "Agent Two.exe", "agent2", None, None, d("10:10:00")),
+        row(21, 20, "node", "node /usr/bin/npx @scope/server-x --stdio", 7, 8, d("10:10:01")),
+        row(22, 20, "docker", "docker run -i --rm img:1", 3, 4, d("10:10:02")),
+        row(23, 20, "sh", "sh -c exec uvx tool-y --api-key abc", 1, 1, d("10:10:03")),
+        row(24, 23, "uvx", "uvx tool-y --api-key abc", 2, 2, d("10:10:03")),
+        row(30, 1, "bash", "bash", 4, 4, d("09:30:00")),
+        row(31, 30, "npx", "npx some-dev-server", 1, 1, d("09:30:10")),
+        row(32, 30, "docker", "docker run -i --name named-one img:2", 1, 1, d("09:31:00")),
+        row(40, 99, "npx", "npx lost-server", 1, 1, d("10:00:00")),
+        row(52, 1, "agent", "agent", 1, 1, d("11:00:00")),
+        row(51, 52, "npx", "npx reused-parent", 1, 1, d("10:30:00")),   # its "parent" started later
+        row(60, 1, "agent3", "agent3", 9, 9, d("10:20:00")),
+        row(61, 60, "docker", "docker run -i img:1", 2, 2, d("10:20:00")),
+        row(70, 1, "agent", "agent --permission-prompt-tool=stdio --allowedTools=mcp__x", 1, 1, d("10:00:00")),
+        row(80, 1, None, None, None, None, None),
+        # An agent that was itself started through a runner from a terminal keeps its servers;
+        # its two copies of one server are not duplicates (one session).
+        row(200, 1, "bash", "bash", 1, 1, d("10:30:00")),
+        row(201, 200, "npx", "npx some-agent", 1, 1, d("10:30:01")),
+        row(202, 201, "node", "node /opt/some-agent/cli.js", 1, 1, d("10:30:02")),
+        row(203, 202, "npx", "npx srv-z", 1, 1, d("10:30:03")),
+        row(204, 202, "npx", "npx srv-z", 1, 1, d("10:30:04")),
+        # Native Linux docker: a container's own processes sit under its shim and launch nothing.
+        row(300, 1, "containerd-shim-runc-v2", "containerd-shim-runc-v2 -namespace moby", 1, 1, d("10:40:00")),
+        row(301, 300, "node", "node /usr/local/bin/npx -y @scope/in-container --stdio", 1, 1, d("10:40:01")),
+    ]
+    def cont(cid, name, image, created, stdin=True):
+        return {"Id": cid, "Name": "/" + name, "Created": created,
+                "Config": {"Image": image, "AttachStdin": stdin, "OpenStdin": stdin, "Tty": not stdin,
+                           "Labels": None}}
+    CONTAINERS = [cont("c1" * 32, "one", "img:1", d("10:00:06.123456789")),
+                  cont("c2" * 32, "two", "img:1", d("10:10:03.5")),
+                  cont("c3" * 32, "three", "img:1", d("10:20:01")),
+                  cont("c4" * 32, "old", "img:1", d("09:50:00")),
+                  cont("c5" * 32, "named-one", "img:2", d("09:31:01")),
+                  cont("c6" * 32, "compose-db", "img:3", d("08:00:00"), stdin=False)]
+    def parsed():   # docker_containers()' form of CONTAINERS
+        return [{"id": c["Id"], "name": c["Name"][1:], "image": c["Config"]["Image"], "created": c["Created"],
+                 "stdin": c["Config"]["AttachStdin"]} for c in CONTAINERS]
+    def check_mcp(rec):
+        s = {x["pid"]: x for x in rec["sessions"]}
+        assert sorted(s) == [10, 20, 60, 202], sorted(s)
+        assert [v["pid"] for v in s[202]["servers"]] == [203, 204], s[202]
+        assert s[10]["name"] == "agent" and s[10]["ws"] == 100 and s[10]["commit"] == 200, s[10]
+        assert s[20]["ws"] is None and s[20]["commit"] is None, s[20]
+        v = {x["pid"]: x for x in s[10]["servers"]}
+        assert sorted(v) == [11, 15], v
+        assert v[11] == {"pid": 11, "kind": "runner", "command": "npx @scope/server-x --stdio", "start": d("10:00:01"),
+                         "processes": 4, "ws": 41, "commit": 62, "container": None}, v[11]
+        assert v[15]["kind"] == "container" and v[15]["command"] == "docker run img:1", v[15]
+        assert v[15]["container"] == {"id": "c1" * 32, "name": "one", "image": "img:1"}, v[15]
+        v = {x["pid"]: x for x in s[20]["servers"]}
+        assert sorted(v) == [21, 22, 23], v
+        assert v[22]["container"]["name"] == "two" and v[23]["command"] == "uvx tool-y --api-key ***", v
+        assert v[23]["processes"] == 2 and v[23]["ws"] == 3, v[23]
+        assert [x["container"]["name"] for x in s[60]["servers"]] == ["three"], s[60]
+        dup = {x["command"]: x for x in rec["duplicates"]}
+        assert sorted(dup) == ["docker run img:1", "npx @scope/server-x --stdio"], dup
+        assert dup["npx @scope/server-x --stdio"] == {"command": "npx @scope/server-x --stdio", "count": 2,
+            "sessions": [10, 20], "servers": [11, 21], "ws": 48, "commit": 70}, dup
+        assert dup["docker run img:1"]["count"] == 3 and dup["docker run img:1"]["sessions"] == [10, 20, 60], dup
+        assert [x["count"] for x in rec["duplicates"]] == [3, 2], rec["duplicates"]   # most copies first
+        assert rec["docker"] == {"available": True}, rec["docker"]
+        assert [o["name"] for o in rec["orphans"]] == ["old"], rec["orphans"]
+        assert set(rec["orphans"][0]) == {"id", "name", "image", "created"}, rec["orphans"]
+    def run_main(*args):
+        real, sys.stdout = sys.stdout, io.StringIO()
+        try:
+            rc = m.main(["lipok_hub.py", *args])
+        finally:
+            out, sys.stdout = sys.stdout.getvalue(), real
+        return rc, out
+    if check == "mcp-fixture":
+        check_mcp(m.mcp_report(TABLE, parsed()))
+        rec = m.mcp_report(TABLE, None, "docker: not available (not on PATH)")
+        assert rec["orphans"] is None and rec["docker"] == {"available": False, "reason": "docker: not available (not on PATH)"}, rec
+        assert all(v["container"] is None for x in rec["sessions"] for v in x["servers"]), rec
+        assert len(rec["sessions"]) == 4, rec
+        # PID reuse: 51's ppid is a process that started after it, so 52 is not its parent.
+        t = m.Tree(TABLE)
+        assert t.parent(t.rows[51]) is None and t.parent(t.rows[12])["pid"] == 11
+        assert [a["pid"] for a in t.ancestors(t.rows[14])] == [13, 12, 11, 10, 1]
+        # A parent of unknown start (another account) is not trusted for a child of known start.
+        u = m.Tree([row(90, 1, "svc", start=None), row(91, 90, "x", start=d("10:00:00")),
+                    row(92, 90, "y", start=None)])
+        assert u.parent(u.rows[91]) is None and u.parent(u.rows[92])["pid"] == 90
+        cyc = m.Tree([row(5, 6, "a"), row(6, 5, "b")])   # a parent loop ends, never hangs
+        assert len(cyc.ancestors(cyc.rows[5])) == 1 and len(cyc.subtree(cyc.rows[5])) == 2
+        assert m.Tree([row(7, 7, "self")]).parent(row(7, 7, "self")) is None
+    elif check == "match-order":
+        # A container is the newest client's that started before it (skew allowed), newest first.
+        cl = lambda pid, start, image="img", name=None: (row(pid, 1, "docker", start=start),
+                                                         {"image": image, "name": name})
+        c = lambda cid, created, image="img", stdin=True: {"id": cid, "name": cid, "image": image,
+                                                           "created": created, "stdin": stdin}
+        got = m.match_containers([cl(2, d("10:05:00"))], [c("A", d("10:00:01")), c("B", d("10:05:01"))])
+        assert got == {"B": 2}, got   # A's client is gone: A is not taken by B's client
+        got = m.match_containers([cl(2, d("10:00:20"))], [c("A", d("10:00:01")), c("B", d("10:00:21"))])
+        assert got == {"B": 2}, got   # also when B's client started within A's skew: newest first
+        got = m.match_containers([cl(2, d("10:00:00")), cl(3, d("10:00:10"))], [c("B", d("10:00:11"))])
+        assert got == {"B": 3}, got   # the newest client that started before it
+        got = m.match_containers([cl(2, d("10:05:20"))], [c("B", d("10:05:00"))])
+        assert got == {"B": 2}, got   # 20 s of clock skew
+        got = m.match_containers([cl(2, d("10:05:40"))], [c("B", d("10:05:00"))])
+        assert got == {}, got         # 40 s: another client
+        got = m.match_containers([cl(2, d("10:00:00"), image="other")], [c("B", d("10:00:01"))])
+        assert got == {}, got
+        got = m.match_containers([cl(2, None)], [c("B", d("10:00:01"))])
+        assert got == {}, got         # no start: no time match
+        got = m.match_containers([cl(2, None, name="B")], [c("B", d("10:00:01"), stdin=False)])
+        assert got == {"B": 2}, got   # --name matches whatever the times
+        got = m.match_containers([cl(2, d("10:00:00")), cl(3, d("10:00:00"))], [c("B", d("10:00:01"), stdin=False)])
+        assert got == {}, got         # not a stdin container: never matched by time
+    elif check == "status-fixture":
+        S = [row(1, 0, "init", None, None, None, d("09:00:00")),
+             row(100, 1, "java.exe", '"C:\\jdk\\bin\\java.exe" -Xmx2g -cp gradle.jar org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.10', 600 * MB, 900 * MB, d("10:00:00")),
+             row(101, 1, "java", "java -cp k.jar org.jetbrains.kotlin.daemon.KotlinCompileDaemon --daemon-runFilesPath /tmp", 1, 1, d("10:00:00")),
+             row(102, 1, "java", "java -Dkotlin.daemon.enabled=true -jar app.jar", 1, 1, d("10:00:00")),
+             row(103, 1, "node", "node /x/tsc.js --watch", 1, 1, d("10:00:00")),
+             row(104, 1, "node.exe", "node npm-cli.js run watch", 1, 1, d("10:00:00")),
+             row(105, 1, "python3", "python3 tool.py --watch", 1, 1, d("10:00:00")),
+             row(106, 1, "gpg-agent", "gpg-agent --daemon", 1, 1, d("10:00:00")),
+             row(107, 1, "emulator.exe", None, None, None, None),
+             row(108, 107, "qemu-system-x86_64-headless.exe", None, 2, 3, None),
+             row(109, 1, "node", "node --daemon srv.js", 1, 1, d("10:00:00")),
+             row(110, 1, "big", None, None, 1024 * MB, d("10:00:00")),
+             row(111, 1, "mid", None, 511 * MB, 1023 * MB, d("10:00:00")),
+             row(112, 1, None, None, None, None, None),
+             row(113, 100, "reused", None, 1, 1, d("09:59:00")),
+             row(114, 100, "ws-exact", None, 512 * MB, None, d("10:01:00")),
+             row(120, 1, "docker", "docker run -i img:1", 1, 1, d("10:00:00"))]
+        C = [{"id": "s1", "name": "srv", "image": "img:1", "created": d("10:00:01"), "stdin": True},
+             {"id": "s2", "name": "db", "image": "db:1", "created": d("08:00:00"), "stdin": False}]
+        rec = m.status_report(S, C, unmanaged=True, orphans=True)
+        assert rec["ledger"] is False and rec["note"] == "no hub ledger yet: every process counts as unmanaged", rec
+        u = rec["unmanaged"]
+        assert u["ws_min"] == 512 * MB and u["commit_min"] == 1024 * MB, u
+        assert [p["pid"] for p in u["processes"]] == [110, 100, 114], u["processes"]
+        p114 = u["processes"][2]
+        assert p114["parents"] == [{"pid": 100, "name": "java.exe"}, {"pid": 1, "name": "init"}], p114
+        assert set(p114) == {"pid", "ppid", "name", "ws", "commit", "start", "parents"}, p114
+        o = rec["orphans"]
+        kinds = {p["pid"]: (p["kind"], p["marker"]) for p in o["processes"]}
+        assert kinds == {100: ("daemon", "org.gradle.launcher.daemon.bootstrap.GradleDaemon"),
+                         101: ("daemon", "org.jetbrains.kotlin.daemon.KotlinCompileDaemon"),
+                         103: ("watcher", "--watch"), 104: ("watcher", "watch"),
+                         107: ("emulator", "emulator"), 108: ("emulator", "qemu-system-x86_64-headless"),
+                         109: ("daemon", "--daemon")}, kinds
+        assert o["containers"] == [{"id": "s1", "name": "srv", "image": "img:1", "created": d("10:00:01"), "mcp_client": 120},
+                                   {"id": "s2", "name": "db", "image": "db:1", "created": d("08:00:00"), "mcp_client": None}], o
+        assert m.status_report(S, None, "docker: not available (x)", orphans=True)["orphans"]["containers"] is None
+        rec = m.status_report(S, None, unmanaged=True, ws_min=1, commit_min=1 << 40)
+        assert "orphans" not in rec and 112 not in [p["pid"] for p in rec["unmanaged"]["processes"]], rec
+        assert [p["pid"] for p in m.status_report(S, None, unmanaged=True, ws_min=1 << 40, commit_min=1024 * MB)["unmanaged"]["processes"]] == [110]
+        assert "unmanaged" not in m.status_report(S, C, orphans=True)
+    else:   # cli: the commands with this table and a fake docker on PATH (only ps and inspect allowed)
+        fb = os.path.join(expected[0], "fakebin")
+        nob = os.path.join(expected[0], "nodocker")
+        os.makedirs(fb, exist_ok=True)
+        os.makedirs(nob, exist_ok=True)
+        fake = os.path.join(fb, "fake_docker.py")
+        open(os.path.join(fb, "containers.json"), "w").write(json.dumps(CONTAINERS))
+        open(fake, "w").write(
+            "import json, os, sys\n"
+            "d = os.path.dirname(os.path.abspath(__file__))\n"
+            "mode = os.environ.get('FAKE_DOCKER_MODE', 'ok')\n"
+            "open(os.path.join(d, 'calls.log'), 'a').write(json.dumps(sys.argv[1:]) + '\\n')\n"
+            "data = json.load(open(os.path.join(d, 'containers.json')))\n"
+            "if sys.argv[1:] == ['ps', '-q', '--no-trunc']:\n"
+            "    if mode == 'fail':\n"
+            "        sys.stderr.write('Cannot connect to the Docker daemon\\n'); sys.exit(1)\n"
+            "    if mode != 'empty':\n"
+            "        print('\\n'.join(c['Id'] for c in data))\n"
+            "    sys.exit(0)\n"
+            "if sys.argv[1:2] == ['inspect']:\n"
+            "    if mode == 'garbage':\n"
+            "        print('not json'); sys.stderr.write('boom\\n'); sys.exit(1)\n"
+            "    found = [c for c in data if c['Id'] in sys.argv[2:] and not (mode == 'vanish' and c is data[0])]\n"
+            "    print(json.dumps(found))\n"
+            "    if len(found) < len(sys.argv) - 2:\n"
+            "        sys.stderr.write('Error: No such object\\n'); sys.exit(1)\n"
+            "    sys.exit(0)\n"
+            "sys.exit(9)\n")
+        if sys.platform == "win32":
+            open(os.path.join(fb, "docker.bat"), "w").write('@"%s" -I "%s" %%*\n' % (sys.executable, fake))
+        else:
+            sh = os.path.join(fb, "docker")
+            open(sh, "w").write('#!/bin/sh\nexec "%s" -I "%s" "$@"\n' % (sys.executable, fake))
+            os.chmod(sh, 0o755)
+        log = os.path.join(fb, "calls.log")
+        def calls():
+            got = [json.loads(l) for l in open(log).read().splitlines()] if os.path.exists(log) else []
+            if os.path.exists(log):
+                os.remove(log)
+            return got
+        m.process_table = lambda: [dict(r) for r in TABLE]
+        ids = [c["Id"] for c in CONTAINERS]
+        os.environ["PATH"] = fb
+        calls()
+        rc, out = run_main("mcp", "--json")
+        assert rc == 0, out
+        check_mcp(json.loads(out.splitlines()[-1]))
+        assert calls() == [["ps", "-q", "--no-trunc"], ["inspect"] + ids], "docker called beyond ps/inspect"
+        rc, out = run_main("mcp")
+        assert rc == 0 and out.splitlines()[-1] == "MCP sessions=4 servers=8 duplicates=2 orphans=1", out
+        assert any(l.startswith("orphan container " + "c4" * 6 + " old img:1") for l in out.splitlines()), out
+        assert "s3cret" not in out and "abc" not in out, out   # no secret reaches the output
+        calls()
+        os.environ["FAKE_DOCKER_MODE"] = "vanish"   # a container ends between ps and inspect
+        rec = json.loads(run_main("mcp", "--json")[1].splitlines()[-1])
+        assert rec["docker"]["available"] and [o["name"] for o in rec["orphans"]] == ["old"], rec
+        assert all(v["pid"] != 15 or v["container"] is None for s in rec["sessions"] for v in s["servers"]), rec
+        os.environ["FAKE_DOCKER_MODE"] = "empty"
+        rec = json.loads(run_main("mcp", "--json")[1].splitlines()[-1])
+        assert rec["orphans"] == [] and rec["docker"] == {"available": True}, rec
+        assert calls()[-1] == ["ps", "-q", "--no-trunc"], "inspect called with no ids"
+        for mode, why in (("fail", "docker: not available (docker ps: Cannot connect to the Docker daemon)"),
+                          ("garbage", "docker: not available (docker inspect: boom)")):
+            os.environ["FAKE_DOCKER_MODE"] = mode
+            rc, out = run_main("mcp", "--json")
+            rec = json.loads(out.splitlines()[-1])
+            assert rc == 0 and rec["orphans"] is None and rec["docker"] == {"available": False, "reason": why}, rec
+            assert len(rec["sessions"]) == 4, rec
+            rc, out = run_main("mcp")
+            assert rc == 0 and out.splitlines()[-2:] == [why, "MCP sessions=4 servers=8 duplicates=2 orphans=?"], out
+        os.environ["FAKE_DOCKER_MODE"] = "ok"
+        calls()
+        os.environ["PATH"] = nob   # docker not on PATH
+        rc, out = run_main("mcp")
+        assert rc == 0 and out.splitlines()[-2:] == ["docker: not available (not on PATH)",
+                                                     "MCP sessions=4 servers=8 duplicates=2 orphans=?"], out
+        rc, out = run_main("status", "--orphans")
+        assert rc == 0 and out.splitlines()[-2:] == ["docker: not available (not on PATH)",
+                                                     "STATUS processes=0 containers=?"], out
+        assert out.splitlines()[0] == "no hub ledger yet: every process counts as unmanaged", out
+        os.environ["PATH"] = fb
+        rc, out = run_main("status", "--orphans", "--json")
+        rec = json.loads(out.splitlines()[-1])
+        assert rc == 0 and len(rec["orphans"]["containers"]) == 6 and "unmanaged" not in rec, rec
+        owners = {c["name"]: c["mcp_client"] for c in rec["orphans"]["containers"]}
+        assert owners == {"one": 15, "two": 22, "three": 61, "old": None, "named-one": 32, "compose-db": None}, owners
+        assert calls() == [["ps", "-q", "--no-trunc"], ["inspect"] + ids]
+        rc, out = run_main("status", "--unmanaged", "--ws-mb", "0", "--commit-mb=0")
+        assert rc == 0 and out.splitlines()[-1] == "STATUS unmanaged=25", out   # 0 MB: every row with a number
+        assert out.splitlines()[0] == "no hub ledger yet: every process counts as unmanaged", out
+        assert calls() == [], "--unmanaged alone reads docker"
+        rc, out = run_main("status", "--unmanaged", "--orphans")
+        assert rc == 0 and out.splitlines()[-1] == "STATUS unmanaged=0 processes=0 containers=6", out
+        rc, out = run_main("status", "--unmanaged", "--ws-mb", "²")   # a digit to isdigit(), not to int()
+        assert rc == 2 and out.splitlines()[-1].endswith("needs a whole number of MB, not ²"), out
+        def broken():
+            raise RuntimeError("no process table on testos")
+        m.process_table = broken
+        for args in (("mcp",), ("status", "--orphans")):
+            rc, out = run_main(*args)
+            assert rc == 1 and out.splitlines()[-1] == "ERROR cannot read the process table: RuntimeError: no process table on testos", out
+elif check in ("mcp-live", "status-live"):
+    # The commands on the running OS: only the shape (any docker state), and nothing written.
+    import json
+    rec = json.loads(open(expected[0], encoding="utf-8").read().splitlines()[-1])
+    plain = open(expected[1], encoding="utf-8").read().splitlines()
+    hub = os.path.join(os.environ["LIPOK_HOME"], "hub")
+    assert set(os.listdir(hub)) <= {"samples"} if os.path.isdir(hub) else True, os.listdir(hub)
+    assert isinstance(rec["docker"]["available"] if check == "mcp-live" else rec["orphans"]["docker"]["available"], bool), rec
+    import re
+    if check == "mcp-live":
+        assert set(rec) == {"t", "sessions", "duplicates", "docker", "orphans"}, sorted(rec)
+        for s in rec["sessions"]:
+            assert set(s) == {"pid", "name", "start", "ws", "commit", "servers"} and s["servers"], s
+            for v in s["servers"]:
+                assert v["kind"] in ("runner", "container", "stdio") and v["processes"] >= 1, v
+        assert (rec["orphans"] is None) == (not rec["docker"]["available"]), rec
+        assert re.fullmatch(r"MCP sessions=\d+ servers=\d+ duplicates=\d+ orphans=(\d+|\?)", plain[-1]), plain[-1]
+    else:
+        assert rec["ledger"] is False and set(rec) == {"t", "ledger", "note", "unmanaged", "orphans"}, sorted(rec)
+        for p in rec["unmanaged"]["processes"]:
+            assert (p["ws"] or 0) >= rec["unmanaged"]["ws_min"] or (p["commit"] or 0) >= rec["unmanaged"]["commit_min"], p
+        assert plain[0] == "no hub ledger yet: every process counts as unmanaged", plain[:2]
+        assert re.fullmatch(r"STATUS unmanaged=\d+ processes=\d+ containers=(\d+|\?)", plain[-1]), plain[-1]
 else:
     raise SystemExit("unknown check " + check)
 print("OK " + check)
@@ -383,4 +758,28 @@ t gpu-missing 0 "OK gpu-missing" -- "${P[@]}" gpu-missing
 t append-concurrent 0 "OK append-concurrent" -- "${P[@]}" append-concurrent "$T"
 t surrogate 0 "OK surrogate" -- "${P[@]}" surrogate
 t short-write 0 "OK short-write" -- "${P[@]}" short-write "$T"
+
+# hub mcp and hub status --unmanaged/--orphans: a fake process table and a fake docker, then live.
+t launch-fixture 0 "OK launch-fixture" -- "${P[@]}" launch-fixture
+t mcp-fixture 0 "OK mcp-fixture" -- "${P[@]}" mcp-fixture
+t match-order 0 "OK match-order" -- "${P[@]}" match-order
+t status-fixture 0 "OK status-fixture" -- "${P[@]}" status-fixture
+t cli 0 "OK cli" -- "${P[@]}" cli "$T"
+s mcp-live-json 0 "${H[@]}" mcp --json
+s mcp-live 0 "${H[@]}" mcp
+t mcp-live-out 0 "OK mcp-live" -- "${P[@]}" mcp-live "$T/mcp-live-json.out" "$T/mcp-live.out"
+s status-live-json 0 "${H[@]}" status --unmanaged --orphans --json
+s status-live 0 "${H[@]}" status --unmanaged --orphans
+t status-live-out 0 "OK status-live" -- "${P[@]}" status-live "$T/status-live-json.out" "$T/status-live.out"
+s mcp-help 0 "${H[@]}" mcp --help
+t mcp-help-rule 0 "" -- grep -q "No client and no server is named" "$T/mcp-help.out"
+s status-help 0 "${H[@]}" status --help
+t status-help-rule 0 "" -- grep -q "no hub ledger yet" "$T/status-help.out"
+t mcp-bad-flag 2 "USAGE hub mcp [--json]: unknown argument --frob" -- "${H[@]}" mcp --frob
+SU="USAGE hub status --unmanaged [--ws-mb N] [--commit-mb N] | --orphans [--json]"
+t status-bad-flag 2 "$SU: unknown argument --frob" -- "${H[@]}" status --orphans --frob
+t status-bad-mb 2 "$SU: --ws-mb needs a whole number of MB, not x" -- "${H[@]}" status --unmanaged --ws-mb x
+t status-negative-mb 2 "$SU: --commit-mb needs a whole number of MB, not -5" -- "${H[@]}" status --unmanaged --commit-mb=-5
+t status-missing-mb 2 "$SU: --ws-mb needs a number" -- "${H[@]}" status --unmanaged --ws-mb
+t status-mb-alone 2 "$SU: --ws-mb and --commit-mb go with --unmanaged" -- "${H[@]}" status --orphans --ws-mb 5
 echo "PASS=$PASS FAIL=$FAIL"
