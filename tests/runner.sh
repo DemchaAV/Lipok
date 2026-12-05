@@ -349,8 +349,8 @@ elif check == "tree-exit":
     assert m.wait(h, 30) == 0
     time.sleep(0.3)
     assert all(m.process_start(p) == s for p, s in procs), "children died with the root"
-    u = m.usage(h)
-    assert u["processes"] >= 2 and type(u["cpu_seconds"]) is float, u
+    u = m.usage(h)   # the two children; the exited root is not live (a zombie on POSIX)
+    assert u["processes"] == 2 and type(u["cpu_seconds"]) is float, u
     try:
         m.kill_tree(h)
         m.kill_tree(h)   # idempotent
@@ -525,6 +525,15 @@ elif check == "ps-fallback":
     finally:
         m.kill_tree(h)
     assert gone(procs) and m.process_start(h.pid) is None
+    h = m.spawn(tree(1, 0), ".", None, None, job="j-pf2", output="pf2.txt")
+    procs = kids("pf2.txt", 1)
+    try:
+        assert m.wait(h, 30) == 0
+        u = m.usage(h)   # the child only: `ps` lists the zombie root as <defunct>
+        assert u["processes"] == 1, u
+    finally:
+        m.kill_tree(h)
+    assert gone(procs)
     ok()
 elif check == "no-waitid":
     # POSIX without os.waitid: wait reaps the root and keeps its status; kill_tree still ends the
@@ -574,22 +583,24 @@ elif check == "cleanup":
     assert m.cleanup({"id": "j-cl"}) == [] and m.cleanup({"id": "j-cl", "cleanup": []}) == []
     ok()
 elif check == "docker-cli":
-    # Against a stand-in `docker` on PATH: only id-shaped words of the listing are stopped (its
-    # stderr shares the output file); a failed stop, a failed listing and a hung listing are
-    # each one report line; nothing raises.
+    # Against a stand-in `docker` on PATH: only full ids of the listing are stopped (its stderr
+    # shares the output file, and `docker stop` would take a short hex word as an id prefix);
+    # a failed stop, a failed listing and a hung listing are each one report line; no raise.
     m.CLEANUP_TIMEOUT_SECONDS = 2
     os.makedirs("bin")
+    A, B = "a" * 64, "b" * 64
     with open("fake.py", "w") as f:
         f.write("""import os, sys, time
 mode = open(os.environ['LIPOK_T_MODE']).read().strip()
 if sys.argv[1] == 'ps':
     if mode == 'hang': time.sleep(60)
-    print('WARNING: deadbeef odd config', file=sys.stderr, flush=True)
+    print('WARNING: deadbeefcafe odd config', file=sys.stderr, flush=True)
     if mode == 'fail': print('cannot connect', file=sys.stderr); sys.exit(1)
-    print('aaaaaaaaaaaa'); print('bbbbbbbbbbbb')
+    n = 64 if '--no-trunc' in sys.argv else 12
+    print('a' * n); print('b' * n)
 elif sys.argv[1] == 'stop':
     print(sys.argv[2], file=open(os.environ['LIPOK_T_STOPS'], 'a'))
-    if sys.argv[2] == 'bbbbbbbbbbbb': print('no such container'); sys.exit(1)
+    if sys.argv[2] == 'b' * 64: print('no such container'); sys.exit(1)
 """)
     fake = os.path.abspath("fake.py")
     if WIN:
@@ -611,9 +622,9 @@ exec "%s" -I "%s" "$@"
             f.write(mode)
         return m.cleanup({"id": "j-d"})
     lines = run("ok")
-    assert lines == ["OK stop container aaaaaaaaaaaa",
-                     "FAILED stop container bbbbbbbbbbbb: exit 1: no such container"], lines
-    assert read("stops.txt").split() == ["aaaaaaaaaaaa", "bbbbbbbbbbbb"], read("stops.txt")
+    assert lines == ["OK stop container " + A,
+                     "FAILED stop container %s: exit 1: no such container" % B], lines
+    assert read("stops.txt").split() == [A, B], read("stops.txt")
     assert run("fail") == ["FAILED list containers lipok.job=j-d: exit 1: cannot connect"]
     assert run("hang") == ["TIMEOUT list containers lipok.job=j-d"]
     ok()
@@ -624,8 +635,11 @@ elif check == "docker":
     docker = shutil.which("docker")
     if not docker:
         skip("no docker CLI")
-    if subprocess.run([docker, "info"], capture_output=True, timeout=60).returncode != 0:
-        skip("docker is not running")
+    try:
+        if subprocess.run([docker, "info"], capture_output=True, timeout=60).returncode != 0:
+            skip("docker is not running")
+    except subprocess.TimeoutExpired:
+        skip("docker did not answer")
     image = next((i for i in ("busybox:latest", "alpine:latest", "ubuntu:24.04", "ubuntu:22.04",
                               "debian:bookworm-slim", "debian:latest")
                   if subprocess.run([docker, "image", "inspect", i], capture_output=True).returncode == 0), None)
@@ -639,10 +653,11 @@ elif check == "docker":
                                 "lipok.job=" + label, image, "sleep", "120"],
                                capture_output=True, text=True, timeout=120)
             assert r.returncode == 0, r.stderr
-            cids[label] = r.stdout.strip()[:12]
+            cids[label] = r.stdout.strip()
         lines = m.cleanup({"id": mine})
         assert lines == ["OK stop container " + cids[mine]], lines
-        running = lambda label: subprocess.run([docker, "ps", "-q", "--filter", "label=lipok.job=" + label],
+        running = lambda label: subprocess.run([docker, "ps", "-q", "--no-trunc", "--filter",
+                                                "label=lipok.job=" + label],
                                                capture_output=True, text=True).stdout.split()
         assert running(mine) == [] and running(other) == [cids[other]], (running(mine), running(other))
     finally:

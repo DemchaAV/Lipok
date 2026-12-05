@@ -494,14 +494,15 @@ def _usage_posix(pgid):
             if not name.isdigit():
                 continue
             fields = _stat_fields(int(name))
-            if fields and int(fields[2]) == pgid:   # field 5, pgrp
+            # field 5, pgrp; a zombie (the root `wait` keeps with WNOWAIT) is not live
+            if fields and fields[0] != "Z" and int(fields[2]) == pgid:
                 cpu += (int(fields[11]) + int(fields[12])) / ticks   # utime + stime
                 count += 1
     else:
-        for line in _ps("-A", "-o", "pgid=,time=").splitlines():
+        for line in _ps("-A", "-o", "pgid=,stat=,time=").splitlines():
             parts = line.split()
-            if len(parts) == 2 and parts[0] == str(pgid):
-                cpu += _cpu_text_seconds(parts[1])
+            if len(parts) == 3 and parts[0] == str(pgid) and not parts[1].startswith("Z"):
+                cpu += _cpu_text_seconds(parts[2])
                 count += 1
     return {"cpu_seconds": cpu, "peak_commit_bytes": None, "processes": count}
 
@@ -653,7 +654,7 @@ def kill_tree(handle):
         native.reaped = True
 
 
-_CONTAINER_ID = re.compile(r"[0-9a-f]{12,64}")
+_CONTAINER_ID = re.compile(r"[0-9a-f]{64}")   # full ids only: `docker stop` also takes prefixes
 
 
 def _boxed(argv, action, job_id):
@@ -695,7 +696,7 @@ def cleanup(job):
     docker = shutil.which("docker")
     if docker:
         label = "lipok.job=" + job_id
-        line, text = _boxed([docker, "ps", "-q", "--filter", "label=" + label],
+        line, text = _boxed([docker, "ps", "-q", "--no-trunc", "--filter", "label=" + label],
                             "list containers " + label, job_id)
         if not line.startswith("OK "):
             lines.append(line)
@@ -720,7 +721,9 @@ def process_start(pid):
 # --- the tree state of gate-result.json (the manifest in the schema comment above) ------------
 
 def _git(cwd, *args):
-    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, check=True).stdout
+    # A read never takes the index lock a concurrent git command in the same tree may need.
+    return subprocess.run(["git", *args], cwd=cwd, capture_output=True, check=True,
+                          env=dict(os.environ, GIT_OPTIONAL_LOCKS="0")).stdout
 
 
 def _tree_manifest(cwd):
