@@ -745,7 +745,7 @@ G() { CK get "$GR/$1" "$2" | tr -d '\r'; }
 GN() { local v; v=$(G "$1" "$2"); printf '%s' "${v:0:$3}"; }   # its first N characters (cut is a function here)
 GP() { $A profile-set --repo o/r "$@" >/dev/null; }
 GRUN() { (cd "$GRR" && $A gate-run --repo o/r "$@"); }
-GP "gate=bash gates/pass.sh <out>" 'gate_resources=["gtest"]' 'gate_probes={"py":"python --version","bad":"no-such-probe-cmd"}' 'gate_vars=["GR_VAR","GR_UNSET"]'
+GP "gate=bash gates/pass.sh <out>" 'gate_resources=["gtest"]' 'gate_probes={"py":"python --version","bad":"no-such-probe-cmd","prog":"./gates/prog"}' 'gate_vars=["GR_VAR","GR_UNSET"]'
 # the profile checks the new fields
 t gr-profile-ok 0 "PROFILE OK" -- $A profile --repo o/r
 t gr-profile-res 4 "gate_resources (a list of lock names" -- $A profile-set --repo o/r 'gate_resources=["Bad Name"]'
@@ -777,6 +777,7 @@ ok gr-pass-tree test "$(G o-pass tree.before) $(G o-pass tree.after)" = "clean c
 ok gr-pass-exit-code test "$(G o-pass exit_code):$(G o-pass last_line):$(G o-pass job_name):$(G o-pass repo)" = "0:GATE PASS:gate:o/r"
 ok gr-probe test "$(GN o-pass env.probes.py 7)" = "Python "
 t gr-probe-error 0 "ERROR" -- G o-pass env.probes.bad
+ok gr-probe-path test "$(G o-pass env.probes.prog)" = "GATE PASS"
 ok gr-vars test "$(G o-pass env.vars)" = '{"GR_VAR": "v 1"}'
 t gr-runner 0 "lipok_runner " -- G o-pass env.runner
 # the gate runs while gate-run holds the gate_resources, and they are free afterwards

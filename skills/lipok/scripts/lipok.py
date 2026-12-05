@@ -144,22 +144,23 @@ a lock folder is removed holder first, meta.json last.
 
 gate-run rules. The record is lipok_runner.py's GATE_RESULT_FIELDS (the schema comment above it
 says what each field means). The gate string is split with shlex.split, then <out> is replaced
-by DIR in each word. The verdict: KILLED (gate-run got SIGINT, SIGTERM, SIGHUP or Ctrl-Break
-while the gate ran), then TIMEOUT (the profile's gate_timeout_min passed), then INVALID (HEAD or
-the tracked files changed during the run, or git cannot read the tree after it: tree.after
-"error"); otherwise PASS when the exit code is 0 and the last line is "GATE PASS", FAIL when
-neither is (or the gate could not start: exit_code null), and RESULT MISMATCH when only one is.
-Every end kills the gate's tree and runs the runner's cleanup before the record is written.
-Refused (exit 4, nothing run, no record written; the dirty-tree refusal also removes an earlier
-run's record from DIR): a tree that is not clean, unless --dirty (a preflight: tree.before is
-dirty:<hash>, and verify-pr never accepts it); a DIR inside the worktree that git does not
-ignore. Profile fields: gate_resources (lock names), gate_timeout_min (minutes, a fraction
-allowed, after which the run is killed; gate_minutes stays the expected duration), gate_probes
-(name -> one command; its first non-blank output line goes to env.probes), gate_vars (variable
-names; the set ones go to env.vars with their values, unset ones are left out). With
-gate_resources the run re-enters itself under `lock run --holder gate-run/<job>`, so the record
-is written while the locks are held; a stop request reaches that inner run through a file, never
-as a signal.
+by DIR in each word. On Windows a program path in it (./mvnw) is the worktree's and is tried
+with each PATHEXT extension first, and a bare program name is looked up on PATH. The verdict:
+KILLED (gate-run got SIGINT, SIGTERM, SIGHUP or Ctrl-Break while the gate ran), then TIMEOUT
+(the profile's gate_timeout_min passed), then INVALID (HEAD or the tracked files changed during
+the run, or git cannot read the tree after it: tree.after "error"); otherwise PASS when the exit
+code is 0 and the last line is "GATE PASS", FAIL when neither is (or the gate could not start:
+exit_code null), and RESULT MISMATCH when only one is. Every end kills the gate's tree and runs
+the runner's cleanup before the record is written. Refused (exit 4, nothing run, no record
+written; the dirty-tree refusal also removes an earlier run's record from DIR): a tree that is
+not clean, unless --dirty (a preflight: tree.before is dirty:<hash>, and verify-pr never accepts
+it); a DIR inside the worktree that git does not ignore. Profile fields: gate_resources (lock
+names), gate_timeout_min (minutes, a fraction allowed, after which the run is killed;
+gate_minutes stays the expected duration), gate_probes (name -> one command; its first non-blank
+output line goes to env.probes), gate_vars (variable names; the set ones go to env.vars with
+their values, unset ones are left out). With gate_resources the run re-enters itself under `lock
+run --holder gate-run/<job>`, so the record is written while the locks are held; a stop request
+reaches that inner run through a file, never as a signal.
 
 Exit codes: 0 done, 1 a file could not be read or written, 2 usage, 3 not found, 4 refused.
 """
@@ -2207,6 +2208,23 @@ def gate_verdict(stopped, timed_out, changed, code, last_line):
     return "RESULT MISMATCH" if exit_ok != line_ok else "FAIL"
 
 
+def gate_program(word, top):
+    """Windows: the file CreateProcess runs for a command's first word. A path (it holds a slash)
+    is the worktree's, tried with each PATHEXT extension first when it has none of them, so
+    ./mvnw runs mvnw.cmd and not the shell script of the same name beside it (shutil.which does
+    not add PATHEXT to a path before Python 3.12). A bare name is looked up on PATH, so `bash` is
+    the one on PATH, not System32's WSL launcher, which CreateProcess would find first."""
+    if "/" not in word and "\\" not in word:
+        return shutil.which(word) or word
+    path = os.path.join(top, word)
+    exts = [e for e in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";") if e]
+    if os.path.splitext(path)[1].upper() not in {e.upper() for e in exts}:
+        for e in exts:
+            if os.path.isfile(path + e):
+                return path + e
+    return path
+
+
 def gate_env(prof, top):
     """`env`: the OS, the runner (its file's sha256 prefix: the code that ran), each gate_probes
     command's first non-blank output line (stdout and stderr together; "ERROR <reason>" or
@@ -2219,7 +2237,7 @@ def gate_env(prof, top):
         try:
             argv = shlex.split(command)
             if os.name == "nt":
-                argv[0] = shutil.which(argv[0]) or argv[0]
+                argv[0] = gate_program(argv[0], top)
             r = subprocess.run(argv, cwd=top, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                                stderr=subprocess.STDOUT, timeout=GATE_PROBE_SECONDS)
             lines = [l.strip() for l in r.stdout.decode("utf-8", "replace").splitlines() if l.strip()]
@@ -2382,7 +2400,9 @@ def gate_run_locked(repo, out, dirty, job, res):
         sys.stdout.flush()
     finally:
         gate_restore_signals(old)
-        if not terminated:   # an inner run that started just then still needs the stop file
+        # On Windows an inner run that started just as lock run was terminated still needs the
+        # stop file; that folder is left in TEMP. On POSIX lock run passes the SIGTERM on.
+        if not (terminated and os.name == "nt"):
             shutil.rmtree(control, ignore_errors=True)
     try:
         record = read_json(pathlib.Path(out) / GATE_RECORD)
@@ -2419,13 +2439,7 @@ def gate_run_job(prof, repo, top, out, runner, job, control):
         output = os.path.join(out, GATE_OUTPUT)
         argv = gate_words(cmd, out)
         if os.name == "nt":   # CreateProcess searches System32 before PATH (bash there is WSL's)
-            mine = os.path.join(top, argv[0])
-            if "/" in argv[0] or "\\" in argv[0]:
-                # a program path in the gate is the worktree's; which() adds PATHEXT, so
-                # ./mvnw runs mvnw.cmd, not the shell script of the same name beside it
-                argv[0] = shutil.which(mine) or mine
-            else:
-                argv[0] = shutil.which(argv[0]) or argv[0]
+            argv[0] = gate_program(argv[0], top)
         limit = prof.get("gate_timeout_min")
         deadline = None if limit is None else time.monotonic() + float(limit) * 60
         started, handle, code, was_stopped, timed_out = now(), None, None, False, False
