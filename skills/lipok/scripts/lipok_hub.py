@@ -37,7 +37,7 @@ does). A repository without hub.json is untouched: `NO HUB CONFIG <path>` (exit 
 `CONFIG FAIL <reasons>` (exit 4); a job whose backend is not this machine's (windows on
 Windows, posix elsewhere) is REFUSED (exit 4). --priority, --sha-check and --dirty come with
 admission and are a usage error until then.
-  command  the job's cmd split as gate-run splits the profile gate (lipok.py gate_words:
+  command  the job's cmd split as gate-run splits the profile gate (as lipok.py gate_words:
            shlex.split, POSIX rules, then <out> replaced by --out inside each word; a cmd naming
            <out> needs --out); on Windows the program is found as gate-run finds it (lipok.py
            gate_program). `-- cmd...` replaces the cmd for an ad-hoc run (its words as given,
@@ -2512,7 +2512,8 @@ def _run_args(args):
         raise Usage(f"{RUN_USE}: --repo is required")
     if not opts.get("--job"):
         raise Usage(f"{RUN_USE}: --job is required")
-    if inner != all(opts.get(k) for k in RUN_INNER) or (not inner and any(k in opts for k in RUN_INNER)):
+    given = [k for k in RUN_INNER if opts.get(k)]
+    if (inner and len(given) < len(RUN_INNER)) or (not inner and any(k in opts for k in RUN_INNER)):
         raise Usage(RUN_USE)
     try:
         hub_paths(opts["--repo"])
@@ -2563,7 +2564,7 @@ def cmd_run(args):
               f"reach the job as literal text; hub run expands nothing, and the job inherits "
               f"the caller's environment")
         return 4
-    out =os.path.abspath(opts["--out"]) if opts.get("--out") else None
+    out = os.path.abspath(opts["--out"]) if opts.get("--out") else None
     try:
         words = list(cmd) if cmd is not None else shlex.split(job["cmd"])
     except ValueError as e:
@@ -2577,10 +2578,7 @@ def cmd_run(args):
     L, cwd = _lipok(), os.getcwd()
     # gate-run's rules: split first, then <out> inside each word; on Windows the program is
     # found as gate-run finds it (CreateProcess would take System32's bash, WSL's, first).
-    if out and cmd is None:
-        argv = L.gate_words(job["cmd"], out)
-    else:
-        argv = [w.replace("<out>", out) for w in words] if out else words
+    argv = [w.replace("<out>", out) for w in words] if out else words
     if os.name == "nt":
         argv[0] = L.gate_program(argv[0], cwd)
     timeout_s = None if job["timeout_min"] is None else job["timeout_min"] * 60
@@ -2657,17 +2655,21 @@ def _run_locked(repo, name, out, cmd, job_id, res):
                         p.terminate()
                         terminated = True
         ran = os.path.exists(started)
-        sys.stdout.flush()
-        with open(os.path.join(control, "stdout"), "rb") as f:
-            shutil.copyfileobj(f, sys.stdout.buffer)
-        sys.stdout.flush()
+        if not (ran and terminated and os.name == "nt"):   # that inner run still runs
+            sys.stdout.flush()
+            with open(os.path.join(control, "stdout"), "rb") as f:
+                shutil.copyfileobj(f, sys.stdout.buffer)
+            sys.stdout.flush()
     finally:
         L.gate_restore_signals(old)
-        if not (terminated and os.name == "nt"):   # gate-run's rule: that inner run may still read it
+        if not (terminated and os.name == "nt"):   # gate-run's rule: an inner run may read it
             shutil.rmtree(control, ignore_errors=True)
     if not ran:
         print(f"HUB RUN job {job_id} did not start (lock run exit {rc})")
         return 4
+    if terminated and os.name == "nt":   # started as lock run was ended: it reads the stop file
+        _say(f"HUB RUN job {job_id} was stopped as it started; it records KILLED itself")
+        return RUN_EXIT["KILLED"]
     if rc not in RUN_EXIT.values() and rc != 1:   # lock run's own code, or 128+N: the run was
         return RUN_EXIT["KILLED"] if told else RUN_EXIT["FAIL"]   # stopped as it started
     return rc
@@ -2840,12 +2842,21 @@ def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s):
             pass
         return rc
     finally:
-        try:
-            ledger.unlink()
-        except FileNotFoundError:
-            pass
-        except OSError as e:
-            _say(f"ERROR cannot remove {ledger.as_posix()}: {e}")
+        # Windows refuses the unlink while a reader has the entry open: retry briefly, as
+        # write_atomic retries its replace.
+        for i in range(100):
+            try:
+                ledger.unlink()
+                break
+            except FileNotFoundError:
+                break
+            except PermissionError as e:
+                if i == 99:
+                    _say(f"ERROR cannot remove {ledger.as_posix()}: {e}")
+                time.sleep(0.05)
+            except OSError as e:
+                _say(f"ERROR cannot remove {ledger.as_posix()}: {e}")
+                break
         L.gate_restore_signals(old)
 
 
