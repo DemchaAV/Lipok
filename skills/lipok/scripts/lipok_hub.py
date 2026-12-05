@@ -886,33 +886,42 @@ def unwrap(cmd):
 
 def redact(words):
     """Words with secrets replaced by ***: the value of a secret-looking option (--token x,
-    --api-key=x) or NAME=value pair; every word after a --header / -H option up to the next
-    option (Linux shows `--header "X-Key: a b"` as several words); what follows an
+    --api-key=x) or NAME=value pair, unless the next word is itself an option; after a --header /
+    -H option (also --header=..., -HName:...) its first word and every further word up to the
+    next option or URL (Linux shows `--header "X-Key: a b"` as several words); what follows an
     `Authorization:` / `Bearer` / `Basic` word; and the user and password of a URL
     (scheme://user:pass@host)."""
-    out, hide = [], None   # None, "one" (the next word, longer for a split header), "header"
+    out, hide = [], None   # None, "one" (the next word), "first" + "header" (a header's words)
     for w in words:
         w = AUTH_IN_URL.sub(r"\1***@", w)
         scheme = AUTH_WORD.match(w)
+        if hide == "first" or (hide == "header" and not w.startswith("-") and "://" not in w):
+            out.append("***")   # a header's first word, and the word after `Name:`, go even
+            hide = "first" if w.endswith(":") else "header"   # when they start with `-`
+            continue
         if hide == "header":
-            if not w.startswith("-"):
-                out.append("***")
-                continue
             hide = None
         if hide == "one":
-            out.append("***")
-            hide = "one" if scheme and not scheme.group(2) else None   # `Authorization:` `Bearer` `abc`
-            continue
+            if w.startswith("-") and len(w) > 1:   # a flag (--no-auth) had no value: this is an option
+                hide = None
+            else:
+                out.append("***")
+                hide = "one" if scheme and not scheme.group(2) else None   # `Authorization:` `Bearer` `abc`
+                continue
         key, eq, _ = w.partition("=")
         if scheme:
             out.append(scheme.group(1) + " ***" if scheme.group(2) else w)
             hide = None if scheme.group(2) else "one"
         elif eq and (SECRET_WORD.search(key) or key in HEADER_OPTS):
             out.append(key + "=***")
+            hide = "header" if key in HEADER_OPTS else None
+        elif w.startswith("-H") and len(w) > 2:   # -HName:value
+            out.append("-H***")
+            hide = "header"
         else:
             out.append(w)
             if w in HEADER_OPTS:
-                hide = "header"
+                hide = "first"
             elif w.startswith("-") and not eq and SECRET_WORD.search(w):
                 hide = "one"
     return out

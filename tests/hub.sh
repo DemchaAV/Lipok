@@ -388,6 +388,13 @@ elif check == "launch-fixture":
         # A header value of several words goes up to the next option.
         ("npx srv --header X-Api-Key: abc def --flag", "runner", "npx srv --header *** *** *** --flag"),
         ("npx srv -H Cookie: a=1; sid=abc", "runner", "npx srv -H *** *** ***"),
+        ("npx remote https://h/x --header=X-Api-Key: s3cret", "runner", "npx remote https://h/x --header=*** ***"),
+        ("npx srv -HX-Key:s3cret", "runner", "npx srv -H***"),
+        ("npx srv -H X-Key: -s3cret", "runner", "npx srv -H *** ***"),
+        ("npx srv --header X: a https://one", "runner", "npx srv --header *** *** https://one"),
+        # A flag that only looks secret (--skip-auth) does not take the next option as its value.
+        ("npx srv --skip-auth --token s3cret", "runner", "npx srv --skip-auth --token ***"),
+        ("npx srv --no-auth --header X-Api-Key: s3cret", "runner", "npx srv --no-auth --header *** ***"),
         # An apostrophe whose double quotes Linux already dropped does not open a quote in sh -c.
         ("sh -c npx srv --title it's --token abc", "runner", "npx srv --title it's --token ***"),
         # uvx on POSIX execs into `uv tool uvx`: the same server as `uvx`.
