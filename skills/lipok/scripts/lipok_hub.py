@@ -111,7 +111,8 @@ writes. Report only: it reads the lock and its queue and writes, reclaims or rem
 
 config-check: `config-check --repo R [--json]` checks <LIPOK_HOME>/projects/<owner>-<repo>/hub.json
 and, when present, <LIPOK_HOME>/hub/machine.json (architecture sections 1, 2 and 7). It reads
-them and writes nothing. No hub.json: `NO HUB CONFIG <path>` (exit 3). Files are UTF-8 JSON, a
+them and writes nothing. No hub.json: `NO HUB CONFIG <path>` (exit 3); one that exists but
+cannot be read (a folder, no access): exit 1. Files are UTF-8 JSON, a
 BOM allowed; an unknown key anywhere, or a key twice in one object, is refused (a misspelt key
 would otherwise be ignored).
   hub.json   repo (equal to R), checkout, ci {mode: cloud-first|hybrid|local-only,
@@ -140,14 +141,16 @@ would otherwise be ignored).
                    sets a tool's daemon idle timeout are the repository's data.
   A secret: a NAME=value, -Dname=value, --name=value or `--name value` (words split as a POSIX
   shell splits them) whose name ends in token, secret, password, api key, private key, access
-  key, secret key or credential(s) after a start, `_`, `.` or `-` (GITHUB_TOKEN, db.password;
-  not --token-file, --password-stdin, credential.helper), with a literal value; an env
-  variable with such a name and a literal value; a value shaped like a known token kind, a
-  private key or a URL with a password. $VAR, ${VAR}, ${VAR:-x}, $(cmd), $env:VAR, %VAR% and
+  key, secret key or credential(s) after a start, `_`, `.` or `-`, or in pwd after `_`, `.` or
+  `-` (GITHUB_TOKEN, db.password, MYSQL_PWD; not --token-file, --password-stdin,
+  credential.helper, PWD), with a literal value; an env variable with such a name and a
+  literal value; a value shaped like a known token kind, a private key, or a URL with a
+  literal password. $VAR, ${VAR}, ${VAR:-x}, $(cmd), $env:VAR, %VAR% and
   <placeholder> are not literals and pass; whether they are expanded is the backend's business
   (the runner spawns without a shell). A pattern check: a literal secret under a neutral name
-  passes, and a harmless value under a secret's name is refused. A reason never repeats a
-  value that may be a secret.
+  passes, and a harmless value under a secret's name is refused. A reason quotes a value only
+  when it is a number, a bool, null or a short string that is not secret-looking, and escapes
+  every character that is not printable (a key with a line break cannot forge a last line).
   machine.json  cpu, ws_gb, commit_gb (above 0), guard {min_available_gb 0..4096,
              max_commit_pct above 0 up to 100}, pools {name: {cpu, ws_gb, commit_gb above 0}},
              priorities (distinct names), starvation_min (1..10080). Every pool a job resolves
@@ -1822,12 +1825,14 @@ JOB_KEYS = ("class", "backend", "cmd", "resources", "env", "timeout_min", "resul
 MACHINE_KEYS = ("cpu", "ws_gb", "commit_gb", "guard", "pools", "priorities", "starvation_min")
 # Secrets: a name that says so, with a literal value; a value shaped like a known token kind.
 # A secret's name ends in one of these words, after a start, `_`, `.` or `-`: GITHUB_TOKEN,
-# db.password, api-key; not TOKENIZERS_PARALLELISM, credential.helper, --token-file, --password-stdin.
+# db.password, api-key, MYSQL_PWD; not TOKENIZERS_PARALLELISM, credential.helper, --token-file,
+# --password-stdin, PWD.
 SECRET_NAME = re.compile(r"(?i)(?:^|[_.-])(?:token|secret|passw(?:or)?d|passwd|api[_.-]?key|"
-                         r"private[_.-]?key|access[_.-]?key|secret[_.-]?key|credentials?)$")
+                         r"private[_.-]?key|access[_.-]?key|secret[_.-]?key|credentials?)$|[_.-]pwd$")
 SECRET_SHAPE = re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}|github_pat_\w{20,}|glpat-[\w-]{20,}|"
                           r"xox[abprs]-[A-Za-z0-9-]{10,}|AKIA[0-9A-Z]{16}|sk-[A-Za-z0-9_-]{20,}|"
-                          r"-----BEGIN [A-Z ]*PRIVATE KEY-----|[A-Za-z][\w+.-]*://[^/@\s:]+:[^/@\s]+@")
+                          r"-----BEGIN [A-Z ]*PRIVATE KEY-----")
+URL_PASSWORD = re.compile(r"[A-Za-z][\w+.-]*://[^/@\s:]+:([^/@\s]+)@")
 # Not a literal: $VAR, ${VAR}, ${VAR:-default}, $(command), $env:VAR, %VAR%, <placeholder>.
 REFERENCE = re.compile(r"\$[A-Za-z_]\w*|\$\{[A-Za-z_]\w*(?::?[-=?+][^}]*)?\}|\$\(.*\)|"
                        r"\$env:[A-Za-z_]\w*|%[A-Za-z_]\w*%|<[A-Za-z_][\w-]*>")
@@ -1864,15 +1869,26 @@ def _number(v, lo, hi, whole=False, above=False):
 
 
 def _line(v):
-    return isinstance(v, str) and v.strip() != "" and "\n" not in v and "\r" not in v and "\0" not in v
+    return isinstance(v, str) and v.strip() != "" and len(v.splitlines()) == 1 and "\0" not in v
+
+
+def _printable(reasons):
+    """Reasons with every character that is not printable escaped: a key (a job, env or pool
+    name) goes into a reason as it stands, and a line break in it must not forge a last line."""
+    return ["".join(c if c.isprintable() else ascii(c)[1:-1] for c in r) for r in reasons]
 
 
 def _val(v):
-    """A value for a reason: its repr, unless it is a string that may hold a secret (one that
-    secret_findings flags, or a long one), which is described instead."""
-    if isinstance(v, str) and (len(v) > 60 or secret_findings(v)):
-        return f"a string of {len(v)} characters"
-    return repr(v)
+    """A value for a reason: the repr of a number, a bool, null or a short string that
+    secret_findings does not flag; anything else (a long or secret-looking string, a list, an
+    object) is described, so no reason prints a secret held in it."""
+    if isinstance(v, str):
+        if len(v) > 60 or secret_findings(v):
+            return f"a string of {len(v)} characters"
+        return repr(v)
+    if v is None or isinstance(v, (bool, int, float)):
+        return repr(v)
+    return "a list" if isinstance(v, list) else "an object" if isinstance(v, dict) else f"a {type(v).__name__}"
 
 
 def _shape(v):
@@ -1887,10 +1903,10 @@ def secret_findings(text):
     reasons that never repeat the value. A NAME=value, -Dname=value or --name=value word, or
     `--name value`, whose name says token, secret, password, api key, private key, access key
     or credential (the last word of the name), with a literal value (REFERENCE: not a literal);
-    or a value shaped like a known token kind or a URL with a password. Words are split as a POSIX
+    or a value shaped like a known token kind or a URL with a literal password. Words are split as a POSIX
     shell splits them."""
     out = []
-    if SECRET_SHAPE.search(text):
+    if SECRET_SHAPE.search(text) or any(not REFERENCE.fullmatch(p) for p in URL_PASSWORD.findall(text)):
         out.append("a value shaped like a token, a private key or a URL password")
     try:
         words = shlex.split(text)
@@ -1976,7 +1992,7 @@ def _check_job(name, job, has_top_idle, reasons):
         for k, v in env.items():
             if not ENV_NAME.fullmatch(k):
                 reasons.append(f"{at}.env: {_val(k)} is not an environment variable name")
-            if not isinstance(v, str) or "\n" in v or "\r" in v or "\0" in v:
+            if not isinstance(v, str) or len(v.splitlines()) > 1 or "\0" in v:
                 reasons.append(f"{at}.env.{k}: a one-line string")
                 continue
             if SECRET_NAME.search(k) and v and not REFERENCE.fullmatch(v):
@@ -2043,9 +2059,9 @@ def _check_job(name, job, has_top_idle, reasons):
 
 def check_hub(data, repo):
     """The reasons the parsed hub.json `data` fails, for `repo`; [] when it passes."""
-    reasons = []
     if not isinstance(data, dict):
         return [f"hub.json: a JSON object, not {type(data).__name__}"]
+    reasons = []
     for k in data:
         if k not in TOP_KEYS:
             reasons.append(f"unknown key {_val(k)}")
@@ -2073,7 +2089,7 @@ def check_hub(data, repo):
     else:
         for name, job in jobs.items():
             _check_job(name, job, has_top_idle, reasons)
-    return reasons
+    return _printable(reasons)
 
 
 def check_machine(data, pools_used=()):
@@ -2125,15 +2141,16 @@ def check_machine(data, pools_used=()):
         reasons.append(f"machine.json priorities: a list of distinct names, not {_val(pr)}")
     if "starvation_min" in data and not _number(data["starvation_min"], 1, TIMEOUT_MAX, whole=True):
         reasons.append(f"machine.json starvation_min: a whole number of minutes in 1..{TIMEOUT_MAX}, not {_val(data['starvation_min'])}")
-    return reasons
+    return _printable(reasons)
 
 
 def _no_duplicates(pairs):
-    keys = [k for k, _ in pairs]
-    for k in keys:
-        if keys.count(k) > 1:
+    out = {}
+    for k, v in pairs:
+        if k in out:
             raise ValueError(f"duplicate key {k!r}")
-    return dict(pairs)
+        out[k] = v
+    return out
 
 
 def _load_json(path, label):
@@ -2186,7 +2203,7 @@ def load_job(repo, job, home=None):
     config-check), OSError (unreadable). machine.json is not read: pools and budgets are
     checked by config-check and by admission, not here."""
     path, _ = hub_paths(repo, home)
-    if not path.is_file():
+    if not path.exists():
         raise ConfigNotFound(f"NO HUB CONFIG {path.as_posix()}")
     data, bad = _load_json(path, "hub.json")
     reasons = [bad] if bad else check_hub(data, repo)
@@ -2201,7 +2218,7 @@ def config_check(repo, home=None):
     """The record `hub config-check` prints: {t, repo, hub, machine, jobs, ok, reasons}; jobs maps
     each job of a file that passes to its resolved form. Raises ConfigNotFound with no hub.json."""
     path, mpath = hub_paths(repo, home)
-    if not path.is_file():
+    if not path.exists():
         raise ConfigNotFound(f"NO HUB CONFIG {path.as_posix()}")
     data, bad = _load_json(path, "hub.json")
     reasons = [bad] if bad else check_hub(data, repo)
@@ -2209,7 +2226,7 @@ def config_check(repo, home=None):
     if not reasons:
         jobs = {n: resolve_job(data, repo, n) for n in data["jobs"]}
     machine = None
-    if mpath.is_file():
+    if mpath.exists():
         machine = mpath.as_posix()
         mdata, mbad = _load_json(mpath, "machine.json")
         pools = [j["vector"]["pool"] for j in jobs.values() if j["vector"]["pool"]]

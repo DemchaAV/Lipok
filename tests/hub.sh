@@ -984,8 +984,8 @@ elif check == "config-fixture":
         ("job-key", J(prio=1), "jobs.gate: unknown key 'prio'"),
         ("class", J(**{"class": "huge"}), "jobs.gate.class: 'huge' is not a class"),
         ("class-missing", drop("class"), "jobs.gate.class: None is not a class"),
-        ("class-list", J(**{"class": ["x"]}), "jobs.gate.class: ['x'] is not a class"),
-        ("class-object", J(**{"class": {}}), "jobs.gate.class: {} is not a class"),
+        ("class-list", J(**{"class": ["x"]}), "jobs.gate.class: a list is not a class"),
+        ("class-object", J(**{"class": {}}), "jobs.gate.class: an object is not a class"),
         ("backend", J(backend="vms"), "jobs.gate.backend: 'vms' is not a backend"),
         ("backend-later", J(backend="docker"), "jobs.gate.backend: docker is not built yet"),
         ("backend-missing", drop("backend"), "jobs.gate.backend: None"),
@@ -1012,6 +1012,11 @@ elif check == "config-fixture":
         ("idle-null", top(daemon_idle_env=None), "daemon_idle_env: an object of NAME: template, not null"),
         ("timeout-token", J(timeout_min="ghp_" + "a" * 36), "jobs.gate.timeout_min: a whole number of minutes in 1..10080, not a string of 40 characters"),
         ("ci-mode-long", top(ci={"mode": "x" * 61}), "ci.mode: a string of 61 characters"),
+        ("timeout-list-token", J(timeout_min=["ghp_" + "a" * 36]), "jobs.gate.timeout_min: a whole number of minutes in 1..10080, not a list"),
+        ("publish-object", J(publish_status={"k": "ghp_" + "a" * 36}), "jobs.gate.publish_status: true or false, not an object"),
+        ("job-name-break", lambda d: d["jobs"].update({"a\nCONFIG OK": d["jobs"]["quick"]}), "jobs.a\\nCONFIG OK: a job name"),
+        ("cmd-nel", J(cmd="a" + chr(0x85) + "b"), "jobs.gate.cmd: a one-line command, not a string with a line break"),
+        ("cmd-secret-pwd", J(cmd="MYSQL_PWD=abc x"), "MYSQL_PWD is given a literal value"),
         ("policy-digits", J(daemon_policy="idle:" + "9" * 5000), "jobs.gate.daemon_policy: none, keep or idle:<min>, not a string of 5005 characters"),
         ("env-secret-name", J(env={"DB_PASSWORD": "hunter2"}), "jobs.gate.env.DB_PASSWORD: looks like a secret (a secret's name"),
         ("env-secret-value", J(env={"OPTS": "-Dapi_key=abc"}), "jobs.gate.env.OPTS: looks like a secret (api_key"),
@@ -1066,6 +1071,8 @@ elif check == "config-fixture":
             mut(d)
         got = m.check_hub(d, "o/r")
         hits = [r for r in got if want in r]
+        assert all(len(r.splitlines()) == 1 and r.isprintable() for r in got), (name, got)
+        assert not any("ghp_" in r for r in got), (name, got)
         assert hits, (name, want, got)
         assert len(got) == 1, (name, got)   # one break, one reason
         for secret in ("abc123", "hunter2", "p4ss", "xyz", "s3"):
@@ -1076,7 +1083,8 @@ elif check == "config-fixture":
                "keytool -list", "bash tokens.sh", "pass --help", "x --token -v", "x --token",
                "git -c credential.helper=store fetch", "docker login --password-stdin host",
                "x --token-file /run/t", 'x --token "$(cat f)"', "x --token=${T:-x}", "x --token=$env:T",
-               "x secret:read", "PWD=/w x", "TOKENIZERS_PARALLELISM=false x", "x --pwd=/w", "x --maxtoken=4096"):
+               "x secret:read", "PWD=/w x", "TOKENIZERS_PARALLELISM=false x", "x --pwd=/w", "x --maxtoken=4096",
+               "git clone https://x-access-token:${GH_TOKEN}@host/r", "curl https://$U:$P@h/x"):
         assert m.secret_findings(ok) == [], (ok, m.secret_findings(ok))
     # the secret value never appears in a reason
     for bad in ("run --token=abc123", "run -Ddb.password=hunter2", "SECRET=s3cr3t x"):
@@ -1265,8 +1273,14 @@ t why-acquired-alone 0 "WHY acq-only owner=none queued=0" -- python -I "$T/alone
 t config-fixture 0 "OK config-fixture" -- "${P[@]}" config-fixture "$T/config"
 CU="USAGE hub config-check --repo R [--json]"
 CD="$LIPOK_HOME/projects/o-r"; mkdir -p "$CD"
-t config-none 3 "NO HUB CONFIG $LIPOK_HOME/projects/o-r/hub.json" -- "${H[@]}" config-check --repo o/r
-t config-none-json 3 "NO HUB CONFIG $LIPOK_HOME/projects/o-r/hub.json" -- "${H[@]}" config-check --repo o/r --json
+# the path as the hub prints it (Python's as_posix), whatever form the test dir was given in
+CH=$(python -I -c "import os, pathlib; print(pathlib.Path(os.environ['LIPOK_HOME']).as_posix())")
+t config-none 3 "NO HUB CONFIG $CH/projects/o-r/hub.json" -- "${H[@]}" config-check --repo o/r
+t config-none-json 3 "NO HUB CONFIG $CH/projects/o-r/hub.json" -- "${H[@]}" config-check --repo o/r --json
+# a hub.json that exists but cannot be read is not "not found"
+mkdir -p "$LIPOK_HOME/projects/o-d/hub.json"
+s config-dir 1 "${H[@]}" config-check --repo o/d
+t config-dir-line 0 "" -- grep -q "^ERROR cannot read the hub configuration" "$T/config-dir.out"
 t config-no-repo 2 "$CU: --repo is required" -- "${H[@]}" config-check
 t config-repo-empty 2 "$CU: --repo needs owner/name" -- "${H[@]}" config-check --repo
 t config-repo-bad 2 "$CU: --repo must be owner/name, got 'o'" -- "${H[@]}" config-check --repo o
