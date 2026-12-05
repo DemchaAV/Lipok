@@ -690,7 +690,9 @@ def append_line(path, line):
     if sys.platform != "win32":
         fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
         try:
-            os.write(fd, data)
+            done = os.write(fd, data)
+            if done != len(data):   # disk full or a file-size limit: say so, never exit 0
+                raise OSError(f"short write: {done} of {len(data)} bytes")
         finally:
             os.close(fd)
         return

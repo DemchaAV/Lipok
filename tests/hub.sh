@@ -294,6 +294,16 @@ elif check == "append-concurrent":
         rec = json.loads(line)
         got.setdefault(rec["w"], set()).add(rec["i"])
     assert {w: len(v) for w, v in got.items()} == {str(w): n for w in range(4)}, {w: len(v) for w, v in got.items()}
+elif check == "short-write":
+    # POSIX: a write(2) that stores fewer bytes than the line (disk full) is an error, not exit 0.
+    if sys.platform != "win32":
+        m.os.write = lambda fd, data: 5
+        try:
+            m.append_line(os.path.join(expected[0], "short.jsonl"), "x" * 100)
+        except OSError as e:
+            assert "short write: 5 of 101" in str(e), e
+        else:
+            raise AssertionError("a short write passed")
 elif check == "surrogate":
     # A process name with an unpaired surrogate (Windows allows it in file names) is still written.
     import io, json
@@ -372,4 +382,5 @@ t top-fixture 0 "OK top-fixture" -- "${P[@]}" top-fixture
 t gpu-missing 0 "OK gpu-missing" -- "${P[@]}" gpu-missing
 t append-concurrent 0 "OK append-concurrent" -- "${P[@]}" append-concurrent "$T"
 t surrogate 0 "OK surrogate" -- "${P[@]}" surrogate
+t short-write 0 "OK short-write" -- "${P[@]}" short-write "$T"
 echo "PASS=$PASS FAIL=$FAIL"
