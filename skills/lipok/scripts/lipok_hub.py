@@ -1,6 +1,6 @@
 """lipok_hub.py - the resource hub's command line. Run with `python -I lipok_hub.py <command> ...`.
 
-Status: command table only. Every command prints `NOT IMPLEMENTED hub <command>` and exits 2
+Status: `sample` is built. Every other command prints `NOT IMPLEMENTED hub <command>` and exits 2
 until it is built. The table is the contract of docs/resource-hub/architecture.md, "CLI"; it is
 meant to be reached as `lipok.py hub <command>` once that entry exists.
 
@@ -27,10 +27,35 @@ Commands (a machine-readable result comes with --json; the last line is the one 
 Exit codes (Lipok's): 0 done, 1 a file could not be read or written, 2 usage, 3 not found,
 4 refused.
 
+sample: reads the machine's counters over SAMPLE_INTERVAL seconds, appends the result as one
+JSON line to <LIPOK_HOME>/hub/samples/YYYY-MM-DD.jsonl (UTC date; LIPOK_HOME is the environment
+variable, else ~/.lipok) and prints it: a short summary ending in `SAMPLE <file>`, or with --json
+the appended line itself. It starts no process and writes nothing else. Every section of the
+record carries "available"; a section that cannot be read on this OS is
+{"available": false, "reason": ...} and the command still exits 0. Sizes are bytes.
+  t, os, interval_s
+  cpu        percent (all CPUs, over the interval), count
+  memory     physical_total, physical_available
+  commit     total, limit, peak (peak since boot; null on Linux). Commit is not physical memory:
+             Windows commit charge; Linux Committed_AS and CommitLimit
+  pagefile   total, used, peak (Windows paging files; Linux swap, peak null)
+  paging     pages_per_s (Windows \\Memory\\Pages/sec; Linux pages swapped in and out per second)
+  processes  (--processes) count, by_ws and by_commit: the top SAMPLE_TOP processes by private
+             working set and by commit, each with pid, ppid, name, ws, private_ws, commit, start
+  gpu        (--gpu, Windows PDH) engines (utilisation % per engine type: its busiest
+             engine, every process on it added), dedicated, shared, by_util and by_dedicated: the top SAMPLE_TOP
+             processes, each with pid, name, util, engines, dedicated, shared
+
 Importing this module is safe on every OS and under `python -I`: it imports nothing from
 lipok.py or lipok_runner.py at import time and no Windows-only module.
 """
+import json
+import os
+import pathlib
+import re
 import sys
+import time
+from datetime import datetime, timezone
 
 COMMANDS = (
     "run",
@@ -46,6 +71,644 @@ COMMANDS = (
     "config-check",
 )
 
+SAMPLE_INTERVAL = 0.5   # seconds over which CPU %, the paging rate and GPU utilisation are measured
+SAMPLE_TOP = 10         # processes listed per ranking
+
+
+class Usage(Exception):
+    pass
+
+
+class Broken(Exception):
+    pass
+
+
+def lipok_home():
+    """<LIPOK_HOME>, resolved as lipok.py resolves it."""
+    return pathlib.Path(os.environ.get("LIPOK_HOME", pathlib.Path.home() / ".lipok"))
+
+
+def _iso(epoch):
+    return datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _off(reason):
+    return {"available": False, "reason": reason}
+
+
+# --- the process table (shared: `hub mcp` and `hub status` build on it) -----------------------
+
+def process_table(proc="/proc"):
+    """Every process this user can see, as a list of dicts:
+    pid, ppid, name, cmdline (str, or None where unreadable), ws (working set, bytes),
+    private_ws (private working set, bytes), commit (private committed bytes), start (ISO UTC).
+    A number that cannot be read is None. Windows: a Toolhelp snapshot plus, per process,
+    GetProcessMemoryInfo, GetProcessTimes and the command line, with limited query rights.
+    Linux (`proc` is the /proc root): stat, status and cmdline; private_ws is RssAnon and commit
+    is RssAnon + VmSwap (anonymous memory, resident or swapped). Raises RuntimeError elsewhere."""
+    if sys.platform == "win32":
+        return _win_process_table()
+    if os.path.isdir(os.path.join(proc, "self")) or proc != "/proc":
+        return _linux_process_table(proc)
+    raise RuntimeError(f"no process table on {sys.platform}")
+
+
+def _read(path, mode="r"):
+    with open(path, mode) as f:
+        return f.read()
+
+
+def _linux_boot_time(proc):
+    for line in _read(os.path.join(proc, "stat")).splitlines():
+        if line.startswith("btime "):
+            return int(line.split()[1])
+    return None
+
+
+def _linux_process_table(proc):
+    sysconf = getattr(os, "sysconf", None)
+    tick = sysconf("SC_CLK_TCK") if sysconf else 100
+    btime = _linux_boot_time(proc)
+    out = []
+    for entry in os.listdir(proc):
+        if not entry.isdigit():
+            continue
+        base = os.path.join(proc, entry)
+        # Bytes, decoded with replacement: the kernel cuts comm to 15 bytes, which can split a
+        # UTF-8 character. A row that still cannot be parsed is skipped, never the whole table.
+        try:
+            stat = _read(os.path.join(base, "stat"), "rb").decode("utf-8", "replace")
+            rest = stat[stat.rfind(")") + 2:].split()
+            row = {"pid": int(entry), "ppid": int(rest[1]),
+                   "name": stat[stat.find("(") + 1:stat.rfind(")")], "cmdline": None, "ws": None,
+                   "private_ws": None, "commit": None, "start": None}
+            if btime is not None:
+                row["start"] = _iso(btime + int(rest[19]) / tick)
+        except (OSError, ValueError, IndexError):
+            continue   # gone between listdir and read, or not a stat line
+        try:
+            words = _read(os.path.join(base, "cmdline"), "rb").split(b"\0")
+            text = " ".join(w.decode("utf-8", "replace") for w in words if w)
+            row["cmdline"] = text or None
+        except OSError:
+            pass
+        try:
+            kb = {}
+            for line in _read(os.path.join(base, "status"), "rb").decode("utf-8", "replace").splitlines():
+                key, _, value = line.partition(":")
+                if key in ("VmRSS", "RssAnon", "VmSwap"):
+                    kb[key] = int(value.split()[0]) * 1024
+            row["ws"] = kb.get("VmRSS")
+            row["private_ws"] = kb.get("RssAnon")
+            if "RssAnon" in kb:
+                row["commit"] = kb["RssAnon"] + kb.get("VmSwap", 0)
+        except (OSError, ValueError, IndexError):
+            pass
+        out.append(row)
+    return out
+
+
+def _win_api():
+    """kernel32 / psapi / ntdll / pdh with the argument types this module calls them with."""
+    import ctypes
+    from ctypes import wintypes as w
+    k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    psapi = ctypes.WinDLL("psapi", use_last_error=True)
+    ntdll = ctypes.WinDLL("ntdll")
+    H = w.HANDLE
+    k32.CreateToolhelp32Snapshot.argtypes = [w.DWORD, w.DWORD]
+    k32.CreateToolhelp32Snapshot.restype = H
+    k32.Process32FirstW.argtypes = k32.Process32NextW.argtypes = [H, ctypes.c_void_p]
+    k32.OpenProcess.argtypes = [w.DWORD, w.BOOL, w.DWORD]
+    k32.OpenProcess.restype = H
+    k32.CloseHandle.argtypes = [H]
+    k32.GetProcessTimes.argtypes = [H] + [ctypes.c_void_p] * 4
+    k32.GetSystemTimes.argtypes = [ctypes.c_void_p] * 3
+    k32.GlobalMemoryStatusEx.argtypes = [ctypes.c_void_p]
+    psapi.GetProcessMemoryInfo.argtypes = [H, ctypes.c_void_p, w.DWORD]
+    psapi.GetPerformanceInfo.argtypes = [ctypes.c_void_p, w.DWORD]
+    ntdll.NtQueryInformationProcess.argtypes = [H, ctypes.c_int, ctypes.c_void_p, w.ULONG,
+                                                ctypes.POINTER(w.ULONG)]
+    ntdll.NtQueryInformationProcess.restype = ctypes.c_long
+    ntdll.NtQuerySystemInformation.argtypes = [ctypes.c_int, ctypes.c_void_p, w.ULONG,
+                                               ctypes.POINTER(w.ULONG)]
+    ntdll.NtQuerySystemInformation.restype = ctypes.c_long
+    return ctypes, w, k32, psapi, ntdll
+
+
+def _filetime(ft):
+    return (ft.dwHighDateTime << 32) | ft.dwLowDateTime
+
+
+def _win_snapshot():
+    """{pid: (ppid, exe name)} from a Toolhelp process snapshot."""
+    ctypes, w, k32, _, _ = _win_api()
+
+    class PROCESSENTRY32W(ctypes.Structure):
+        _fields_ = [("dwSize", w.DWORD), ("cntUsage", w.DWORD), ("th32ProcessID", w.DWORD),
+                    ("th32DefaultHeapID", ctypes.c_size_t), ("th32ModuleID", w.DWORD),
+                    ("cntThreads", w.DWORD), ("th32ParentProcessID", w.DWORD),
+                    ("pcPriClassBase", w.LONG), ("dwFlags", w.DWORD),
+                    ("szExeFile", w.WCHAR * 260)]
+
+    snap = k32.CreateToolhelp32Snapshot(2, 0)   # TH32CS_SNAPPROCESS
+    if not snap or snap == ctypes.c_void_p(-1).value:
+        raise OSError(ctypes.get_last_error(), "CreateToolhelp32Snapshot failed")
+    out = {}
+    try:
+        entry = PROCESSENTRY32W()
+        entry.dwSize = ctypes.sizeof(entry)
+        ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+        while ok:
+            out[entry.th32ProcessID] = (entry.th32ParentProcessID, entry.szExeFile)
+            ok = k32.Process32NextW(snap, ctypes.byref(entry))
+    finally:
+        k32.CloseHandle(snap)
+    return out
+
+
+def _win_process_table():
+    ctypes, w, k32, psapi, ntdll = _win_api()
+
+    class PMC(ctypes.Structure):   # PROCESS_MEMORY_COUNTERS_EX2
+        _fields_ = [("cb", w.DWORD), ("PageFaultCount", w.DWORD)] + [
+            (n, ctypes.c_size_t) for n in (
+                "PeakWorkingSetSize", "WorkingSetSize", "QuotaPeakPagedPoolUsage",
+                "QuotaPagedPoolUsage", "QuotaPeakNonPagedPoolUsage", "QuotaNonPagedPoolUsage",
+                "PagefileUsage", "PeakPagefileUsage", "PrivateUsage", "PrivateWorkingSetSize")
+        ] + [("SharedCommitUsage", ctypes.c_ulonglong)]
+
+    ex_size = PMC.PrivateWorkingSetSize.offset   # PROCESS_MEMORY_COUNTERS_EX ends here
+
+    class UNICODE_STRING(ctypes.Structure):
+        _fields_ = [("Length", w.USHORT), ("MaximumLength", w.USHORT), ("Buffer", ctypes.c_void_p)]
+
+    def cmdline(handle):
+        size = w.ULONG(0)
+        ntdll.NtQueryInformationProcess(handle, 60, None, 0, ctypes.byref(size))   # CommandLine
+        if not size.value:
+            return None
+        buf = ctypes.create_string_buffer(size.value)
+        if ntdll.NtQueryInformationProcess(handle, 60, buf, size, ctypes.byref(size)) != 0:
+            return None
+        us = UNICODE_STRING.from_buffer(buf)
+        return ctypes.wstring_at(us.Buffer, us.Length // 2) if us.Buffer and us.Length else None
+
+    out = []
+    for pid, (ppid, name) in _win_snapshot().items():
+        row = {"pid": pid, "ppid": ppid, "name": name, "cmdline": None, "ws": None,
+               "private_ws": None, "commit": None, "start": None}
+        out.append(row)
+        handle = k32.OpenProcess(0x1000, False, pid) if pid else None   # QUERY_LIMITED_INFORMATION
+        if not handle:
+            continue
+        try:
+            pmc = PMC()
+            pmc.cb = ctypes.sizeof(pmc)
+            if psapi.GetProcessMemoryInfo(handle, ctypes.byref(pmc), pmc.cb):
+                row["private_ws"] = pmc.PrivateWorkingSetSize
+            else:   # before Windows 10 1809 there is no EX2
+                pmc.cb = ex_size
+                if not psapi.GetProcessMemoryInfo(handle, ctypes.byref(pmc), ex_size):
+                    pmc = None
+            if pmc is not None:
+                row["ws"], row["commit"] = pmc.WorkingSetSize, pmc.PrivateUsage
+            times = [w.FILETIME() for _ in range(4)]
+            if k32.GetProcessTimes(handle, *[ctypes.byref(t) for t in times]):
+                created = _filetime(times[0])
+                if created:
+                    row["start"] = _iso((created - 116444736000000000) / 1e7)
+            row["cmdline"] = cmdline(handle)
+        finally:
+            k32.CloseHandle(handle)
+    return out
+
+
+# --- machine counters -------------------------------------------------------------------------
+
+def _linux_meminfo(proc):
+    out = {}
+    for line in _read(os.path.join(proc, "meminfo")).splitlines():
+        key, _, value = line.partition(":")
+        words = value.split()
+        if words:
+            out[key] = int(words[0]) * (1024 if len(words) > 1 and words[1] == "kB" else 1)
+    return out
+
+
+def _linux_cpu(proc):
+    """(idle, total) jiffies over all CPUs from the `cpu` line of /proc/stat."""
+    for line in _read(os.path.join(proc, "stat")).splitlines():
+        if line.startswith("cpu "):
+            v = [int(x) for x in line.split()[1:9]]   # user nice system idle iowait irq softirq steal
+            v += [0] * (8 - len(v))
+            return v[3] + v[4], sum(v)
+    raise OSError(f"no cpu line in {proc}/stat")
+
+
+def _linux_swapped(proc):
+    v = {}
+    for line in _read(os.path.join(proc, "vmstat")).splitlines():
+        key, _, value = line.partition(" ")
+        if key in ("pswpin", "pswpout"):
+            v[key] = int(value)
+    if len(v) < 2:
+        raise OSError(f"no pswpin/pswpout in {proc}/vmstat")
+    return v["pswpin"] + v["pswpout"]
+
+
+def _cpu_percent(before, after):
+    idle, total = after[0] - before[0], after[1] - before[1]
+    if total <= 0:
+        return None
+    return round(max(0.0, min(100.0, 100.0 * (1 - idle / total))), 1)
+
+
+def _guard(fn, *args):
+    try:
+        return fn(*args), None
+    except (OSError, ValueError, IndexError, KeyError) as e:
+        return None, f"{type(e).__name__}: {e}"
+
+
+def _linux_counters(interval, proc="/proc"):
+    """The cpu, memory, commit, pagefile and paging sections from a /proc root."""
+    cpu0, cpu_err = _guard(_linux_cpu, proc)
+    swp0, swp_err = _guard(_linux_swapped, proc)
+    time.sleep(interval)
+    cpu1, cpu_err1 = _guard(_linux_cpu, proc) if cpu0 is not None else (None, cpu_err)
+    swp1, swp_err1 = _guard(_linux_swapped, proc) if swp0 is not None else (None, swp_err)
+    out = {}
+    pct = _cpu_percent(cpu0, cpu1) if cpu1 is not None else None
+    out["cpu"] = ({"available": True, "percent": pct, "count": os.cpu_count()}
+                  if pct is not None else _off(cpu_err1 or "no CPU time passed"))
+    mem, mem_err = _guard(_linux_meminfo, proc)
+    if mem is None:
+        out["memory"] = out["commit"] = out["pagefile"] = _off(mem_err)
+    else:
+        def section(**keys):
+            missing = [k for k in keys.values() if k is not None and k not in mem]
+            if missing:
+                return _off("not in meminfo: " + ", ".join(missing))
+            return dict({"available": True}, **{f: (mem[k] if k else None) for f, k in keys.items()})
+        out["memory"] = section(physical_total="MemTotal", physical_available="MemAvailable")
+        out["commit"] = section(total="Committed_AS", limit="CommitLimit", peak=None)
+        out["pagefile"] = section(total="SwapTotal", used=None, peak=None)
+        if out["pagefile"]["available"]:
+            out["pagefile"]["used"] = mem["SwapTotal"] - mem.get("SwapFree", mem["SwapTotal"])
+    if swp1 is None:
+        out["paging"] = _off(swp_err1)
+    elif interval <= 0:
+        out["paging"] = _off("no interval to measure a rate over")
+    else:
+        out["paging"] = {"available": True, "pages_per_s": round((swp1 - swp0) / interval, 1)}
+    return out
+
+
+def _pdh():
+    """A small PDH wrapper: add English counter paths to one query, collect, read values."""
+    import ctypes
+    from ctypes import wintypes as w
+    pdh = ctypes.WinDLL("pdh")
+    pdh.PdhOpenQueryW.argtypes = [w.LPCWSTR, ctypes.c_size_t, ctypes.POINTER(w.HANDLE)]
+    pdh.PdhAddEnglishCounterW.argtypes = [w.HANDLE, w.LPCWSTR, ctypes.c_size_t,
+                                          ctypes.POINTER(w.HANDLE)]
+    pdh.PdhCollectQueryData.argtypes = [w.HANDLE]
+    pdh.PdhCloseQuery.argtypes = [w.HANDLE]
+    pdh.PdhGetFormattedCounterArrayW.argtypes = [w.HANDLE, w.DWORD, ctypes.POINTER(w.DWORD),
+                                                 ctypes.POINTER(w.DWORD), ctypes.c_void_p]
+    for f in ("PdhOpenQueryW", "PdhAddEnglishCounterW", "PdhCollectQueryData", "PdhCloseQuery",
+              "PdhGetFormattedCounterArrayW"):
+        getattr(pdh, f).restype = w.DWORD
+
+    class VALUE(ctypes.Structure):   # PDH_FMT_COUNTERVALUE with the double member
+        _fields_ = [("CStatus", w.DWORD), ("doubleValue", ctypes.c_double)]
+
+    class ITEM(ctypes.Structure):    # PDH_FMT_COUNTERVALUE_ITEM_W
+        _fields_ = [("szName", w.LPWSTR), ("FmtValue", VALUE)]
+
+    class Query:
+        def __init__(self):
+            self.h = w.HANDLE()
+            st = pdh.PdhOpenQueryW(None, 0, ctypes.byref(self.h))
+            if st:
+                raise OSError(f"PdhOpenQuery failed (0x{st:08X})")
+
+        def add(self, path):
+            """A counter handle, or a reason string when the counter set or counter is missing."""
+            c = w.HANDLE()
+            st = pdh.PdhAddEnglishCounterW(self.h, path, 0, ctypes.byref(c))
+            if st:
+                return f"counter {path} is not present (PDH 0x{st:08X})"
+            return c
+
+        def collect(self):
+            pdh.PdhCollectQueryData(self.h)
+
+        def values(self, counter):
+            """{instance name: value} for a counter (one instance, or a wildcard)."""
+            fmt = 0x200 | 0x8000   # PDH_FMT_DOUBLE | PDH_FMT_NOCAP100
+            size, count, buf = w.DWORD(0), w.DWORD(0), None
+            for _ in range(4):   # instances can appear between the size call and the fill call
+                st = pdh.PdhGetFormattedCounterArrayW(counter, fmt, ctypes.byref(size),
+                                                      ctypes.byref(count), buf)
+                if st == 0x800007D2 and size.value:   # PDH_MORE_DATA: (re)size the buffer
+                    buf = ctypes.create_string_buffer(size.value)
+                    continue
+                break
+            if st or buf is None:
+                return {}
+            items = ctypes.cast(buf, ctypes.POINTER(ITEM))
+            return {items[i].szName: items[i].FmtValue.doubleValue for i in range(count.value)
+                    if items[i].FmtValue.CStatus in (0, 1)}   # VALID_DATA, NEW_DATA
+
+        def close(self):
+            pdh.PdhCloseQuery(self.h)
+
+    return Query()
+
+
+GPU_ENGINE = r"\GPU Engine(*)\Utilization Percentage"
+GPU_DEDICATED = r"\GPU Process Memory(*)\Dedicated Usage"
+GPU_SHARED = r"\GPU Process Memory(*)\Shared Usage"
+PAGES_PER_SEC = r"\Memory\Pages/sec"
+
+
+def gpu_section(engine, dedicated, shared, names):
+    """The gpu section from PDH instance values. engine: {"pid_<n>_..._engtype_<T>": %},
+    dedicated / shared: {"pid_<n>_...": bytes}, names: {pid: process name}."""
+    per = {}
+
+    def entry(pid):
+        return per.setdefault(pid, {"pid": pid, "name": names.get(pid), "util": 0.0, "engines": {},
+                                    "dedicated": 0, "shared": 0})
+    # One instance is one process on one engine (luid, phys, eng). Utilisation is per engine, so
+    # a type's figure is its busiest engine, never a sum over engines: that sum could pass 100.
+    by_engine = {}
+    for inst, value in engine.items():
+        m = re.match(r"pid_(\d+)_(.*)_engtype_(.*)$", inst)
+        if not m:
+            continue
+        e = entry(int(m.group(1)))
+        kind = m.group(3) or "other"
+        e["engines"][kind] = max(e["engines"].get(kind, 0.0), value)
+        key = (kind, m.group(2))
+        by_engine[key] = by_engine.get(key, 0.0) + value   # every process on that engine
+    totals = {}
+    for (kind, _), value in by_engine.items():
+        totals[kind] = max(totals.get(kind, 0.0), value)
+    for field, values in (("dedicated", dedicated), ("shared", shared)):
+        for inst, value in values.items():
+            m = re.match(r"pid_(\d+)_", inst)
+            if m:
+                entry(int(m.group(1)))[field] += int(value)
+    for e in per.values():
+        e["engines"] = {k: round(v, 1) for k, v in sorted(e["engines"].items())}
+        e["util"] = max(e["engines"].values(), default=0.0)   # the process's busiest engine
+    rows = [e for e in per.values() if e["util"] or e["dedicated"] or e["shared"]]
+    return {"available": True,
+            "engines": {k: round(v, 1) for k, v in sorted(totals.items())},
+            "dedicated": sum(e["dedicated"] for e in rows),
+            "shared": sum(e["shared"] for e in rows),
+            "by_util": sorted(rows, key=lambda e: (-e["util"], -e["dedicated"], e["pid"]))[:SAMPLE_TOP],
+            "by_dedicated": sorted(rows, key=lambda e: (-e["dedicated"], -e["util"], e["pid"]))[:SAMPLE_TOP]}
+
+
+def _win_pagefile(ctypes, w, ntdll, page):
+    """total, used, peak bytes over every paging file (SystemPageFileInformation)."""
+    class PAGEFILE(ctypes.Structure):
+        _fields_ = [("NextEntryOffset", w.ULONG), ("TotalSize", w.ULONG), ("TotalInUse", w.ULONG),
+                    ("PeakUsage", w.ULONG), ("NameLength", w.USHORT), ("NameMax", w.USHORT),
+                    ("NameBuffer", ctypes.c_void_p)]
+    size = 4096
+    while True:
+        buf, got = ctypes.create_string_buffer(size), w.ULONG(0)
+        st = ntdll.NtQuerySystemInformation(18, buf, size, ctypes.byref(got)) & 0xFFFFFFFF
+        if st == 0xC0000004 and size < 1 << 20:   # STATUS_INFO_LENGTH_MISMATCH
+            size *= 4
+            continue
+        if st:
+            raise OSError(f"NtQuerySystemInformation(SystemPageFileInformation) 0x{st:08X}")
+        break
+    total = used = peak = 0
+    offset = 0
+    while got.value:
+        e = PAGEFILE.from_buffer(buf, offset)
+        total, used, peak = total + e.TotalSize, used + e.TotalInUse, peak + e.PeakUsage
+        if not e.NextEntryOffset:
+            break
+        offset += e.NextEntryOffset
+    return {"available": True, "total": total * page, "used": used * page, "peak": peak * page}
+
+
+def _win_counters(interval, gpu):
+    ctypes, w, k32, psapi, ntdll = _win_api()
+
+    class PERF(ctypes.Structure):
+        _fields_ = [("cb", w.DWORD)] + [(n, ctypes.c_size_t) for n in (
+            "CommitTotal", "CommitLimit", "CommitPeak", "PhysicalTotal", "PhysicalAvailable",
+            "SystemCache", "KernelTotal", "KernelPaged", "KernelNonpaged", "PageSize")] + [
+            ("HandleCount", w.DWORD), ("ProcessCount", w.DWORD), ("ThreadCount", w.DWORD)]
+
+    class MEMSTATUS(ctypes.Structure):
+        _fields_ = [("dwLength", w.DWORD), ("dwMemoryLoad", w.DWORD)] + [
+            (n, ctypes.c_ulonglong) for n in (
+                "ullTotalPhys", "ullAvailPhys", "ullTotalPageFile", "ullAvailPageFile",
+                "ullTotalVirtual", "ullAvailVirtual", "ullAvailExtendedVirtual")]
+
+    def cpu_times():
+        idle, kernel, user = w.FILETIME(), w.FILETIME(), w.FILETIME()
+        if not k32.GetSystemTimes(ctypes.byref(idle), ctypes.byref(kernel), ctypes.byref(user)):
+            raise OSError(ctypes.get_last_error(), "GetSystemTimes failed")
+        return _filetime(idle), _filetime(kernel) + _filetime(user)   # kernel time includes idle
+
+    out = {}
+    query, pdh_err = _guard(_pdh)
+    counters = {}
+    if query is not None:
+        wanted = [PAGES_PER_SEC] + ([GPU_ENGINE, GPU_DEDICATED, GPU_SHARED] if gpu else [])
+        counters = {path: query.add(path) for path in wanted}
+        query.collect()
+    try:
+        cpu0, cpu_err = _guard(cpu_times)
+        time.sleep(interval)
+        cpu1, cpu_err1 = _guard(cpu_times) if cpu0 is not None else (None, cpu_err)
+        if query is not None:
+            query.collect()
+        pct = _cpu_percent(cpu0, cpu1) if cpu1 is not None else None
+        out["cpu"] = ({"available": True, "percent": pct, "count": os.cpu_count()}
+                      if pct is not None else _off(cpu_err1 or "no CPU time passed"))
+
+        perf = PERF()
+        perf.cb = ctypes.sizeof(perf)
+        mem = MEMSTATUS()
+        mem.dwLength = ctypes.sizeof(mem)
+        if k32.GlobalMemoryStatusEx(ctypes.byref(mem)):
+            out["memory"] = {"available": True, "physical_total": mem.ullTotalPhys,
+                             "physical_available": mem.ullAvailPhys}
+        else:
+            out["memory"] = _off(f"GlobalMemoryStatusEx failed ({ctypes.get_last_error()})")
+        if psapi.GetPerformanceInfo(ctypes.byref(perf), perf.cb):
+            page = perf.PageSize
+            out["commit"] = {"available": True, "total": perf.CommitTotal * page,
+                             "limit": perf.CommitLimit * page, "peak": perf.CommitPeak * page}
+            pf, pf_err = _guard(_win_pagefile, ctypes, w, ntdll, page)
+            out["pagefile"] = pf if pf is not None else _off(pf_err)
+        else:
+            reason = f"GetPerformanceInfo failed ({ctypes.get_last_error()})"
+            out["commit"] = out["pagefile"] = _off(reason)
+
+        def read(path):
+            c = counters.get(path)
+            if query is None:
+                return None, pdh_err
+            if isinstance(c, str):
+                return None, c
+            return query.values(c), None
+
+        pages, why = read(PAGES_PER_SEC)
+        if pages:
+            out["paging"] = {"available": True, "pages_per_s": round(next(iter(pages.values())), 1)}
+        else:
+            out["paging"] = _off(why or f"counter {PAGES_PER_SEC} gave no value")
+        if gpu:
+            engine, why = read(GPU_ENGINE)
+            dedicated, why_d = read(GPU_DEDICATED)
+            shared, _ = read(GPU_SHARED)
+            if engine is None and dedicated is None:
+                out["gpu"] = _off(why or why_d)
+            elif not engine and not dedicated:
+                out["gpu"] = _off("the GPU counter sets have no instances (no GPU adapter in use)")
+            else:
+                names, _ = _guard(_win_snapshot)
+                out["gpu"] = gpu_section(engine or {}, dedicated or {}, shared or {},
+                                         {p: n for p, (_, n) in (names or {}).items()})
+    finally:
+        if query is not None:
+            query.close()
+    return out
+
+
+def _other_counters(interval):
+    reason = f"not read on {sys.platform}"
+    out = {k: _off(reason) for k in ("cpu", "commit", "pagefile", "paging")}
+    sysconf = getattr(os, "sysconf", None)
+    try:
+        total = sysconf("SC_PHYS_PAGES") * sysconf("SC_PAGE_SIZE")
+        out["memory"] = {"available": True, "physical_total": total, "physical_available": None}
+    except (TypeError, ValueError, OSError):
+        out["memory"] = _off(reason)
+    time.sleep(interval)
+    return out
+
+
+def top_processes(table, n=SAMPLE_TOP):
+    """The processes section: the top n by private working set and by commit, without cmdline."""
+    keep = ("pid", "ppid", "name", "ws", "private_ws", "commit", "start")
+    slim = [{k: p.get(k) for k in keep} for p in table]
+
+    def size(p, key):   # by_ws ranks the private working set, or the working set where unread
+        return p["ws"] if key == "private_ws" and p[key] is None else p[key]
+
+    def rank(key):
+        rows = [p for p in slim if size(p, key) is not None]
+        return sorted(rows, key=lambda p: (-size(p, key), p["pid"]))[:n]
+    return {"available": True, "count": len(slim), "by_ws": rank("private_ws"),
+            "by_commit": rank("commit")}
+
+
+def take_sample(processes=False, gpu=False, interval=SAMPLE_INTERVAL):
+    """One sample record (a dict); see the module docstring for its sections."""
+    t = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    linux = sys.platform.startswith("linux") and os.path.isdir("/proc/self")
+    rec = {"t": t, "os": "windows" if sys.platform == "win32" else ("linux" if linux else sys.platform),
+           "interval_s": interval}
+    if sys.platform == "win32":
+        rec.update(_win_counters(interval, gpu))
+    elif linux:
+        rec.update(_linux_counters(interval))
+    else:
+        rec.update(_other_counters(interval))
+    if processes:
+        try:
+            rec["processes"] = top_processes(process_table())
+        except (OSError, RuntimeError, ValueError, IndexError) as e:
+            rec["processes"] = _off(f"{type(e).__name__}: {e}")
+    if gpu and "gpu" not in rec:
+        rec["gpu"] = _off("GPU counters are read through PDH, on Windows only")
+    return rec
+
+
+def _gb(n):
+    return "?" if n is None else f"{n / 1024 ** 3:.2f}"
+
+
+def _summary(rec):
+    lines = []
+    s = rec.get("cpu", {})
+    lines.append(f"cpu {s['percent']}% of {s['count']}" if s.get("available") else f"cpu: {s.get('reason')}")
+    s = rec.get("memory", {})
+    lines.append(f"memory available {_gb(s.get('physical_available'))} of {_gb(s.get('physical_total'))} GB"
+                 if s.get("available") else f"memory: {s.get('reason')}")
+    s = rec.get("commit", {})
+    lines.append(f"commit {_gb(s['total'])} of {_gb(s['limit'])} GB, peak {_gb(s['peak'])}"
+                 if s.get("available") else f"commit: {s.get('reason')}")
+    s = rec.get("pagefile", {})
+    lines.append(f"pagefile used {_gb(s['used'])} of {_gb(s['total'])} GB, peak {_gb(s['peak'])}"
+                 if s.get("available") else f"pagefile: {s.get('reason')}")
+    s = rec.get("paging", {})
+    lines.append(f"paging {s['pages_per_s']} pages/s" if s.get("available") else f"paging: {s.get('reason')}")
+    s = rec.get("processes")
+    if s is not None:
+        if s.get("available"):
+            lines.append(f"processes {s['count']}; top by private working set:")
+            for p in s["by_ws"][:5]:
+                ws = p["private_ws"] if p["private_ws"] is not None else p["ws"]
+                lines.append(f"  {p['pid']:>7} {_gb(ws)} GB ws, {_gb(p['commit'])} GB commit  {p['name']}")
+        else:
+            lines.append(f"processes: {s.get('reason')}")
+    s = rec.get("gpu")
+    if s is not None:
+        if s.get("available"):
+            eng = ", ".join(f"{k} {v}%" for k, v in s["engines"].items()) or "idle"
+            lines.append(f"gpu {eng}; dedicated {_gb(s['dedicated'])} GB, shared {_gb(s['shared'])} GB")
+            for p in s["by_util"][:5]:
+                lines.append(f"  {p['pid']:>7} {p['util']}% {_gb(p['dedicated'])} GB  {p['name']}")
+        else:
+            lines.append(f"gpu: {s.get('reason')}")
+    return lines
+
+
+def cmd_sample(args):
+    flags = {"--processes": False, "--gpu": False, "--json": False}
+    for a in args:
+        if a not in flags:
+            raise Usage(f"hub sample [--processes] [--gpu] [--json]: unknown argument {a}")
+        flags[a] = True
+    rec = take_sample(processes=flags["--processes"], gpu=flags["--gpu"])
+    line = json.dumps(rec, ensure_ascii=False)
+    path = lipok_home() / "hub" / "samples" / f"{rec['t'][:10]}.jsonl"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # One write on an O_APPEND descriptor, so a concurrent sample does not split the line.
+        mode = os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_BINARY", 0)
+        fd = os.open(path, mode, 0o644)
+        try:
+            os.write(fd, (line + "\n").encode("utf-8"))
+        finally:
+            os.close(fd)
+    except OSError as e:
+        raise Broken(f"ERROR cannot write {path}: {e}")
+    if flags["--json"]:
+        print(line)
+    else:
+        print("\n".join(_summary(rec)))
+        print(f"SAMPLE {path}")
+    return 0
+
+
+IMPLEMENTED = {"sample": cmd_sample}
+
 
 def main(argv):
     try:
@@ -60,8 +723,18 @@ def main(argv):
         print(__doc__)
         print(f"USAGE unknown hub command: {argv[1]}")
         return 2
-    print(f"NOT IMPLEMENTED hub {argv[1]}")
-    return 2
+    run = IMPLEMENTED.get(argv[1])
+    if run is None:
+        print(f"NOT IMPLEMENTED hub {argv[1]}")
+        return 2
+    try:
+        return run(list(argv[2:]))
+    except Usage as e:
+        print(f"USAGE {e}")
+        return 2
+    except Broken as e:
+        print(str(e))
+        return 1
 
 
 if __name__ == "__main__":
