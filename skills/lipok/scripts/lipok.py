@@ -2210,14 +2210,17 @@ def gate_verdict(stopped, timed_out, changed, code, last_line):
 
 def gate_program(word, top):
     """Windows: the file CreateProcess runs for a command's first word. A path (it holds a slash)
-    is the worktree's, tried with each PATHEXT extension first when it has none of them, so
-    ./mvnw runs mvnw.cmd and not the shell script of the same name beside it (shutil.which does
-    not add PATHEXT to a path before Python 3.12). A bare name is looked up on PATH, so `bash` is
-    the one on PATH, not System32's WSL launcher, which CreateProcess would find first."""
+    is the worktree's, tried first with each PATHEXT extension CreateProcess starts itself
+    (.com .exe .bat .cmd) when it has none of them, so ./mvnw runs mvnw.cmd and not the shell
+    script of the same name beside it (shutil.which adds no PATHEXT to a path before Python
+    3.12). A bare name goes through shutil.which (the current directory, then PATH), so `bash` is
+    not System32's WSL launcher, which CreateProcess would find first."""
     if "/" not in word and "\\" not in word:
         return shutil.which(word) or word
     path = os.path.join(top, word)
-    exts = [e for e in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";") if e]
+    # only what CreateProcess starts itself (.js, .py and the like need their host)
+    exts = [e for e in (x.strip() for x in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";"))
+            if e.upper() in (".COM", ".EXE", ".BAT", ".CMD")]
     if os.path.splitext(path)[1].upper() not in {e.upper() for e in exts}:
         for e in exts:
             if os.path.isfile(path + e):
