@@ -764,8 +764,10 @@ elif check == "why-fixture":
             ("no-holder", None, own(live.pid, live_start), "alive"),
             ("bom", H, own(live.pid, live_start), "alive"),
             ("no-pid", H, {"holder": "o/r:t1/L1/K1/x", "pid_space": sp}, "none"),   # lock show: holder only
-            # pid 4 is Windows' System process, which no user may open: lipok.py says unknown, and
-            # process_start's None must not turn that into dead. Elsewhere pid 1, start mismatched.
+            # a process of another account (Windows' System, pid 4; pid 1 elsewhere), start
+            # mismatched: what this host may read of it varies (an elevated CI runner opens
+            # pid 4, a plain user may not), so only the agreement with lipok.py is asserted;
+            # the may-not-open branch itself is pinned with injected answers below.
             ("system", H, own(4 if os.name == "nt" else 1, 12345), None),
         ]
         for name, holder, meta, _ in cases:
@@ -831,7 +833,32 @@ elif check == "why-fixture":
                 assert ours["holder"] == "o/r:t1/L1/K1/x" and "holder   o/r:t1/L1/K1/x" in lines, (ours, lines)
             if name == "no-holder":
                 assert "holder   ? (no holder file)" in lines and "since    2026-01-01T09:59:59Z" in lines[2], lines
-        assert m.why_lock(pathlib.Path(locks), "system")[0]["owner"]["state"] == ("unknown" if os.name == "nt" else "dead")
+        # process_start's None: dead only when the pid is not in the process list. Each row pairs
+        # the runner's answer and the list with what lipok.py's proc_start says for that process.
+        class FakeRunner:
+            def __init__(self, v): self.v = v
+            def process_start(self, pid): return self.v
+        real_present, real_proc_start = m._pid_present, L.proc_start
+        S = 777
+        rows = [  # (runner says, pid listed, lipok.py proc_start says, recorded start, both say)
+            (None, True, L.UNKNOWN_START, S, "unknown"),   # exists, may not be opened
+            (None, False, None, S, "dead"),                # gone
+            (S, True, S, S, "alive"),
+            (S + 1, True, S + 1, S, "dead"),               # pid reused
+            (S, True, S, L.UNKNOWN_START, "unknown"),      # recorded start unreadable
+            (S, True, S, None, "unknown"),
+        ]
+        try:
+            for said, listed, theirs_says, start, want in rows:
+                m._pid_present = lambda pid, listed=listed: listed
+                L.proc_start = lambda pid, v=theirs_says: v
+                rec = {"pid": 4242, "pid_start": start, "pid_space": sp}
+                got = (m.liveness(rec, FakeRunner(said), sp), L.liveness(rec))
+                assert got == (want, want), (said, listed, theirs_says, start, got)
+        finally:
+            m._pid_present, L.proc_start = real_present, real_proc_start
+        assert m._pid_present(live.pid) is True
+        assert m._pid_present(gone.pid) is False or L.proc_start(gone.pid) is not None   # unless reused
         # the queue: the same tickets lipok.py's live_tickets keeps (run on a copy: it removes)
         rec = json.loads(run("live", "--json").stdout)
         assert set(rec) == {"t", "lock", "holder", "since", "age_s", "owner", "queue"}, sorted(rec)
