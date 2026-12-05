@@ -378,6 +378,12 @@ elif check == "launch-fixture":
         ("npx remote --header=X-Key:abc", "runner", "npx remote --header=***"),
         ('node s.js --stdio "Authorization: Basic xyz"', "stdio", "node s.js --stdio Authorization: ***"),
         ("node s.js --stdio Bearer xyz", "stdio", "node s.js --stdio Bearer ***"),
+        # A header split into words, as Linux shows --header "X-Api-Key: s3cret"; single quotes in sh -c.
+        ("npx remote https://h/x --header X-Api-Key: s3cret", "runner", "npx remote https://h/x --header *** ***"),
+        ("sh -c npx srv --header 'X-Key: s3cret'", "runner", "npx srv --header ***"),
+        ("npx srv --pass x", "runner", "npx srv --pass ***"),
+        # podman's own boolean run options do not take the image.
+        ("podman run -i --rm --replace img", "container", "podman run img"),
     ]
     for cmd, kind, command in cases:
         got = m.mcp_launch(cmd)
@@ -426,6 +432,9 @@ elif check in ("mcp-fixture", "status-fixture", "cli", "match-order"):
         row(202, 201, "node", "node /opt/some-agent/cli.js", 1, 1, d("10:30:02")),
         row(203, 202, "npx", "npx srv-z", 1, 1, d("10:30:03")),
         row(204, 202, "npx", "npx srv-z", 1, 1, d("10:30:04")),
+        # Native Linux docker: a container's own processes sit under its shim and launch nothing.
+        row(300, 1, "containerd-shim-runc-v2", "containerd-shim-runc-v2 -namespace moby", 1, 1, d("10:40:00")),
+        row(301, 300, "node", "node /usr/local/bin/npx -y @scope/in-container --stdio", 1, 1, d("10:40:01")),
     ]
     def cont(cid, name, image, created, stdin=True):
         return {"Id": cid, "Name": "/" + name, "Created": created,
@@ -439,7 +448,7 @@ elif check in ("mcp-fixture", "status-fixture", "cli", "match-order"):
                   cont("c6" * 32, "compose-db", "img:3", d("08:00:00"), stdin=False)]
     def parsed():   # docker_containers()' form of CONTAINERS
         return [{"id": c["Id"], "name": c["Name"][1:], "image": c["Config"]["Image"], "created": c["Created"],
-                 "stdin": c["Config"]["AttachStdin"], "labels": {}} for c in CONTAINERS]
+                 "stdin": c["Config"]["AttachStdin"]} for c in CONTAINERS]
     def check_mcp(rec):
         s = {x["pid"]: x for x in rec["sessions"]}
         assert sorted(s) == [10, 20, 60, 202], sorted(s)
@@ -483,6 +492,10 @@ elif check in ("mcp-fixture", "status-fixture", "cli", "match-order"):
         t = m.Tree(TABLE)
         assert t.parent(t.rows[51]) is None and t.parent(t.rows[12])["pid"] == 11
         assert [a["pid"] for a in t.ancestors(t.rows[14])] == [13, 12, 11, 10, 1]
+        # A parent of unknown start (another account) is not trusted for a child of known start.
+        u = m.Tree([row(90, 1, "svc", start=None), row(91, 90, "x", start=d("10:00:00")),
+                    row(92, 90, "y", start=None)])
+        assert u.parent(u.rows[91]) is None and u.parent(u.rows[92])["pid"] == 90
         cyc = m.Tree([row(5, 6, "a"), row(6, 5, "b")])   # a parent loop ends, never hangs
         assert len(cyc.ancestors(cyc.rows[5])) == 1 and len(cyc.subtree(cyc.rows[5])) == 2
         assert m.Tree([row(7, 7, "self")]).parent(row(7, 7, "self")) is None
@@ -528,8 +541,8 @@ elif check in ("mcp-fixture", "status-fixture", "cli", "match-order"):
              row(113, 100, "reused", None, 1, 1, d("09:59:00")),
              row(114, 100, "ws-exact", None, 512 * MB, None, d("10:01:00")),
              row(120, 1, "docker", "docker run -i img:1", 1, 1, d("10:00:00"))]
-        C = [{"id": "s1", "name": "srv", "image": "img:1", "created": d("10:00:01"), "stdin": True, "labels": {}},
-             {"id": "s2", "name": "db", "image": "db:1", "created": d("08:00:00"), "stdin": False, "labels": {}}]
+        C = [{"id": "s1", "name": "srv", "image": "img:1", "created": d("10:00:01"), "stdin": True},
+             {"id": "s2", "name": "db", "image": "db:1", "created": d("08:00:00"), "stdin": False}]
         rec = m.status_report(S, C, unmanaged=True, orphans=True)
         assert rec["ledger"] is False and rec["note"] == "no hub ledger yet: every process counts as unmanaged", rec
         u = rec["unmanaged"]
@@ -640,7 +653,7 @@ elif check in ("mcp-fixture", "status-fixture", "cli", "match-order"):
         assert owners == {"one": 15, "two": 22, "three": 61, "old": None, "named-one": 32, "compose-db": None}, owners
         assert calls() == [["ps", "-q", "--no-trunc"], ["inspect"] + ids]
         rc, out = run_main("status", "--unmanaged", "--ws-mb", "0", "--commit-mb=0")
-        assert rc == 0 and out.splitlines()[-1] == "STATUS unmanaged=23", out   # 0 MB: every row with a number
+        assert rc == 0 and out.splitlines()[-1] == "STATUS unmanaged=25", out   # 0 MB: every row with a number
         assert out.splitlines()[0] == "no hub ledger yet: every process counts as unmanaged", out
         assert calls() == [], "--unmanaged alone reads docker"
         rc, out = run_main("status", "--unmanaged", "--orphans")

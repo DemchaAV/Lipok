@@ -54,7 +54,9 @@ mcp: maps agent sessions to their stdio MCP servers. Report only: it starts no p
   uv tool run), runs a container on stdin (`docker|podman [container] run` with -i, without -d),
   or passes `--stdio`; a runner shown as its script (`node /usr/bin/npx`, `python3 .../pipx`)
   counts as the runner. A launch whose parents, up to the first process that is neither a launch
-  nor a shell, hold another launch belongs to that one (the runner's own children).
+  nor a shell, hold another launch belongs to that one (the runner's own children). Processes
+  under a container shim (containerd-shim*, conmon: native Linux docker and podman) are a
+  container's own and launch nothing.
   An agent session is the parent of a launch, whatever the client: any process but a shell
   (sh, bash, zsh, cmd, powershell, ...), since a launch typed in a terminal serves no agent.
   No client and no server is named in the rule.
@@ -62,11 +64,12 @@ mcp: maps agent sessions to their stdio MCP servers. Report only: it starts no p
   and its arguments, -y dropped; a container as `<client> run <image> <args>`, its run options
   left out; secret-looking option values, NAME=value secrets, headers and URL passwords ***),
   processes, ws and commit summed over its process tree.
-  Parent links are kept only when the parent did not start after the child (PID reuse).
-  Duplicates: one command under several sessions, with the summed ws and commit.
+  Parent links are kept only when the parent did not start after the child, and not when the
+  parent's start is unknown while the child's is known (PID reuse).
+  Duplicates: one command under two or more sessions, with the summed ws and commit.
   A container started with -i is matched to its client process: by --name, else one to one per
   image, the newest container to the newest client that started before it (CONTAINER_SKEW_S of
-  clock skew allowed). Its memory lives in the container VM and is not counted. A stdin container
+  clock skew allowed). Its memory is not counted (Docker Desktop keeps it in a VM). A stdin container
   with no live client is an orphan. Without docker the report says `docker: not available (...)`
   and orphans are unknown (null). Last line: `MCP sessions=<n> servers=<n> duplicates=<n>
   orphans=<n|?>`, or with --json the record (t, sessions, duplicates, docker, orphans).
@@ -74,7 +77,7 @@ mcp: maps agent sessions to their stdio MCP servers. Report only: it starts no p
 status: `--unmanaged` lists processes at or above --ws-mb (WS_MB) of working set or --commit-mb
 (COMMIT_MB) of commit, each with its parent chain; `--orphans` lists build daemons and watchers
 (a java, javaw, node, bun or deno process whose command line has a main class ending in `Daemon`
-or a `--daemon` argument; or a `--watch`, `--watchAll` or `watch` argument), emulators (a process
+or a `--daemon` argument; or a `--watch`, `--watch=...`, `--watchAll` or `watch` argument), emulators (a process
 named qemu-system* or emulator*) and the running containers (docker ps + inspect, read-only; a
 stdin container's MCP client pid where one is found). Both start with "no hub ledger yet: every
 process counts as unmanaged": until the hub keeps a ledger no process belongs to a hub job.
@@ -790,7 +793,8 @@ SUB_RUNNERS = {"npm": ("exec", "x"), "pnpm": ("dlx",), "yarn": ("dlx",), "bun": 
 CONTAINER_CLIENTS = {"docker", "podman"}
 RUNTIMES = {"java", "javaw", "node", "bun", "deno"}            # hosts of build daemons and watchers
 WATCH_WORDS = {"--watch", "--watchall", "watch"}
-SECRET_WORD = re.compile(r"(?i)token|secret|passw|key|auth|cred")
+SECRET_WORD = re.compile(r"(?i)token|secret|pass|key|auth|cred")
+CONTAINER_SHIMS = re.compile(r"^(?:containerd-shim.*|conmon)$")   # parents of a container's processes
 AUTH_WORD = re.compile(r"(?i)^(authorization:?|bearer|basic)(\s+\S.*)?$")
 AUTH_IN_URL = re.compile(r"([A-Za-z][\w+.-]*://)[^/@\s]+@")
 HEADER_OPTS = {"--header", "-H"}
@@ -804,7 +808,10 @@ LEDGER_NOTE = "no hub ledger yet: every process counts as unmanaged"
 _RUN_BOOL_LONG = {"--interactive", "--tty", "--detach", "--rm", "--init", "--privileged",
                   "--publish-all", "--read-only", "--no-healthcheck", "--oom-kill-disable",
                   "--quiet", "--help", "--sig-proxy", "--disable-content-trust",
-                  "--use-api-socket"}
+                  "--use-api-socket",
+                  # podman's own
+                  "--replace", "--rmi", "--env-host", "--no-hosts", "--read-only-tmpfs",
+                  "--tls-verify", "--http-proxy"}
 _RUN_BOOL_SHORT = set("itdPq")
 
 
@@ -815,19 +822,20 @@ def prog(path):
     return stem if dot and ext in ("exe", "cmd", "bat", "com", "ps1") else base
 
 
-def split_cmdline(cmd, caret=False):
+def split_cmdline(cmd, caret=False, single=False):
     """Words of a command line: whitespace separates outside double quotes, quotes are removed.
     caret=True reads cmd.exe's `^` escape (the next character is literal, a space or a quote too);
-    a word that is then wrapped in literal quotes loses them."""
-    out, cur, quoted, have, i = [], [], False, False, 0
+    a word that is then wrapped in literal quotes loses them. single=True also reads single quotes,
+    as a POSIX shell script does (inside them a double quote is literal, and the reverse)."""
+    out, cur, quoted, have, i = [], [], None, False, 0
     while i < len(cmd):
         ch = cmd[i]
         if caret and ch == "^" and i + 1 < len(cmd):
             cur.append(cmd[i + 1])
             have, i = True, i + 2
             continue
-        if ch == '"':
-            quoted, have = not quoted, True
+        if (ch == '"' or (single and ch == "'")) and quoted in (None, ch):
+            quoted, have = (None if quoted else ch), True
         elif ch.isspace() and not quoted:
             if have:
                 out.append("".join(cur))
@@ -865,7 +873,7 @@ def unwrap(cmd):
             if at is None:
                 return words
             raw = " ".join(words[at + 1:])
-            words = split_cmdline(raw)
+            words = split_cmdline(raw, single=True)
             if words[:1] == ["exec"]:
                 words = words[1:]
         else:
@@ -884,7 +892,9 @@ def redact(words):
         scheme = AUTH_WORD.match(w)
         if hide:
             out.append("***")
-            hide = bool(scheme) and not scheme.group(2)   # `Authorization:` `Bearer` `abc` all go
+            # `Authorization:` `Bearer` `abc` all go, and so does a header split into words
+            # (`X-Api-Key:` `abc`, as Linux shows `--header "X-Api-Key: abc"`).
+            hide = (bool(scheme) and not scheme.group(2)) or w.endswith(":")
             continue
         key, eq, _ = w.partition("=")
         if scheme:
@@ -993,8 +1003,9 @@ def mcp_launch(cmdline):
 
 class Tree:
     """Parent links of a process table, guarded against PID reuse: a row is the child of its ppid
-    only when that process exists and did not start after it (starts compared when both are
-    known; an unknown start does not break the link)."""
+    only when that process exists and did not start after it. A parent whose start is unknown
+    (another account's process) is not trusted for a child whose start is known: that pid may have
+    been reused. Two unknown starts keep the link."""
 
     def __init__(self, table):
         self.rows = {r["pid"]: r for r in table}
@@ -1007,7 +1018,7 @@ class Tree:
         p = self.rows.get(row.get("ppid"))
         if p is None or p is row or p["pid"] == row["pid"]:
             return None
-        if p.get("start") and row.get("start") and p["start"] > row["start"]:
+        if row.get("start") and (not p.get("start") or p["start"] > row["start"]):
             return None   # a reused pid: that process started after this one
         return p
 
@@ -1049,7 +1060,7 @@ def docker_containers(timeout=20):
     """(running containers, None) or (None, the reason docker cannot be read). Read-only: only
     `docker ps -q --no-trunc` and `docker inspect <ids>`. Each container: id, name, image (as
     given to run), created, stdin (attached stdin, kept open, no TTY: how `docker run -i` starts
-    one), labels."""
+    one)."""
     import shutil
     import subprocess
     exe = shutil.which("docker")
@@ -1135,7 +1146,9 @@ def _launches(table, tree):
             if prog(a.get("name")) not in SHELLS:
                 return False
         return False
-    return [v for v in found.values() if not nested(v[0])]
+    def in_container(row):   # native Linux docker/podman: the container's own processes
+        return any(CONTAINER_SHIMS.match(prog(a.get("name"))) for a in tree.ancestors(row))
+    return [v for v in found.values() if not nested(v[0]) and not in_container(v[0])]
 
 
 def mcp_report(table, containers, docker_reason=None):
@@ -1251,7 +1264,7 @@ def orphan_kind(row):
     """("daemon" | "watcher" | "emulator", the word that matched) or None. The rule:
       daemon    a runtime (java, javaw, node, bun, deno) whose command line has a main class
                 ending in `Daemon` (GradleDaemon, KotlinCompileDaemon) or a `--daemon` argument;
-      watcher   such a runtime with a `--watch`, `--watchAll` or `watch` argument;
+      watcher   such a runtime with a `--watch`, `--watch=...`, `--watchAll` or `watch` argument;
       emulator  a process named qemu-system* or emulator*."""
     name = prog(row.get("name"))
     if EMULATOR.match(name):
