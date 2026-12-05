@@ -48,7 +48,7 @@ Gradle daemon: `org.gradle.daemon.idletimeout=20000` (milliseconds), through one
 | # | Question | Run | Seen | Decides |
 |---|---|---|---|---|
 | a | Does the documented property work in the project? | `gradle.properties` in the project folder (control) | exits 25 s after the build; the log says "Daemon will be stopped at the end of the build after being idle" | the property and its unit are as documented: [`org.gradle.daemon.idletimeout`](https://docs.gradle.org/current/userguide/build_environment.html#gradle_properties_reference), milliseconds, default 10800000 (3 h) |
-| b | Does the user home's `gradle.properties` set it? | `gradle.properties` in the user home | exits 27 s after | works from outside the project. The user home's value overrides the project's ([precedence](https://docs.gradle.org/current/userguide/build_environment.html#sec:gradle_configuration_properties)) |
+| b | Does the user home's `gradle.properties` set it? | `gradle.properties` in the user home | exits 27 s after | works from outside the project. The docs put the user home's value above the project's ([precedence](https://docs.gradle.org/current/userguide/build_environment.html#sec:gradle_configuration_properties)); for this property not tested here, for `org.gradle.jvmargs` see k |
 | c | Does `-D` on the command line set it? | `-Dorg.gradle.daemon.idletimeout=20000` | exits 25 s after | works from outside the project |
 | d | Does an environment variable set it? | `GRADLE_OPTS=-D…`, and separately `JAVA_OPTS=-D…` | exit 22 s and 26 s after | both work. The start script hands `JAVA_OPTS` and `GRADLE_OPTS` to the client JVM only, so it is the client that takes the property when it starts the daemon. The [docs](https://docs.gradle.org/current/userguide/build_environment.html#environment_variables_reference) say `GRADLE_OPTS` "typically doesn't affect the daemon"; this property is an exception |
 | e | Does `-P` set it? | `-Porg.gradle.daemon.idletimeout=20000` | alive after 120 s | `-P` does not set it |
@@ -75,9 +75,9 @@ worked: `daemon args: … --daemon-autoshutdownIdleSeconds=30`, then "Idle timeo
 | p | Does a Gradle property of the same name set it? | `kotlin.daemon.options=…` in the user home | alive after 150 s; the run file is in the default folder | not read as a Gradle property |
 | q | Do the Kotlin daemon's JVM arguments set it? | `kotlin.daemon.jvmargs=-Dkotlin.daemon.options=…` in the user home | alive after 150 s | not read there. The plugin passes the options to the daemon as `--daemon-…` command-line arguments (its log shows them), so a system property inside the daemon JVM does not count |
 | r | Where the Kotlin daemon registers | the run files, with and without `runFilesPath` | without it, the run file goes to the shared folder under the user's local app data, next to other projects' daemons. With it, the run file goes to the given folder. The daemon log and the Kotlin client's (the Gradle daemon's) `.alive` marker go to the temp folder either way | a gate should set `runFilesPath` per job, so its build cannot find and use a Kotlin daemon from outside the job (the isolation itself was not tested) |
-| s | What a forced kill leaves behind | the spike's own daemons killed by PID at the end of failed cases | the `.run` file stays in the run folder, and the Kotlin client's (the Gradle daemon's) `.alive` marker stays in temp. When the Gradle daemon exits idle, neither is left | after a forced cleanup, the hub deletes the job's own run folder. The markers sit in the shared temp folder, so the hub can only remove those its own daemons name (in their logs); leftovers of others are not reaped |
+| s | What a forced kill leaves behind | the spike's own daemons killed by PID at the end of each case: every Gradle daemon still up (15 runs, successful ones included), and the Kotlin daemon in the 6 runs where it did not exit | the `.run` file stays in the run folder, and the Kotlin client's (the Gradle daemon's) `.alive` marker stays in temp. When the Gradle daemon exits idle, neither is left | after a forced cleanup, the hub deletes the job's own run folder. The markers sit in the shared temp folder, so the hub can only remove those its own daemons name (in their logs); leftovers of others are not reaped |
 
-The idle exits came 2–7 s after the Gradle timeout and 2–4 s after the Kotlin timeout (polled every second, so ±1 s). Gradle
+The idle exits came 2–7 s after the Gradle timeout and 2–4 s after the Kotlin timeout (whole-second clock, polled every second, so about ±2 s). Gradle
 logs idle time in whole minutes ("idle for 0 minutes").
 
 For the hub, all of this works from outside the project with no project file changed: a gate's own
@@ -91,6 +91,8 @@ Not tested yet:
   names come from 2.2.21's classes and may change.
 - Whether a running daemon that is reused takes a new idle timeout from the next build's `-D`.
   Every case started a fresh daemon.
+- `JAVA_OPTS` for the Kotlin daemon, and the documented `kotlin.daemon.jvm.options` (inside
+  `org.gradle.jvmargs`) as a carrier for `autoshutdownIdleSeconds`.
 - Which value wins when the project sets `systemProp.kotlin.daemon.options` and the command line
   sets `-Dkotlin.daemon.options` too. The documented order puts the command line first.
 - Whether a Kotlin daemon exits by itself when its Gradle daemon is killed by force and the
