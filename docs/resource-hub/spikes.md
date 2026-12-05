@@ -99,6 +99,107 @@ Not tested yet:
   `.alive` marker stays. In a Job Object the Kotlin daemon, a child of the Gradle daemon, should be
   in the job too and die with it (0.1 f covered only Gradle).
 
-## 0.2, 0.3, 0.6
+## 0.3 Keeping an MCP server out of one project or worktree
 
-Open. Results go here.
+Environment: Windows 11, Claude Code CLI 2.1.310, Codex CLI 0.159.3, Gemini CLI 0.57.0. Each case
+ran in a throwaway git repository (and a `git worktree` of it) under the spike's own folder, which
+sits below the user's home folder. No user-level config file was edited. Claude Code and Codex
+read the real user config, which held a container-backed stdio server (`docker run --rm -i`), a
+user-scope HTTP server, and plugins that bring their own servers. In Claude Code the container
+server was denied in every run (see a), so no listing started its container. Runs: 4
+`claude mcp list`, 4 `claude mcp get`, 1 `claude -p`.
+The running containers of that image were compared before the first run and after runs 1, 2 and 4
+and the `get` calls. One new container appeared during run 4: its `docker` client was a child of
+a desktop-app session that started meanwhile, not of the spike's run. Codex's project-config
+cases used a throwaway `CODEX_HOME` holding only a copy of `config.toml` (no auth files). Gemini
+ran against a throwaway home (`GEMINI_CLI_HOME`) with two stdio servers in its user settings and
+one in a local extension; no credentials were copied, so no Gemini session ran. Date: 2026-12-05.
+
+Claude Code CLI. Docs: [MCP scopes](https://code.claude.com/docs/en/mcp#mcp-installation-scopes),
+[settings files](https://code.claude.com/docs/en/settings#settings-files-and-who-they-affect),
+[settings reference](https://code.claude.com/docs/en/settings-reference).
+
+| # | Question | Run | Seen | Decides |
+|---|---|---|---|---|
+| a | Can project settings block a user-scope server? | [`deniedMcpServers`](https://code.claude.com/docs/en/settings-reference#deniedmcpservers) in the repo's `.claude/settings.local.json`, by `serverName` (the container server, the HTTP server) | both gone from `claude mcp list`; `claude mcp get` says no such server; no container of the spike's | yes. The key is allowed in any file, lists from every file merge, and it matches by `serverName`, `serverCommand` or `serverUrl` "wherever it's defined". It is the only denylist key that blocks a user-scope server per project without touching `~/.claude.json` |
+| b | Can it block a plugin-provided server? | the same key with `serverUrl` matching one plugin's server | that server gone (that plugin has only this one server) | yes. That the plugin's other servers stay was not shown |
+| c | Can a project turn a whole plugin off? | [`enabledPlugins`](https://code.claude.com/docs/en/settings-reference#enabledplugins) `{"<plugin>@<marketplace>": false}` in `.claude/settings.local.json`, and separately in the shared `.claude/settings.json` | all servers of that plugin gone in both cases, in an untrusted folder too | yes. Project and local settings rank above user settings for this key |
+| d | Can a project reject a `.mcp.json` server? | [`disabledMcpjsonServers`](https://code.claude.com/docs/en/settings-reference#disabledmcpjsonservers) | hidden from `claude mcp list`; `claude mcp get` shows `✘ Rejected` | yes, from any settings file, and it beats every approval |
+| e | Does a `.mcp.json` above the repository count? | a `.mcp.json` in the home folder, none in the repo | listed as a project server, `⏸ Pending approval`, in each throwaway folder | undocumented, observed: a parent folder's `.mcp.json` reaches every repository below it, so a home-folder `.mcp.json` acts like a user-scope server that waits for approval in an interactive session. `claude -p` and SDK sessions load project servers [without asking](https://code.claude.com/docs/en/mcp#project-scope), so there it starts. `disabledMcpjsonServers` keeps it out per project (d) |
+| f | Does an untracked local file approve `.mcp.json` servers? | `enabledMcpjsonServers` in an untracked `.claude/settings.local.json`, folder never trusted | still `⏸ Pending approval`, not started | as [documented](https://code.claude.com/docs/en/mcp#project-server-approvals-and-workspace-trust): approvals from the local file wait for the trust dialog; blocks (a, c, d) do not. Pending holds only for interactive sessions and the list: `claude -p` starts the server anyway (see e) |
+| g | Does a worktree see the main checkout's local file? | the blocks of a–d in the main checkout's `.claude/settings.local.json`, then `claude mcp list` in a `git worktree` | every server blocked only by the main checkout's local file is back in the worktree (the container server stayed out through the worktree's own local file, and the plugin turned off in the worktree's shared `.claude/settings.json` stayed out) | on Windows the local file stays with each worktree, as [documented](https://code.claude.com/docs/en/settings#where-claude-code-keeps-the-local-file-in-a-git-repository) (elsewhere it is read from the main checkout's root). Each worktree needs its own `.claude/settings.local.json`; it is untracked, so the worktree's creator must write it |
+| h | Can a session drop every configured server? | `claude -p --strict-mcp-config --mcp-config <empty list>` (one call) | the init message lists no MCP servers and no MCP tools; plugins still load | yes, per session: [`--strict-mcp-config`](https://code.claude.com/docs/en/cli-reference#cli-flags) skips servers "configured in places such as `.mcp.json`, `~/.claude.json`, or a plugin"; seen here for all three. A hub that starts sessions itself can pass exactly the servers a project needs |
+
+Not usable for a per-project scope without a global change: the `/mcp` toggle stores its
+`disabledMcpServers` list per project inside `~/.claude.json`
+([docs](https://code.claude.com/docs/en/mcp#disable-a-server-without-removing-it)), and
+`allowedMcpServers` (also allowed in any file) would need every wanted server listed.
+
+Claude Code desktop-app sessions. Not tested: the spike cannot start one. The docs say the
+desktop app reads the same settings files as the CLI
+([settings](https://code.claude.com/docs/en/settings)), so a–d should hold. Three documented
+differences: a worktree session started from the desktop app reads project settings and
+`.mcp.json` from the **main checkout's root**, not from the worktree
+([worktrees](https://code.claude.com/docs/en/worktrees#what-worktrees-share-with-the-main-checkout)),
+so g differs there; the app also loads servers from `claude_desktop_config.json` into its local
+sessions ([desktop](https://code.claude.com/docs/en/desktop#mcp-servers-from-the-claude-desktop-chat-app));
+and the claude.ai connectors it hands to a session are out of reach of every MCP setting
+([connectors](https://code.claude.com/docs/en/mcp#how-connectors-reach-claude-code)). Observed in the process list: the app runs
+its sessions through its own bundled copy of the Claude Code CLI, a different version from the
+one on `PATH`.
+
+Codex CLI. Docs: [config basics](https://learn.chatgpt.com/docs/config-file/config-basic#configuration-precedence),
+[MCP](https://learn.chatgpt.com/docs/extend/mcp?surface=cli).
+
+| # | Question | Run | Seen | Decides |
+|---|---|---|---|---|
+| i | Does `codex mcp list` start servers? | `codex mcp list --json` | prints the config and returns at once (`auth_status: unsupported`); it does not connect | safe to probe; it shows the `enabled` flag, not whether a server runs |
+| j | Can a project file disable a user-scope server? | `.codex/config.toml` in the repo with only `[mcp_servers.<name>] enabled = false`, project trusted (in the throwaway `CODEX_HOME`) | `enabled: false`; the rest of the server's table still comes from the user config | yes: the project layer merges key by key over the user's table. The project layer loads only in a trusted project; trust is recorded in the user's `config.toml` (`[projects.'<path>'] trust_level`), so enabling the layer for a new project is a global change |
+| k | The same file in an untrusted project | real user config, project not trusted | `enabled: true`, silently | as documented: untrusted projects skip `.codex/` layers |
+| l | Does a worktree inherit the main checkout's trust? | the same file in a `git worktree` of the trusted repo | `enabled: false` | observed: trust follows the main checkout, so trusting a repository once covers its worktrees |
+| m | Per invocation | `-c mcp_servers.<name>.enabled=false` | `enabled: false` | yes, for that run, with no file |
+| n | Can a plugin-provided server be turned off? | `-c 'plugins."<plugin>".mcp_servers.<server>.enabled=false'`, and separately `-c 'plugins."<plugin>".enabled=false'` | `codex mcp list` still shows it enabled; in three `codex exec` calls (no override, each override) the model named that server every time (four `codex exec` calls in all, user-scope container servers off by `-c`; no container appeared across the last three) | not confirmed. The docs place this control in "user config" (`plugins.<plugin>.mcp_servers.<server>`); neither a `-c` override nor the list showed an effect. Whether a project `.codex/config.toml` can carry it is untested |
+
+Gemini CLI. Docs: [MCP servers](https://geminicli.com/docs/tools/mcp-server/#global-mcp-settings-mcp),
+[configuration](https://geminicli.com/docs/reference/configuration#mcp),
+[trusted folders](https://geminicli.com/docs/cli/trusted-folders/),
+[extensions](https://geminicli.com/docs/extensions/reference/#disable-an-extension). The docs
+site says Gemini CLI has been succeeded by Antigravity CLI; these results are for 0.57.0.
+`gemini mcp list` connects to each server, so it starts their processes.
+
+| # | Question | Run | Seen | Decides |
+|---|---|---|---|---|
+| o | Untrusted folder | `gemini mcp list` in a folder never trusted, no trust settings | every server, user-level and extension, `Disabled`, with a warning that user-level servers are suppressed in untrusted folders | the documented effect of an untrusted folder. The docs say folder trust is off by default; here it was on with no setting (observed) |
+| p | Can workspace settings exclude a user-level server? | `.gemini/settings.json` in the repo with `"mcp": {"excluded": ["<name>"]}`, folder trusted (`GEMINI_CLI_TRUST_WORKSPACE=true`) | that server `Blocked`, the others connect | yes, per workspace, with no global change |
+| q | And an extension's server? | the same key naming the extension's server | `Blocked` | yes, by server name |
+| r | An allowlist | `"mcp": {"allowed": ["<name>"]}` | every other server `Blocked`, the extension's too | works; the strict form for a gate |
+| s | Can a whole extension be disabled for one workspace? | `gemini extensions disable --scope workspace <ext>` | reported success; the state went into the **home's** `extensions/extension-enablement.json` as a path override; `gemini mcp list` still showed the extension's server | not confirmed: the list does not show the effect, and no session could run without credentials. It also writes a user-level file, so it is a global change |
+| t | `gemini mcp disable <name>` | on a server from the user settings | `Server '<name>' not found` | not usable here (observed); the docs keep its state in a user-level file anyway |
+
+Per session, `gemini --allowed-mcp-server-names` and `-e/--extensions` (from `gemini --help`;
+neither found in the docs pages above) restrict servers and extensions; not tested, since they
+need a session.
+
+For the hub: `claude -p` sessions start `.mcp.json` servers without approval, so a project that
+must not run one needs a block, not a missing approval. Each client has a per-project block that needs no global change: Claude Code
+`deniedMcpServers` / `enabledPlugins: false` / `disabledMcpjsonServers` in the project's
+`.claude/settings.local.json` (one per worktree on Windows), Gemini `mcp.excluded` or
+`mcp.allowed` in the workspace's `.gemini/settings.json`. Codex has one too, but only in a
+trusted project, and trusting is a write to the user config. For sessions the hub starts itself,
+the per-session flags (`--strict-mcp-config` with `--mcp-config`, Codex `-c …enabled=false`)
+avoid files altogether.
+
+Not tested yet:
+- Any desktop-app session, including a desktop worktree session reading the main checkout's
+  settings.
+- Claude Code `deniedMcpServers` in the shared `.claude/settings.json` (only the local file was
+  tried for it) and by `serverCommand`; a `serverUrl` block on one server of a plugin with several.
+- A Codex plugin server disabled from a project `.codex/config.toml`, and with a real session that
+  shows which servers start.
+- Gemini sessions: workspace-scoped extension disable, `--allowed-mcp-server-names`, and whether
+  `mcp.excluded` behaves in a session as `gemini mcp list` shows.
+
+## 0.2, 0.6
+
+Open. Results go here. (0.4 is answered in [plan.md](plan.md): the duplicated container server is
+stdio-only and cannot be shared, so it is scoped instead, using 0.3.)
