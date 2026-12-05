@@ -115,15 +115,15 @@ them and writes nothing. No hub.json: `NO HUB CONFIG <path>` (exit 3); one that 
 cannot be read (a folder, no access): exit 1. Files are UTF-8 JSON, a
 BOM allowed; an unknown key anywhere, or a key twice in one object, is refused (a misspelt key
 would otherwise be ignored).
-  hub.json   repo (equal to R), checkout, ci {mode: cloud-first|hybrid|local-only,
-             status_context_prefix}, daemon_idle_env, jobs (at least one; a name is letters,
+  hub.json   repo (equal to R), checkout and ci {mode: cloud-first|hybrid|local-only,
+             status_context_prefix} (both without secrets), daemon_idle_env, jobs (at least one; a name is letters,
              digits, - and _). Each job:
     class          heavy-emulator, build-gate, build-quick, office, vm-gate or bench: a preset of
                    cpu, ws_gb, commit_gb, pool and resources (CLASSES; placeholder numbers until
                    history measures them). bench takes every CPU and the resource `machine`.
     backend        posix or windows, the backends lipok_runner.py spawns; wsl, docker and gha
                    are refused as not built yet.
-    cmd            one line, without secrets (below).
+    cmd            one line (no line-break character at all), without secrets (below).
     resources      lock names, as lipok.py takes them (lower-case letters, digits, dashes), once
                    each; `machine` only for bench.
     env            NAME: one-line value, without secrets; no two names that differ only in case.
@@ -136,8 +136,8 @@ would otherwise be ignored).
                    name or null.
     daemon_policy  none (default), keep, or idle:<min> (1..1440). idle needs a daemon_idle_env
                    table, the job's or the file's: NAME: template, where {min}, {s} and {ms}
-                   become the idle time; a variable the job's env already has (in any case)
-                   gets the text after its value. The hub knows no tool: the variables and the text that
+                   become the idle time; a variable the job's env already has gets the
+                   text after its value (a name that differs from it only in case is refused). The hub knows no tool: the variables and the text that
                    sets a tool's daemon idle timeout are the repository's data.
   A secret: a NAME=value, -Dname=value, --name=value or `--name value` (words split as a POSIX
   shell splits them) whose name ends in token, secret, password, api key, private key, access
@@ -163,7 +163,8 @@ would otherwise be ignored).
   cleanup, probes, daemon_policy, publish_status}: the class preset with the job's numbers
   over it, the class's and the job's resources sorted, and for idle:<min> the idle table added
   to env (after the job's own value of a variable). Raises ConfigNotFound (no hub.json or no
-  such job), ConfigInvalid (.reasons: the file fails this check), Usage (a bad repo).
+  such job), ConfigInvalid (.reasons: the file fails this check), Usage (a bad repo or job
+  name), OSError (unreadable; a folder at once).
 
 Importing this module is safe on every OS and under `python -I`: it imports nothing from
 lipok.py or lipok_runner.py at import time and no Windows-only module.
@@ -1869,7 +1870,7 @@ def _number(v, lo, hi, whole=False, above=False):
 
 
 def _line(v):
-    return isinstance(v, str) and v.strip() != "" and len(v.splitlines()) == 1 and "\0" not in v
+    return isinstance(v, str) and v.strip() != "" and v.splitlines() == [v] and "\0" not in v
 
 
 def _printable(reasons):
@@ -1948,7 +1949,7 @@ def _idle_template(where, table, reasons):
             reasons.append(f"{where}.{name}: looks like a secret ({why})")
 
 
-def _check_job(name, job, has_top_idle, reasons):
+def _check_job(name, job, has_top_idle, reasons, top_table=None):
     at = f"jobs.{name}"
     if not JOB_NAME.fullmatch(name):
         reasons.append(f"{at}: a job name is letters, digits, '-' and '_', starting with a letter or digit")
@@ -1992,7 +1993,7 @@ def _check_job(name, job, has_top_idle, reasons):
         for k, v in env.items():
             if not ENV_NAME.fullmatch(k):
                 reasons.append(f"{at}.env: {_val(k)} is not an environment variable name")
-            if not isinstance(v, str) or len(v.splitlines()) > 1 or "\0" in v:
+            if not isinstance(v, str) or (v and v.splitlines() != [v]) or "\0" in v:
                 reasons.append(f"{at}.env.{k}: a one-line string")
                 continue
             if SECRET_NAME.search(k) and v and not REFERENCE.fullmatch(v):
@@ -2055,6 +2056,13 @@ def _check_job(name, job, has_top_idle, reasons):
             reasons.append(f"{at}.daemon_policy: idle minutes in 1..{IDLE_MAX}, not {m.group(1)}")
         if "daemon_idle_env" not in job and not has_top_idle:
             reasons.append(f"{at}.daemon_policy: {policy} needs a daemon_idle_env table (the job's or the file's)")
+        table = job.get("daemon_idle_env", top_table)
+        env = job.get("env", {})
+        if isinstance(table, dict) and isinstance(env, dict):
+            for var in table:
+                for k in env:
+                    if k != var and k.upper() == var.upper():
+                        reasons.append(f"{at}.env.{k}: differs only in case from the idle table's {var}")
 
 
 def check_hub(data, repo):
@@ -2069,6 +2077,9 @@ def check_hub(data, repo):
         reasons.append(f"repo: {_val(data.get('repo'))} is not {repo}")
     if "checkout" in data and not _line(data["checkout"]):
         reasons.append(f"checkout: a one-line path, not {_val(data['checkout'])}")
+    elif "checkout" in data:
+        for why in secret_findings(data["checkout"]):
+            reasons.append(f"checkout: looks like a secret ({why})")
     ci = data.get("ci", {})
     if not isinstance(ci, dict):
         reasons.append(f"ci: an object {{mode, status_context_prefix}}, not {type(ci).__name__}")
@@ -2080,6 +2091,9 @@ def check_hub(data, repo):
             reasons.append(f"ci.mode: {_val(ci['mode'])} is not one of {', '.join(CI_MODES)}")
         if "status_context_prefix" in ci and not _line(ci["status_context_prefix"]):
             reasons.append(f"ci.status_context_prefix: a one-line string, not {_val(ci['status_context_prefix'])}")
+        elif "status_context_prefix" in ci:
+            for why in secret_findings(ci["status_context_prefix"]):
+                reasons.append(f"ci.status_context_prefix: looks like a secret ({why})")
     has_top_idle = "daemon_idle_env" in data   # a broken table is refused once, here
     if has_top_idle:
         _idle_template("daemon_idle_env", data["daemon_idle_env"], reasons)
@@ -2088,7 +2102,7 @@ def check_hub(data, repo):
         reasons.append("jobs: an object with at least one job")
     else:
         for name, job in jobs.items():
-            _check_job(name, job, has_top_idle, reasons)
+            _check_job(name, job, has_top_idle, reasons, data.get("daemon_idle_env"))
     return _printable(reasons)
 
 
@@ -2138,7 +2152,7 @@ def check_machine(data, pools_used=()):
     pr = data.get("priorities", ["default"])
     if (not isinstance(pr, list) or not pr or not all(isinstance(x, str) and JOB_NAME.fullmatch(x) for x in pr)
             or len(set(pr)) != len(pr)):
-        reasons.append(f"machine.json priorities: a list of distinct names, not {_val(pr)}")
+        reasons.append(f"machine.json priorities: a non-empty list of distinct names, not {_val(pr)}")
     if "starvation_min" in data and not _number(data["starvation_min"], 1, TIMEOUT_MAX, whole=True):
         reasons.append(f"machine.json starvation_min: a whole number of minutes in 1..{TIMEOUT_MAX}, not {_val(data['starvation_min'])}")
     return _printable(reasons)
@@ -2155,7 +2169,10 @@ def _no_duplicates(pairs):
 
 def _load_json(path, label):
     """(data, None), or (None, reason) when the file is not UTF-8 JSON, repeats a key in one
-    object, or nests too deep to parse. OSError propagates."""
+    object, or nests too deep to parse. OSError propagates (IsADirectoryError at once for a
+    folder: Windows would refuse its read as PermissionError, which _text retries)."""
+    if path.is_dir():
+        raise IsADirectoryError(f"{path.as_posix()} is a folder")
     try:
         return json.loads(_text(path), object_pairs_hook=_no_duplicates), None
     except (ValueError, RecursionError) as e:
@@ -2177,8 +2194,8 @@ def resolve_job(data, repo, name):
             value = tpl
             for mark, per in IDLE_MARKS.items():
                 value = value.replace(mark, str(minutes * per))
-            same = next((k for k in env if k.upper() == var.upper()), var)   # Windows: one variable
-            env[same] = f"{env[same]} {value}" if env.get(same) else value
+            # appended to the job's own value with a space, as options variables take it
+            env[var] = f"{env[var]} {value}" if env.get(var) else value
     result = job.get("result", {"exit_code": True})
     return {
         "repo": repo, "job": name, "class": job["class"], "backend": job["backend"],
@@ -2199,9 +2216,11 @@ def load_job(repo, job, home=None):
     over it; resources are the class's and the job's, sorted. daemon_policy idle:<min> adds the
     job's daemon_idle_env table (else the file's) to env, each template's {min}, {s} and {ms}
     filled in, after the job's own value of that variable when it has one. Raises Usage (bad
-    repo), ConfigNotFound (no hub.json, or no such job), ConfigInvalid (the file fails
+    repo, a job name that is not a string), ConfigNotFound (no hub.json, or no such job), ConfigInvalid (the file fails
     config-check), OSError (unreadable). machine.json is not read: pools and budgets are
     checked by config-check and by admission, not here."""
+    if not isinstance(job, str):
+        raise Usage(f"a job name is a string, not {type(job).__name__}")
     path, _ = hub_paths(repo, home)
     if not path.exists():
         raise ConfigNotFound(f"NO HUB CONFIG {path.as_posix()}")

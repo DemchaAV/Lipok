@@ -953,10 +953,6 @@ elif check == "config-fixture":
     v = m.resolve_job(base, "o/r", "vm")
     assert v["vector"] == {"cpu": 2.5, "ws_gb": 0, "commit_gb": 5, "pool": None, "resources": []}, v
     assert v["env"] == {"JOB_OPTS": "t=60"}, v["env"]   # the job's table replaces the file's
-    # an env name in another case is the same variable on Windows: the idle text goes after it
-    v3 = copy.deepcopy(base); v3["jobs"]["gate"]["env"] = {"Tool_Opts": "-Xmx1g"}
-    assert m.check_hub(v3, "o/r") == [] and m.resolve_job(v3, "o/r", "gate")["env"] == {
-        "Tool_Opts": "-Xmx1g -Dtool.idle=180000", "OTHER_OPTS": "idle=3m,180s"}
     v4 = copy.deepcopy(base); v4["jobs"]["gate"]["timeout_min"] = 5.0
     assert m.check_hub(v4, "o/r") == [] and type(m.resolve_job(v4, "o/r", "gate")["timeout_min"]) is int
     v2 = copy.deepcopy(base); del v2["jobs"]["vm"]["pool"]
@@ -1007,7 +1003,7 @@ elif check == "config-fixture":
         ("env-name", J(env={"1A": "x"}), "jobs.gate.env: '1A' is not an environment variable name"),
         ("env-value", J(env={"A": 1}), "jobs.gate.env.A: a one-line string"),
         ("env-lines", J(env={"A": "x\ny"}), "jobs.gate.env.A: a one-line string"),
-        ("env-case", J(env={"Tool_Opts": "a", "TOOL_OPTS": "b"}), "jobs.gate.env: two names differ only in case"),
+        ("env-case", J(env={"Lang": "a", "LANG": "b"}), "jobs.gate.env: two names differ only in case"),
         ("idle-case", top(daemon_idle_env={"X": "{ms}", "x": "{s}"}), "daemon_idle_env: two names differ only in case"),
         ("idle-null", top(daemon_idle_env=None), "daemon_idle_env: an object of NAME: template, not null"),
         ("timeout-token", J(timeout_min="ghp_" + "a" * 36), "jobs.gate.timeout_min: a whole number of minutes in 1..10080, not a string of 40 characters"),
@@ -1016,6 +1012,12 @@ elif check == "config-fixture":
         ("publish-object", J(publish_status={"k": "ghp_" + "a" * 36}), "jobs.gate.publish_status: true or false, not an object"),
         ("job-name-break", lambda d: d["jobs"].update({"a\nCONFIG OK": d["jobs"]["quick"]}), "jobs.a\\nCONFIG OK: a job name"),
         ("cmd-nel", J(cmd="a" + chr(0x85) + "b"), "jobs.gate.cmd: a one-line command, not a string with a line break"),
+        ("cmd-trailing-break", J(cmd="make test\n"), "jobs.gate.cmd: a one-line command, not a string with a line break"),
+        ("last-line-trailing-break", J(result={"exit_code": True, "last_line": "GATE PASS\n"}), "jobs.gate.result.last_line"),
+        ("env-trailing-break", J(env={"A": "v\r\n"}), "jobs.gate.env.A: a one-line string"),
+        ("env-idle-case", J(env={"Tool_Opts": "-Xmx1g"}), "jobs.gate.env.Tool_Opts: differs only in case from the idle table's TOOL_OPTS"),
+        ("checkout-secret", top(checkout="https://u:hunter2@host/x"), "checkout: looks like a secret"),
+        ("prefix-secret", top(ci={"status_context_prefix": "ghp_" + "a" * 36}), "ci.status_context_prefix: looks like a secret"),
         ("cmd-secret-pwd", J(cmd="MYSQL_PWD=abc x"), "MYSQL_PWD is given a literal value"),
         ("policy-digits", J(daemon_policy="idle:" + "9" * 5000), "jobs.gate.daemon_policy: none, keep or idle:<min>, not a string of 5005 characters"),
         ("env-secret-name", J(env={"DB_PASSWORD": "hunter2"}), "jobs.gate.env.DB_PASSWORD: looks like a secret (a secret's name"),
@@ -1145,6 +1147,18 @@ elif check == "config-fixture":
         m.load_job("o r", "gate", home); raise AssertionError("a bad repo loaded")
     except m.Usage:
         pass
+    try:
+        m.load_job("o/r", ["x"], home); raise AssertionError("a list as job name loaded")
+    except m.Usage:
+        pass
+    import time as _t
+    fold = home / "projects" / "o-f" / "hub.json"
+    fold.mkdir(parents=True)
+    t0 = _t.time()
+    try:
+        m.load_job("o/f", "gate", home); raise AssertionError("a folder loaded")
+    except IsADirectoryError:
+        assert _t.time() - t0 < 2, _t.time() - t0   # at once, not after the PermissionError retries
     bad = copy.deepcopy(base); bad["jobs"]["quick"]["timeout_min"] = 0
     (pdir / "hub.json").write_text(json.dumps(bad), encoding="utf-8")
     try:
