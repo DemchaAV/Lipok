@@ -1,13 +1,14 @@
 """lipok_hub.py - the resource hub's command line. Run with `python -I lipok_hub.py <command> ...`.
 
-Status: `sample`, `mcp`, `status --unmanaged` / `--orphans`, `why <lock>` and `config-check`
-are built. Every other command, `status` without either flag and `why` for a name that cannot
+Status: `run` (record-only), `sample`, `mcp`, `status --unmanaged` / `--orphans`, `why <lock>`
+and `config-check` are built. Every other command, `status` without either flag and `why` for a name that cannot
 be a lock print `NOT IMPLEMENTED hub <command>` and exit 2 until they are built. The table is the contract of docs/resource-hub/architecture.md, "CLI"; it is
 meant to be reached as `lipok.py hub <command>` once that entry exists.
 
 Commands (a machine-readable result comes with --json; the last line is the one to read):
   run      --repo R --job J [--out DIR] [--priority P] [--sha-check|--dirty] [-- cmd...]
-                                   run a job as its parent, under admission
+                                   run a job as its parent, under admission (built:
+                                   record-only, without --priority, --sha-check, --dirty)
   reserve  --repo R --class C [--resources a,b] --holder H
                                    reserve for a run the hub does not spawn
   release  --reservation ID        end a reservation
@@ -28,13 +29,76 @@ Commands (a machine-readable result comes with --json; the last line is the one 
 Exit codes (Lipok's): 0 done, 1 a file could not be read or written, 2 usage, 3 not found,
 4 refused.
 
+run: `run --repo R --job J [--out DIR] [-- cmd...]` runs one job of R's hub.json (load_job,
+below) in the current folder as its parent, and records it. Record-only: no admission, no
+budget, no queue - it never waits for the machine (only for the job's own locks, as lock run
+does). A repository without hub.json is untouched: `NO HUB CONFIG <path>` (exit 3); `NO JOB
+<job> ...` (exit 3); a hub.json that fails config-check is refused with its reasons, last line
+`CONFIG FAIL <reasons>` (exit 4); a job whose backend is not this machine's (windows on
+Windows, posix elsewhere) is REFUSED (exit 4). --priority, --sha-check and --dirty come with
+admission and are a usage error until then.
+  command  the job's cmd split as gate-run splits the profile gate (lipok.py gate_words:
+           shlex.split, POSIX rules, then <out> replaced by --out inside each word; a cmd naming
+           <out> needs --out); on Windows the program is found as gate-run finds it (lipok.py
+           gate_program). `-- cmd...` replaces the cmd for an ad-hoc run (its words as given,
+           <out> replaced the same way). No shell: `$VAR` and `%VAR%` in cmd reach the program
+           as text. env is laid over the caller's environment, which the job inherits; an env
+           value holding a reference ($VAR, ${VAR}, %VAR%, ... as config-check reads them) is
+           REFUSED (exit 4), since it would replace the inherited value with that text.
+           LIPOK_JOB is the job id (lipok_runner.spawn).
+  locks    a job whose resources are not empty re-enters itself under `lipok.py lock run
+           <resources> --holder hub/<job id> --repo R`, as gate-run does: all or none, released
+           by lock run on every exit; lock run's lines go to stderr. On Windows a run stopped
+           while lock run was still waiting leaves its temporary control folder behind, as
+           gate-run does (an inner run starting at that moment may still read it).
+  output   the job's stdout and stderr together go to DIR/<job>.txt with --out, else to a
+           temporary file removed afterwards; when the job ends the whole file is copied to
+           stdout, after hub run's own lines (stderr), so `hub run ... > f 2>&1` ends with the
+           job's last line.
+  ledger   <LIPOK_HOME>/hub/ledger/<job id>.json while the job runs, written atomically before
+           the spawn (a failure there ends the run, exit 1) and rewritten after it and every
+           HEARTBEAT_S seconds (LIPOK_HUB_HEARTBEAT_S, a test knob; a failed rewrite is a
+           WARNING on stderr and the job goes on): schema 1, job (the id,
+           h-<UTC time>-<hex>), repo, job_name, class, vector, owner {pid, pid_start} (this
+           process), pid and pid_start (the job's root, null until spawned; pid_start in
+           lipok_runner.process_start's unit), started, heartbeat, output (its path) and
+           output_size, cpu_s. Removed on every exit path.
+  timeout  timeout_min (LIPOK_HUB_TIMEOUT_S, a test knob in seconds, replaces it) ends the job's
+           own tree with lipok_runner.kill_tree: verdict TIMEOUT, reason timeout. SIGINT,
+           SIGTERM, SIGHUP or Ctrl-Break to hub run does the same with verdict KILLED, reason
+           killed; the history line is still written.
+  history  one line per run appended to <LIPOK_HOME>/hub/history/YYYY-MM.jsonl (the month the
+           run started, UTC): schema 1, job, repo, job_name, class, wait_s (whole seconds from
+           hub run's start to the run's: waiting for its locks and starting lock run; 0
+           without locks), started, ended, duration_s (from the spawn to the root's end, or
+           its kill), cpu_s (lipok_runner.usage, read at every working-set sample and at the
+           end: exact on Windows; on POSIX the group's live processes, plus on Linux the exited
+           root's own and reaped children's time, so a descendant that exited unreaped before
+           a reading is missed), peak_commit (bytes; null on POSIX), peak_ws (bytes: the
+           private working set summed over the job's root, its descendants in the process
+           table, and any process an earlier sample saw in the tree that still runs (a daemon
+           whose launcher exited); sampled WS_FIRST_S after the spawn, then every WS_SAMPLE_S
+           seconds and at every heartbeat; null when no sample saw the root), exit (the root's
+           code; null when it could not start), verdict, sha (git HEAD of the current folder,
+           or null), reason (exit, timeout, killed).
+  verdict  KILLED, then TIMEOUT; a job that could not start is FAIL; otherwise each signal of
+           the job's result rule (exit_code: the code is 0; last_line: the last non-blank output
+           line equals it, both stripped): all pass PASS, all fail FAIL, a split RESULT
+           MISMATCH.
+  Exit code: 0 PASS, 4 FAIL or RESULT MISMATCH, 5 TIMEOUT, 6 KILLED, 1 when the history line
+  could not be written. hub run's own summary on stderr is `HUB RUN <verdict> exit=<code>
+  reason=<reason> job=<id> history=<file>` (lock run's RELEASED may follow it). A run stopped
+  while still waiting for its locks prints `HUB RUN job <id> did not start (lock run exit
+  <n>)` on stdout (exit 4); a code of lock run's own after the run started reads as KILLED
+  when a stop was asked, else FAIL.
+
 sample: reads the machine's counters over SAMPLE_INTERVAL seconds, appends the result as one
 JSON line to <LIPOK_HOME>/hub/samples/YYYY-MM-DD.jsonl (UTC date; LIPOK_HOME is the environment
 variable, else ~/.lipok) and prints it: a short summary ending in `SAMPLE <file>`, or with --json
 the appended line itself. It starts no process and writes nothing else. Every section of the
 record carries "available"; a section that cannot be read on this OS is
 {"available": false, "reason": ...} and the command still exits 0. Sizes are bytes.
-  t, os, interval_s
+  schema (1), t, os, interval_s
   cpu        percent (all CPUs, over the interval), count
   memory     physical_total, physical_available
   commit     total, limit, peak (peak since boot; null on Linux). Commit is not physical memory:
@@ -744,7 +808,7 @@ def take_sample(processes=False, gpu=False, interval=SAMPLE_INTERVAL):
     """One sample record (a dict); see the module docstring for its sections."""
     t = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     linux = sys.platform.startswith("linux") and os.path.isdir("/proc/self")
-    rec = {"t": t, "os": "windows" if sys.platform == "win32" else ("linux" if linux else sys.platform),
+    rec = {"schema": 1, "t": t, "os": "windows" if sys.platform == "win32" else ("linux" if linux else sys.platform),
            "interval_s": interval}
     if sys.platform == "win32":
         rec.update(_win_counters(interval, gpu))
@@ -2309,8 +2373,484 @@ def cmd_config_check(args):
     return 0 if rec["ok"] else 4
 
 
-IMPLEMENTED = {"sample": cmd_sample, "mcp": cmd_mcp, "status": cmd_status, "why": cmd_why,
-               "config-check": cmd_config_check}
+# --- hub run: record-only (no admission, no budget, no queue yet) -------------------------------
+
+RUN_SCHEMA = 1          # the ledger entry and the history line
+HEARTBEAT_S = 30        # the parent rewrites its ledger entry this often (LIPOK_HUB_HEARTBEAT_S)
+WS_FIRST_S = 1          # the first working-set sample, after the spawn
+WS_SAMPLE_S = 5         # then one every this many seconds, and one at every heartbeat
+RUN_EXIT = {"PASS": 0, "FAIL": 4, "RESULT MISMATCH": 4, "TIMEOUT": 5, "KILLED": 6}
+RUN_USE = "hub run --repo R --job J [--out DIR] [-- cmd...]"
+RUN_LATER = ("--priority", "--sha-check", "--dirty")   # come with admission
+RUN_INNER = ("--job-id", "--control", "--output", "--since")
+RUN_JOB_ID = re.compile(r"h-[0-9]{8}-[0-9]{6}-[0-9a-f]{6}")
+
+
+def _lipok():
+    """lipok.py from this file's folder, loaded by path on first use (as _runner loads
+    lipok_runner.py): hub run reuses gate-run's helpers rather than copying them."""
+    import importlib.util
+    if "lipok" in sys.modules:
+        return sys.modules["lipok"]
+    path = pathlib.Path(__file__).resolve().parent / "lipok.py"
+    try:
+        spec = importlib.util.spec_from_file_location("lipok", path)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["lipok"] = mod
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception as e:
+        sys.modules.pop("lipok", None)
+        raise Broken(f"ERROR cannot load {path}: {type(e).__name__}: {e}")
+
+
+def _env_seconds(name, default):
+    """A test knob in seconds from the environment: unset or empty gives `default`."""
+    import math
+    v = os.environ.get(name, "")
+    if v == "":
+        return default
+    try:
+        s = float(v)
+    except ValueError:
+        s = float("nan")
+    if not (math.isfinite(s) and s > 0):
+        raise Usage(f"{name} must be a number of seconds above 0, got {v!r}")
+    return s
+
+
+def run_verdict(result, stopped, timed_out, code, last):
+    """The verdict by the job's result rule: KILLED, then TIMEOUT; no exit code (the job could not
+    start) is FAIL; otherwise each signal the rule names (exit_code: the code is 0; last_line:
+    the last non-blank output line equals it) is checked: all pass PASS, all fail FAIL, a split
+    RESULT MISMATCH (a failure)."""
+    if stopped:
+        return "KILLED"
+    if timed_out:
+        return "TIMEOUT"
+    if code is None:
+        return "FAIL"
+    checks = []
+    if result.get("exit_code") or result.get("last_line") is None:
+        checks.append(code == 0)
+    if result.get("last_line") is not None:
+        checks.append(last == result["last_line"].strip())
+    if all(checks):
+        return "PASS"
+    return "FAIL" if not any(checks) else "RESULT MISMATCH"
+
+
+def tree_working_set(table, pid, members=None):
+    """The private working set (the working set where that is unread) summed over process `pid`,
+    its descendants in `table` and, when `members` (a dict pid -> start the caller keeps between
+    samples) is given, every process an earlier sample saw in the tree that still runs with the
+    same start, and its descendants: a daemon whose launching parent exited is still counted.
+    None when none of them is in `table` or nothing could be read."""
+    tree = Tree(table)
+    roots = [r for r in table if r["pid"] == pid]
+    if members:
+        roots += [r for r in table if r["pid"] in members and members[r["pid"]] == r.get("start")]
+    rows, seen = [], set()
+    for root in roots:
+        for r in tree.subtree(root):
+            if r["pid"] not in seen:
+                seen.add(r["pid"])
+                rows.append(r)
+    if members is not None:
+        members.update((r["pid"], r.get("start")) for r in rows)
+    vals = [r["private_ws"] if r.get("private_ws") is not None else r.get("ws") for r in rows]
+    vals = [v for v in vals if v is not None]
+    return sum(vals) if vals else None
+
+
+def _head_sha(cwd):
+    """`git rev-parse HEAD` in `cwd`, or None outside a repository (or without git)."""
+    import subprocess
+    try:
+        r = subprocess.run(["git", "rev-parse", "HEAD"], cwd=cwd, capture_output=True, timeout=30,
+                           stdin=subprocess.DEVNULL, env=dict(os.environ, GIT_OPTIONAL_LOCKS="0"))
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    sha = r.stdout.decode("utf-8", "replace").strip()
+    return sha if r.returncode == 0 and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", sha) else None
+
+
+def _say(line):
+    print(line, file=sys.stderr, flush=True)
+
+
+def _run_args(args):
+    """(options, inner, cmd) of `hub run`; Usage on anything else."""
+    cmd = None
+    if "--" in args:
+        i = args.index("--")
+        args, cmd = args[:i], args[i + 1:]
+        if not cmd:
+            raise Usage(f"{RUN_USE}: nothing after --")
+    names = ("--repo", "--job", "--out") + RUN_INNER
+    opts, inner, i = {}, False, 0
+    while i < len(args):
+        a = args[i]
+        key, eq, val = a.partition("=")
+        if a == "--inner":
+            inner = True
+        elif key in names:
+            if key in opts:
+                raise Usage(f"{RUN_USE}: {key} given twice")
+            if not eq:
+                if i + 1 >= len(args):
+                    raise Usage(f"{RUN_USE}: {key} needs a value")
+                i += 1
+                val = args[i]
+            opts[key] = val
+        elif key in RUN_LATER:
+            raise Usage(f"{RUN_USE}: {key} comes with admission (not built yet)")
+        else:
+            raise Usage(f"{RUN_USE}: unknown argument {a}")
+        i += 1
+    if not opts.get("--repo"):
+        raise Usage(f"{RUN_USE}: --repo is required")
+    if not opts.get("--job"):
+        raise Usage(f"{RUN_USE}: --job is required")
+    if inner != all(opts.get(k) for k in RUN_INNER) or (not inner and any(k in opts for k in RUN_INNER)):
+        raise Usage(RUN_USE)
+    try:
+        hub_paths(opts["--repo"])
+    except Usage as e:
+        raise Usage(f"{RUN_USE}: {e}")
+    if not JOB_NAME.fullmatch(opts["--job"]):
+        raise Usage(f"{RUN_USE}: --job is letters, digits, - and _, got {_val(opts['--job'])}")
+    if "--out" in opts and not opts["--out"]:
+        raise Usage(f"{RUN_USE}: --out needs a folder")
+    if inner:
+        try:
+            since = float(opts["--since"])
+        except ValueError:
+            since = float("nan")
+        if since != since or since in (float("inf"), float("-inf")) \
+                or not RUN_JOB_ID.fullmatch(opts["--job-id"]):
+            raise Usage(RUN_USE)
+    return opts, inner, cmd
+
+
+def cmd_run(args):
+    if args in (["--help"], ["-h"]):
+        print(help_text("run"))
+        return 0
+    opts, inner, cmd = _run_args(args)
+    repo, name = opts["--repo"], opts["--job"]
+    try:
+        job = load_job(repo, name)
+    except ConfigNotFound as e:
+        print(str(e))
+        return 3
+    except ConfigInvalid as e:
+        for r in e.reasons:
+            print(f"  - {r}")
+        print("CONFIG FAIL " + "; ".join(e.reasons))
+        return 4
+    except OSError as e:
+        raise Broken(f"ERROR cannot read the hub configuration: {type(e).__name__}: {e}")
+    here = "windows" if os.name == "nt" else "posix"
+    if job["backend"] != here:
+        print(f"REFUSED job {name} runs on the {job['backend']} backend; this machine's is {here}")
+        return 4
+    # Nothing is expanded (no shell), so `"GH_TOKEN": "$GH_TOKEN"` would replace the inherited
+    # token with that text: refused. The caller's environment reaches the job anyway.
+    refs = sorted(n for n, v in job["env"].items() if REFERENCE.search(v))
+    if refs:
+        print(f"REFUSED job {name} env {', '.join(refs)}: a reference ($VAR, %VAR%, ...) would "
+              f"reach the job as literal text; hub run expands nothing, and the job inherits "
+              f"the caller's environment")
+        return 4
+    out =os.path.abspath(opts["--out"]) if opts.get("--out") else None
+    try:
+        words = list(cmd) if cmd is not None else shlex.split(job["cmd"])
+    except ValueError as e:
+        print(f"REFUSED the cmd of job {name} cannot be split: {e}")
+        return 4
+    if not words:
+        print(f"REFUSED the cmd of job {name} is empty")
+        return 4
+    if out is None and any("<out>" in w for w in words):
+        raise Usage(f"{RUN_USE}: the command names <out>; give --out DIR")
+    L, cwd = _lipok(), os.getcwd()
+    # gate-run's rules: split first, then <out> inside each word; on Windows the program is
+    # found as gate-run finds it (CreateProcess would take System32's bash, WSL's, first).
+    if out and cmd is None:
+        argv = L.gate_words(job["cmd"], out)
+    else:
+        argv = [w.replace("<out>", out) for w in words] if out else words
+    if os.name == "nt":
+        argv[0] = L.gate_program(argv[0], cwd)
+    timeout_s = None if job["timeout_min"] is None else job["timeout_min"] * 60
+    timeout_s = _env_seconds("LIPOK_HUB_TIMEOUT_S", timeout_s)
+    heartbeat_s = _env_seconds("LIPOK_HUB_HEARTBEAT_S", HEARTBEAT_S)
+    try:
+        if inner:
+            return run_job(job, argv, opts["--output"], opts["--job-id"], opts["--control"],
+                           float(opts["--since"]), timeout_s, heartbeat_s)
+        return _run_new(job, name, repo, out, cmd, argv, timeout_s, heartbeat_s)
+    except OSError as e:
+        raise Broken(f"ERROR {type(e).__name__}: {e}")
+
+
+def _run_new(job, name, repo, out, cmd, argv, timeout_s, heartbeat_s):
+    """A new run: its job id; under lock run when the job names resources."""
+    job_id = f"h-{datetime.now(timezone.utc):%Y%m%d-%H%M%S}-{os.urandom(3).hex()}"
+    if out:
+        os.makedirs(out, exist_ok=True)
+    if job["vector"]["resources"]:
+        return _run_locked(repo, name, out, cmd, job_id, job["vector"]["resources"])
+    import shutil
+    import tempfile
+    control = tempfile.mkdtemp(prefix="lipok-hub-run-")
+    try:
+        output = os.path.join(out, f"{name}.txt") if out else os.path.join(control, "output.txt")
+        return run_job(job, argv, output, job_id, None, time.time(), timeout_s, heartbeat_s)
+    finally:
+        shutil.rmtree(control, ignore_errors=True)
+
+
+def _run_locked(repo, name, out, cmd, job_id, res):
+    """Re-enter hub run under `lipok.py lock run <resources>`, as gate-run re-enters itself
+    (lipok.py gate_run_locked): the locks are taken all or none and released by lock run on every
+    exit; the inner run writes the ledger and the history while they are held. A stop request
+    reaches the inner run as a file in `control`; the inner run's stdout (the job's output) is
+    printed after lock run has exited, so the job's last line stays the last line."""
+    import shutil
+    import subprocess
+    import tempfile
+    L = _lipok()
+    me = str(pathlib.Path(__file__).resolve())
+    control = tempfile.mkdtemp(prefix="lipok-hub-run-")
+    stop_file, started = os.path.join(control, "stop"), os.path.join(control, "started")
+    output = os.path.join(out, f"{name}.txt") if out else os.path.join(control, "output.txt")
+    inner = ([sys.executable, "-I", me, "run", "--repo", repo, "--job", name, "--inner",
+              "--job-id", job_id, "--control", control, "--output", output,
+              "--since", repr(time.time())] + (["--out", out] if out else [])
+             + (["--", *cmd] if cmd is not None else []))
+    lock = [sys.executable, "-I", str(pathlib.Path(L.__file__).resolve()), "lock", "run",
+            ",".join(res), "--holder", f"hub/{job_id}", "--repo", repo, "--"] + inner
+    stop = [0]
+    old = L.gate_stop_signals(stop)
+    told = terminated = False
+    try:
+        with open(os.path.join(control, "stdout"), "wb") as so:
+            # no terminal or console signal reaches lock run or the inner run: every stop request
+            # comes through this process (a new session; on Windows a new group, no console)
+            if os.name == "nt":
+                p = subprocess.Popen(lock, stdout=so, stdin=subprocess.DEVNULL,
+                                     creationflags=0x200 | 0x08000000)
+            else:
+                p = subprocess.Popen(lock, stdout=so, stdin=subprocess.DEVNULL,
+                                     start_new_session=True)
+        while True:
+            try:
+                rc = p.wait(timeout=0.2)
+                break
+            except subprocess.TimeoutExpired:
+                if stop[0] and not told:
+                    told = True
+                    pathlib.Path(stop_file).write_text("stop\n", encoding="utf-8")
+                    if not os.path.exists(started):   # still waiting for a lock: end the wait
+                        p.terminate()
+                        terminated = True
+        ran = os.path.exists(started)
+        sys.stdout.flush()
+        with open(os.path.join(control, "stdout"), "rb") as f:
+            shutil.copyfileobj(f, sys.stdout.buffer)
+        sys.stdout.flush()
+    finally:
+        L.gate_restore_signals(old)
+        if not (terminated and os.name == "nt"):   # gate-run's rule: that inner run may still read it
+            shutil.rmtree(control, ignore_errors=True)
+    if not ran:
+        print(f"HUB RUN job {job_id} did not start (lock run exit {rc})")
+        return 4
+    if rc not in RUN_EXIT.values() and rc != 1:   # lock run's own code, or 128+N: the run was
+        return RUN_EXIT["KILLED"] if told else RUN_EXIT["FAIL"]   # stopped as it started
+    return rc
+
+
+def _reaped_cpu(pid, pid_start):
+    """Linux: CPU seconds of an exited root still kept as a zombie (lipok_runner's wait keeps it
+    with WNOWAIT until kill_tree reaps it), its own time plus the time of the children it reaped
+    (utime, stime, cutime, cstime of /proc/<pid>/stat). None elsewhere, or when the pid is not
+    that zombie. lipok_runner.usage skips a zombie, so without this a job that exits between two
+    readings would record the CPU of none of the processes that ended."""
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as f:
+            raw = f.read().decode("ascii", "replace")
+        fields = raw[raw.rindex(")") + 2:].split()
+        if fields[0] != "Z" or int(fields[19]) != pid_start:
+            return None
+        return sum(int(x) for x in fields[11:15]) / os.sysconf("SC_CLK_TCK")
+    except (OSError, ValueError, IndexError, AttributeError):
+        return None
+
+
+def _last_line(path, tail=1 << 20):
+    """The last non-blank line of the file at `path`, stripped, read from its last `tail` bytes."""
+    with open(path, "rb") as f:
+        f.seek(0, os.SEEK_END)
+        size = f.tell()
+        f.seek(max(0, size - tail))
+        lines = [l.strip() for l in f.read().decode("utf-8", "replace").splitlines() if l.strip()]
+    return lines[-1] if lines else ""
+
+
+def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s):
+    """Run the job once as its parent: the ledger entry, the spawn, the heartbeat, the timeout,
+    the working-set samples, the history line; the job's output echoed to stdout last."""
+    import shutil
+    L, runner = _lipok(), _runner()
+    cwd = os.getcwd()
+    hub = lipok_home() / "hub"
+    ledger = hub / "ledger" / f"{job_id}.json"
+    stop = [0]
+    old = L.gate_stop_signals(stop)
+    stop_file = os.path.join(control, "stop") if control else None
+    members = {}
+
+    def stopped():
+        return bool(stop[0]) or (stop_file is not None and os.path.exists(stop_file))
+
+    def sample_ws(pid, peak):
+        try:
+            ws = tree_working_set(process_table(), pid, members)
+        except (OSError, RuntimeError, ValueError, IndexError):
+            return peak
+        return ws if peak is None or (ws is not None and ws > peak) else peak
+
+    def output_size():
+        try:
+            return os.path.getsize(output)
+        except OSError:
+            return 0
+
+    def note(entry):
+        """Rewrite the ledger entry; a failed rewrite is reported and never ends the job."""
+        try:
+            L.write_atomic(ledger, json.dumps(entry, indent=2) + "\n")
+        except OSError as e:
+            _say(f"WARNING cannot rewrite {ledger.as_posix()}: {e}")
+
+    def cpu_now(handle, cpu):
+        try:
+            return max(cpu, runner.usage(handle)["cpu_seconds"])
+        except (OSError, ValueError, KeyError):
+            return cpu
+
+    handle, code, was_stopped, timed_out = None, None, False, False
+    cpu, peak_commit, peak_ws, duration = 0.0, None, None, 0.0
+    began = time.time()
+    rc = 1
+    try:
+        if control:
+            pathlib.Path(control, "started").write_text("started\n", encoding="utf-8")
+        sha = _head_sha(cwd)
+        os.makedirs(os.path.dirname(os.path.abspath(output)), exist_ok=True)
+        entry = {"schema": RUN_SCHEMA, "job": job_id, "repo": job["repo"], "job_name": job["job"],
+                 "class": job["class"], "vector": job["vector"],
+                 "owner": {"pid": os.getpid(), "pid_start": runner.process_start(os.getpid())},
+                 "pid": None, "pid_start": None, "started": _iso(began), "heartbeat": _iso(began),
+                 "output": pathlib.Path(output).as_posix(), "output_size": 0, "cpu_s": 0.0}
+        L.write_atomic(ledger, json.dumps(entry, indent=2) + "\n")   # the reservation: must exist
+        try:
+            try:
+                if stopped():
+                    was_stopped = True
+                else:
+                    handle = runner.spawn(argv, cwd, job["env"] or None, None, job=job_id,
+                                          output=output)
+            except OSError as e:
+                _say(f"HUB RUN the job could not start: {e}")
+            start = time.monotonic()
+            if handle is not None:
+                entry.update(pid=handle.pid, pid_start=handle.pid_start)
+                note(entry)
+            next_ws, next_hb = start + WS_FIRST_S, start + heartbeat_s
+            while handle is not None:
+                code = runner.wait(handle, 0.2)
+                if code is not None:
+                    was_stopped = stopped()   # the job may die of the same event first
+                    break
+                now = time.monotonic()
+                if stopped() or (timeout_s is not None and now - start >= timeout_s):
+                    was_stopped = stopped()
+                    timed_out = not was_stopped
+                    runner.kill_tree(handle)   # its own tree only
+                    code = runner.wait(handle)
+                    break
+                beat = now >= next_hb
+                if beat or now >= next_ws:
+                    peak_ws = sample_ws(handle.pid, peak_ws)
+                    cpu = cpu_now(handle, cpu)
+                    next_ws = now + WS_SAMPLE_S
+                if beat:
+                    entry.update(heartbeat=_iso(time.time()), output_size=output_size(),
+                                 cpu_s=round(cpu, 3))
+                    note(entry)
+                    next_hb = now + heartbeat_s
+            duration = time.monotonic() - start
+        finally:
+            if handle is not None:
+                reaped = _reaped_cpu(handle.pid, handle.pid_start)   # before kill_tree reaps it
+                runner.kill_tree(handle)   # descendants that outlived the root; idempotent
+                try:
+                    u = runner.usage(handle)   # the reading kill_tree took
+                    cpu = max(cpu, u["cpu_seconds"] + (reaped or 0.0))
+                    peak_commit = u["peak_commit_bytes"]
+                except (OSError, ValueError, KeyError) as e:
+                    _say(f"HUB RUN no usage reading: {e}")
+                if job["cleanup"]["container_label"]:
+                    try:
+                        lines = runner.cleanup({"id": job_id, "cleanup": []})
+                    except Exception as e:
+                        lines = [f"FAILED cleanup: {type(e).__name__}: {e}"]
+                    for line in lines:
+                        _say(f"CLEANUP {line}")
+        if not os.path.exists(output):
+            pathlib.Path(output).write_bytes(b"")
+        last = _last_line(output)
+        verdict = run_verdict(job["result"], was_stopped, timed_out, code, last)
+        reason = "killed" if was_stopped else "timeout" if timed_out else "exit"
+        rec = {"schema": RUN_SCHEMA, "job": job_id, "repo": job["repo"], "job_name": job["job"],
+               "class": job["class"], "wait_s": max(0, int(began - since)), "started": _iso(began),
+               "ended": _iso(time.time()), "duration_s": round(duration, 3),
+               "cpu_s": round(cpu, 3), "peak_commit": peak_commit, "peak_ws": peak_ws,
+               "exit": code, "verdict": verdict, "sha": sha, "reason": reason}
+        path = hub / "history" / f"{rec['started'][:7]}.jsonl"
+        rc = RUN_EXIT[verdict]
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            append_line(path, json.dumps(rec))
+        except OSError as e:
+            _say(f"ERROR cannot write {path.as_posix()}: {e}")
+            rc = 1
+        _say(f"HUB RUN {verdict} exit={code} reason={reason} job={job_id} "
+             f"history={path.as_posix()}")
+        try:
+            sys.stdout.flush()
+            with open(output, "rb") as f:   # the job's own output, so its last line stays last
+                shutil.copyfileobj(f, sys.stdout.buffer)
+            sys.stdout.flush()
+        except BrokenPipeError:   # the reader left (`hub run | head`); the run is recorded
+            pass
+        return rc
+    finally:
+        try:
+            ledger.unlink()
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            _say(f"ERROR cannot remove {ledger.as_posix()}: {e}")
+        L.gate_restore_signals(old)
+
+
+IMPLEMENTED = {"run": cmd_run, "sample": cmd_sample, "mcp": cmd_mcp, "status": cmd_status,
+               "why": cmd_why, "config-check": cmd_config_check}
 
 
 def main(argv):

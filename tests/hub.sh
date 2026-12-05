@@ -18,11 +18,12 @@ cp "$PY" "$T/alone/lipok_hub.py"
 # stays one argument.
 mkdir -p "$T/a b"; cp "$PY" "$T/a b/lipok_hub.py"
 cp "$(dirname "$PY")/lipok_runner.py" "$T/a b/lipok_runner.py"   # hub why loads it from its own folder
+cp "$(dirname "$PY")/lipok.py" "$T/a b/lipok.py"   # hub run reuses gate-run's helpers and lock run
 H=(python -I "$T/a b/lipok_hub.py")
 
 # The table of docs/resource-hub/architecture.md, "CLI".
 CMDS="run reserve release heartbeat status why sample report mcp reap config-check"
-STUBS="run reserve release heartbeat status report reap"   # status: without --orphans/--unmanaged
+STUBS="reserve release heartbeat status report reap"   # status: without --orphans/--unmanaged
 for c in $STUBS; do
   t "stub-$c" 2 "NOT IMPLEMENTED hub $c" -- "${H[@]}" "$c"
   t "stub-$c-args" 2 "NOT IMPLEMENTED hub $c" -- "${H[@]}" "$c" --repo o/r --json
@@ -1338,4 +1339,267 @@ cp "$CD/hub.json" "$T/hub.json.last"
 ( cd "$LIPOK_HOME" && find . -type f ! -path ./projects/o-r/hub.json | sort | xargs cksum ) > "$T/config-after.txt"
 grep -v "projects/o-r/hub.json" "$T/config-before.txt" > "$T/config-before-rest.txt"
 t config-writes-nothing 0 "" -- cmp -s "$T/config-before-rest.txt" "$T/config-after.txt"
+# hub run: record-only runs of jobs in a hub.json in the temp LIPOK_HOME. The jobs are a Python
+# script, so they run alike on Linux and Windows; heartbeat and timeout use the test knobs.
+RU="USAGE hub run --repo R --job J [--out DIR] [-- cmd...]"
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) BE=windows; OTHER=posix ;; *) BE=posix; OTHER=windows ;; esac
+J="$T/jobs"; mkdir -p "$J" "$T/repo" "$T/norepo"
+RH="$LIPOK_HOME/hub/history"
+cat > "$J/job.py" <<'PYEOF'
+import os, subprocess, sys, time
+mode, rest = sys.argv[1], sys.argv[2:]
+print("job", mode, "LIPOK_JOB=" + str(os.environ.get("LIPOK_JOB")), "HUBVAR=" + str(os.environ.get("HUBVAR")), flush=True)
+if mode == "pass": print("GATE PASS"); sys.exit(0)
+if mode == "fail": print("GATE FAIL"); sys.exit(1)
+if mode == "mismatch": print("GATE FAIL"); sys.exit(0)
+if mode == "okline": print("OK\n\n  "); sys.exit(3)
+if mode == "echo": print(" ".join(rest)); sys.exit(0)
+if mode == "mem":   # a child holds 300 MB, written page by page so it is resident
+    subprocess.run([sys.executable, "-I", "-c", "import time; b = bytearray(300 * 2**20); b[::4096] = b'1' * len(b[::4096]); time.sleep(7)"], check=True)
+    print("GATE PASS"); sys.exit(0)
+if mode == "sleep": time.sleep(float(rest[0])); print("GATE PASS"); sys.exit(0)
+if mode == "burn":   # a child that burns 3 s of CPU and exits before the parent does
+    subprocess.run([sys.executable, "-I", "-c", "import time; t = time.process_time()\nwhile time.process_time() - t < 3: pass"], check=True)
+    print("GATE PASS"); sys.exit(0)
+if mode == "orphan":   # a launcher that exits after 2 s, leaving a child that then holds 300 MB
+    if rest and rest[0] == "launch":
+        subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(2.5); b = bytearray(300 * 2**20); b[::4096] = b'1' * len(b[::4096]); time.sleep(8)"])
+        time.sleep(2); sys.exit(0)
+    subprocess.run([sys.executable, "-I", sys.argv[0], "orphan", "launch"], check=True)
+    time.sleep(9); print("GATE PASS"); sys.exit(0)
+if mode == "tree":   # a child that writes <file> after 4 s, unless the tree is killed first
+    subprocess.Popen([sys.executable, "-I", "-c", "import sys, time; time.sleep(4); open(sys.argv[1], 'w').close()", rest[0]])
+    time.sleep(30); print("GATE PASS"); sys.exit(0)
+sys.exit(9)
+PYEOF
+JP="python -I '$J/job.py'"
+CD="$LIPOK_HOME/projects/o-r"
+cat > "$CD/hub.json" <<JEOF
+{"repo": "o/r", "jobs": {
+ "pass": {"class": "build-quick", "backend": "$BE", "cmd": "$JP pass", "env": {"HUBVAR": "a b"},
+          "result": {"exit_code": true, "last_line": "GATE PASS"}},
+ "fail": {"class": "office", "backend": "$BE", "cmd": "$JP fail", "result": {"exit_code": true, "last_line": "GATE PASS"}},
+ "mismatch": {"class": "office", "backend": "$BE", "cmd": "$JP mismatch", "result": {"exit_code": true, "last_line": "GATE PASS"}},
+ "okline": {"class": "office", "backend": "$BE", "cmd": "$JP okline", "result": {"exit_code": false, "last_line": "OK "}},
+ "exitonly": {"class": "office", "backend": "$BE", "cmd": "$JP mismatch"},
+ "echo": {"class": "office", "backend": "$BE", "cmd": "$JP echo <out>"},
+ "nostart": {"class": "office", "backend": "$BE", "cmd": "no-such-program-lipok-test"},
+ "mem": {"class": "office", "backend": "$BE", "cmd": "$JP mem"},
+ "burn": {"class": "office", "backend": "$BE", "cmd": "$JP burn"},
+ "orphan": {"class": "office", "backend": "$BE", "cmd": "$JP orphan"},
+ "refenv": {"class": "office", "backend": "$BE", "cmd": "$JP pass", "env": {"A": "x", "B": "\$HOME", "C": "%HOME%"}},
+ "sleep": {"class": "office", "backend": "$BE", "cmd": "$JP sleep 3"},
+ "tree": {"class": "office", "backend": "$BE", "cmd": "$JP tree '$J/late-direct'", "timeout_min": 1},
+ "treelock": {"class": "office", "backend": "$BE", "cmd": "$JP tree '$J/late-locked'", "resources": ["hubtest"]},
+ "other": {"class": "office", "backend": "$OTHER", "cmd": "$JP pass"}}}
+JEOF
+git -C "$T/repo" init -q && git -C "$T/repo" -c user.name=t -c user.email=t@t commit -q --allow-empty -m x
+SHA=$(git -C "$T/repo" rev-parse HEAD)
+inrepo() { (cd "$T/repo" && "$@"); }
+# hr.py <field> [<job_name>]: a field of the last history line (of that job), as JSON.
+cat > "$T/hr.py" <<'PYEOF'
+import glob, json, os, sys
+field, name = sys.argv[1], (sys.argv[2] if len(sys.argv) > 2 else None)
+files = sorted(glob.glob(os.path.join(os.environ["LIPOK_HOME"], "hub", "history", "*.jsonl")))
+recs = [json.loads(l) for f in files for l in open(f, encoding="utf-8").read().splitlines()]
+recs = [r for r in recs if name is None or r["job_name"] == name]
+print(json.dumps(recs[-1] if field == "." else recs[-1][field]) if recs else "NONE")
+PYEOF
+HR() { python -I "$T/hr.py" "$@"; }
+ledger_empty() { [ -z "$(ls -A "$LIPOK_HOME/hub/ledger" 2>/dev/null)" ]; }
+
+t run-help 0 "" -- python -I -c "import subprocess, sys; o = subprocess.run(sys.argv[1:], capture_output=True, text=True).stdout; assert o.startswith('run: ') and 'LIPOK_HUB_HEARTBEAT_S' in o, o" "${H[@]}" run --help
+t run-no-repo 2 "$RU: --repo is required" -- "${H[@]}" run --job pass
+t run-no-job 2 "$RU: --job is required" -- "${H[@]}" run --repo o/r
+t run-bad-repo 2 "$RU: --repo must be owner/name, got 'o'" -- "${H[@]}" run --repo o --job pass
+t run-bad-job 2 "$RU: --job is letters, digits, - and _, got '../x'" -- "${H[@]}" run --repo o/r --job ../x
+t run-twice 2 "$RU: --job given twice" -- "${H[@]}" run --repo o/r --job pass --job=fail
+t run-priority 2 "$RU: --priority comes with admission (not built yet)" -- "${H[@]}" run --repo o/r --job pass --priority 1
+t run-unknown 2 "$RU: unknown argument --json" -- "${H[@]}" run --repo o/r --job pass --json
+t run-empty-cmd 2 "$RU: nothing after --" -- "${H[@]}" run --repo o/r --job pass --
+t run-inner-alone 2 "$RU" -- "${H[@]}" run --repo o/r --job pass --job-id x
+t run-inner-bad-id 2 "$RU" -- "${H[@]}" run --repo o/r --job pass --inner --job-id ../x --control "$T" --output "$T/x" --since 1
+t run-inner-bad-since 2 "$RU" -- "${H[@]}" run --repo o/r --job pass --inner --job-id h-20260101-000000-abcdef --control "$T" --output "$T/x" --since nan
+t run-env-reference 4 "REFUSED job refenv env B, C: a reference (\$VAR, %VAR%, ...) would reach the job as literal text; hub run expands nothing, and the job inherits the caller's environment" -- "${H[@]}" run --repo o/r --job refenv
+t run-out-needed 2 "$RU: the command names <out>; give --out DIR" -- "${H[@]}" run --repo o/r --job echo
+t run-no-config 3 "NO HUB CONFIG $CH/projects/o-n/hub.json" -- "${H[@]}" run --repo o/n --job pass
+t run-no-job-there 3 "NO JOB nope in $CH/projects/o-r/hub.json" -- "${H[@]}" run --repo o/r --job nope
+t run-backend 4 "REFUSED job other runs on the $OTHER backend; this machine's is $BE" -- "${H[@]}" run --repo o/r --job other
+mkdir -p "$LIPOK_HOME/projects/o-x"
+echo '{"repo": "o/x", "jobs": {"gate": {"class": "huge", "backend": "posix", "cmd": "x"}}}' > "$LIPOK_HOME/projects/o-x/hub.json"
+t run-config-fail 4 "CONFIG FAIL jobs.gate.class: 'huge' is not a class (heavy-emulator, build-gate, build-quick, office, vm-gate, bench)" -- "${H[@]}" run --repo o/x --job gate
+t run-refusals-record-nothing 0 "" -- test ! -e "$RH"
+
+# PASS: stdout and stderr together end with the job's own last line; the history line; no ledger left
+inrepo "${H[@]}" run --repo o/r --job pass > "$T/run-pass.out" 2>&1; rc=$?
+t run-pass-rc 0 "0" -- echo "$rc"
+t run-pass-last 0 "GATE PASS" -- tail -1 "$T/run-pass.out"
+t run-pass-says 0 "" -- grep -q "^HUB RUN PASS exit=0 reason=exit job=h-" "$T/run-pass.out"
+t run-pass-ledger-gone 0 "" -- ledger_empty
+t run-pass-ledger-folder 0 "" -- test -d "$LIPOK_HOME/hub/ledger"
+cat > "$T/hist-check.py" <<'PYEOF'
+import json, re, sys
+rec, sha = json.loads(sys.argv[1]), sys.argv[2]
+keys = {"schema", "job", "repo", "job_name", "class", "wait_s", "started", "ended", "duration_s", "cpu_s",
+        "peak_commit", "peak_ws", "exit", "verdict", "sha", "reason"}
+assert set(rec) == keys, sorted(set(rec) ^ keys)
+assert rec["schema"] == 1 and rec["repo"] == "o/r" and rec["job_name"] == "pass" and rec["class"] == "build-quick", rec
+assert re.fullmatch(r"h-\d{8}-\d{6}-[0-9a-f]{6}", rec["job"]), rec["job"]
+assert rec["wait_s"] == 0 and rec["exit"] == 0 and rec["verdict"] == "PASS" and rec["reason"] == "exit", rec
+assert rec["sha"] == sha, (rec["sha"], sha)
+assert isinstance(rec["cpu_s"], float) and rec["cpu_s"] >= 0 and 0 <= rec["duration_s"] < 60, rec
+assert rec["peak_ws"] is None or rec["peak_ws"] > 0, rec
+assert rec["started"] <= rec["ended"] and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", rec["started"]), rec
+print("OK")
+PYEOF
+t run-pass-history 0 "OK" -- python -I "$T/hist-check.py" "$(HR . pass)" "$SHA"
+t run-pass-month-file 0 "" -- test -f "$RH/$(HR started pass | cut -c2-8).jsonl"
+# the job sees its id as LIPOK_JOB and env values literally: no shell expands $HOME or %HOME%
+t run-pass-env 0 "" -- grep -qF "job pass LIPOK_JOB=$(HR job pass | tr -d '"') HUBVAR=a b" "$T/run-pass.out"
+# outside a repository the sha is null
+(cd "$T/norepo" && GIT_CEILING_DIRECTORIES="$T" "${H[@]}" run --repo o/r --job pass > "$T/run-norepo.out" 2>&1)
+t run-norepo-sha 0 "null" -- HR sha pass
+
+# the verdict by the job's result rule, and the exit code
+s run-fail 4 inrepo "${H[@]}" run --repo o/r --job fail
+t run-fail-last 0 "GATE FAIL" -- tail -1 "$T/run-fail.out"
+t run-fail-verdict 0 '"FAIL" 1 "exit"' -- echo "$(HR verdict fail) $(HR exit fail) $(HR reason fail)"
+s run-mismatch 4 inrepo "${H[@]}" run --repo o/r --job mismatch
+t run-mismatch-verdict 0 '"RESULT MISMATCH"' -- HR verdict mismatch
+s run-okline 0 inrepo "${H[@]}" run --repo o/r --job okline
+t run-okline-verdict 0 '"PASS" 3' -- echo "$(HR verdict okline) $(HR exit okline)"
+s run-exitonly 0 inrepo "${H[@]}" run --repo o/r --job exitonly
+t run-exitonly-verdict 0 '"PASS"' -- HR verdict exitonly
+s run-nostart 4 inrepo "${H[@]}" run --repo o/r --job nostart
+t run-nostart-verdict 0 '"FAIL" null "exit"' -- echo "$(HR verdict nostart) $(HR exit nostart) $(HR reason nostart)"
+t run-nostart-said 0 "" -- grep -q "^HUB RUN the job could not start" "$T/run-nostart.out"
+t run-nostart-ledger-gone 0 "" -- ledger_empty
+# --out: <out> is replaced, and the output is kept in DIR/<job>.txt; `-- cmd` replaces the cmd
+s run-out 0 inrepo "${H[@]}" run --repo o/r --job echo --out "$T/o 1"
+t run-out-file 0 "" -- python -I -c "import sys; f, o = (open(x, 'rb').read() for x in sys.argv[1:]); assert f and o.endswith(f) and b'HUB RUN ' not in f, (f, o)" "$T/o 1/echo.txt" "$T/run-out.out"
+t run-out-replaced 0 "" -- python -I -c "import os, sys; assert os.path.samefile(sys.argv[1], sys.argv[2]), sys.argv" "$(tail -1 "$T/run-out.out" | tr -d '\r')" "$T/o 1"
+s run-adhoc 0 inrepo "${H[@]}" run --repo o/r --job exitonly --out "$T/o2" -- python -I "$J/job.py" echo adhoc "<out>/x"
+t run-adhoc-last 0 "" -- python -I -c "import sys; w = sys.argv[1].split(); assert w[0] == 'adhoc' and w[1].endswith('/x') and '<out>' not in w[1], w" "$(tail -1 "$T/run-adhoc.out")"
+t run-adhoc-recorded 0 '"PASS" "exitonly"' -- echo "$(HR verdict) $(HR job_name)"
+
+# the working set peak over the job's tree (the memory is its child's), and the commit peak (Windows Job Object; null on POSIX)
+s run-mem 0 inrepo "${H[@]}" run --repo o/r --job mem
+t run-mem-ws 0 "OK" -- python -I -c "import json, sys; r = json.loads(sys.argv[1]); assert r['peak_ws'] is not None and r['peak_ws'] > 200 * 2**20, r; c = r['peak_commit']; assert (c is None) == (sys.argv[2] == 'posix') and (c is None or c > 200 * 2**20), r; print('OK')" "$(HR . mem)" "$BE"
+
+# the CPU of a child that exited before its parent is counted (on Linux through the exited root)
+s run-burn 0 inrepo "${H[@]}" run --repo o/r --job burn
+t run-burn-cpu 0 "" -- python -I -c "import json, sys; r = json.loads(sys.argv[1]); assert r['cpu_s'] >= 2.5, r" "$(HR . burn)"
+# a process whose launcher exited is still counted in the working set (seen in an earlier sample)
+s run-orphan 0 inrepo "${H[@]}" run --repo o/r --job orphan
+t run-orphan-ws 0 "" -- python -I -c "import json, sys; r = json.loads(sys.argv[1]); assert r['peak_ws'] is not None and r['peak_ws'] > 200 * 2**20, r" "$(HR . orphan)"
+# runprobe.py <out json> <stop|wait> <lipok.py> <hub cmd...>: starts the hub run in its own group,
+# reads the ledger while it runs (and `lock show hubtest`), sends a stop request (SIGTERM; Ctrl-Break
+# on Windows) once the job runs when asked, and writes what it saw.
+cat > "$T/runprobe.py" <<'PYEOF'
+import glob, json, os, signal, subprocess, sys, time
+out, action, lipok, cmd = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4:]
+nt = os.name == "nt"
+ledger = os.path.join(os.environ["LIPOK_HOME"], "hub", "ledger")
+p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                     creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if nt else 0)
+seen, beats, sizes, lock, skip = [], set(), set(), None, None
+deadline = time.time() + 60
+stopped = False
+while p.poll() is None and time.time() < deadline:
+    for f in glob.glob(os.path.join(ledger, "*.json")):
+        try:
+            e = json.load(open(f, encoding="utf-8"))
+        except (OSError, ValueError):
+            continue   # replaced as it was read (Windows)
+        seen.append(e); beats.add(e["heartbeat"]); sizes.add(e["output_size"])
+        if lock is None and e["pid"] is not None:
+            lock = subprocess.run([sys.executable, "-I", lipok, "lock", "show", "hubtest"], capture_output=True, text=True).stdout.strip()
+    if action == "stop" and not stopped and seen and seen[-1]["pid"] is not None and time.time() > deadline - 58:
+        stopped = True
+        try:
+            p.send_signal(signal.CTRL_BREAK_EVENT if nt else signal.SIGTERM)
+        except OSError as e:
+            p.kill(); skip = f"SKIP no console: {e}"
+    time.sleep(0.1)
+try:
+    so = p.communicate(timeout=30)[0].decode("utf-8", "replace")
+except subprocess.TimeoutExpired:
+    p.kill(); so = "hung"
+json.dump({"rc": p.returncode, "out": so, "seen": seen, "beats": sorted(beats), "sizes": sorted(sizes),
+           "lock": lock, "skip": skip, "probe_pid": p.pid}, open(out, "w", encoding="utf-8"))
+PYEOF
+LP="$T/a b/lipok.py"
+# the ledger entry while the job runs: written before and after the spawn, rewritten by the heartbeat
+LIPOK_HUB_HEARTBEAT_S=0.3 inrepo python -I "$T/runprobe.py" "$T/beat.json" wait "$LP" "${H[@]}" run --repo o/r --job sleep
+cat > "$T/beat-check.py" <<'PYEOF'
+import json, sys
+r = json.load(open(sys.argv[1], encoding="utf-8"))
+assert r["rc"] == 0 and r["out"].rstrip().splitlines()[-1] == "GATE PASS", r
+keys = {"schema", "job", "repo", "job_name", "class", "vector", "owner", "pid", "pid_start", "started",
+        "heartbeat", "output", "output_size", "cpu_s"}
+spawned = [e for e in r["seen"] if e["pid"] is not None]
+assert spawned, r["seen"]
+for e in r["seen"]:
+    assert set(e) == keys, sorted(set(e) ^ keys)
+    assert e["schema"] == 1 and e["job_name"] == "sleep" and e["class"] == "office" and e["repo"] == "o/r", e
+    assert e["vector"] == {"cpu": 1, "ws_gb": 1, "commit_gb": 1, "pool": None, "resources": []}, e
+    assert e["owner"]["pid"] == r["probe_pid"] and isinstance(e["owner"]["pid_start"], int), (e, r["probe_pid"])
+e = spawned[-1]
+assert isinstance(e["pid_start"], int) and e["pid"] != r["probe_pid"], e
+assert len(r["beats"]) >= 2, r["beats"]             # rewritten every 0.3 s over a 3 s job
+assert max(r["sizes"]) > 0, r["sizes"]              # the job's first line was flushed
+assert e["output"].endswith("/output.txt"), e
+print("OK")
+PYEOF
+t run-heartbeat 0 "OK" -- python -I "$T/beat-check.py" "$T/beat.json"
+t run-heartbeat-ledger-gone 0 "" -- ledger_empty
+# TIMEOUT: the job's own tree is killed (its child never writes), reason timeout, exit 5
+LIPOK_HUB_TIMEOUT_S=1.5 s run-timeout 5 inrepo "${H[@]}" run --repo o/r --job tree
+t run-timeout-verdict 0 '"TIMEOUT" "timeout"' -- echo "$(HR verdict tree) $(HR reason tree)"
+t run-timeout-code 0 "" -- test "$(HR exit tree)" != null
+t run-timeout-ledger-gone 0 "" -- ledger_empty
+# the same under lock run: the lock is free afterwards
+LIPOK_HUB_TIMEOUT_S=1.5 s run-timeout-locked 5 inrepo "${H[@]}" run --repo o/r --job treelock
+t run-timeout-locked-verdict 0 '"TIMEOUT" "timeout"' -- echo "$(HR verdict treelock) $(HR reason treelock)"
+t run-timeout-locked-free 0 "hubtest: free" -- python -I "$T/a b/lipok.py" lock show hubtest
+# KILLED: a stop request to hub run itself, direct and under lock run; the lock is held while the
+# job runs and released after
+inrepo python -I "$T/runprobe.py" "$T/kill-direct.json" stop "$LP" "${H[@]}" run --repo o/r --job tree
+inrepo python -I "$T/runprobe.py" "$T/kill-locked.json" stop "$LP" "${H[@]}" run --repo o/r --job treelock
+cat > "$T/kill-check.py" <<'PYEOF'
+import json, sys
+r, locked = json.load(open(sys.argv[1], encoding="utf-8")), sys.argv[2] == "locked"
+if r["skip"]:
+    print(r["skip"]); sys.exit(0)
+assert r["rc"] == 6, r
+assert "HUB RUN KILLED " in r["out"] and " reason=killed " in r["out"], r["out"]
+assert r["out"].rstrip().splitlines()[-1].startswith("job tree "), r["out"]   # the job's own last line
+if locked:
+    assert r["lock"] and r["lock"].startswith("hubtest: o/r:hub/h-"), r["lock"]
+    assert "RELEASED hubtest" in r["out"], r["out"]
+print("OK")
+PYEOF
+killed=0
+for k in direct locked; do
+  out=$(python -I "$T/kill-check.py" "$T/kill-$k.json" "$k")
+  case "$out" in
+    SKIP*) echo "$out (hub run KILLED $k not run)" ;;
+    *) t "run-killed-$k" 0 "OK" -- echo "$out"; killed=$((killed+1)) ;;
+  esac
+done
+if [ "$killed" = 2 ]; then
+  t run-killed-history 0 '"KILLED" "killed" "KILLED"' -- echo "$(HR verdict treelock) $(HR reason treelock) $(HR verdict tree)"
+  t run-killed-ledger-gone 0 "" -- ledger_empty
+  t run-killed-lock-free 0 "hubtest: free" -- python -I "$LP" lock show hubtest
+  sleep 4   # past the 4 s after which a surviving child would have written its file
+  t run-trees-gone 0 "" -- test ! -e "$J/late-direct" -a ! -e "$J/late-locked"
+fi
+# a locked run that ends normally releases its lock too, and its history says it did not wait
+s run-locked-pass 0 inrepo "${H[@]}" run --repo o/r --job treelock -- python -I "$J/job.py" pass
+t run-locked-pass-last 0 "GATE PASS" -- tail -1 "$T/run-locked-pass.out"
+t run-locked-pass-wait 0 "" -- python -I -c "import json, sys; r = json.loads(sys.argv[1]); assert r['verdict'] == 'PASS' and type(r['wait_s']) is int and 0 <= r['wait_s'] < 10, r" "$(HR . treelock)"
+t run-locked-pass-free 0 "hubtest: free" -- python -I "$LP" lock show hubtest
+# hub sample records carry their schema
+s sample-schema 0 "${H[@]}" sample --json
+t sample-schema-1 0 "" -- python -I -c "import json, sys; assert json.loads(open(sys.argv[1]).read().splitlines()[-1])['schema'] == 1" "$T/sample-schema.out"
 echo "PASS=$PASS FAIL=$FAIL"
