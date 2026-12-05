@@ -16,7 +16,7 @@ if [ -d "$T" ] && [ ! -e "$MARK" ] && [ -n "$(ls -A "$T")" ]; then
 fi
 # A rerun starts clean: every path this script creates directly in the test dir is removed by
 # its literal name (test reset-covers-all keeps the list complete); nothing else is touched.
-OWNED="cp cut dest-node dest-sh fakebin foreign gate.txt gf.txt home lr nope.txt nopy nowhere pkg profile.bak profile.bak2 proj report.md"
+OWNED="cp cut dest-node dest-sh fakebin foreign gate.txt gf.txt gr home lr nope.txt nopy nowhere pkg profile.bak profile.bak2 proj report.md"
 # only plain names (letters, digits, . _ -; never . or ..): nothing can reach outside the test dir
 case " $OWNED " in *" . "*|*" .. "*|*[!" "A-Za-z0-9._-]*) echo "bad OWNED entry in run.sh" >&2; exit 2 ;; esac
 # The checks above are tested by running this script on itself. Such a nested run sets
@@ -689,6 +689,216 @@ t pset-repo 4 "repo cannot change" -- $A profile-set --repo o/r repo=x/y
 t pset-string 0 "SET base_branch:" -- $A profile-set --repo o/r base_branch=develop
 t pset-usage 2 "profile-set --repo R" -- $A profile-set --repo o/r
 cp "$T/profile.bak2" "$P"
+
+# gate-run: the profile's gate as an owned job under lock run, and its result record (schema 1)
+GR="$T/gr"; GRR="$GR/repo"; mkdir -p "$GRR/gates"; cp "$P" "$GR/profile.json"
+( cd "$GRR" && git init -q && git config core.autocrlf false && printf 'out/\n' > .gitignore && echo a > t.txt
+  printf 'echo step\necho GATE PASS\n' > gates/pass.sh
+  printf 'echo GATE FAIL\nexit 1\n' > gates/fail.sh
+  printf 'echo GATE FAIL\nexit 0\n' > gates/mm0.sh
+  printf 'echo GATE PASS\nexit 3\n' > gates/mm1.sh
+  printf 'echo x >> t.txt\necho GATE PASS\n' > gates/tamper.sh
+  printf 'git -c user.name=g -c user.email=g@x commit -q --allow-empty -m moved\necho GATE PASS\n' > gates/commit.sh
+  printf 'echo n > new.txt\necho GATE PASS\n' > gates/untracked.sh
+  printf 'python -I "$GR_PY" lock show gtest\necho GATE PASS\n' > gates/lockshow.sh
+  printf ': > "$1/started"\nsleep 3\necho late > "$1/late"\nsleep 30\n' > gates/slow.sh
+  printf '( sleep 3; echo late > "$1/late" ) &\necho GATE PASS\n' > gates/leftover.sh
+  printf 'mv .git .git-away\necho GATE PASS\n' > gates/broken.sh
+  # a program path in the gate: a shell script, and on Windows the .cmd beside it (as with mvnw)
+  printf '#!/bin/sh\necho GATE PASS\n' > gates/prog; chmod +x gates/prog; printf '@echo GATE PASS\r\n' > gates/prog.cmd
+  git add . && git -c user.name=g -c user.email=g@x commit -qm init )
+export GR_PY="$PY" GR_VAR="v 1"
+cat > "$GR/check.py" <<'P'
+import hashlib, importlib.util, json, os, shlex, sys
+what, out = sys.argv[1], sys.argv[2]
+rec = json.load(open(os.path.join(out, "gate-result.json"), encoding="utf-8"))
+def runner():
+    spec = importlib.util.spec_from_file_location("lipok_runner", os.path.join(os.path.dirname(sys.argv[3]), "lipok_runner.py"))
+    m = importlib.util.module_from_spec(spec); sys.modules["lipok_runner"] = m; spec.loader.exec_module(m); return m
+def shape(r, f):
+    assert set(r) == set(f), (sorted(r), sorted(f))
+    for k, t in f.items():
+        shape(r[k], t) if isinstance(t, dict) else None
+        assert isinstance(t, dict) or isinstance(r[k], t), (k, r[k])
+if what == "get":            # get <out> <dotted key>
+    v = rec
+    for k in sys.argv[3].split("."):
+        v = v[k]
+    print(v if isinstance(v, str) else json.dumps(v))
+elif what == "shape":        # shape <out> <lipok.py>
+    m = runner(); shape(rec, m.GATE_RESULT_FIELDS); assert rec["schema"] == m.GATE_RESULT_SCHEMA
+    print("SHAPE OK")
+elif what == "config":       # config <out> <repo>: hash of cmd + the files it names, made here again
+    e = lambda n, b: n.encode() + b"\0" + hashlib.sha256(b).hexdigest().encode() + b"\0"
+    cmd = rec["config"]["cmd"]
+    parts = [e("cmd", cmd.encode())] + [e(w, open(os.path.join(sys.argv[3], w), "rb").read())
+                                         for w in shlex.split(cmd) if os.path.isfile(os.path.join(sys.argv[3], w))]
+    print("CONFIG OK" if len(parts) == 2 and rec["config"]["sha256"] == hashlib.sha256(b"".join(parts)).hexdigest() else rec["config"])
+elif what == "output":       # output <out>
+    data = open(os.path.join(out, rec["output"]), "rb").read()
+    print("OUTPUT OK" if rec["output_sha256"] == hashlib.sha256(data).hexdigest() else "OUTPUT BAD")
+elif what == "tree":         # tree <out> <lipok.py> <repo>: tree.before is the runner's own state
+    print("TREE OK" if rec["tree"]["before"] == runner()._tree_state(sys.argv[4]) else rec["tree"])
+P
+CK() { python -I "$GR/check.py" "$@"; }
+G() { CK get "$GR/$1" "$2" | tr -d '\r'; }
+GN() { local v; v=$(G "$1" "$2"); printf '%s' "${v:0:$3}"; }   # its first N characters (cut is a function here)
+GP() { $A profile-set --repo o/r "$@" >/dev/null; }
+GRUN() { (cd "$GRR" && $A gate-run --repo o/r "$@"); }
+GP "gate=bash gates/pass.sh <out>" 'gate_resources=["gtest"]' 'gate_probes={"py":"python --version","bad":"no-such-probe-cmd","prog":"./gates/prog"}' 'gate_vars=["GR_VAR","GR_UNSET"]'
+# the profile checks the new fields
+t gr-profile-ok 0 "PROFILE OK" -- $A profile --repo o/r
+t gr-profile-res 4 "gate_resources (a list of lock names" -- $A profile-set --repo o/r 'gate_resources=["Bad Name"]'
+t gr-profile-probes 4 "gate_probes (an object" -- $A profile-set --repo o/r 'gate_probes={"x":""}'
+t gr-profile-probes-list 4 "gate_probes (an object" -- $A profile-set --repo o/r 'gate_probes=["x"]'
+t gr-profile-vars 4 "gate_vars (a list of environment" -- $A profile-set --repo o/r 'gate_vars=["A=B"]'
+t gr-profile-timeout 4 "gate_timeout_min (a positive number" -- $A profile-set --repo o/r gate_timeout_min=0
+t gr-profile-timeout-bool 4 "gate_timeout_min (a positive number" -- $A profile-set --repo o/r gate_timeout_min=true
+python -c "import json, sys; d = json.load(open(sys.argv[1])); d['gate_vars'] = 'GR_VAR'; json.dump(d, open(sys.argv[1], 'w'))" "$P"
+t gr-profile-direct 4 "gate_vars (a list" -- $A profile --repo o/r
+GP 'gate_vars=["GR_VAR","GR_UNSET"]'
+t gr-usage 2 "gate-run --repo R --out DIR" -- GRUN
+t gr-usage-internal 2 "gate-run --repo R --out DIR" -- GRUN --out "$GR/o-x" --job j-1
+mkdir -p "$GR/nogit"
+nogit() { (cd "$GR/nogit" && GIT_CEILING_DIRECTORIES="$GR" $A gate-run --repo o/r --out "$GR/o-x"); }
+t gr-not-git 4 "inside the worktree it gates" -- nogit
+# PASS: the record, and the gate's last line last on stdout even with 2>&1
+GRUN --out "$GR/o-pass" > "$GR/pass.txt" 2>&1; rc=$?
+ok gr-pass-exit test "$rc" = 0
+ok gr-pass-last-line test "$(tr -d '\r' < "$GR/pass.txt" | tail -n 1)" = "GATE PASS"
+t gr-pass-says 0 "GATE-RUN PASS exit=0" -- cat "$GR/pass.txt"
+t gr-pass-verdict 0 "PASS" -- G o-pass verdict
+t gr-pass-shape 0 "SHAPE OK" -- CK shape "$GR/o-pass" "$PY"
+ok gr-pass-sha test "$(G o-pass sha)" = "$(git -C "$GRR" rev-parse HEAD)"
+t gr-pass-config 0 "CONFIG OK" -- CK config "$GR/o-pass" "$GRR"
+t gr-pass-output 0 "OUTPUT OK" -- CK output "$GR/o-pass"
+t gr-pass-gate-txt 0 "step" -- cat "$GR/o-pass/gate.txt"
+ok gr-pass-tree test "$(G o-pass tree.before) $(G o-pass tree.after)" = "clean clean"
+ok gr-pass-exit-code test "$(G o-pass exit_code):$(G o-pass last_line):$(G o-pass job_name):$(G o-pass repo)" = "0:GATE PASS:gate:o/r"
+ok gr-probe test "$(GN o-pass env.probes.py 7)" = "Python "
+t gr-probe-error 0 "ERROR" -- G o-pass env.probes.bad
+ok gr-probe-path test "$(G o-pass env.probes.prog)" = "GATE PASS"
+ok gr-vars test "$(G o-pass env.vars)" = '{"GR_VAR": "v 1"}'
+t gr-runner 0 "lipok_runner " -- G o-pass env.runner
+# the gate runs while gate-run holds the gate_resources, and they are free afterwards
+GP "gate=bash gates/lockshow.sh <out>"
+t gr-lock-held 0 "PASS" -- GRUN --out "$GR/o-lock"
+t gr-lock-holder 0 "gtest: o/r:gate-run/$(G o-lock job) since" -- cat "$GR/o-lock/gate.txt"
+t gr-lock-freed 0 "gtest: free" -- $A lock show gtest
+GP "gate=./gates/prog <out>"
+t gr-program-path 0 "GATE-RUN PASS exit=0" -- GRUN --out "$GR/o-prog"
+# a descendant that outlives the gate's root is killed with the tree before the record is written
+GP "gate=bash gates/leftover.sh <out>"
+t gr-leftover 0 "GATE-RUN PASS" -- GRUN --out "$GR/o-leftover"
+sleep 4; ok gr-leftover-killed test ! -e "$GR/o-leftover/late"
+GP "gate=bash gates/lockshow.sh <out>"
+GP 'gate_resources=[]'
+GRUN --out "$GR/o-nolock" >/dev/null 2>&1
+t gr-nolock 0 "gtest: free" -- cat "$GR/o-nolock/gate.txt"
+t gr-nolock-pass 0 "PASS" -- G o-nolock verdict
+GP 'gate_resources=["gtest"]'
+# FAIL and RESULT MISMATCH: the exit code and the last line decide; exit 4 for every non-PASS
+GP "gate=bash gates/fail.sh <out>"; t gr-fail 4 "GATE-RUN FAIL exit=1" -- GRUN --out "$GR/o-fail"
+ok gr-fail-last-line test "$(GRUN --out "$GR/o-fail2" 2>&1 | tr -d '\r' | tail -n 1)" = "GATE FAIL"
+GP "gate=bash gates/mm0.sh <out>"; t gr-mismatch-0 4 "GATE-RUN RESULT MISMATCH exit=0" -- GRUN --out "$GR/o-mm0"
+GP "gate=bash gates/mm1.sh <out>"; t gr-mismatch-1 4 "GATE-RUN RESULT MISMATCH exit=3" -- GRUN --out "$GR/o-mm1"
+GP "gate=no-such-gate-cmd-xyz <out>"; t gr-nostart 4 "GATE-RUN FAIL exit=None" -- GRUN --out "$GR/o-nostart"
+ok gr-nostart-null test "$(G o-nostart exit_code):$(G o-nostart last_line)" = "null:"
+t gr-nostart-shape 0 "SHAPE OK" -- CK shape "$GR/o-nostart" "$PY"
+# INVALID: a tracked file or HEAD changed during the run; only new untracked files keep the verdict
+GP "gate=bash gates/tamper.sh <out>"; t gr-invalid-file 4 "GATE-RUN INVALID exit=0" -- GRUN --out "$GR/o-tamper"
+ok gr-invalid-file-after test "$(GN o-tamper tree.after 6)" = "dirty:"
+git -C "$GRR" checkout -q -- t.txt
+GP "gate=bash gates/commit.sh <out>"; t gr-invalid-head 4 "GATE-RUN INVALID" -- GRUN --out "$GR/o-head"
+ok gr-invalid-head-sha test "$(G o-head sha)" = "$(git -C "$GRR" rev-parse HEAD~1)"
+GP "gate=bash gates/untracked.sh <out>"; t gr-untracked 0 "GATE-RUN PASS" -- GRUN --out "$GR/o-untracked"
+ok gr-untracked-after test "$(G o-untracked tree.before) $(GN o-untracked tree.after 6)" = "clean dirty:"
+rm -f "$GRR/new.txt"
+# a dirty tree is refused without --dirty (no record, and an earlier run's record is removed);
+# --dirty records dirty:<hash>
+GP "gate=bash gates/pass.sh <out>"; GRUN --out "$GR/o-stale" >/dev/null 2>&1; echo b >> "$GRR/t.txt"
+t gr-dirty-refused 4 "REFUSED the worktree is not clean (dirty:" -- GRUN --out "$GR/o-refused"
+ok gr-dirty-no-record test ! -e "$GR/o-refused"
+t gr-dirty-stale 4 "REFUSED the worktree is not clean" -- GRUN --out "$GR/o-stale"
+ok gr-dirty-stale-removed test -e "$GR/o-stale/gate.txt" -a ! -e "$GR/o-stale/gate-result.json"
+t gr-dirty 0 "GATE-RUN PASS" -- GRUN --out "$GR/o-dirty" --dirty
+t gr-dirty-before 0 "TREE OK" -- CK tree "$GR/o-dirty" "$PY" "$GRR"
+ok gr-dirty-hash test "$(GN o-dirty tree.before 6)" = "dirty:"
+git -C "$GRR" checkout -q -- t.txt
+# --out inside the worktree: refused unless git ignores it
+t gr-out-tracked 4 "inside the worktree and git does not ignore" -- GRUN --out sub
+ok gr-out-tracked-none test ! -e "$GRR/sub"
+t gr-out-ignored 0 "GATE-RUN PASS" -- GRUN --out out/run1
+ok gr-out-ignored-clean test -z "$(git -C "$GRR" status --porcelain)"
+# a gate that leaves no readable repository still gets a record: INVALID, tree.after "error"
+GP "gate=bash gates/broken.sh <out>"
+broken() { (cd "$GRR" && GIT_CEILING_DIRECTORIES="$GR" $A gate-run --repo o/r --out "$GR/o-broken"); }
+t gr-broken-repo 4 "GATE-RUN INVALID exit=0" -- broken
+ok gr-broken-after test "$(G o-broken tree.after)" = error
+mv "$GRR/.git-away" "$GRR/.git"
+# TIMEOUT: gate_timeout_min passed; the tree is killed and the OS's exit code kept
+GP "gate=bash gates/slow.sh <out>" gate_timeout_min=0.02
+t gr-timeout 4 "GATE-RUN TIMEOUT" -- GRUN --out "$GR/o-timeout"
+ok gr-timeout-code test "$(G o-timeout exit_code)" != null
+sleep 3; ok gr-timeout-tree-gone test ! -e "$GR/o-timeout/late"
+t gr-timeout-freed 0 "gtest: free" -- $A lock show gtest
+GP gate_timeout_min=30
+# KILLED: a stop request to gate-run's own PID (SIGTERM; Ctrl-Break on Windows) while the gate runs
+cat > "$GR/stop.py" <<'P'
+import os, signal, subprocess, sys, time
+lipok, repo, out = sys.argv[1:4]
+when = sys.argv[4] if len(sys.argv) > 4 else "started"   # started: once the gate runs; now: after 3 s
+nt = os.name == "nt"
+p = subprocess.Popen([sys.executable, "-I", lipok, "gate-run", "--repo", "o/r", "--out", out], cwd=repo,
+                     stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                     creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if nt else 0)
+for i in range(300 if when == "started" else 30):
+    if when == "started" and os.path.exists(os.path.join(out, "started")):
+        break
+    time.sleep(0.1)
+try:
+    p.send_signal(signal.CTRL_BREAK_EVENT if nt else signal.SIGTERM)
+except OSError as e:   # no console to send Ctrl-Break through
+    p.kill(); p.wait()
+    print(f"SKIP no console: {e}")
+    sys.exit(0)
+try:
+    so = p.communicate(timeout=30)[0].decode()
+    rc = p.returncode
+except subprocess.TimeoutExpired:
+    p.kill(); rc, so = "hung", ""
+print(f"rc={rc} {so.splitlines()[0] if so.strip() else ''}")
+P
+out=$(python "$GR/stop.py" "$PY" "$GRR" "$GR/o-killed")
+case "$out" in
+  SKIP*) echo "$out (gate-run KILLED not run)" ;;
+  *) ok gr-killed-exit test "${out%% *}" = "rc=4"
+     t gr-killed-says 0 "GATE-RUN KILLED" -- echo "$out"
+     t gr-killed-verdict 0 "KILLED" -- G o-killed verdict
+     ok gr-killed-code test "$(G o-killed exit_code)" != null
+     sleep 3; ok gr-killed-tree-gone test ! -e "$GR/o-killed/late"
+     t gr-killed-freed 0 "gtest: free" -- $A lock show gtest ;;
+esac
+# the same without gate_resources (gate-run owns the gate itself)
+GP 'gate_resources=[]'
+out=$(python "$GR/stop.py" "$PY" "$GRR" "$GR/o-killed-nolock")
+case "$out" in
+  SKIP*) echo "$out (gate-run KILLED without locks not run)" ;;
+  *) ok gr-killed-nolock-exit test "${out%% *}" = "rc=4"
+     t gr-killed-nolock-verdict 0 "KILLED" -- G o-killed-nolock verdict ;;
+esac
+# a stop while gate-run still waits for a lock: nothing ran, no record, the other holder keeps it
+GP 'gate_resources=["gtest"]'; $A lock acquire gtest --holder t9/L1/K1/w#1 --repo o/r >/dev/null
+out=$(python "$GR/stop.py" "$PY" "$GRR" "$GR/o-waiting" now)
+case "$out" in
+  SKIP*) echo "$out (gate-run stop while waiting not run)" ;;
+  *) ok gr-stop-waiting-exit test "${out%% *}" = "rc=4"
+     t gr-stop-waiting-says 0 "GATE-RUN no record" -- echo "$out"
+     ok gr-stop-waiting-no-record test ! -e "$GR/o-waiting/gate-result.json"
+     t gr-stop-waiting-kept 0 "gtest: o/r:t9/L1/K1/w#1" -- $A lock show gtest ;;
+esac
+$A lock release gtest --holder t9/L1/K1/w#1 --repo o/r >/dev/null
+cp "$GR/profile.json" "$P"
 
 # the reset list names every path this script creates in the test dir, so a rerun starts clean
 # (paths are always written "$T/<literal name>", never "$T/$var")

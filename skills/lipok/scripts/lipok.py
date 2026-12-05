@@ -87,6 +87,15 @@ Commands (each prints its result; the last line is the one to read):
                                                is task.json created..closed (or now); workers are
                                                every lane's worker-dir and earlier workers of the
                                                lane; the Manager counts only with --manager
+  gate-run --repo R --out DIR [--dirty]       run the profile's gate in this worktree as a process
+                                               tree the job runner (lipok_runner.py) owns, under
+                                               lock run on the profile's gate_resources (none: no
+                                               lock); writes DIR/gate.txt (its stdout and stderr
+                                               together) and DIR/gate-result.json (schema 1, see
+                                               "gate-run rules"); exit 0 only for verdict PASS, 4
+                                               for any other; the last stdout line is the gate's
+                                               own last line, so `gate-run ... > f 2>&1` still ends
+                                               with it
   lock acquire <resource> --holder H --repo R  take a machine-wide lock (exit 4 if another holds it,
                                                or a live lock run does; the same holder, any
                                                attempt, gets its own lock again; a lock run's lock
@@ -133,8 +142,29 @@ locks/broken.log ("reclaimed") and reported as STALE; a lock without meta.json (
 never removed by lock run - only `lock break` by the Manager. A signal is acted on between steps;
 a lock folder is removed holder first, meta.json last.
 
+gate-run rules. The record is lipok_runner.py's GATE_RESULT_FIELDS (the schema comment above it
+says what each field means). The gate string is split with shlex.split, then <out> is replaced
+by DIR in each word. On Windows a program path in it (./mvnw) is the worktree's and is tried
+with each PATHEXT extension first, and a bare program name is looked up on PATH. The verdict:
+KILLED (gate-run got SIGINT, SIGTERM, SIGHUP or Ctrl-Break while the gate ran), then TIMEOUT
+(the profile's gate_timeout_min passed), then INVALID (HEAD or the tracked files changed during
+the run, or git cannot read the tree after it: tree.after "error"); otherwise PASS when the exit
+code is 0 and the last line is "GATE PASS", FAIL when neither is (or the gate could not start:
+exit_code null), and RESULT MISMATCH when only one is. Every end kills the gate's tree and runs
+the runner's cleanup before the record is written. Refused (exit 4, nothing run, no record
+written; the dirty-tree refusal also removes an earlier run's record from DIR): a tree that is
+not clean, unless --dirty (a preflight: tree.before is dirty:<hash>, and verify-pr never accepts
+it); a DIR inside the worktree that git does not ignore. Profile fields: gate_resources (lock
+names), gate_timeout_min (minutes, a fraction allowed, after which the run is killed;
+gate_minutes stays the expected duration), gate_probes (name -> one command; its first non-blank
+output line goes to env.probes), gate_vars (variable names; the set ones go to env.vars with
+their values, unset ones are left out). With gate_resources the run re-enters itself under `lock
+run --holder gate-run/<job>`, so the record is written while the locks are held; a stop request
+reaches that inner run through a file, never as a signal.
+
 Exit codes: 0 done, 1 a file could not be read or written, 2 usage, 3 not found, 4 refused.
 """
+import hashlib
 import json
 import os
 import pathlib
@@ -430,7 +460,33 @@ def profile_problems(data):
     a = data.get("author")
     if not (isinstance(a, dict) and a.get("name") and a.get("email")):
         bad.append("author (needs name and email)")
+    # gate-run's fields
+    gr = data.get("gate_resources")
+    if gr is not None and not (isinstance(gr, list)
+                               and all(isinstance(x, str) and re.fullmatch(RES_RE, x) for x in gr)):
+        bad.append("gate_resources (a list of lock names: lower-case letters, digits, dashes)")
+    gp = data.get("gate_probes")
+    if gp is not None and not (isinstance(gp, dict) and all(
+            isinstance(k, str) and k.strip() and isinstance(v, str) and split_ok(v)
+            for k, v in gp.items())):
+        bad.append("gate_probes (an object: name -> one command)")
+    gv = data.get("gate_vars")
+    if gv is not None and not (isinstance(gv, list) and all(
+            isinstance(x, str) and re.fullmatch(r"[^=\s]+", x) for x in gv)):
+        bad.append("gate_vars (a list of environment variable names)")
+    gt = data.get("gate_timeout_min")
+    if gt is not None and not (isinstance(gt, (int, float)) and not isinstance(gt, bool)
+                               and 0 < gt < float("inf")):
+        bad.append("gate_timeout_min (a positive number of minutes)")
     return bad
+
+
+def split_ok(command):
+    """True when shlex.split gives `command` at least one word."""
+    try:
+        return bool(shlex.split(command))
+    except ValueError:
+        return False
 
 
 def cmd_profile_set(args):
@@ -2066,6 +2122,384 @@ def cmd_usage(args):
           f"weights in=1 cache-write=1.25 cache-read=0.1 out=5)")
 
 
+# --- gate-run: the profile's gate as an owned job, and its result record ----------------------
+
+GATE_SUCCESS_LINE = "GATE PASS"   # the line a passing gate ends with; verify-pr reads the same one
+GATE_OUTPUT = "gate.txt"
+GATE_RECORD = "gate-result.json"
+GATE_PROBE_SECONDS = 30           # each gate_probes command; one that runs over records TIMEOUT
+
+
+def load_runner():
+    """lipok_runner.py beside this file, loaded by absolute path: `python -I` leaves the script
+    folder off sys.path, so a plain import would not find it."""
+    import importlib.util
+    if "lipok_runner" in sys.modules:
+        return sys.modules["lipok_runner"]
+    path = pathlib.Path(__file__).resolve().parent / "lipok_runner.py"
+    spec = importlib.util.spec_from_file_location("lipok_runner", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["lipok_runner"] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except BaseException:
+        del sys.modules["lipok_runner"]
+        raise
+    return mod
+
+
+def gate_words(cmd, out):
+    """The gate's argument list: `shlex.split(cmd)` first, then <out> replaced inside each word,
+    so an <out> with backslashes or spaces stays one argument."""
+    return [w.replace("<out>", out) for w in shlex.split(cmd)]
+
+
+def gate_config_sha256(cmd, cwd):
+    """`config.sha256` of gate-result.json for the gate string `cmd` run in `cwd`: the sha256 of a
+    manifest of "<name>\\0<sha256 hex>\\0" entries, first "cmd" for `cmd` (UTF-8), then every word
+    of shlex.split(cmd) that names an existing regular file resolved against `cwd`, by that word
+    as written, in the command's order (the schema comment in lipok_runner.py). `cmd` is the
+    profile's gate as written, before <out> is filled in. The one place this hash is made:
+    whoever compares a record with the current gate calls it with the current profile's gate."""
+    def entry(name, data):
+        return (name.encode("utf-8", "surrogateescape") + b"\0"
+                + hashlib.sha256(data).hexdigest().encode() + b"\0")
+    parts = [entry("cmd", cmd.encode("utf-8"))]
+    for word in shlex.split(cmd):
+        path = os.path.join(cwd, word)
+        if word and os.path.isfile(path):
+            with open(path, "rb") as f:
+                parts.append(entry(word, f.read()))
+    return hashlib.sha256(b"".join(parts)).hexdigest()
+
+
+def gate_record_problems(record, fields):
+    """How `record` differs from `fields` (lipok_runner.GATE_RESULT_FIELDS): missing, extra and
+    wrongly typed keys, as strings; [] when it has exactly that shape."""
+    if not isinstance(record, dict):
+        return ["not an object"]
+    bad = [f"missing {k}" for k in fields if k not in record]
+    bad += [f"extra {k}" for k in record if k not in fields]
+    for k, kind in fields.items():
+        if k not in record:
+            continue
+        if isinstance(kind, dict):
+            bad += [f"{k}.{p}" for p in gate_record_problems(record[k], kind)]
+        elif not isinstance(record[k], kind) or (isinstance(record[k], bool) and kind is not bool):
+            bad.append(f"{k} is {type(record[k]).__name__}")
+    return bad
+
+
+def gate_verdict(stopped, timed_out, changed, code, last_line):
+    """The verdict by lipok_runner's rule: KILLED, then TIMEOUT, then INVALID; otherwise the exit
+    code and the last line, where only GATE_SUCCESS_LINE is a success line. A command that could
+    not start (no exit code) is FAIL."""
+    if stopped:
+        return "KILLED"
+    if timed_out:
+        return "TIMEOUT"
+    if changed:
+        return "INVALID"
+    if code is None:
+        return "FAIL"
+    exit_ok, line_ok = code == 0, last_line == GATE_SUCCESS_LINE
+    if exit_ok and line_ok:
+        return "PASS"
+    return "RESULT MISMATCH" if exit_ok != line_ok else "FAIL"
+
+
+def gate_program(word, top):
+    """Windows: the file CreateProcess runs for a command's first word. A path (it holds a slash)
+    is the worktree's, tried first with each PATHEXT extension CreateProcess starts itself
+    (.com .exe .bat .cmd) when it has none of them, so ./mvnw runs mvnw.cmd and not the shell
+    script of the same name beside it (shutil.which adds no PATHEXT to a path before Python
+    3.12). A bare name goes through shutil.which (the current directory, then PATH), so `bash` is
+    not System32's WSL launcher, which CreateProcess would find first."""
+    if "/" not in word and "\\" not in word:
+        return shutil.which(word) or word
+    path = os.path.join(top, word)
+    # only what CreateProcess starts itself (.js, .py and the like need their host)
+    exts = [e for e in (x.strip() for x in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";"))
+            if e.upper() in (".COM", ".EXE", ".BAT", ".CMD")]
+    if os.path.splitext(path)[1].upper() not in {e.upper() for e in exts}:
+        for e in exts:
+            if os.path.isfile(path + e):
+                return path + e
+    return path
+
+
+def gate_env(prof, top):
+    """`env`: the OS, the runner (its file's sha256 prefix: the code that ran), each gate_probes
+    command's first non-blank output line (stdout and stderr together; "ERROR <reason>" or
+    "TIMEOUT" when it cannot answer), and the gate_vars that are set (an unset one is left out)."""
+    import platform
+    osname = f"{platform.system()} {platform.version() if os.name == 'nt' else platform.release()}"
+    runner = pathlib.Path(__file__).resolve().parent / "lipok_runner.py"
+    probes = {}
+    for name, command in (prof.get("gate_probes") or {}).items():
+        try:
+            argv = shlex.split(command)
+            if os.name == "nt":
+                argv[0] = gate_program(argv[0], top)
+            r = subprocess.run(argv, cwd=top, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, timeout=GATE_PROBE_SECONDS)
+            lines = [l.strip() for l in r.stdout.decode("utf-8", "replace").splitlines() if l.strip()]
+            probes[name] = lines[0] if lines else ""
+        except subprocess.TimeoutExpired:
+            probes[name] = "TIMEOUT"
+        except (OSError, ValueError, IndexError) as e:
+            probes[name] = f"ERROR {e}"
+    vars_ = {n: os.environ[n] for n in prof.get("gate_vars") or [] if n in os.environ}
+    return {"os": osname,
+            "runner": "lipok_runner " + hashlib.sha256(runner.read_bytes()).hexdigest()[:12],
+            "probes": probes, "vars": vars_}
+
+
+def gate_git(top, *args):
+    r = subprocess.run(["git", *args], cwd=top, capture_output=True,
+                       env=dict(os.environ, GIT_OPTIONAL_LOCKS="0"))
+    if r.returncode != 0:
+        raise Refused(f"REFUSED git {' '.join(args)}: {r.stderr.decode('utf-8', 'replace').strip()}")
+    return r.stdout.decode("utf-8", "replace").strip()
+
+
+def gate_setup(repo, out, dirty):
+    """Everything gate-run checks before it runs anything; refuses with the reason."""
+    _, prof = load_profile(repo)
+    if prof.get("repo") and prof["repo"] != repo:
+        raise Refused(f"PROFILE MISMATCH repo={prof['repo']} asked={repo}")
+    bad = profile_problems(prof) + [k for k in PROFILE_REQUIRED if k not in prof]
+    if bad:
+        raise Refused(f"PROFILE INVALID {', '.join(bad)}")
+    cmd = prof["gate"]
+    if not isinstance(cmd, str):
+        raise Refused("REFUSED the profile's gate is not a command string")
+    try:
+        words = shlex.split(cmd)
+    except ValueError as e:
+        raise Refused(f"REFUSED the profile's gate cannot be split: {e}")
+    if not words:
+        raise Refused("REFUSED the profile's gate is empty")
+    try:
+        top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True,
+                             check=True).stdout.decode("utf-8").strip()
+    except (OSError, subprocess.CalledProcessError):
+        raise Refused("REFUSED gate-run runs inside the worktree it gates (no git worktree here)")
+    out = os.path.abspath(out)
+    real_top, real_out = (os.path.normcase(os.path.realpath(x)) for x in (top, out))
+    try:
+        inside = os.path.commonpath([real_top, real_out]) == real_top
+    except ValueError:   # another drive
+        inside = False
+    if inside:
+        for name in (GATE_OUTPUT, GATE_RECORD):
+            r = subprocess.run(["git", "check-ignore", "-q", os.path.join(out, name)], cwd=top,
+                               capture_output=True)
+            if r.returncode != 0:
+                raise Refused(f"REFUSED --out {show_path(out)} is inside the worktree and git does "
+                              f"not ignore {name}: the record would make the tree dirty")
+    # From here every end, a refusal included, leaves no record of an earlier run in DIR.
+    pathlib.Path(out, GATE_RECORD).unlink(missing_ok=True)
+    gate_git(top, "rev-parse", "--verify", "HEAD")
+    runner = load_runner()
+    before = runner._tree_state(top)
+    if before != "clean" and not dirty:
+        raise Refused(f"REFUSED the worktree is not clean ({before}): commit first, or pass "
+                      f"--dirty for a preflight run (verify-pr never accepts it)")
+    return prof, top, out, runner
+
+
+def gate_stop_signals(flag_):
+    """Turn SIGINT, SIGTERM, SIGHUP and SIGBREAK (Ctrl-Break) into a stop request; returns the
+    old handlers for gate_restore_signals."""
+    import signal
+
+    def on_signal(signum, frame):
+        flag_[0] = flag_[0] or signum
+    old = {}
+    for s in ("SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK"):
+        if hasattr(signal, s):
+            try:
+                old[s] = signal.signal(getattr(signal, s), on_signal)
+            except (OSError, ValueError):
+                pass
+    return old
+
+
+def gate_restore_signals(old):
+    import signal
+    for s, h in old.items():
+        try:
+            signal.signal(getattr(signal, s), h)
+        except (OSError, ValueError, TypeError):
+            pass
+
+
+def cmd_gate_run(args):
+    """gate-run --repo R --out DIR [--dirty]. --inner and --control are internal: the run
+    re-enters itself under `lock run` with them (gate_run_locked)."""
+    usage = "gate-run --repo R --out DIR [--dirty]"
+    repo, out = opt(args, "--repo"), opt(args, "--out")
+    dirty, inner = flag(args, "--dirty"), flag(args, "--inner")
+    job, control = opt(args, "--job"), opt(args, "--control")
+    no_rest(args)
+    if not repo or not out or (inner and not (job and control)) or (not inner and (job or control)):
+        raise Usage(usage)
+    project_dir(repo)
+    prof, top, out, runner = gate_setup(repo, out, dirty)
+    if inner:
+        return gate_run_job(prof, repo, top, out, runner, job, control)
+    job = f"j-{datetime.now(timezone.utc):%Y%m%d-%H%M%S}-{os.urandom(2).hex()}"
+    res = prof.get("gate_resources") or []
+    if res:
+        return gate_run_locked(repo, out, dirty, job, res)
+    return gate_run_job(prof, repo, top, out, runner, job, None)
+
+
+def gate_run_locked(repo, out, dirty, job, res):
+    """Re-enter gate-run under `lock run <gate_resources>`, so the record is written while the
+    locks are held and lock run's release covers every exit. A stop request (SIGINT, SIGTERM,
+    SIGHUP, Ctrl-Break) reaches the inner run as a file in `control`, never as a signal: on Windows lock run would
+    end it with TerminateProcess, and on POSIX kill it after 10 s, before it wrote the record. The inner run's stdout is printed
+    after lock run has exited, so the gate's last line stays the last line even with 2>&1."""
+    me = str(pathlib.Path(__file__).resolve())
+    control = tempfile.mkdtemp(prefix="lipok-gate-run-")
+    stop_file, started = os.path.join(control, "stop"), os.path.join(control, "started")
+    inner = [sys.executable, "-I", me, "gate-run", "--repo", repo, "--out", out, "--inner",
+             "--job", job, "--control", control] + (["--dirty"] if dirty else [])
+    cmd = [sys.executable, "-I", me, "lock", "run", ",".join(res), "--holder", f"gate-run/{job}",
+           "--repo", repo, "--"] + inner
+    stop = [0]
+    old = gate_stop_signals(stop)
+    told = terminated = False
+    try:
+        with open(os.path.join(control, "stdout"), "wb") as so:
+            # lock run and the inner run get no terminal or console signal: a new session on
+            # POSIX; on Windows a new process group without the caller's console
+            # (CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW), so a Ctrl-C or Ctrl-Break typed or
+            # sent to the console cannot reach them. Every stop request comes through this run.
+            if os.name == "nt":
+                p = subprocess.Popen(cmd, stdout=so, creationflags=0x200 | 0x08000000)
+            else:
+                p = subprocess.Popen(cmd, stdout=so, start_new_session=True)
+        while True:
+            try:
+                rc = p.wait(timeout=0.2)
+                break
+            except subprocess.TimeoutExpired:
+                if stop[0] and not told:
+                    told = True
+                    pathlib.Path(stop_file).write_text("stop\n", encoding="utf-8")
+                    if not os.path.exists(started):   # still waiting for a lock: end the wait
+                        # Windows: TerminateProcess on lock run alone. An inner run that started
+                        # meanwhile is its own process: it reads the stop file and still writes
+                        # the record, and the lock names it (child_pid) until it exits.
+                        # POSIX: SIGTERM, which lock run passes on to an inner run as SIGTERM.
+                        p.terminate()
+                        terminated = True
+        sys.stdout.flush()
+        with open(os.path.join(control, "stdout"), "rb") as f:
+            sys.stdout.buffer.write(f.read())
+        sys.stdout.flush()
+    finally:
+        gate_restore_signals(old)
+        # On Windows an inner run that started just as lock run was terminated still needs the
+        # stop file; that folder is left in TEMP. On POSIX lock run passes the SIGTERM on.
+        if not (terminated and os.name == "nt"):
+            shutil.rmtree(control, ignore_errors=True)
+    try:
+        record = read_json(pathlib.Path(out) / GATE_RECORD)
+    except (OSError, Broken):
+        record = None
+    if not isinstance(record, dict) or record.get("job") != job:
+        print(f"GATE-RUN no record from job {job} (lock run exit {rc})")
+        return 4
+    return 0 if rc == 0 and record.get("verdict") == "PASS" else 4
+
+
+def gate_run_job(prof, repo, top, out, runner, job, control):
+    """Run the gate once as job `job` and write gate.txt and gate-result.json into `out`."""
+    stop = [0]
+    old = gate_stop_signals(stop)
+    try:
+        stop_file = None
+        if control:
+            stop_file = os.path.join(control, "stop")
+            pathlib.Path(control, "started").write_text("started\n", encoding="utf-8")
+
+        def stopped():
+            return bool(stop[0]) or (stop_file is not None and os.path.exists(stop_file))
+        head = gate_git(top, "rev-parse", "HEAD")
+        before = runner._tree_state(top)   # gate_setup has refused a dirty tree without --dirty
+        kept = {k: v for k, v in runner._tree_manifest(top) if k in ("index", "diff")}
+        env = gate_env(prof, top)
+        cmd = prof["gate"]
+        config = {"cmd": cmd, "sha256": gate_config_sha256(cmd, top)}
+        if stopped():
+            print(f"GATE-RUN stopped before the gate started (job {job}); no record")
+            return 4
+        os.makedirs(out, exist_ok=True)
+        output = os.path.join(out, GATE_OUTPUT)
+        argv = gate_words(cmd, out)
+        if os.name == "nt":   # CreateProcess searches System32 before PATH (bash there is WSL's)
+            argv[0] = gate_program(argv[0], top)
+        limit = prof.get("gate_timeout_min")
+        deadline = None if limit is None else time.monotonic() + float(limit) * 60
+        started, handle, code, was_stopped, timed_out = now(), None, None, False, False
+        try:
+            try:
+                handle = runner.spawn(argv, top, None, None, job=job, output=output)
+            except OSError as e:
+                print(f"GATE-RUN the gate could not start: {e}", file=sys.stderr)
+            while handle is not None:
+                code = runner.wait(handle, 0.2)
+                if code is not None:
+                    was_stopped = stopped()   # the gate may die of the same event first
+                    break
+                if stopped() or (deadline is not None and time.monotonic() >= deadline):
+                    was_stopped = stopped()
+                    timed_out = not was_stopped
+                    runner.kill_tree(handle)
+                    code = runner.wait(handle)
+                    break
+        finally:
+            if handle is not None:
+                runner.kill_tree(handle)   # descendants that outlived the root; idempotent
+            for line in runner.cleanup({"id": job}):
+                print(f"CLEANUP {line}", file=sys.stderr)
+        ended = now()
+        try:
+            after = runner._tree_state(top)
+            changed = (gate_git(top, "rev-parse", "HEAD") != head
+                       or {k: v for k, v in runner._tree_manifest(top) if k in ("index", "diff")} != kept)
+        except (subprocess.CalledProcessError, Refused, OSError) as e:
+            print(f"GATE-RUN cannot read the tree after the run: {e}", file=sys.stderr)
+            after, changed = "error", True   # the gate broke the repository: INVALID
+        if not os.path.exists(output):
+            pathlib.Path(output).write_bytes(b"")
+        data = pathlib.Path(output).read_bytes()
+        lines = [l.strip() for l in data.decode("utf-8", "replace").splitlines() if l.strip()]
+        last = lines[-1] if lines else ""
+        verdict = gate_verdict(was_stopped, timed_out, changed, code, last)
+        record = {
+            "schema": runner.GATE_RESULT_SCHEMA, "job": job, "repo": repo, "job_name": "gate",
+            "sha": head, "tree": {"before": before, "after": after}, "config": config, "env": env,
+            "exit_code": code, "last_line": last, "verdict": verdict, "started": started,
+            "ended": ended, "output": GATE_OUTPUT, "output_sha256": hashlib.sha256(data).hexdigest(),
+        }
+        bad = gate_record_problems(record, runner.GATE_RESULT_FIELDS)
+        if bad or verdict not in runner.GATE_RESULT_VERDICTS:
+            raise Broken(f"ERROR the record does not match schema {runner.GATE_RESULT_SCHEMA}: "
+                         f"{', '.join(bad) or verdict}")
+        path = pathlib.Path(out) / GATE_RECORD
+        write_atomic(path, json.dumps(record, ensure_ascii=False, indent=2) + "\n")
+        print(f"GATE-RUN {verdict} exit={code} sha={head} job={job} record={show_path(path)}")
+        print(last)
+        return 0 if verdict == "PASS" else 4
+    finally:
+        gate_restore_signals(old)
+
+
 COMMANDS = {
     "usage": cmd_usage, "cut-check": cmd_cut_check, "profile-set": cmd_profile_set,
     "root": cmd_root, "profile": cmd_profile, "task-new": cmd_task_new,
@@ -2073,7 +2507,7 @@ COMMANDS = {
     "item": cmd_item, "bump": cmd_bump, "get": cmd_get, "set": cmd_set, "show": cmd_show,
     "lane-env": cmd_lane_env, "lock": cmd_lock, "chunk": cmd_chunk,
     "verify-pr": cmd_verify_pr, "stall-check": cmd_stall_check, "line": cmd_line,
-    "book": cmd_book, "required-checks": cmd_required_checks,
+    "book": cmd_book, "required-checks": cmd_required_checks, "gate-run": cmd_gate_run,
 }
 
 
