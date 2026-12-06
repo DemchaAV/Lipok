@@ -35,8 +35,10 @@ hub.json it is record-only: no admission, no budget, no queue - it never waits f
 (only for the job's own locks, as lock run does). With it, the run waits for admission first
 (schedule, below). A repository without hub.json is untouched: `NO HUB CONFIG <path>` (exit 3);
 `NO JOB <job> ...` (exit 3); a hub.json that fails config-check is refused with its reasons,
-last line `CONFIG FAIL <reasons>` (exit 4); a job whose backend is not this machine's (windows
-on Windows, posix elsewhere) is REFUSED (exit 4). --sha-check and --dirty are not built yet and
+last line `CONFIG FAIL <reasons>` (exit 4); a job whose backend this machine does not run is
+REFUSED (exit 4): Windows runs windows, docker and wsl; elsewhere posix and docker (a wsl job:
+`REFUSED job J runs on the wsl backend, which needs wsl.exe (Windows); this machine's is
+posix`). --sha-check and --dirty are not built yet and
 are a usage error. `--priority P` (a name: letters, digits, - and _) places a run under admission
 in line (schedule, step 4): P must be one of machine.json's priorities, else `REFUSED priority P is
 not one of machine.json priorities (...)` (exit 4); without it a run comes after every listed
@@ -51,6 +53,36 @@ WARNING on stderr.
            value holding a reference ($VAR, ${VAR}, %VAR%, ... as config-check reads them) is
            REFUSED (exit 4), since it would replace the inherited value with that text.
            LIPOK_JOB is the job id (lipok_runner.spawn).
+  backends a docker or wsl job runs its client under the machine's own runner (Job Object or
+           process group) with the hub's limits added (backend_argv); its memory number is its
+           mem_limit when it has one ("auto" as below), else its ws_gb (none when null or 0),
+           its cpu number the vector's cpu (none for bench's "all"). The runner gets no
+           memory_bytes for them (the client's memory is not the job's) and no mem_limit record
+           is written. env reaches the client: a docker job's container gets only what its
+           own `-e` options give it; a wsl job's env and LIPOK_JOB are named in WSLENV (after
+           the inherited one), so wsl.exe passes them into the distro. docker: the cmd (and an
+           ad-hoc `-- cmd`) is `docker run ...` without -m/--memory, --cpus, --cpu-period,
+           --cpu-quota or a lipok.job label, else REFUSED (exit 4: `REFUSED job J runs on the
+           docker backend: <why>`; a --memory-swap below the hub's memory fails in docker); `--label
+           lipok.job=<job id>`, `--memory <bytes>b` and `--cpus <cpu>` (as given: more than the
+           Docker VM has fails in docker) are inserted after `run`; after the job the containers
+           with that label, and only those, are stopped (lipok_runner.cleanup), whatever
+           cleanup.container_label says. No prune, no volume or image removal. wsl: the words
+           run as `wsl.exe -d <distro> --exec ...` (no shell in the distro: they reach the program
+           as they are; not resolved on Windows, <out> replaced with the Windows path as given);
+           when `systemctl --user show-environment` exits 0 inside the distro (WSL_PROBE_S = 30
+           s, its output not read; a stop request waits for it), under `systemd-run --user --scope
+           --quiet --unit=lipok-<job id> -p MemoryMax=<bytes> -p CPUQuota=<cpu*100>% --`, and
+           after the job `systemctl --user stop lipok-<job id>.scope` stops that unit alone
+           (WSL_STOP_S = 60 s; one CLEANUP line, `OK stop <unit>: ended already` when systemctl
+           says it is not loaded); otherwise it runs unchanged after one line on stderr: `HUB
+           RUN wsl limit skipped: <reason>`, and processes it daemonises outlive it. Never `wsl --shutdown`. The ledger
+           entry and the history line carry "backend_limit": {backend, memory_bytes, cpus,
+           enforced, and label (docker) | distro and unit (wsl) | distro and skipped (wsl,
+           enforced false)}; a posix or windows job has no such key. "enforced" says the limits
+           were handed to docker or systemd, which enforce them; an OOM inside them is not read
+           back; a job that could not start records enforced false, skipped "the job could
+           not start: <error>".
   locks    a job whose resources are not empty re-enters itself under `lipok.py lock run
            <resources> --holder hub/<job id> --repo R`, as gate-run does: all or none, released
            by lock run on every exit; lock run's lines go to stderr. On Windows a run stopped
@@ -102,7 +134,8 @@ WARNING on stderr.
            seconds and at every heartbeat; null when no sample saw the root), exit (the root's
            code; null when it could not start), verdict, sha (git HEAD of the current folder,
            or null), reason (exit, timeout, killed, memory-limit), mem_limit (only for a job
-           with mem_limit, above). An ad-hoc run (`-- cmd...`) adds "adhoc": true
+           with mem_limit, above), backend_limit (only for a docker or wsl job, backends
+           above). An ad-hoc run (`-- cmd...`) adds "adhoc": true
            and cmd_hash (sha256 hex of the JSON list of the words after --, as given), so a
            class's history is not read as the job's own cmd; a run of the job's cmd has neither
            key. Under admission the ledger entry carries the two keys too, so a recovered line
@@ -312,7 +345,8 @@ writes. Report only: it reads the lock and its queue and writes, reclaims or rem
   reserved a reservation: holder, class, vector, locks, heartbeat age (stale past REAP_STALE_S);
   ended    a history line for the id: its verdict, its end and its reason (memory-limit for a
            run ended at its memory limit); for a job with mem_limit, the limit and whether it was
-           enforced or skipped (with the reason).
+           enforced or skipped (with the reason); for a docker or wsl job, its backend limits
+           and their label or unit, or why they were skipped.
   An id that none of them knows, and that is no lock folder, is `NOT FOUND <id>` (exit 3).
   Last line: `WHY <id> queued: <reason>` (`queued: may be admitted on its next try` when nothing
   holds it), `WHY <id> running`, `WHY <id> reserved`, `WHY <id> ended <verdict>`, or with --json
@@ -373,8 +407,15 @@ would otherwise be ignored).
     class          heavy-emulator, build-gate, build-quick, office, vm-gate or bench: a preset of
                    cpu, ws_gb, commit_gb, pool and resources (CLASSES; placeholder numbers until
                    history measures them). bench takes every CPU and the resource `machine`.
-    backend        posix or windows, the backends lipok_runner.py spawns; wsl, docker and gha
-                   are refused as not built yet.
+    backend        posix or windows (what lipok_runner.py spawns), docker or wsl (a client
+                   spawned so, with the hub's limits: run, "backends"); gha is refused as not
+                   built yet. A docker job's cmd is `docker run ...` (split as a POSIX shell
+                   splits it) without -m/--memory, --cpus, --cpu-period, --cpu-quota or a
+                   lipok.job label among its options (they are the hub's), and its memory number (mem_limit, else ws_gb) is 0 or at
+                   least 6 MiB.
+    distro         the WSL distribution a wsl job runs in (letters, digits, '.', '_', '-',
+                   starting with a letter or digit); required for wsl, refused for any other
+                   backend.
     cmd            one line (no line-break character at all), without secrets (below).
     resources      lock names, as lipok.py takes them (lower-case letters, digits, dashes), once
                    each; `machine` only for bench.
@@ -420,7 +461,8 @@ would otherwise be ignored).
   load_job(repo, job, home=None), for `hub run`: the resolved job {repo, job, class, backend,
   cmd, checkout, vector {cpu, ws_gb, commit_gb, pool, resources}, env, timeout_min, result,
   cleanup, probes, daemon_policy, publish_status, schedule, mem_limit_bytes (null without
-  mem_limit)}: the class preset with the job's numbers
+  mem_limit), distro (null without), backend_limits (null for posix and windows; for docker and
+  wsl {memory_bytes, cpus}, either null)}: the class preset with the job's numbers
   over it, the class's and the job's resources sorted, and for idle:<min> the idle table added
   to env (after the job's own value of a variable). Raises ConfigNotFound (no hub.json or no
   such job), ConfigInvalid (.reasons: the file fails this check), Usage (a bad repo or job
@@ -2264,10 +2306,21 @@ def why_job(home, jid, now=None):
         rec.update(state="ended", verdict=h.get("verdict"), ended=h.get("ended"), exit=h.get("exit"),
                    reason=h.get("reason"), job_name=h.get("job_name"), repo=h.get("repo"),
                    recovered=h.get("recovered") is True)
-        if isinstance(h.get("mem_limit"), dict):
-            rec["mem_limit"] = h["mem_limit"]
+        for k in ("mem_limit", "backend_limit"):
+            if isinstance(h.get(k), dict):
+                rec[k] = h[k]
         return rec
     return None
+
+
+def _backend_limit_line(bl):
+    """`hub why`'s line for a docker or wsl run's backend_limit record."""
+    n = bl.get("memory_bytes")
+    size = f"{n / GB:g} GB" if isinstance(n, (int, float)) and not isinstance(n, bool) else "-"
+    where = f"{bl.get('backend')}" + (f" ({bl.get('distro')})" if bl.get("distro") else "")
+    tail = (f"skipped: {bl.get('skipped')}" if bl.get("enforced") is not True
+            else f"label {bl.get('label')}" if bl.get("label") else f"unit {bl.get('unit')}")
+    return f"{where} limits: memory {size}, cpus {bl.get('cpus') or '-'}, {tail}"
 
 
 def _why_job_lines(r):
@@ -2292,6 +2345,9 @@ def _why_job_lines(r):
             size = f"{n / GB:g} GB" if isinstance(n, (int, float)) and not isinstance(n, bool) else "?"
             lines.append(f"memory limit {size}, " + ("enforced" if ml.get("enforced") is True
                                                      else f"skipped: {ml.get('skipped')}"))
+        bl = r.get("backend_limit")
+        if bl:
+            lines.append(_backend_limit_line(bl))
         return lines + [f"WHY {jid} ended {r['verdict']}"]
     e = r["entry"]
     if e.get("unreadable"):
@@ -2357,10 +2413,18 @@ CLASSES = {
     "vm-gate": {"cpu": 4, "ws_gb": 4, "commit_gb": 5, "pool": "wsl-vm", "resources": []},
     "bench": {"cpu": "all", "ws_gb": None, "commit_gb": None, "pool": None, "resources": ["machine"]},
 }
-# The backends lipok_runner.py spawns today: a Job Object on Windows, a process group elsewhere.
-# The architecture's wsl, docker and gha backends are refused until they are built.
-BACKENDS = ("posix", "windows")
-LATER_BACKENDS = ("docker", "gha", "wsl")
+# posix and windows: what lipok_runner.py spawns (a process group, a Job Object). docker and wsl:
+# a client the runner spawns as on the machine's own backend, the hub adding the limits and the
+# label (backend_argv). gha is refused until it is built.
+BACKENDS = ("posix", "windows", "docker", "wsl")
+LATER_BACKENDS = ("gha",)
+# The backends each machine runs: wsl needs wsl.exe, which Windows has.
+MACHINE_BACKENDS = {"windows": ("windows", "docker", "wsl"), "posix": ("posix", "docker")}
+DISTRO_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+DOCKER_MEM_FLOOR = 6 * 2 ** 20   # docker refuses a --memory below 6 MiB
+DOCKER_LABEL = "lipok.job"       # the label key the hub gives a docker job's container
+WSL_PROBE_S = 30                 # the systemctl --user probe inside the distro gets this long
+WSL_STOP_S = 60                  # stopping the job's own scope unit, as each cleanup action
 REPO_NAME = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")   # lipok.py's project_dir rule
 JOB_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]*")
 ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
@@ -2376,7 +2440,7 @@ IDLE_MAX = 1440         # idle:<min>: a day
 TOP_KEYS = ("repo", "checkout", "ci", "jobs", "daemon_idle_env", "schedule", "mem_limit_margin_gb")
 JOB_KEYS = ("class", "backend", "cmd", "resources", "env", "timeout_min", "result", "cleanup",
             "probes", "daemon_policy", "daemon_idle_env", "publish_status", "cpu", "ws_gb",
-            "commit_gb", "pool", "mem_limit")
+            "commit_gb", "pool", "mem_limit", "distro")
 MEM_MARGIN_GB = 2       # hub.json mem_limit_margin_gb when absent: what mem_limit "auto" adds
 MEM_FLOOR = 2 ** 20     # the smallest mem_limit, in bytes (1 MiB)
 MACHINE_KEYS = ("cpu", "ws_gb", "commit_gb", "guard", "pools", "priorities", "starvation_min")
@@ -2617,6 +2681,7 @@ def _check_job(name, job, has_top_idle, reasons, top_table=None, margin=MEM_MARG
                                f"mem_limit_margin_gb), not between 1 MiB and {GB_MAX} GB: give a number of GB")
         elif not _number(limit, 0, GB_MAX, above=True) or int(round(limit * GB)) < MEM_FLOOR:
             reasons.append(f"{at}.mem_limit: \"auto\" or a number of GB, at least 1 MiB and at most {GB_MAX}, not {_val(limit)}")
+    _check_backend(at, job, backend, cls, margin, reasons)
     policy = job.get("daemon_policy", "none")
     m = DAEMON_POLICY.fullmatch(policy) if isinstance(policy, str) else None
     if not m:
@@ -2633,6 +2698,105 @@ def _check_job(name, job, has_top_idle, reasons, top_table=None, margin=MEM_MARG
                 for k in env:
                     if k != var and k.upper() == var.upper():
                         reasons.append(f"{at}.env.{k}: differs only in case from the idle table's {var}")
+
+
+def docker_owned_options(words):
+    """The options among the words of a `docker run ...` command, before its image, that the hub
+    sets itself for a docker job: -m/--memory, --cpus and a lipok.job label (docker takes the last
+    value of an option, so one of the job's own after the hub's would undo it), and --cpu-period
+    and --cpu-quota, which docker refuses beside --cpus. Options are read as _container_run reads
+    them."""
+    opts = words[2:]
+    _, _, _, image, args = _container_run(opts)
+    end = len(opts) if image is None else len(opts) - len(args) - 1
+    found, j = [], 0
+    label = lambda v: v.split("=", 1)[0] == DOCKER_LABEL
+    while j < end:
+        a = opts[j]
+        if a == "--":
+            break
+        if a.startswith("--"):
+            key, eq, val = a.partition("=")
+            nxt = opts[j + 1] if j + 1 < end else None
+            eats = not eq and key not in _RUN_BOOL_LONG and nxt is not None and not nxt.startswith("-")
+            if key in ("--memory", "--cpus", "--cpu-period", "--cpu-quota"):
+                found.append(key)
+            elif key == "--label" and label(val if eq else (nxt if eats else "")):
+                found.append(f"--label {DOCKER_LABEL}")
+            j += 2 if eats else 1
+            continue
+        if a.startswith("-") and len(a) > 1:
+            step = 1
+            for k, c in enumerate(a[1:], 1):
+                if c in _RUN_BOOL_SHORT:
+                    continue
+                rest = a[k + 1:]
+                if not rest:
+                    step = 2
+                    rest = opts[j + 1] if j + 1 < end else ""
+                if c == "m":
+                    found.append("-m")
+                elif c == "l" and label(rest):
+                    found.append(f"-l {DOCKER_LABEL}")
+                break
+            j += step
+            continue
+        break
+    return found
+
+
+def docker_cmd_problems(words):
+    """Why the words of a docker job's command cannot run as one ([] when they can): they must
+    be `docker run ...` without an option the hub sets (docker_owned_options)."""
+    if len(words) < 2 or prog(words[0]) != "docker" or words[1] != "run":
+        return ["the docker backend runs `docker run ...`; this cmd does not start with it"]
+    return [f"{opt} is set by the hub for a docker job (from the job's numbers and id); leave it out"
+            for opt in docker_owned_options(words)]
+
+
+def backend_memory(job, cls, margin):
+    """The memory limit, in bytes, a docker or wsl job runs with: its mem_limit ("auto" being
+    commit_gb plus the margin), else its ws_gb; None when that is null or 0. For a job whose
+    numbers config-check accepts."""
+    limit = job.get("mem_limit")
+    if limit == "auto":
+        limit = job.get("commit_gb", CLASSES[cls]["commit_gb"]) + margin
+    elif limit is None:
+        limit = job.get("ws_gb", CLASSES[cls]["ws_gb"])
+    if limit is None:
+        return None
+    if isinstance(limit, bool) or not isinstance(limit, (int, float)):
+        raise TypeError(f"not a number of GB: {type(limit).__name__}")
+    return int(round(limit * GB)) if limit else None
+
+
+def _check_backend(at, job, backend, cls, margin, reasons):
+    """The docker and wsl rules of a job: wsl needs a distro (and only wsl takes one); a docker
+    job's cmd is `docker run ...` without the options the hub sets, and its memory is at least
+    docker's floor."""
+    distro = job.get("distro")
+    if backend == "wsl":
+        if not (isinstance(distro, str) and DISTRO_NAME.fullmatch(distro)):
+            reasons.append(f"{at}.distro: the wsl backend needs a distro name (letters, digits, "
+                           f"'.', '_' and '-'), not {_val(distro)}")
+    elif "distro" in job:
+        reasons.append(f"{at}.distro: only a wsl job names a distro")
+    if backend != "docker" or not _line(job.get("cmd")):
+        return
+    try:
+        words = shlex.split(job["cmd"])
+    except ValueError as e:
+        reasons.append(f"{at}.cmd: cannot be split ({e})")
+        return
+    for why in docker_cmd_problems(words):
+        reasons.append(f"{at}.cmd: {why}")
+    try:
+        mem = backend_memory(job, cls, margin)
+    except (KeyError, TypeError, ValueError, OverflowError):   # refused above already
+        return
+    if mem is not None and 0 < mem < DOCKER_MEM_FLOOR:
+        reasons.append(f"{at}: the docker memory limit comes to {mem} bytes (mem_limit, else "
+                       f"ws_gb); docker takes at least 6 MiB")
 
 
 def check_hub(data, repo):
@@ -2785,6 +2949,10 @@ def resolve_job(data, repo, name):
         "publish_status": job.get("publish_status", False),
         "schedule": data.get("schedule") is True,
         "mem_limit_bytes": None if limit is None else int(round(limit * GB)),
+        "distro": job.get("distro"),
+        "backend_limits": None if job["backend"] not in ("docker", "wsl") else {
+            "memory_bytes": backend_memory(job, job["class"], data.get("mem_limit_margin_gb", MEM_MARGIN_GB)),
+            "cpus": None if isinstance(vector["cpu"], str) else vector["cpu"]},
     }
 
 
@@ -2794,7 +2962,7 @@ def load_job(repo, job, home=None):
     env, timeout_min, result {exit_code, last_line}, cleanup {container_label}, probes,
     daemon_policy, publish_status, schedule (hub.json's, false when absent), mem_limit_bytes
     (mem_limit in whole bytes, "auto" being commit_gb plus mem_limit_margin_gb; None without
-    mem_limit)}. The vector is the class's preset with the job's own numbers
+    mem_limit), distro, backend_limits (docker and wsl: {memory_bytes, cpus}; else None)}. The vector is the class's preset with the job's own numbers
     over it; resources are the class's and the job's, sorted. daemon_policy idle:<min> adds the
     job's daemon_idle_env table (else the file's) to env, each template's {min}, {s} and {ms}
     filled in, after the job's own value of that variable when it has one. Raises Usage (bad
@@ -2864,7 +3032,8 @@ def _config_lines(rec):
         lines.append(f"  {n}: {j['class']} on {j['backend']}, cpu {v['cpu']} ws {ws} GB "
                      f"commit {commit} GB, resources {','.join(v['resources']) or '-'}, "
                      f"timeout {j['timeout_min'] or '-'} min, daemon {j['daemon_policy']}"
-                     + (f", memory limit {j['mem_limit_bytes'] / GB:g} GB" if j.get("mem_limit_bytes") else ""))
+                     + (f", memory limit {j['mem_limit_bytes'] / GB:g} GB" if j.get("mem_limit_bytes") else "")
+                     + (f", distro {j['distro']}" if j.get("distro") else ""))
     lines += [f"  - {r}" for r in rec["reasons"]]
     lines.append("CONFIG OK" if rec["ok"] else "CONFIG FAIL " + "; ".join(rec["reasons"]))
     return lines
@@ -3094,7 +3263,11 @@ def cmd_run(args):
     except OSError as e:
         raise Broken(f"ERROR cannot read the hub configuration: {type(e).__name__}: {e}")
     here = "windows" if os.name == "nt" else "posix"
-    if job["backend"] != here:
+    if job["backend"] == "wsl" and here != "windows":
+        print(f"REFUSED job {name} runs on the wsl backend, which needs wsl.exe (Windows); "
+              f"this machine's is {here}")
+        return 4
+    if job["backend"] not in MACHINE_BACKENDS[here]:
         print(f"REFUSED job {name} runs on the {job['backend']} backend; this machine's is {here}")
         return 4
     # Nothing is expanded (no shell), so `"GH_TOKEN": "$GH_TOKEN"` would replace the inherited
@@ -3114,13 +3287,18 @@ def cmd_run(args):
     if not words:
         print(f"REFUSED the cmd of job {name} is empty")
         return 4
+    problems = docker_cmd_problems(words) if job["backend"] == "docker" else []
+    if problems:
+        print(f"REFUSED job {name} runs on the docker backend: {'; '.join(problems)}")
+        return 4
     if out is None and any("<out>" in w for w in words):
         raise Usage(f"{RUN_USE}: the command names <out>; give --out DIR")
     L, cwd = _lipok(), os.getcwd()
     # gate-run's rules: split first, then <out> inside each word; on Windows the program is
-    # found as gate-run finds it (CreateProcess would take System32's bash, WSL's, first).
+    # found as gate-run finds it (CreateProcess would take System32's bash, WSL's, first). A wsl
+    # job's words are run inside the distro: backend_argv puts wsl.exe in front of them.
     argv = [w.replace("<out>", out) for w in words] if out else words
-    if os.name == "nt":
+    if os.name == "nt" and job["backend"] != "wsl":
         argv[0] = L.gate_program(argv[0], cwd)
     timeout_s = None if job["timeout_min"] is None else job["timeout_min"] * 60
     timeout_s = _env_seconds("LIPOK_HUB_TIMEOUT_S", timeout_s)
@@ -3483,8 +3661,9 @@ def recover_history(hub, m):
            "sha": m.get("sha"), "reason": m.get("reason") or "parent-died", "recovered": True}
     if m.get("adhoc") is True:
         rec.update(adhoc=True, cmd_hash=m.get("cmd_hash"))
-    if isinstance(m.get("mem_limit"), dict):
-        rec["mem_limit"] = m["mem_limit"]
+    for k in ("mem_limit", "backend_limit"):
+        if isinstance(m.get(k), dict):
+            rec[k] = m[k]
     path.parent.mkdir(parents=True, exist_ok=True)
     append_line(path, json.dumps(rec))
     return rec
@@ -4010,6 +4189,97 @@ def _run_scheduled(job, name, out, argv, timeout_s, heartbeat_s, machine, priori
         shutil.rmtree(control, ignore_errors=True)
 
 
+def wsl_program():
+    """The wsl.exe to run: on Windows found as gate_program finds a bare name (PATH, so the
+    launcher in System32 unless PATH names another first); elsewhere wsl.exe on PATH."""
+    import shutil
+    return (shutil.which("wsl") if os.name == "nt" else shutil.which("wsl.exe")) or "wsl.exe"
+
+
+def _wsl_call(head, words, timeout):
+    """The exit code of `wsl.exe -d D --exec words`, or None after `timeout` seconds; its output
+    is not read (systemctl show-environment prints the user's environment)."""
+    import subprocess
+    try:
+        return subprocess.run(head + words, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL, timeout=timeout).returncode
+    except subprocess.TimeoutExpired:
+        return None
+
+
+def wsl_scope_skip(head, distro):
+    """None when `systemctl --user` answers inside the distro (a user manager runs, so
+    systemd-run --user --scope can hold the job); otherwise the reason the limit is skipped."""
+    try:
+        rc = _wsl_call(head, ["systemctl", "--user", "show-environment"], WSL_PROBE_S)
+    except OSError as e:
+        return f"wsl.exe cannot start: {e}"
+    if rc is None:
+        return f"systemctl --user did not answer in {distro} within {WSL_PROBE_S} s"
+    return None if rc == 0 else f"systemctl --user does not answer in {distro} (exit {rc})"
+
+
+def wsl_stop_unit(head, unit):
+    """Stop the job's own scope unit inside the distro (what its processes left there); one
+    cleanup line. Only this unit, by its name: nothing else in the distro is touched."""
+    try:
+        rc = _wsl_call(head, ["systemctl", "--user", "stop", unit], WSL_STOP_S)
+    except OSError as e:
+        return f"FAILED stop {unit}: {e}"
+    if rc is None:
+        return f"TIMEOUT stop {unit}"
+    if rc == 5:   # systemctl: the unit is not loaded, its processes have all ended
+        return f"OK stop {unit}: ended already"
+    return f"OK stop {unit}" if rc == 0 else f"FAILED stop {unit}: systemctl exit {rc}"
+
+
+def backend_env(job):
+    """The env the client of a job is spawned with: the job's env, and for a wsl job WSLENV
+    naming each of its variables and LIPOK_JOB (after the inherited WSLENV, or the job's own), so
+    wsl.exe passes them into the distro. A docker job's env reaches the docker client only."""
+    env = dict(job["env"])
+    if job["backend"] != "wsl":
+        return env or None
+    have = env.get("WSLENV", os.environ.get("WSLENV", ""))
+    names = [n for n in list(job["env"]) + ["LIPOK_JOB"] if n != "WSLENV"]
+    env["WSLENV"] = ":".join([w for w in have.split(":") if w] + names)
+    return env
+
+
+def backend_argv(job, argv, job_id):
+    """(argv, record, skip) for the job's backend. posix and windows: argv as it is, no record.
+    docker: `--label lipok.job=<id>`, `--memory <bytes>b` and `--cpus <cpu>` inserted after
+    `docker run` (memory and cpus only when the job has them). wsl: `wsl.exe -d <distro> --exec`
+    in front (--exec: the words reach the program as they are, no shell in the distro); when systemctl --user answers inside the distro, the words run under `systemd-run
+    --user --scope --quiet --unit=lipok-<id> -p MemoryMax=<bytes> -p CPUQuota=<cpu*100>% --`,
+    otherwise unchanged with `skip`, the reason. The record is what the ledger entry and the
+    history line carry as backend_limit."""
+    lim = job.get("backend_limits") or {}
+    mem, cpus = lim.get("memory_bytes"), lim.get("cpus")
+    if job["backend"] == "docker":
+        label = f"{DOCKER_LABEL}={job_id}"
+        flags = ["--label", label] + (["--memory", f"{mem}b"] if mem else []) \
+            + (["--cpus", f"{cpus:g}"] if cpus else [])
+        rec = {"backend": "docker", "label": label, "memory_bytes": mem, "cpus": cpus,
+               "enforced": True}
+        return argv[:2] + flags + argv[2:], rec, None
+    if job["backend"] != "wsl":
+        return argv, None, None
+    distro = job["distro"]
+    head = [wsl_program(), "-d", distro, "--exec"]
+    rec = {"backend": "wsl", "distro": distro, "memory_bytes": mem, "cpus": cpus}
+    skip = wsl_scope_skip(head, distro) if (mem or cpus) else "the job has no memory or cpu number"
+    if skip:
+        rec.update(enforced=False, skipped=skip)
+        return head + argv, rec, skip
+    unit = f"lipok-{job_id}"
+    props = (["-p", f"MemoryMax={mem}"] if mem else []) \
+        + (["-p", f"CPUQuota={max(1, round(cpus * 100))}%"] if cpus else [])
+    rec.update(enforced=True, unit=f"{unit}.scope")
+    return (head + ["systemd-run", "--user", "--scope", "--quiet", f"--unit={unit}"] + props
+            + ["--"] + argv), rec, None
+
+
 def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s, admission=None,
             stop=None, adhoc=None):
     """Run the job once as its parent: the ledger entry, the spawn, the heartbeat, the timeout,
@@ -4074,7 +4344,8 @@ def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s, a
             return cpu
 
     limits, mem = None, {}
-    if job.get("mem_limit_bytes"):
+    # a docker or wsl job's memory number goes to its backend (backend_argv), not to the client
+    if job.get("mem_limit_bytes") and job["backend"] in ("posix", "windows"):
         skip = runner.memory_limit_skip()
         if skip:
             _say(f"HUB RUN memory limit skipped: {skip}")
@@ -4099,6 +4370,11 @@ def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s, a
             pathlib.Path(control, "started").write_text("started\n", encoding="utf-8")
         sha = _head_sha(cwd)
         os.makedirs(os.path.dirname(os.path.abspath(output)), exist_ok=True)
+        argv, blim, skip = backend_argv(job, argv, job_id)
+        if skip:
+            _say(f"HUB RUN wsl limit skipped: {skip}")
+        if blim is not None:
+            mem["backend_limit"] = blim   # carried in the entry and the line as mem_limit is
         if admission is None:
             entry = {"schema": RUN_SCHEMA, "job": job_id, "repo": job["repo"],
                      "job_name": job["job"], "class": job["class"], "vector": job["vector"],
@@ -4115,7 +4391,7 @@ def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s, a
                 if stopped():
                     was_stopped = True
                 else:
-                    handle = runner.spawn(argv, cwd, job["env"] or None, limits, job=job_id,
+                    handle = runner.spawn(argv, cwd, backend_env(job), limits, job=job_id,
                                           output=output)
             except OSError as e:
                 _say(f"HUB RUN the job could not start: {e}")
@@ -4123,6 +4399,12 @@ def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s, a
                     mem["mem_limit"] = {"bytes": limits["memory_bytes"], "enforced": False,
                                         "skipped": f"the job could not start: {e}"}
                     entry["mem_limit"] = mem["mem_limit"]
+                if blim is not None and blim["enforced"]:
+                    for k in ("label", "unit"):
+                        blim.pop(k, None)
+                    blim.update(enforced=False, skipped=f"the job could not start: {e}")
+                    entry["backend_limit"] = blim
+                if limits is not None or blim is not None:
                     note(entry)
             start = time.monotonic()
             if handle is not None:
@@ -4176,13 +4458,15 @@ def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s, a
                     peak_commit = u["peak_commit_bytes"]
                 except (OSError, ValueError, KeyError) as e:
                     _say(f"HUB RUN no usage reading: {e}")
-                if job["cleanup"]["container_label"]:
+                if job["cleanup"]["container_label"] or job["backend"] == "docker":
                     try:
                         lines = runner.cleanup({"id": job_id, "cleanup": []})
                     except Exception as e:
                         lines = [f"FAILED cleanup: {type(e).__name__}: {e}"]
                     for line in lines:
                         _say(f"CLEANUP {line}")
+                if blim is not None and blim.get("unit"):
+                    _say(f"CLEANUP {wsl_stop_unit(argv[:4], blim['unit'])}")
         if not os.path.exists(output):
             pathlib.Path(output).write_bytes(b"")
         last = _last_line(output)

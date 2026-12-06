@@ -1006,6 +1006,202 @@ elif check == "spawn-limits":
     assert rec["verdict"] == "FAIL" and rec["exit"] is None, rec
     assert rec["mem_limit"] == {"bytes": 2**28, "enforced": False,
                                 "skipped": "the job could not start: stub cannot start"}, rec
+elif check == "backends":
+    # <dir> <hub copy>: docker and wsl jobs through `hub run` with a fake docker and a fake
+    # wsl.exe first on PATH (each records its argv; no real Docker or WSL is ever reached): the
+    # hub's flags after `docker run`, the label cleanup that stops only the job's own container,
+    # the wsl scope wrap when systemctl --user answers and the named skip when it does not, the
+    # records in history and hub why; a posix/windows job is untouched (no backend_limit, no
+    # docker call). wsl runs through run_job in-process too, so its argv is checked on every OS.
+    import io, json, pathlib, shutil, subprocess, time
+    home, hub = expected[0], expected[1]
+    os.environ["LIPOK_HOME"] = home
+    fb = os.path.join(home, "fakebin")
+    os.makedirs(fb, exist_ok=True)
+    os.makedirs(os.path.join(home, "projects", "o-d"), exist_ok=True)
+    log, state = os.path.join(fb, "calls.log"), os.path.join(fb, "containers.json")
+    FOREIGN = "f0" * 32
+    fake = os.path.join(fb, "fake_cli.py")
+    open(fake, "w").write(
+        "import json, os, sys, time\n"
+        "d = os.path.dirname(os.path.abspath(__file__))\n"
+        "name, args = sys.argv[1], sys.argv[2:]\n"
+        "open(os.path.join(d, 'calls.log'), 'a').write(json.dumps([name] + args) + '\\n')\n"
+        "st = os.path.join(d, 'containers.json')\n"
+        "cs = json.load(open(st))\n"
+        "if name == 'docker':\n"
+        "    if args[:1] == ['run']:\n"
+        "        label = args[args.index('--label') + 1]\n"
+        "        cs.append({'id': __import__('hashlib').sha256(label.encode()).hexdigest(), 'label': label}); json.dump(cs, open(st, 'w'))\n"
+        "        if os.environ.get('FAKE_DOCKER_RUN') == 'sleep': time.sleep(30)\n"
+        "        print('GATE PASS'); sys.exit(0)\n"
+        "    if args[:4] == ['ps', '-q', '--no-trunc', '--filter'] and len(args) == 5:\n"
+        "        print('\\n'.join(c['id'] for c in cs if 'label=' + c['label'] == args[4])); sys.exit(0)\n"
+        "    if args[:1] == ['stop'] and len(args) == 2:\n"
+        "        json.dump([c for c in cs if c['id'] != args[1]], open(st, 'w')); print(args[1]); sys.exit(0)\n"
+        "    sys.exit(9)\n"
+        "if args[:3] == ['-d', os.environ.get('FAKE_WSL_DISTRO', 'Ubuntu'), '--exec']:\n"
+        "    inner = args[3:]\n"
+        "    if inner == ['systemctl', '--user', 'show-environment']:\n"
+        "        sys.exit(0 if os.environ.get('FAKE_WSL_SYSTEMD') == 'on' else 1)\n"
+        "    if inner[:3] == ['systemctl', '--user', 'stop']: sys.exit(int(os.environ.get('FAKE_WSL_STOP', '0')))\n"
+        "    open(os.path.join(d, 'wslenv.txt'), 'w').write(os.environ.get('WSLENV', '<unset>'))\n"
+        "    print('GATE PASS'); sys.exit(0)\n"
+        "sys.exit(9)\n")
+    for n, prog_name in (("docker", "docker"), ("wsl", "wsl.exe")):
+        if sys.platform == "win32":
+            open(os.path.join(fb, n + ".bat"), "w").write('@"%s" -I "%s" %s %%*\n' % (sys.executable, fake, n))
+        else:
+            sh = os.path.join(fb, prog_name)
+            open(sh, "w").write('#!/bin/sh\nexec "%s" -I "%s" %s "$@"\n' % (sys.executable, fake, n))
+            os.chmod(sh, 0o755)
+    os.environ["PATH"] = fb + os.pathsep + os.environ["PATH"]
+    # the fakes, never the real programs, are what the hub and the runner find
+    found = [shutil.which("docker"), m.wsl_program()]
+    assert all(f and os.path.dirname(os.path.abspath(f)) == os.path.abspath(fb) for f in found), found
+    def reset(foreign=True):
+        json.dump([{"id": FOREIGN, "label": "lipok.job=h-20200101-000000-ffffff"}] if foreign else [], open(state, "w"))
+        if os.path.exists(log):
+            os.remove(log)
+    def calls():
+        return [json.loads(l) for l in open(log).read().splitlines()] if os.path.exists(log) else []
+    py = sys.executable.replace("\\", "/")
+    data = {"repo": "o/d", "jobs": {
+        "dk": {"class": "build-gate", "backend": "docker", "cmd": "docker run --rm -e A=1 img:1 make test",
+               "result": {"exit_code": True, "last_line": "GATE PASS"}},
+        "dkslow": {"class": "office", "backend": "docker", "cmd": "docker run img", "mem_limit": 0.5, "timeout_min": 1},
+        "wl": {"class": "office", "backend": "wsl", "distro": "Ubuntu", "cmd": "make test", "cpu": 1.5, "mem_limit": 0.5,
+               "env": {"WLVAR": "x"}},
+        "plain": {"class": "office", "backend": "windows" if os.name == "nt" else "posix",
+                  "cmd": "'%s' -I -c \"print('GATE PASS')\"" % py}}}
+    assert m.check_hub(data, "o/d") == [], m.check_hub(data, "o/d")
+    open(os.path.join(home, "projects", "o-d", "hub.json"), "w").write(json.dumps(data))
+    def hist(name):
+        return [json.loads(l) for f in sorted(pathlib.Path(home, "hub", "history").glob("*.jsonl"))
+                for l in f.read_text(encoding="utf-8").splitlines() if json.loads(l)["job_name"] == name][-1]
+    def run(job, *extra, env=None):
+        e = dict(os.environ, **(env or {}))
+        r = subprocess.run([sys.executable, "-I", hub, "run", "--repo", "o/d", "--job", job, *extra],
+                           cwd=home, env=e, capture_output=True, text=True, timeout=120)
+        return r.returncode, r.stdout + r.stderr
+    GiB = 1024 ** 3
+    # docker: the hub's flags right after `run`; the job's own words after them, unchanged
+    reset()
+    rc, out = run("dk")
+    rec = hist("dk")
+    jid = rec["job"]
+    label = "lipok.job=" + jid
+    assert rc == 0 and rec["verdict"] == "PASS", (rc, out)
+    got = calls()
+    assert got[0] == ["docker", "run", "--label", label, "--memory", "%db" % (3 * GiB), "--cpus", "4",
+                      "--rm", "-e", "A=1", "img:1", "make", "test"], got
+    # cleanup: listed by its own label, its own container stopped; the foreign one never
+    rest = got[1:]
+    assert rest[0] == ["docker", "ps", "-q", "--no-trunc", "--filter", "label=" + label], rest
+    stops = [c for c in rest if c[1] == "stop"]
+    assert len(stops) == 1 and stops[0][2] != FOREIGN and len(rest) == 2, rest
+    assert [c["id"] for c in json.load(open(state))] == [FOREIGN], "the foreign container was touched"
+    assert not any(w in ("prune", "rm", "volume", "kill", "system") for c in got for w in c), got
+    assert rec["backend_limit"] == {"backend": "docker", "label": label, "memory_bytes": 3 * GiB, "cpus": 4,
+                                    "enforced": True}, rec
+    assert "mem_limit" not in rec, rec
+    assert "CLEANUP OK stop container" in out, out
+    w = subprocess.run([sys.executable, "-I", hub, "why", jid], capture_output=True, text=True, env=dict(os.environ))
+    assert "docker limits: memory 3 GB, cpus 4, label " + label in w.stdout, w.stdout
+    # a killed client (timeout) leaves its container running: the label stops it
+    reset(foreign=False)
+    rc, out = run("dkslow", env={"FAKE_DOCKER_RUN": "sleep", "LIPOK_HUB_TIMEOUT_S": "2"})
+    rec = hist("dkslow")
+    assert rc == 5 and rec["reason"] == "timeout", (rc, out)
+    assert calls()[0][:6] == ["docker", "run", "--label", "lipok.job=" + rec["job"], "--memory", "%db" % (GiB // 2)], calls()
+    assert json.load(open(state)) == [], "the job's own container outlived the cleanup"
+    # an ad-hoc command for a docker job is a `docker run` without the hub's options, or refused
+    reset()
+    for adhoc in (["echo", "x"], ["docker", "run", "--memory", "1g", "img"], ["docker", "ps"]):
+        rc, out = run("dk", "--", *adhoc)
+        assert rc == 4 and out.splitlines()[-1].startswith("REFUSED job dk runs on the docker backend"), (adhoc, out)
+    assert calls() == [], calls()
+    # posix/windows: as before - no backend_limit, docker never called, cleanup off
+    reset()
+    rc, out = run("plain")
+    rec = hist("plain")
+    assert rc == 0 and "backend_limit" not in rec and calls() == [], (rc, out, rec, calls())
+    # wsl: argv built by run_job on every OS (the CLI refuses wsl off Windows)
+    runner = m._runner()
+    err, so = sys.stderr, sys.stdout
+    entries, real = [], runner.spawn
+    def spy(cmd, cwd, env, limits, *, job, output):   # the ledger entry as the job starts
+        assert limits is None, limits   # a wsl job's memory goes to its scope, not the client
+        led = pathlib.Path(home, "hub", "ledger", job + ".json")
+        entries.append(json.loads(led.read_text(encoding="utf-8")))
+        return real(cmd, cwd, env, limits, job=job, output=output)
+    runner.spawn = spy
+    def job_run(name, env, i):
+        os.environ.update(env)
+        job = m.resolve_job(data, "o/d", name)
+        jid = "h-20260101-00010%d-abcdef" % i
+        sys.stderr, sys.stdout = io.StringIO(), io.TextIOWrapper(io.BytesIO())
+        try:
+            rc = m.run_job(job, ["make", "test"], os.path.join(home, "wl%d.txt" % i), jid, None, time.time(), None, 30)
+            said = sys.stderr.getvalue()
+        finally:
+            sys.stderr, sys.stdout = err, so
+        return rc, said, jid
+    reset()
+    rc, said, wj = job_run("wl", {"FAKE_WSL_SYSTEMD": "on", "WSLENV": "PREV/p"}, 1)
+    got = calls()
+    unit = "lipok-" + wj
+    assert rc == 0, said
+    assert got == [["wsl", "-d", "Ubuntu", "--exec", "systemctl", "--user", "show-environment"],
+                   ["wsl", "-d", "Ubuntu", "--exec", "systemd-run", "--user", "--scope", "--quiet", "--unit=" + unit,
+                    "-p", "MemoryMax=%d" % (GiB // 2), "-p", "CPUQuota=150%", "--", "make", "test"],
+                   ["wsl", "-d", "Ubuntu", "--exec", "systemctl", "--user", "stop", unit + ".scope"]], got
+    assert "CLEANUP OK stop " + unit + ".scope\n" in said and "limit skipped" not in said, said
+    # the job's env and LIPOK_JOB reach the distro: named in WSLENV, after the inherited one
+    assert open(os.path.join(fb, "wslenv.txt")).read() == "PREV/p:WLVAR:LIPOK_JOB", open(os.path.join(fb, "wslenv.txt")).read()
+    rec = hist("wl")
+    assert rec["backend_limit"] == {"backend": "wsl", "distro": "Ubuntu", "memory_bytes": GiB // 2, "cpus": 1.5,
+                                    "enforced": True, "unit": unit + ".scope"}, rec
+    assert "mem_limit" not in rec and entries[-1]["backend_limit"] == rec["backend_limit"], (rec, entries)
+    reset()
+    rc, said, wj = job_run("wl", {"FAKE_WSL_SYSTEMD": "off"}, 2)
+    got = calls()
+    why = "systemctl --user does not answer in Ubuntu (exit 1)"
+    assert rc == 0 and got == [["wsl", "-d", "Ubuntu", "--exec", "systemctl", "--user", "show-environment"],
+                               ["wsl", "-d", "Ubuntu", "--exec", "make", "test"]], (said, got)
+    assert "HUB RUN wsl limit skipped: " + why + "\n" in said and "CLEANUP" not in said, said
+    rec = hist("wl")
+    assert rec["backend_limit"] == {"backend": "wsl", "distro": "Ubuntu", "memory_bytes": GiB // 2, "cpus": 1.5,
+                                    "enforced": False, "skipped": why}, rec
+    assert entries[-1]["backend_limit"] == rec["backend_limit"], entries
+    # a reaped entry's recovered line keeps the record
+    ent = dict(entries[-1], job="h-20260101-000300-abcdef", pid=1)
+    got = m.recover_history(pathlib.Path(home, "hub"), ent)
+    assert got["recovered"] is True and got["backend_limit"] == rec["backend_limit"], got
+    w = subprocess.run([sys.executable, "-I", hub, "why", wj], capture_output=True, text=True, env=dict(os.environ))
+    assert "wsl (Ubuntu) limits: memory 0.5 GB, cpus 1.5, skipped: " + why in w.stdout, w.stdout
+    # a client that cannot start: the limits are never recorded as enforced
+    dj = m.resolve_job(data, "o/d", "dk")
+    sys.stderr, sys.stdout = io.StringIO(), io.TextIOWrapper(io.BytesIO())
+    try:
+        m.run_job(dj, ["no-such-docker-lipok-test", "run", "img"], os.path.join(home, "dkno.txt"),
+                  "h-20260101-000400-abcdef", None, time.time(), None, 30)
+    finally:
+        sys.stderr, sys.stdout = err, so
+    rec = hist("dk")
+    assert rec["exit"] is None and rec["backend_limit"]["enforced"] is False and "label" not in rec["backend_limit"], rec
+    assert rec["backend_limit"]["skipped"].startswith("the job could not start: "), rec
+    # the CLI: wsl runs on Windows only; there the same argv reaches the fake
+    reset()
+    rc, out = run("wl", env={"FAKE_WSL_SYSTEMD": "on", "FAKE_WSL_STOP": "5"})
+    if os.name == "nt":
+        rec = hist("wl")
+        assert rc == 0 and calls()[1][4:6] == ["systemd-run", "--user"] and calls()[1][-3:] == ["--", "make", "test"], (out, calls())
+        assert rec["backend_limit"]["enforced"] is True, rec
+        assert "CLEANUP OK stop lipok-%s.scope: ended already" % rec["job"] in out, out
+    else:
+        assert rc == 4 and out.splitlines()[-1] == ("REFUSED job wl runs on the wsl backend, which needs wsl.exe "
+                                                    "(Windows); this machine's is posix") and calls() == [], (out, calls())
 elif check == "config-fixture":
     # <dir>: hub.json rules on parsed data (one break per rule, each refused with its own
     # reason), the resolved job, and load_job on files in <dir> (a home of its own).
@@ -1082,6 +1278,33 @@ elif check == "config-fixture":
     assert type(m.resolve_job(ml, "o/r", "vm")["mem_limit_bytes"]) is int
     ml["jobs"]["quick"]["mem_limit"] = 2 ** -10   # exactly 1 MiB: the floor itself passes
     assert m.check_hub(ml, "o/r") == [] and m.resolve_job(ml, "o/r", "quick")["mem_limit_bytes"] == 2 ** 20
+    # docker and wsl: the backend choice is the opt-in; posix and windows jobs carry no backend
+    # limits; a docker or wsl job's memory is its mem_limit, else its ws_gb; cpus the vector's
+    assert all(m.resolve_job(base, "o/r", n)["backend_limits"] is None and m.resolve_job(base, "o/r", n)["distro"] is None
+               for n in base["jobs"])
+    be = copy.deepcopy(base)
+    be["jobs"].update({
+        "dk": {"class": "build-gate", "backend": "docker", "cmd": "docker run --rm -e X=1 -v a:/b --label team=x img:1 make --memory 2g -m 1"},
+        "dkauto": {"class": "build-gate", "backend": "docker", "cmd": "/usr/bin/docker run img", "mem_limit": "auto", "cpu": 1.5},
+        "dkbench": {"class": "bench", "backend": "docker", "cmd": "docker.exe run -it img"},
+        "dkzero": {"class": "office", "backend": "docker", "cmd": "docker run -- img", "ws_gb": 0},
+        "wl": {"class": "vm-gate", "backend": "wsl", "distro": "Ubuntu-24.04", "cmd": "make test"},
+        "wlmem": {"class": "office", "backend": "wsl", "distro": "deb", "cmd": "x", "mem_limit": 0.5}})
+    assert m.check_hub(be, "o/r") == [], m.check_hub(be, "o/r")
+    got = {n: m.resolve_job(be, "o/r", n)["backend_limits"] for n in ("dk", "dkauto", "dkbench", "dkzero", "wl", "wlmem")}
+    assert got == {"dk": {"memory_bytes": 3 * GiB, "cpus": 4}, "dkauto": {"memory_bytes": 7 * GiB, "cpus": 1.5},
+                   "dkbench": {"memory_bytes": None, "cpus": None}, "dkzero": {"memory_bytes": None, "cpus": 1},
+                   "wl": {"memory_bytes": 4 * GiB, "cpus": 4}, "wlmem": {"memory_bytes": GiB // 2, "cpus": 1}}, got
+    assert m.resolve_job(be, "o/r", "wl")["distro"] == "Ubuntu-24.04" and m.resolve_job(be, "o/r", "dkauto")["mem_limit_bytes"] == 7 * GiB
+    # the options the hub owns are read before the image only; the job's own others pass
+    own = lambda c: m.docker_owned_options(c.split())
+    assert own("docker run img --memory 2g --cpus 1 -m 1 -l lipok.job=x") == []
+    assert own("docker run --label other=1 -l team -e M=1 img") == []
+    assert own("docker run -e X --memory 1g img") == ["--memory"]
+    assert own("docker run --memory") == ["--memory"]   # no image: every word is an option
+    assert own("docker run -m1g --cpus 2 --label lipok.job=a img") == ["-m", "--cpus", "--label lipok.job"]
+    assert own("docker run -- --memory img") == []
+    assert own("docker run --name n -itm 1g img") == ["-m"]
     v4 = copy.deepcopy(base); v4["jobs"]["gate"]["timeout_min"] = 5.0
     assert m.check_hub(v4, "o/r") == [] and type(m.resolve_job(v4, "o/r", "gate")["timeout_min"]) is int
     v2 = copy.deepcopy(base); del v2["jobs"]["vm"]["pool"]
@@ -1112,7 +1335,27 @@ elif check == "config-fixture":
         ("class-list", J(**{"class": ["x"]}), "jobs.gate.class: a list is not a class"),
         ("class-object", J(**{"class": {}}), "jobs.gate.class: an object is not a class"),
         ("backend", J(backend="vms"), "jobs.gate.backend: 'vms' is not a backend"),
-        ("backend-later", J(backend="docker"), "jobs.gate.backend: docker is not built yet"),
+        ("backend-later", J(backend="gha"), "jobs.gate.backend: gha is not built yet"),
+        ("docker-not-run", J(backend="docker"), "jobs.gate.cmd: the docker backend runs `docker run ...`; this cmd does not start with it"),
+        ("docker-pull", J(backend="docker", cmd="docker pull img"), "the docker backend runs `docker run ...`"),
+        ("docker-alone", J(backend="docker", cmd="docker"), "the docker backend runs `docker run ...`"),
+        ("docker-memory", J(backend="docker", cmd="docker run --rm --memory 2g img"), "jobs.gate.cmd: --memory is set by the hub for a docker job"),
+        ("docker-memory-eq", J(backend="docker", cmd="docker run --memory=2g img"), "--memory is set by the hub"),
+        ("docker-m", J(backend="docker", cmd="docker run -m 2g img"), "jobs.gate.cmd: -m is set by the hub"),
+        ("docker-m-group", J(backend="docker", cmd="docker run -itm2g img"), "-m is set by the hub"),
+        ("docker-cpus", J(backend="docker", cmd="docker run --cpus=2 img"), "--cpus is set by the hub"),
+        ("docker-cpu-quota", J(backend="docker", cmd="docker run --cpu-quota 50000 img"), "--cpu-quota is set by the hub"),
+        ("docker-label", J(backend="docker", cmd="docker run --label lipok.job=x img"), "--label lipok.job is set by the hub"),
+        ("docker-label-eq", J(backend="docker", cmd="docker run --label=lipok.job img"), "--label lipok.job is set by the hub"),
+        ("docker-label-l", J(backend="docker", cmd="docker run -l lipok.job=x img"), "-l lipok.job is set by the hub"),
+        ("docker-split", J(backend="docker", cmd="docker run 'img"), "jobs.gate.cmd: cannot be split"),
+        ("docker-mem-floor", J(backend="docker", cmd="docker run img", mem_limit=0.004), "jobs.gate: the docker memory limit comes to 4294967 bytes (mem_limit, else ws_gb); docker takes at least 6 MiB"),
+        ("docker-ws-floor", J(backend="docker", cmd="docker run img", ws_gb=0.001), "docker takes at least 6 MiB"),
+        ("wsl-no-distro", J(backend="wsl"), "jobs.gate.distro: the wsl backend needs a distro name (letters, digits, '.', '_' and '-'), not None"),
+        ("wsl-bad-distro", J(backend="wsl", distro="a b"), "jobs.gate.distro: the wsl backend needs a distro name"),
+        ("wsl-distro-dot", J(backend="wsl", distro=".x"), "jobs.gate.distro: the wsl backend needs a distro name"),
+        ("wsl-distro-type", J(backend="wsl", distro=["U"]), "jobs.gate.distro: the wsl backend needs a distro name"),
+        ("distro-not-wsl", J(distro="Ubuntu"), "jobs.gate.distro: only a wsl job names a distro"),
         ("backend-missing", drop("backend"), "jobs.gate.backend: None"),
         ("cmd-missing", drop("cmd"), "jobs.gate.cmd: a one-line command, not null"),
         ("cmd-lines", J(cmd="a\nb"), "jobs.gate.cmd: a one-line command, not a string with a line break"),
@@ -1843,6 +2086,8 @@ t why-acquired-alone 0 "WHY acq-only owner=none queued=0" -- python -I "$T/alone
 t config-fixture 0 "OK config-fixture" -- "${P[@]}" config-fixture "$T/config"
 mkdir -p "$T/pinhome"
 t spawn-limits 0 "OK spawn-limits" -- "${P[@]}" spawn-limits "$T/pinhome"
+mkdir -p "$T/behome"
+t backends 0 "OK backends" -- "${P[@]}" backends "$T/behome" "$T/a b/lipok_hub.py"
 CU="USAGE hub config-check --repo R [--json]"
 CD="$LIPOK_HOME/projects/o-r"; mkdir -p "$CD"
 # the path as the hub prints it (Python's as_posix), whatever form the test dir was given in

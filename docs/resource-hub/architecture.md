@@ -63,7 +63,7 @@ they may use*, and *what their result is worth*.
    │                    queue/ (waiters), ledger/ (running reservations)
    ├─ Lifecycle ─────── the job's process tree (Windows Job Object / process group),
    │                    PID + start time, heartbeat, timeout, cleanup on any exit
-   ├─ Backends ──────── windows · posix (wsl · docker · gha: not built in v1)
+   ├─ Backends ──────── windows · posix · docker · wsl (gha: not built in v1)
    ├─ Result ────────── exit code + expected last line + commit SHA
    │                    → history record (gate-run adds the tree check and gate-result.json;
    │                      a GitHub commit status is not built in v1)
@@ -214,7 +214,7 @@ reservation is live, and holds the scheduler closed while it runs, so its number
   |---|---|---|
   | a daemon the job *connected to* but did not start | it runs in another process tree | jobs use an isolated daemon (their own tool home, or incompatible JVM args) or none; `hub status --unmanaged` lists foreign daemons |
   | containers | `docker run` is only a client; the container lives in the Docker VM and survived the job in both attached and `-d` modes | `--label lipok.job=<id>`; stop by label on exit; reap by label after a crash |
-  | daemonised processes in WSL (`setsid`, `nohup`, services) | they survive `wsl.exe`'s death | the WSL backend records a process group inside the VM and kills it on exit |
+  | daemonised processes in WSL (`setsid`, `nohup`, services) | they survive `wsl.exe`'s death | where systemd is on, the job runs in its own `systemd-run --user` scope, stopped by its unit name on exit; elsewhere they outlive it (a process group or PID file inside the VM is not built in v1) |
   | shared machine services a job may start on first use (a device-bridge server, a language server) | if started inside the job, closing the job kills them for every other user | started by the job's caller *outside* any job before the job runs; the runner never starts or stops them, and a job never owns them (a `machine_services` declaration that starts them is not built in v1) |
   | a process that demands breakaway | without `BREAKAWAY_OK` its creation fails | the job fails with a named reason; the hub never grants breakaway |
   | everything already running before the job | not its descendants | never touched |
@@ -326,13 +326,15 @@ outside any job.
 |---|---|---|---|---|
 | `windows` | native processes; Git Bash scripts | Job Object | exact per job (CPU, peak commit); working set sampled | Job memory limit (phase 4, opt-in) |
 | `posix` | native processes on Linux and other POSIX systems | new session and process group | best effort over the live group; working set sampled | — |
-| `wsl` | `wsl.exe -d <distro> -- setsid …`; PID file inside the distro | process group in the VM; `wsl.exe` in the host Job Object | counted against the `wsl-vm` pool; per-job only with cgroups | `systemd-run` scope `MemoryMax` where systemd is on |
+| `wsl` | `wsl.exe -d <distro> --exec …` (the job's env named in `WSLENV`) | its scope unit where systemd is on; `wsl.exe` in the host Job Object | counted against the `wsl-vm` pool; per-job only with cgroups | `systemd-run` scope `MemoryMax` where systemd is on |
 | `docker` | `docker run --label lipok.job=<id>` | the label | `docker stats` by label | `--memory`, `--cpus` |
 | `gha` | nothing local: defers to cloud CI | — | the run's duration from `gh` | — |
 
-`windows` and `posix` are built; `wsl`, `docker` and `gha` are **not built in v1**, and
-`hub config-check` refuses them. A job runs only on its machine's backend (`windows` on Windows,
-`posix` elsewhere).
+`windows`, `posix`, `docker` and `wsl` are built; `gha` is **not built in v1**, and
+`hub config-check` refuses it. A `docker` or `wsl` job opts in by its backend: the hub adds the
+label and the limits to its client's command (`hub run`'s docstring, "backends"); an OOM inside
+them is not read back, and the wsl backend's PID file and `docker stats` accounting are not built
+in v1. Windows runs `windows`, `docker` and `wsl` jobs; elsewhere `posix` and `docker`.
 
 **Placement follows the project, not the other way round.** A project runs where its tools
 already live. The hub never moves a project into WSL or Docker on its own.
