@@ -82,19 +82,24 @@ def lipok_home():
 
 def load_hub():
     """lipok_hub.py from this folder, loaded by path (-I leaves this folder off sys.path), or the
-    reason it could not be. Importing it has no side effects (its docstring says so)."""
+    reason it could not be. Importing it has no side effects (its docstring says so); no bytecode
+    is written beside it."""
     path = pathlib.Path(os.path.abspath(__file__)).parent / "lipok_hub.py"
+    keep = sys.dont_write_bytecode
     try:
         spec = importlib.util.spec_from_file_location("lipok_hub", path)
         if spec is None or spec.loader is None:
             return None, f"{path.name} not found"
         mod = importlib.util.module_from_spec(spec)
+        sys.dont_write_bytecode = True
         spec.loader.exec_module(mod)
         if not isinstance(getattr(mod, "CLASSES", None), dict):
             return None, f"{path.name} has no CLASSES"
         return mod, None
     except Exception as e:   # a missing or broken file degrades the drift section, nothing more
         return None, f"{path.name} could not be loaded ({type(e).__name__})"
+    finally:
+        sys.dont_write_bytecode = keep
 
 
 def when(v):
@@ -127,7 +132,10 @@ def num(v):
     """A finite number from the files, or None (booleans and strings are not numbers)."""
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
-    return v if math.isfinite(v) else None
+    try:
+        return v if math.isfinite(v) else None
+    except OverflowError:   # an integer too large for a float
+        return None
 
 
 def word(v):
@@ -148,7 +156,7 @@ def read_jsonl(path, notes):
                     continue
                 try:
                     rec = json.loads(line)
-                except ValueError:
+                except (ValueError, RecursionError):   # RecursionError: nesting too deep
                     bad += 1
                     continue
                 if not isinstance(rec, dict):
@@ -184,7 +192,7 @@ def load(home, since, until):
     for p, _ in _files(hub / "ledger", re.compile(r".+\.json"), notes):
         try:
             rec = json.loads(p.read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             rec = None
         if isinstance(rec, dict) and schema1(rec):
             ledger.append(rec)
@@ -470,13 +478,16 @@ def secs(v):
     return f"{v}s" if v < 120 else f"{v // 60}m{v % 60:02d}s" if v < 7200 else f"{v // 3600}h{v % 3600 // 60:02d}m"
 
 
-def table(headers, rows, cls=None):
+def table(headers, rows):
+    """A table; a cell given as (value, css class) gets that class when the class is not empty."""
+    def cell(c):
+        if isinstance(c, tuple) and c[1]:
+            return f'<td class="{esc(c[1])}">{esc(c[0])}</td>'
+        return f"<td>{esc(c[0] if isinstance(c, tuple) else c)}</td>"
     head = "".join(f"<th>{esc(h)}</th>" for h in headers)
-    body = "".join("<tr>" + "".join(
-        f'<td class="{esc(c[1])}">{esc(c[0])}</td>' if isinstance(c, tuple) else f"<td>{esc(c)}</td>"
-        for c in r) + "</tr>" for r in rows)
-    return (f'<div class="scroll"><table{f" class={chr(34)}{esc(cls)}{chr(34)}" if cls else ""}>'
-            f"<thead><tr>{head}</tr></thead><tbody>{body}</tbody></table></div>")
+    body = "".join("<tr>" + "".join(cell(c) for c in r) + "</tr>" for r in rows)
+    return (f'<div class="scroll"><table><thead><tr>{head}</tr></thead>'
+            f"<tbody>{body}</tbody></table></div>")
 
 
 def nodata(why):
@@ -487,7 +498,7 @@ def more(shown, total, what):
     return f'<p class="muted">{esc(shown)} of {esc(total)} {esc(what)} shown</p>' if total > shown else ""
 
 
-def chart(points, series, title, top=None):
+def chart(points, series, title):
     """An inline SVG line chart of `series` [(key, label, css class)] over points' t, in GB."""
     w, h, left, bottom, pad = 720, 220, 52, 26, 8
     xs = [p["t"] for p in points]
@@ -495,7 +506,7 @@ def chart(points, series, title, top=None):
     if not vals:
         return ""
     t0, t1 = xs[0], xs[-1] if xs[-1] > xs[0] else xs[0] + 1
-    vmax = max(vals + ([top] if top else [])) / GB * 1.05 or 1
+    vmax = max(vals) / GB * 1.05 or 1
     x = lambda t: left + (t - t0) / (t1 - t0) * (w - left - pad)   # noqa: E731
     y = lambda v: pad + (1 - v / GB / vmax) * (h - pad - bottom)   # noqa: E731
     out = [f'<svg viewBox="0 0 {w} {h}" role="img" aria-label="{esc(title)}">']
@@ -579,6 +590,7 @@ def render(rec):
             rows += [(u, "", "", "", ("unreadable", "bad"), "", "") for u in j["unreadable"]]
             out.append(table(["job", "repo", "job / holder", "class", "kind", "started",
                               "heartbeat age"], rows))
+            out.append(more(min(len(j["running"]), TABLE_ROWS), len(j["running"]), "running entries"))
         else:
             out.append(nodata("the ledger is empty"))
         out.append("<h3>By repo and class</h3>")

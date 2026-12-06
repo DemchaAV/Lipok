@@ -131,11 +131,13 @@ elif case == "garbage":   # binary junk, a folder where a samples file should be
         f.write(json.dumps(sample(now - timedelta(minutes=2), procs=odd)).encode() + b"\n")
         f.write(json.dumps(dict(sample(now), t="3500-01-01T00:00:00Z")).encode() + b"\n")
         f.write(json.dumps(dict(sample(now - timedelta(minutes=3)), schema=True)).encode() + b"\n")
+        f.write(b"[" * 200000 + b"]" * 200000 + b"\n")   # nesting too deep for json.loads
+    put("ledger/h-deep.json", ["[" * 200000 + "]" * 200000])
     os.makedirs(os.path.join(hub, day(now - timedelta(days=1))))
     put("samples/notes.jsonl", [sample(now)])
     # a lone surrogate in a name (a non-UTF-8 name on POSIX reaches the files this way)
     put(month(now), ['{"schema":1,"job":"h-1","class":"build-gate","ended":"not a time"}',
-                     json.dumps(dict(hist(2, ago_h=0, job="bad\udcffname"), wait_s="ten", duration_s=None, peak_ws=True))])
+                     json.dumps(dict(hist(2, ago_h=0, job="bad\udcffname"), wait_s="ten", duration_s=10 ** 400, peak_ws=True))])
 PYEOF
 mk() { # mk <case>: a fresh LIPOK_HOME for one case
   export LIPOK_HOME="$T/home-$1"; mkdir -p "$LIPOK_HOME"; python -I "$T/gen.py" "$LIPOK_HOME" "$1"
@@ -241,6 +243,7 @@ elif check == "garbage":
     m = {r["program"]: r for r in rec["mcp"]["programs"]}
     assert m["node"]["instances_max"] == 1 and m["node"]["ws_max"] == 5, m
     assert "bad?name" in page, "a lone surrogate is not replaced"
+    assert rec["jobs"]["unreadable"] == ["h-deep"], rec["jobs"]["unreadable"]
 elif check == "straddle":
     assert rec["sources"]["history"] == 1, rec["sources"]
 elif check == "json-only":
@@ -355,5 +358,7 @@ SECS=$(( $(date +%s) - START ))
 t month-rc 0 "0 REPORT $T/month.html" -- bash -c 'echo "$1 $(tail -1 "$2")"' _ "$MRC" "$T/month.out"
 t month-fast 0 "fast" -- bash -c '[ "$1" -le 20 ] && echo fast || echo "slow $1 s"' _ "$SECS"
 t month-bounded 0 "OK month" -- python -I "$T/check.py" "$T/month.html" "$T/month.out" month "$N" 300000
+# loading lipok_hub.py by path writes no bytecode beside it (-I does not imply -B)
+t no-bytecode 0 "0" -- bash -c 'ls "$1/__pycache__" 2>/dev/null | grep -c "^lipok_hub\." || true' _ "$T/a b"
 echo "hub report: month of $N samples in ${SECS}s, page $(wc -c < "$T/month.html") bytes"
 echo "PASS=$PASS FAIL=$FAIL"
