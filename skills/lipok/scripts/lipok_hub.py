@@ -559,23 +559,27 @@ sha (schema-1 shape, sha 40 hex, verdict PASS, tree.before and tree.after clean,
 equal to the hash the current Lipok profile's gate gets at that sha, gate_config_at, so the
 commit must be in the profile's main_checkout; output a file beside the record with
 output_sha256), and further its job_name equal to <job>, its repo equal to R, and its job id a
-plain id (letters, digits, '.', '_', '-', up to 64); the record read again after the check must
-be the one checked. No Lipok profile for R (none, unreadable, or one for another repository) is
-a refusal too. Each failure is a line `  - <reason>`, the last line `REFUSED <reasons joined by
-"; ">` (exit 4). A record that holds gives the status: context ci.status_context_prefix
-(STATUS_PREFIX = "local/" when absent) followed by <job>, as given; state success (only a PASS
-gets here); description `<record job id> config <first 12 hex of config.sha256>` (no path, no
-secret); target the record's sha exactly. Without --publish nothing is sent: it prints the call,
-`gh api -X POST repos/R/statuses/<sha> -f state=success -f context=<context> -f
-description=<description>` (quoted as a POSIX shell splits it), and last `PUBLISH DRY-RUN
-<context> <sha12>` (exit 0). --publish runs that call (gh, or $LIPOK_GH as verify-pr runs it;
-GH_TIMEOUT_S = 120 s): `PUBLISHED <context> <sha12>` (exit 0), or `PUBLISH FAILED <context>
-<sha12> (gh exit <n>): <the last GH_TAIL = 300 characters of its stderr>` (exit 1), or `PUBLISH
-FAILED <context> <sha12>: cannot run <program>: <error>` when gh cannot start or times out (exit
-1). --json prints the record instead of the two lines (t, repo, job, sha, context, state,
-description, argv, published); a refusal is printed as above. No hub.json: `NO HUB CONFIG
-<path>`; no such job: `NO JOB <job> in <path>` (exit 3); a hub.json that fails config-check:
-`CONFIG FAIL <reasons>` (exit 4). It writes no file.
+plain id (letters, digits, '.', '_', '-', up to 64); the record is read once, and the bytes
+checked are the bytes the status is made from (a copy in a temporary folder, with its output
+file, is what gate_record_failures checks). No Lipok profile for R (none, unreadable, or one for
+another repository) is a refusal too. Each failure is a line `  - <reason>`, the last line
+`REFUSED <reasons joined by "; ">` (exit 4). A record that holds gives the status: context
+ci.status_context_prefix (STATUS_PREFIX = "local/" when absent) followed by <job>, as given;
+state success (only a PASS gets here); description `<record job id> config <first 12 hex of
+config.sha256>` (no path, no secret); target the record's sha exactly. Without --publish nothing
+is sent: it prints the call, `gh api -X POST repos/R/statuses/<sha> -f state=success -f
+context=<context> -f description=<description>` (quoted as a POSIX shell splits it), and last
+`PUBLISH DRY-RUN <context> <sha12>` (exit 0). --publish runs that call (gh, or $LIPOK_GH as
+verify-pr runs it; GH_TIMEOUT_S = 120 s): `PUBLISHED <context> <sha12>` (exit 0), or `PUBLISH
+FAILED <context> <sha12> (gh exit <n>): <the last GH_TAIL = 300 characters of its stderr>` (exit
+1), or `PUBLISH FAILED <context> <sha12>: cannot run <program>: <error>` when gh cannot start or
+times out (exit 1). --json prints the record instead of the two lines (t, repo, job, sha,
+context, state, description, argv, published); a refusal or a PUBLISH FAILED line is printed as
+above, not as JSON. No hub.json: `NO HUB CONFIG <path>`; no such job: `NO JOB <job> in <path>`
+(exit 3); a hub.json that fails config-check: `CONFIG FAIL <reasons>` (exit 4). It writes no
+file but that temporary copy. The status vouches for the Lipok profile's gate at that sha
+(gate-run's record, whose job_name is gate), not for hub.json's cmd of the job; the job's ci
+route is not consulted.
 
 Importing this module is safe on every OS and under `python -I`: it imports nothing from
 lipok.py or lipok_runner.py at import time and no Windows-only module.
@@ -3228,7 +3232,10 @@ def publish_refusals(repo, job, data, path):
     """Why `job` of `repo` (its passed hub.json `data`) may not publish the record at `path`:
     (reasons, record). The config gates first (ci, publish_status: no record is read without
     them), then the Lipok profile, then lipok.py's gate_record_failures with head = the record's
-    own sha, then the record's job_name and repo, and a job id fit for a status description."""
+    own sha, then the record's job_name and repo, and a job id fit for a status description.
+    The record is read once: its bytes (and the output file it names) are copied into a temporary
+    folder, gate_record_failures checks that copy, and the returned record is parsed from the same
+    bytes, so a file swapped during the check cannot be published in place of the one checked."""
     reasons = []
     if data.get("ci") is None:
         reasons.append("hub.json has no ci object: status publishing is off")
@@ -3240,27 +3247,38 @@ def publish_refusals(repo, job, data, path):
     try:
         _, prof = L.load_profile(repo)
     except (L.NotFound, L.Broken, OSError) as e:
-        return [f"no Lipok profile for {repo} ({e}): the gate's current config hash cannot be "
-                f"checked"], None
+        why = re.sub(r"^ERROR ", "", str(e))
+        return _printable([f"no Lipok profile for {repo} ({why}): the gate's current config hash "
+                           f"cannot be checked"]), None
     if not isinstance(prof, dict):
         return [f"the Lipok profile for {repo} is not a JSON object"], None
     if prof.get("repo") not in (None, repo):
         return [f"the Lipok profile is for {prof.get('repo')!r}, not {repo}"], None
     if not path.is_file():
-        return [f"no gate record: {path.as_posix()} is not a file"], None
+        return _printable([f"no gate record: {path.as_posix()} is not a file"]), None
     try:
-        record = L.read_json(path)
-    except (OSError, L.Broken):
+        raw = path.read_bytes()
+    except OSError as e:
+        return _printable([f"gate record {path.as_posix()} cannot be read: {e}"]), None
+    try:
+        record = json.loads(raw.decode("utf-8-sig"))
+    except (UnicodeDecodeError, ValueError, RecursionError):
         record = None   # gate_record_failures names it
     rec = record if isinstance(record, dict) else {}
     sha = rec.get("sha") if isinstance(rec.get("sha"), str) else ""
-    reasons = list(L.gate_record_failures(path, sha, prof))
+    import shutil
+    import tempfile
+    tmp = pathlib.Path(tempfile.mkdtemp(prefix="lipok-publish-"))
     try:
-        again = L.read_json(path)
-    except (OSError, L.Broken):
-        again = None
-    if not reasons and again != record:
-        reasons.append(f"gate record {path.as_posix()} changed while it was checked")
+        (tmp / path.name).write_bytes(raw)
+        out = rec.get("output")
+        if isinstance(out, str) and out and os.path.basename(out) == out and out not in (".", ".."):
+            if (path.parent / out).is_file():
+                shutil.copyfile(path.parent / out, tmp / out)
+        reasons = [r.replace(tmp.as_posix(), path.parent.as_posix())
+                   for r in L.gate_record_failures(tmp / path.name, sha, prof)]
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
     if isinstance(rec.get("job_name"), str) and rec["job_name"] != job:
         reasons.append(f"gate record job_name is {rec['job_name']!r}, not {job}")
     if isinstance(rec.get("repo"), str) and rec["repo"] != repo:
@@ -3274,7 +3292,7 @@ def publish_refusals(repo, job, data, path):
 def status_argv(repo, sha, context, description):
     """The gh call that sets commit status `context` on `sha`: gh, or $LIPOK_GH as verify-pr
     runs it (tests)."""
-    return shlex.split(os.environ.get("LIPOK_GH", "gh")) + [
+    return shlex.split(os.environ.get("LIPOK_GH") or "gh") + [
         "api", "-X", "POST", f"repos/{repo}/statuses/{sha}", "-f", "state=success",
         "-f", f"context={context}", "-f", f"description={description}"]
 
@@ -3346,10 +3364,11 @@ def cmd_publish_status(args):
             p = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8",
                                errors="replace", timeout=GH_TIMEOUT_S)
         except (OSError, subprocess.TimeoutExpired) as e:
-            print(f"PUBLISH FAILED {context} {sha[:12]}: cannot run {argv[0]}: {type(e).__name__}: {e}")
+            print(_printable([f"PUBLISH FAILED {context} {sha[:12]}: cannot run {argv[0]}: "
+                              f"{type(e).__name__}: {e}"])[0])
             return 1
         if p.returncode != 0:
-            tail = " ".join((p.stderr or p.stdout or "").split())[-GH_TAIL:]
+            tail = _printable([" ".join((p.stderr or p.stdout or "").split())[-GH_TAIL:]])[0]
             print(f"PUBLISH FAILED {context} {sha[:12]} (gh exit {p.returncode}): {tail}")
             return 1
         out["published"] = True

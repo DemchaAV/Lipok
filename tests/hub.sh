@@ -3441,6 +3441,9 @@ head, tail = l.split(' (gh exit 3): ', 1)
 assert head == 'PUBLISH FAILED local/gate ' + sys.argv[2] and len(tail) == 300 and tail.endswith('END'), l
 print('OK')" "$T/ps-gh-tail.out" "${PSH:0:12}"
 rm -f "$PSLOG"
+# an empty LIPOK_GH means gh, as unset does (a dry-run only prints it)
+s ps-gh-empty 0 env LIPOK_GH= "${H[@]}" publish-status gate --repo o/ps --record "$PSD/ok"
+t ps-gh-empty-argv 0 "" -- sh -c "tr -d '\r' < '$T/ps-gh-empty.out' | grep -qxF \"gh $PSARGS\""
 s ps-gh-missing 1 env LIPOK_GH="no-such-gh-lipok-test" "${H[@]}" publish-status gate --repo o/ps --record "$PSD/ok" --publish
 t ps-gh-missing-line 0 "" -- grep -q "^PUBLISH FAILED local/gate ${PSH:0:12}: cannot run no-such-gh-lipok-test" "$T/ps-gh-missing.out"
 # gh found on PATH (a script stands for it only where the OS runs one by name)
@@ -3507,7 +3510,8 @@ psedit two 'verdict="FAIL"' 'repo="o/x"'
 t ps-rec-two 4 "$(REFU "gate record verdict is FAIL, not PASS; gate record repo is 'o/x', not o/ps")" -- PS gate --repo o/ps --record "$PSD/two" --publish
 s ps-rec-two-lines 4 PS gate --repo o/ps --record "$PSD/two"
 t ps-rec-two-each 0 "2" -- sh -c "grep -c '^  - gate record' '$T/ps-rec-two-lines.out'"
-# a record swapped while it is checked is refused: gate_record_failures passes, then the file changes
+# the record is read once: a file changed while it is checked, or changed and changed back, does
+# not reach the status - the record returned is the one checked
 cat > "$PSD/swap.py" <<'PYEOF'
 import importlib.util, json, pathlib, sys
 spec = importlib.util.spec_from_file_location("lipok_hub", sys.argv[1])
@@ -3515,19 +3519,24 @@ m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
 L = m._lipok()
 rec = pathlib.Path(sys.argv[2]) / "gate-result.json"
 real = L.gate_record_failures
+orig = rec.read_text(encoding="utf-8")
 def swapped(path, head, prof):
+    d = json.loads(orig); d["verdict"] = "FAIL"
+    rec.write_text(json.dumps(d), encoding="utf-8")   # B while it is checked
     out = real(path, head, prof)
-    d = json.loads(rec.read_text(encoding="utf-8")); d["job_name"] = "other"
-    rec.write_text(json.dumps(d), encoding="utf-8")
+    if sys.argv[4] == "aba":
+        rec.write_text(orig, encoding="utf-8")         # and A again after
     return out
 L.gate_record_failures = swapped
 data = json.loads((pathlib.Path(sys.argv[3]) / "hub.json").read_text(encoding="utf-8"))
-reasons, _ = m.publish_refusals("o/ps", "gate", data, rec)
-assert len(reasons) == 1 and reasons[0].endswith("changed while it was checked"), reasons
+reasons, got = m.publish_refusals("o/ps", "gate", data, rec)
+assert reasons == [] and got == json.loads(orig), (reasons, got)
 print("OK")
 PYEOF
 psedit swap
-t ps-rec-swapped 0 "OK" -- python -I "$PSD/swap.py" "$T/a b/lipok_hub.py" "$PSD/swap" "$PSJ"
+t ps-rec-swapped 0 "OK" -- python -I "$PSD/swap.py" "$T/a b/lipok_hub.py" "$PSD/swap" "$PSJ" ab
+psedit swap2
+t ps-rec-swapped-back 0 "OK" -- python -I "$PSD/swap.py" "$T/a b/lipok_hub.py" "$PSD/swap2" "$PSJ" aba
 t ps-rec-gh 0 "" -- gh_quiet
 # the Lipok profile decides the current gate: none, or one for another repository, is a refusal
 psprof "$PSGATE" o/other
@@ -3540,7 +3549,7 @@ t ps-prof-dir-says 0 "" -- grep -q "^REFUSED no Lipok profile for o/ps (" "$T/ps
 rmdir "$PSJ/project.json"
 printf '{not json' > "$PSJ/project.json"
 s ps-prof-junk 4 PS gate --repo o/ps --record "$PSD/ok" --publish
-t ps-prof-junk-says 0 "" -- grep -q "^REFUSED no Lipok profile for o/ps (ERROR .*project.json is not valid JSON" "$T/ps-prof-junk.out"
+t ps-prof-junk-says 0 "" -- grep -q "^REFUSED no Lipok profile for o/ps ([^E].*project.json is not valid JSON" "$T/ps-prof-junk.out"
 psprof "$PSGATE"
 t ps-prof-back 0 "PUBLISH DRY-RUN local/gate ${PSH:0:12}" -- PS gate --repo o/ps --record "$PSD/ok"
 t ps-prof-gh 0 "" -- gh_quiet
