@@ -64,17 +64,18 @@ elif check == "no-lipok":
     ok()
 elif check == "interface":
     assert m.INTERFACE == ("spawn", "alive", "wait", "usage", "kill_tree", "cleanup",
-                           "process_start"), m.INTERFACE
+                           "process_start", "memory_limit_skip", "memory_limit_hit"), m.INTERFACE
     sig = inspect.signature(m.spawn).parameters
     assert list(sig) == ["cmd", "cwd", "env", "limits", "job", "output"], list(sig)
     assert [p.kind for p in sig.values()][4:] == [inspect.Parameter.KEYWORD_ONLY] * 2
-    for name in ("alive", "usage", "kill_tree"):
+    for name in ("alive", "usage", "kill_tree", "memory_limit_hit"):
         assert list(inspect.signature(getattr(m, name)).parameters) == ["handle"], name
     sig = inspect.signature(m.wait).parameters
     assert list(sig) == ["handle", "timeout"] and sig["timeout"].default is None, list(sig)
     assert list(inspect.signature(m.cleanup).parameters) == ["job"]
     assert list(inspect.signature(m.process_start).parameters) == ["pid"]
-    assert m.LIMIT_KEYS == (), m.LIMIT_KEYS
+    assert list(inspect.signature(m.memory_limit_skip).parameters) == []
+    assert m.LIMIT_KEYS == ("memory_bytes",), m.LIMIT_KEYS
     t = m.CLEANUP_TIMEOUT_SECONDS
     assert type(t) is int and t > 0, t
     ok()
@@ -271,15 +272,22 @@ elif check == "env":
         assert text == "[('LIPOK_JOB', 'j-path'), ('Path', 'lipok-added')]", text
     ok()
 elif check == "refusals":
-    # limits accept no key in v1; a root that cannot start raises OSError; a rebuilt handle
-    # has no exit code or usage to give.
-    for limits in ({"memory_bytes": 1},):
+    # limits take only LIMIT_KEYS, memory_bytes only a whole number above 0, refused before
+    # anything starts; a root that cannot start raises OSError; a rebuilt handle has no exit
+    # code, usage or memory reading to give.
+    for limits, word in (({"cpu": 1}, "cpu"), ({"memory_bytes": 1, "cpu": 1}, "cpu"),
+                         ({"memory_bytes": 0}, "memory_bytes"), ({"memory_bytes": -1}, "memory_bytes"),
+                         ({"memory_bytes": True}, "memory_bytes"), ({"memory_bytes": 1.5}, "memory_bytes"),
+                         ({"memory_bytes": "64"}, "memory_bytes"), ({"memory_bytes": None}, "memory_bytes"),
+                         ({"memory_bytes": sys.maxsize + 1}, "memory_bytes"), (["memory_bytes"], "dict")):
         try:
-            m.spawn(py("pass"), ".", None, limits, job="j-lim", output="lim.txt")
+            m.spawn(py("open('started.txt', 'w').close()"), ".", None, limits, job="j-lim", output="lim.txt")
         except ValueError as e:
-            assert "memory_bytes" in str(e), e
+            assert word in str(e), (limits, e)
         else:
-            raise AssertionError("limits accepted")
+            raise AssertionError("limits accepted: %r" % (limits,))
+    time.sleep(0.5)
+    assert not os.path.exists("started.txt"), "a refused spawn started its command"
     h = m.spawn(py("pass"), ".", None, {}, job="j-lim", output="lim.txt")
     assert m.wait(h, 30) == 0
     m.kill_tree(h)
@@ -292,7 +300,7 @@ elif check == "refusals":
         raise AssertionError("a missing program started")
     assert read("missing.txt") == ""
     rebuilt = m.Handle("j-x", os.getpid(), m.process_start(os.getpid()))
-    for fn in (lambda: m.wait(rebuilt, 0), lambda: m.usage(rebuilt)):
+    for fn in (lambda: m.wait(rebuilt, 0), lambda: m.usage(rebuilt), lambda: m.memory_limit_hit(rebuilt)):
         try:
             fn()
         except ValueError:
@@ -666,6 +674,69 @@ elif check == "docker":
                                       capture_output=True, text=True).stdout.split():
                 subprocess.run([docker, "stop", "-t", "1", cid], capture_output=True)
     ok()
+elif check == "memory-limit":
+    # memory_bytes holds the whole tree (here a grandchild allocates): Windows refuses the
+    # allocation past it and memory_limit_hit reports it from the job's own message, before and
+    # after kill_tree (and from kill_tree's reading when nobody asked before); a tree under its
+    # limit, and one without a limit, report False. Where the limit cannot be enforced,
+    # memory_limit_skip names why and spawn refuses the limit instead of running without it.
+    grab = ("import sys\n"
+            "a = []\n"
+            "try:\n"
+            "    while len(a) < 64: a.append(bytearray(8 << 20))\n"
+            "except MemoryError:\n"
+            "    print('MEMERR', len(a), flush=True); sys.exit(3)\n"
+            "print('HELD', len(a), flush=True)\n")
+    root = ("import subprocess, sys\n"
+            "r = subprocess.run([sys.executable, '-I', '-c', sys.argv[1]])\n"
+            "print('CHILD', r.returncode, flush=True); sys.exit(r.returncode)\n")
+    limit = 64 << 20
+    skip_why = m.memory_limit_skip()
+    if skip_why is not None:
+        assert not WIN, "Windows always enforces memory_bytes: " + skip_why
+        assert isinstance(skip_why, str) and skip_why.strip() and "\n" not in skip_why, repr(skip_why)
+        try:
+            m.spawn(py("open('started.txt', 'w').close()"), ".", None, {"memory_bytes": limit},
+                    job="j-mem", output="mem.txt")
+        except OSError as e:
+            assert skip_why in str(e), (e, skip_why)
+        else:
+            raise AssertionError("memory_bytes accepted where it cannot be enforced")
+        time.sleep(0.5)
+        assert not os.path.exists("started.txt"), "a refused spawn started its command"
+        h = m.spawn(py("pass"), ".", None, None, job="j-mem0", output="mem0.txt")
+        assert m.wait(h, 30) == 0 and m.memory_limit_hit(h) is False
+        m.kill_tree(h)
+        skip("memory limit not enforceable here (named): " + skip_why)
+    h = m.spawn(py(root) + [grab], ".", None, {"memory_bytes": limit}, job="j-mem", output="mem.txt")
+    rc = m.wait(h, 60)
+    assert rc is not None, "the tree did not end"
+    assert until(lambda: m.memory_limit_hit(h)), (rc, read("mem.txt"))
+    m.kill_tree(h)
+    assert m.memory_limit_hit(h) is True
+    text = read("mem.txt")
+    if WIN:
+        assert rc == 3 and "MEMERR" in text and "CHILD 3" in text, (rc, text)
+    else:   # the kernel OOM-killed the grandchild inside the tree's own cgroup
+        assert "HELD" not in text, (rc, text)
+    # nobody asked before kill_tree: kill_tree's reading still has it
+    h = m.spawn(py(root) + [grab], ".", None, {"memory_bytes": limit}, job="j-mem2", output="mem2.txt")
+    assert m.wait(h, 60) is not None
+    time.sleep(0.3)
+    m.kill_tree(h)
+    assert m.memory_limit_hit(h) is True, read("mem2.txt")
+    # under the limit, and without one: False
+    small = grab.replace("len(a) < 64", "len(a) < 1")
+    for limits, out in (({"memory_bytes": 256 << 20}, "mem3.txt"), (None, "mem4.txt"), ({}, "mem5.txt")):
+        h = m.spawn(py(root) + [small], ".", None, limits, job="j-mem3", output=out)
+        assert m.wait(h, 60) == 0, read(out)
+        assert m.memory_limit_hit(h) is False, (limits, read(out))
+        m.kill_tree(h)
+        assert m.memory_limit_hit(h) is False and "HELD 1" in read(out), (limits, read(out))
+    if not WIN:   # the cgroup the runner made is gone with the tree
+        own = m._cgroup_parent()[0]
+        assert not [n for n in os.listdir(own) if n.startswith("lipok-j-mem")], os.listdir(own)
+    ok()
 elif check == "tree-hash":
     # tree.before / tree.after: "clean", or a dirty hash over status, index, diff and every
     # untracked, not-ignored file; equal trees hash equal, different ones never do.
@@ -730,6 +801,6 @@ t schema 0 "OK schema" -- python -I "$T/probe.py" "$PY" schema
 t example 0 "OK example" -- python -I "$T/probe.py" "$PY" example
 t probe-unknown 1 "unknown check" -- python -I "$T/probe.py" "$PY" nothing
 for c in output env refusals wait-alive pid-start tree-exit tree-kill usage fork-at-once owner-dies \
-         breakaway rebuilt-kill setsid ps-fallback no-waitid cleanup docker-cli docker tree-hash; do tb "$c"; done
+         breakaway rebuilt-kill setsid ps-fallback no-waitid cleanup docker-cli docker memory-limit tree-hash; do tb "$c"; done
 t behave-unknown 1 "unknown check" -- python -I "$T/behave.py" "$PY" nothing
 echo "PASS=$PASS SKIP=$SKIP FAIL=$FAIL"

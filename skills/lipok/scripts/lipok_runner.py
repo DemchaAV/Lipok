@@ -32,12 +32,33 @@ The interface (architecture section 4):
       SILENT_BREAKAWAY_OK, then resumed; a process assigned after it started has already let
       its forked children escape (spike 0.1c). No descendant can leave that job.
       Elsewhere: a new session and process group. A descendant that calls setsid() itself
-      leaves the group, and kill_tree does not reach it; until the tree runs in a
-      `systemd-run --user --scope` unit (architecture section 2, deferred until a memory limit
-      needs it), "no descendant escapes" holds on Windows only.
-      `limits` is a dict or None for limits the OS enforces on the tree. v1 accepts no key yet
-      (LIMIT_KEYS) and refuses any with ValueError; a memory limit comes later and opt-in. The
-      job's timeout is not a limit: its caller (`gate-run`, `hub run`) calls wait with it and
+      leaves the group, and kill_tree does not reach it, unless the tree has its own cgroup
+      (memory_bytes, below) and the kernel has cgroup.kill; otherwise "no descendant escapes"
+      holds on Windows only.
+      `limits` is a dict or None for limits the OS enforces on the tree; a key not in LIMIT_KEYS,
+      or a value of the wrong kind, is refused with ValueError. None and {} start the tree with
+      no limit at all, exactly as before any limit existed. The one key:
+        memory_bytes  a whole number above 0 (at most sys.maxsize): the most memory the whole
+          tree may use, by each OS's own measure - commit charge on Windows, charged memory
+          (anonymous memory, unreclaimable page cache, tmpfs, kernel memory) on Linux.
+          Windows: JOB_OBJECT_LIMIT_JOB_MEMORY on the tree's own Job Object, set in the same
+          SetInformationJobObject call as KILL_ON_JOB_CLOSE (still no breakaway flag; the root
+          is still created suspended, assigned, then resumed), with a completion port
+          associated to the job before the root runs. Windows does not kill at the limit: an
+          allocation past it fails in the process that asked, and the job posts
+          JOB_OBJECT_MSG_JOB_MEMORY_LIMIT to the port; memory_limit_hit reads that message.
+          Linux: a cgroup v2 child `lipok-<job>-<pid>` created by spawn under the caller's
+          own cgroup, its memory.max set (memory.swap.max 0 where the file exists), and the
+          root moved into it before it runs its program, so every descendant is in it; the
+          kernel OOM-kills inside it at the limit, and memory_limit_hit reads memory.events.
+          Only where memory_limit_skip() is None: elsewhere spawn raises OSError with that
+          reason and starts nothing. RLIMIT_AS is never used (it is per process and breaks a
+          JVM's reservations). kill_tree removes that cgroup once it is empty; the runner never
+          writes into a cgroup it did not create. A cgroup whose owner died before kill_tree
+          (or dropped the handle without it) is left behind, empty once its processes end; on
+          a kernel without cgroup.kill (before 5.14) a descendant that left the process group
+          keeps it busy, and kill_tree waits up to 10 s, then leaves it with a line on stderr.
+      The job's timeout is not a limit: its caller (`gate-run`, `hub run`) calls wait with it and
       calls kill_tree when it passes. Machine services (a shared server the job uses) are
       also the caller's: it starts them before spawn, outside any job, and the runner never
       starts or stops them.
@@ -78,11 +99,36 @@ The interface (architecture section 4):
       final reading kill_tree took just before it ended the tree (kept in `native`), never a
       read of the closed job handle.
 
+  memory_limit_skip() -> str or None
+      None when spawn can enforce `memory_bytes` on this machine; otherwise the reason it
+      cannot, one line, for the caller to print and record before it spawns without the limit.
+      Windows: always None. Linux: None only when cgroup v2 is mounted at /sys/fs/cgroup, the
+      caller's own cgroup (the 0:: line of /proc/self/cgroup) lists `memory` in its
+      cgroup.subtree_control, and that folder and its cgroup.procs are writable. The kernel's
+      "no internal processes" rule lets only the root cgroup hold processes and hand `memory`
+      to children, so in practice this is None only for a caller sitting in the host's real
+      root cgroup (rare: not a systemd session, and not a container, whose cgroup namespace
+      root is still a non-root cgroup to the kernel). A delegated user
+      cgroup (a login session, a systemd Delegate= unit, a CI service) holds the caller itself
+      and always gives a reason; the runner never enables a controller in a cgroup it did not
+      create. Other systems: always a reason.
+
+  memory_limit_hit(handle) -> bool
+      True once the tree has been held at its `memory_bytes` limit: on Windows the job posted
+      JOB_OBJECT_MSG_JOB_MEMORY_LIMIT or JOB_OBJECT_MSG_PROCESS_MEMORY_LIMIT (an allocation was
+      refused); on Linux the cgroup's memory.events counts an `oom` or `oom_kill`. Once True it
+      stays True. False for a tree spawned without the limit. The caller decides what follows
+      (the hub kills the tree and records reason memory-limit); the runner only reports the
+      fact. A handle without `native` is refused with ValueError. After kill_tree it returns
+      the reading kill_tree took.
+
   kill_tree(handle) -> None
       Kill every process in the tree: on every OS take a final usage reading into `native`
       first; then TerminateJobObject and close the job handle exactly once, on Windows (the
       root's process handle stays open until the Handle is dropped, for wait); elsewhere send
-      SIGKILL to the process group, then reap the root and keep its exit status in `native`.
+      SIGKILL to the process group (and, for a tree in its own cgroup, write cgroup.kill
+      where the kernel has it, which also reaches a descendant that left the group), then
+      reap the root and keep its exit status in `native`.
       Idempotent: `handle.native` (always set by spawn) records that it is closed, so a
       second call never closes a handle value the OS may have reused. Never touches a process
       outside the tree.
@@ -209,8 +255,8 @@ GATE_RESULT_FIELDS = {
 # exit code (negative on POSIX) and last line decide, as for any run.
 GATE_RESULT_VERDICTS = ("PASS", "FAIL", "RESULT MISMATCH", "INVALID", "KILLED", "TIMEOUT")
 
-# Keys spawn() accepts in `limits`: none in v1 (see the module docstring).
-LIMIT_KEYS = ()
+# Keys spawn() accepts in `limits` (see the module docstring).
+LIMIT_KEYS = ("memory_bytes",)
 
 # Seconds each cleanup action (the container listing, a container stop, a cleanup command) may
 # run before it is killed and reported as TIMEOUT.
@@ -252,8 +298,10 @@ class _Native:
     root's process handle, closed when this object is dropped). Dropping it also closes a job
     handle kill_tree never closed, and KILL_ON_JOB_CLOSE then ends the tree, as it would when
     the owner exits. Elsewhere: `pgid` (the group id, the root's PID), `popen` (the root's
-    Popen) and, once known, `status` (its exit status) and `reaped`. `final` is the usage
-    reading kill_tree took; `closed` is True once kill_tree ran.
+    Popen) and, once known, `status` (its exit status) and `reaped`; `cgroup` the folder of
+    the tree's own cgroup when it has a memory limit. Windows `port`: the completion port of a
+    job with a memory limit. `memory_hit` is memory_limit_hit's sticky answer. `final` is the
+    usage reading kill_tree took; `closed` is True once kill_tree ran.
     """
 
     def __init__(self, **values):
@@ -263,6 +311,9 @@ class _Native:
         self.reaped = False
         self.job = None
         self.process = None
+        self.port = None
+        self.cgroup = None
+        self.memory_hit = False
         self.__dict__.update(values)
 
     def __del__(self):
@@ -276,6 +327,9 @@ class _Native:
             if self.process:
                 w.k32.CloseHandle(self.process)
                 self.process = None
+            if self.port:
+                w.k32.CloseHandle(self.port)
+                self.port = None
         except Exception:
             pass
 
@@ -312,6 +366,8 @@ def _win():
     fn("OpenProcess", H, D, B, D)
     fn("WaitForSingleObject", D, H, D)
     fn("GetProcessTimes", B, H, P, P, P, P)
+    fn("CreateIoCompletionPort", H, H, H, ctypes.c_size_t, D)
+    fn("GetQueuedCompletionStatus", B, H, P, P, P, D)
 
     class Io(ctypes.Structure):
         _fields_ = [(n, ctypes.c_ulonglong) for n in ("ReadOps", "WriteOps", "OtherOps",
@@ -337,8 +393,13 @@ def _win():
                     ("TotalPageFaultCount", D), ("TotalProcesses", D), ("ActiveProcesses", D),
                     ("TotalTerminatedProcesses", D)]
 
+    class AssociatePort(ctypes.Structure):
+        _fields_ = [("CompletionKey", ctypes.c_void_p), ("CompletionPort", H)]
+
     _W = SimpleNamespace(
         ctypes=ctypes, w=w, k32=k32, ExtendedLimit=ExtendedLimit, BasicAccounting=BasicAccounting,
+        AssociatePort=AssociatePort, ASSOCIATE_PORT=7, JOB_MEMORY=0x200,
+        MSG_PROCESS_MEMORY_LIMIT=9, MSG_JOB_MEMORY_LIMIT=10, INVALID_HANDLE=ctypes.c_void_p(-1).value,
         BASIC_ACCOUNTING=1, EXTENDED_LIMIT=9, KILL_ON_JOB_CLOSE=0x2000,
         CREATE_SUSPENDED=0x4, CREATE_NEW_PROCESS_GROUP=0x200,
         QUERY_LIMITED=0x1000, SYNCHRONIZE=0x100000, WAIT_OBJECT_0=0, KILLED_EXIT_CODE=1)
@@ -360,14 +421,14 @@ def _win_created(process):
     return (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
 
 
-def _spawn_windows(argv, cwd, merged, job, output):
+def _spawn_windows(argv, cwd, merged, job, output, memory):
     import _winapi
     import msvcrt
     w = _win()
     out = open(output, "wb")
     nul = open(os.devnull, "rb")
     inherited = []
-    job_handle = process = thread = None
+    job_handle = process = thread = port = None
     try:
         me = _winapi.GetCurrentProcess()
         for f in (nul, out):
@@ -383,9 +444,20 @@ def _spawn_windows(argv, cwd, merged, job, output):
             raise _win_error("CreateJobObject")
         limit = w.ExtendedLimit()
         limit.BasicLimitInformation.LimitFlags = w.KILL_ON_JOB_CLOSE   # never a breakaway flag
+        if memory:
+            limit.BasicLimitInformation.LimitFlags |= w.JOB_MEMORY
+            limit.JobMemoryLimit = memory
         if not w.k32.SetInformationJobObject(job_handle, w.EXTENDED_LIMIT, w.ctypes.byref(limit),
                                              w.ctypes.sizeof(limit)):
             raise _win_error("SetInformationJobObject")
+        if memory:   # before the root runs, so no limit message can be missed
+            port = w.k32.CreateIoCompletionPort(w.INVALID_HANDLE, None, 0, 1)
+            if not port:
+                raise _win_error("CreateIoCompletionPort")
+            assoc = w.AssociatePort(None, port)
+            if not w.k32.SetInformationJobObject(job_handle, w.ASSOCIATE_PORT,
+                                                 w.ctypes.byref(assoc), w.ctypes.sizeof(assoc)):
+                raise _win_error("SetInformationJobObject (completion port)")
 
         process, thread, pid, _tid = _winapi.CreateProcess(
             None, subprocess.list2cmdline(argv), None, None, True,
@@ -397,8 +469,8 @@ def _spawn_windows(argv, cwd, merged, job, output):
             raise _win_error("GetProcessTimes")
         if w.k32.ResumeThread(thread) == 0xFFFFFFFF:
             raise _win_error("ResumeThread")
-        native = _Native(job=job_handle, process=process)
-        job_handle = process = None   # owned by `native` from here
+        native = _Native(job=job_handle, process=process, port=port)
+        job_handle = process = port = None   # owned by `native` from here
         return Handle(job=job, pid=pid, pid_start=start, native=native)
     finally:
         if process:   # the root never ran: end it, so nothing is left behind
@@ -409,6 +481,8 @@ def _spawn_windows(argv, cwd, merged, job, output):
             w.k32.CloseHandle(thread)
         if job_handle:
             w.k32.CloseHandle(job_handle)
+        if port:
+            w.k32.CloseHandle(port)
         for h in inherited:
             _winapi.CloseHandle(h)
         nul.close()
@@ -425,6 +499,18 @@ def _usage_windows(native):
     return {"cpu_seconds": (acct.TotalUserTime + acct.TotalKernelTime) / 1e7,
             "peak_commit_bytes": int(ext.PeakJobMemoryUsed),
             "processes": int(acct.ActiveProcesses)}
+
+
+def _drain_port_windows(native):
+    """Read every message the job posted so far; a memory-limit message sets `memory_hit`."""
+    if not native.port:
+        return
+    w = _win()
+    msg, key, ov = w.w.DWORD(), w.ctypes.c_size_t(), w.ctypes.c_void_p()
+    while w.k32.GetQueuedCompletionStatus(native.port, w.ctypes.byref(msg), w.ctypes.byref(key),
+                                          w.ctypes.byref(ov), 0):
+        if msg.value in (w.MSG_JOB_MEMORY_LIMIT, w.MSG_PROCESS_MEMORY_LIMIT):
+            native.memory_hit = True
 
 
 def _process_start_windows(pid):
@@ -511,6 +597,84 @@ def _group_listed(pgid):
     return str(pgid) in _ps("-A", "-o", "pgid=").split()
 
 
+CGROUP_ROOT = "/sys/fs/cgroup"
+
+
+def _cgroup_parent():
+    """(the caller's own cgroup folder, None) when a memory-limited child can be made under it,
+    else (None, the reason); see memory_limit_skip."""
+    if not sys.platform.startswith("linux"):
+        return None, "no cgroup v2 on %s" % sys.platform
+    try:
+        with open("/proc/self/cgroup", encoding="utf-8") as f:
+            rel = next((l.strip()[3:] for l in f if l.startswith("0::")), None)
+    except OSError as e:
+        return None, "cannot read /proc/self/cgroup (%s)" % e.strerror
+    if rel is None:
+        return None, "not on cgroup v2 (no 0:: line in /proc/self/cgroup)"
+    if not os.path.isfile(os.path.join(CGROUP_ROOT, "cgroup.controllers")):
+        return None, "cgroup v2 is not mounted at %s" % CGROUP_ROOT
+    own = os.path.normpath(CGROUP_ROOT + "/" + rel.lstrip("/"))
+    try:
+        with open(os.path.join(own, "cgroup.subtree_control"), encoding="utf-8") as f:
+            delegated = f.read().split()
+    except OSError as e:
+        return None, "cannot read %s/cgroup.subtree_control (%s)" % (own, e.strerror)
+    if "memory" not in delegated:
+        return None, "the memory controller is not enabled for children of %s" % own
+    if not (os.access(own, os.W_OK) and os.access(os.path.join(own, "cgroup.procs"), os.W_OK)):
+        return None, "%s is not writable by this user (not a delegated cgroup)" % own
+    return own, None
+
+
+def _cgroup_write(folder, name, text):
+    with open(os.path.join(folder, name), "w", encoding="ascii") as f:
+        f.write(text)
+
+
+def _cgroup_make(job, memory):
+    """A new cgroup under the caller's own, with memory.max set; its folder."""
+    own, why = _cgroup_parent()
+    if own is None:
+        raise OSError("memory_bytes cannot be enforced here: " + why)
+    folder = os.path.join(own, "lipok-%s-%d" % (re.sub(r"[^A-Za-z0-9_.-]", "_", job), os.getpid()))
+    os.mkdir(folder)
+    try:
+        _cgroup_write(folder, "memory.max", str(memory))
+        if os.path.exists(os.path.join(folder, "memory.swap.max")):
+            _cgroup_write(folder, "memory.swap.max", "0")
+    except OSError:
+        os.rmdir(folder)
+        raise
+    return folder
+
+
+def _cgroup_hit(folder):
+    """True when memory.events of `folder` counts an oom or an oom_kill."""
+    try:
+        with open(os.path.join(folder, "memory.events"), encoding="ascii") as f:
+            counts = dict(l.split() for l in f if len(l.split()) == 2)
+    except OSError:
+        return False
+    return any(counts.get(k, "0") != "0" for k in ("oom", "oom_kill"))
+
+
+def _cgroup_remove(folder):
+    """Remove the tree's own cgroup once its last process has gone (up to 10 s)."""
+    end = time.monotonic() + _REAP_SECONDS
+    while True:
+        try:
+            os.rmdir(folder)
+            return
+        except FileNotFoundError:
+            return
+        except OSError as e:
+            if time.monotonic() >= end:
+                sys.stderr.write("kill_tree: cannot remove cgroup %s: %s\n" % (folder, e.strerror))
+                return
+            time.sleep(_POLL / 4)
+
+
 def _waitid_code(pid, block):
     flags = os.WEXITED | os.WNOWAIT | (0 if block else os.WNOHANG)
     r = os.waitid(os.P_PID, pid, flags)
@@ -529,11 +693,18 @@ def _need_native(handle, name):
 
 def spawn(cmd, cwd, env, limits, *, job, output):
     """Start `cmd` as a new owned process tree; see the module docstring."""
+    memory = None
+    if limits is not None and not isinstance(limits, dict):
+        raise ValueError("limits is a dict or None, not %s" % type(limits).__name__)
     if limits:
         bad = sorted(k for k in limits if k not in LIMIT_KEYS)
         if bad:
             raise ValueError("unknown limit %s (accepted: %s)" % (", ".join(bad),
                                                                  ", ".join(LIMIT_KEYS) or "none"))
+        memory = limits.get("memory_bytes")
+        if type(memory) is not int or not 0 < memory <= sys.maxsize:
+            raise ValueError("limit memory_bytes is a whole number above 0, at most %d, not %r"
+                             % (sys.maxsize, memory))
     argv = [os.fspath(a) for a in cmd]
     if not argv:
         raise ValueError("spawn needs a command")
@@ -551,17 +722,38 @@ def spawn(cmd, cwd, env, limits, *, job, output):
     merged.pop("LIPOK_JOB", None)   # re-added last, so no other spelling stands after it
     merged["LIPOK_JOB"] = job
     if _WINDOWS:
-        return _spawn_windows(argv, cwd, merged, job, output)
-    with open(output, "wb") as out:
-        popen = subprocess.Popen(argv, cwd=cwd, env=merged, stdin=subprocess.DEVNULL, stdout=out,
-                                 stderr=subprocess.STDOUT, start_new_session=True)
+        return _spawn_windows(argv, cwd, merged, job, output, memory)
+    cgroup = _cgroup_make(job, memory) if memory else None
+    enter = None
+    if cgroup:
+        procs = os.path.join(cgroup, "cgroup.procs")
+
+        def enter():   # in the child, before it runs its program: its descendants follow it
+            fd = os.open(procs, os.O_WRONLY)
+            try:
+                os.write(fd, str(os.getpid()).encode("ascii"))
+            finally:
+                os.close(fd)
+    try:
+        with open(output, "wb") as out:
+            popen = subprocess.Popen(argv, cwd=cwd, env=merged, stdin=subprocess.DEVNULL,
+                                     stdout=out, stderr=subprocess.STDOUT, start_new_session=True,
+                                     preexec_fn=enter)
+    except BaseException as e:
+        if cgroup:
+            _cgroup_remove(cgroup)
+        if isinstance(e, subprocess.SubprocessError):   # enter() failed in the child
+            raise OSError("cannot move the root into cgroup %s: %s" % (cgroup, e)) from e
+        raise
     start = _start_posix(popen.pid, zombie_ok=True)
     if start is None:   # no /proc entry and no `ps` answer: never record a guessed identity
         os.killpg(popen.pid, signal.SIGKILL)
         popen.wait()
+        if cgroup:
+            _cgroup_remove(cgroup)
         raise OSError("no start time for the root process %d" % popen.pid)
     return Handle(job=job, pid=popen.pid, pid_start=start,
-                  native=_Native(pgid=popen.pid, popen=popen))
+                  native=_Native(pgid=popen.pid, popen=popen, cgroup=cgroup))
 
 
 def alive(handle):
@@ -612,6 +804,22 @@ def usage(handle):
     return _usage_windows(native) if _WINDOWS else _usage_posix(native.pgid)
 
 
+def memory_limit_skip():
+    """None when spawn can enforce memory_bytes here, else the reason it cannot."""
+    return None if _WINDOWS else _cgroup_parent()[1]
+
+
+def memory_limit_hit(handle):
+    """True once the tree was held at its memory_bytes limit; sticky."""
+    native = _need_native(handle, "memory_limit_hit")
+    if not native.closed and not native.memory_hit:
+        if _WINDOWS:
+            _drain_port_windows(native)
+        elif native.cgroup:
+            native.memory_hit = _cgroup_hit(native.cgroup)
+    return native.memory_hit
+
+
 def kill_tree(handle):
     """Kill the whole tree and nothing else; idempotent."""
     native = handle.native
@@ -641,6 +849,10 @@ def kill_tree(handle):
         finally:
             job_handle, native.job = native.job, None
             w.k32.CloseHandle(job_handle)
+            if native.port:   # the messages posted up to the end, then the port is closed
+                _drain_port_windows(native)
+                port, native.port = native.port, None
+                w.k32.CloseHandle(port)
         return
     native.final = _usage_posix(native.pgid)
     native.closed = True
@@ -649,9 +861,17 @@ def kill_tree(handle):
             os.killpg(native.pgid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):   # some systems: EPERM on a zombie-only group
             pass
+    if native.cgroup and os.path.exists(os.path.join(native.cgroup, "cgroup.kill")):
+        try:   # every process in the tree's own cgroup, one that left the group included
+            _cgroup_write(native.cgroup, "cgroup.kill", "1")
+        except OSError:
+            pass
     if not native.reaped:
         native.status = native.popen.wait()
         native.reaped = True
+    if native.cgroup:
+        native.memory_hit = native.memory_hit or _cgroup_hit(native.cgroup)
+        _cgroup_remove(native.cgroup)
 
 
 _CONTAINER_ID = re.compile(r"[0-9a-f]{64}")   # full ids only: `docker stop` also takes prefixes
@@ -766,4 +986,5 @@ def _tree_state(cwd):
     return "dirty:" + hashlib.sha256(manifest).hexdigest()
 
 
-INTERFACE = ("spawn", "alive", "wait", "usage", "kill_tree", "cleanup", "process_start")
+INTERFACE = ("spawn", "alive", "wait", "usage", "kill_tree", "cleanup", "process_start",
+             "memory_limit_skip", "memory_limit_hit")
