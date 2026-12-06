@@ -234,8 +234,12 @@ starts by reading these files, so a compacted context loses nothing.
    review** from a fresh subagent at the `review_skill` bar; commits as the profile's `author`;
    opens a **draft** PR; and reviews the PR again until a round finds no Blocker, Critical or
    Major. It answers bot comments, keeps the report current, and returns `ITEM DONE`.
-3. **Gate.** The worker runs the profile's `gate` in the background on the final tree; the output's
-   last line must be `GATE PASS`, and the file goes into the report's `GATE:`. With
+3. **Gate.** The worker runs `lipok.py gate-run` in the background on the final, committed, clean
+   tree — never the bare `gate` redirected to a file. `gate-run` runs the profile's `gate` as a
+   process tree it owns, under `lock run` on the profile's `gate_resources`, and writes the output
+   (`gate.txt`) and a result record (`gate-result.json`: SHA, tree before and after, config hash,
+   verdict) into its `--out` folder; it exits 0 only for verdict `PASS`, and its last line is the
+   gate's own. `gate.txt` goes into the report's `GATE:`. With
    `gate_when: before_push`, the executor commits without pushing (`ITEM COMMITTED`), the worker
    gates that commit, and a new executor (`START AT: 9.4`) pushes and opens the PR.
 4. **CI**, read once with `gh pr checks`; pending CI is left to the PR watch.
@@ -270,7 +274,10 @@ report's words, and prints `VERIFY OK <pr> <sha>` or `VERIFY FAIL <pr>: <every f
   least one round and no open Blocker, Critical or Major; `BOTS` all answered; `SABOTAGES` all
   caught, at least one, when code changed (unless the profile sets `sabotages` to `false`); the
   `note_field` line (default `PLAN-NOTE`);
-- `GATE` names a file ending `GATE PASS` and newer than the PR's last commit;
+- `GATE` names `gate-run`'s output, and the `gate-result.json` beside it holds: `sha` equal to the
+  PR head, verdict `PASS`, both trees clean, the current gate's config hash, the output's hash.
+  Without a record the older rule (a file ending `GATE PASS`, newer than the PR's last commit)
+  holds only while the profile's `gate_record` is `optional`, the default;
 - every file of the PR is inside the area (under 100 files, so the list is complete).
 
 A report can be wrong in good faith; the script checks what it claims. The worker runs the same
@@ -310,7 +317,8 @@ nothing.
 A gone worker is **replaced**, on the user's turn, by a new session (`lipok-<tid>-l<N>-r<k>`) that
 continues from `lane-state.md`, `plan.md` and the open PR; uncommitted work is lost. After a restart
 all watches are gone: the user's "resume" makes the Manager re-read the state, re-verify READY PRs,
-re-arm the watches, send `RESUME` to each worker, and break locks of workers that no longer run.
+re-arm the watches, send `RESUME` to each worker, and break the `lock acquire` locks of workers
+that no longer run (a `lock run` lock reclaims itself once its owner is provably dead).
 
 ## Decisions and blocking
 
@@ -347,9 +355,16 @@ returns as `RESUME <key> — <note>` or `DECISION`, or as a drop: a `REDIRECT` d
 - **The merge queue**: READY PRs go to the user in order — dependencies first, then PRs touching
   the same files back to back. Over `max_ready_prs`, the Manager tells the user.
 - **Machine-wide locks** for indivisible resources (`resources` in the profile, `RESOURCES` in the
-  cut): `lipok.py lock acquire|release <resource> --holder <key> --repo R`, held only around the
-  run that needs it. A holder is the repository plus the item key without its attempt, so a retry
-  keeps its lock. Only the Manager breaks a dead holder's lock (`lock break <resource> --by manager`), logged.
+  cut): an executor wraps the one command that needs them in `lipok.py lock run <res>[,<res>…]
+  --holder <key> --repo R -- <cmd…>` — all the locks or none, served first come first served,
+  released on any exit. `lock acquire|release` is only for holding a resource across several
+  commands. A holder is the repository plus the item key without its attempt, so a retry keeps
+  its lock. A `lock run` lock records its owner's PID and creation time, and is reclaimed only on
+  proof that the owner is dead; that self-reclaim wins. The Manager breaks only a `lock acquire`
+  lock (no `meta.json`) whose worker no longer runs (`lock break <resource> --by manager`),
+  logged; a lock `lock show` marks alive or unknown is left alone. Across projects on one
+  machine, the [resource hub](resource-hub/architecture.md) adds a machine budget, admission and
+  a fair queue on top of these locks; it is off unless a repository's `hub.json` turns it on.
 - **Per-lane environment**: `lane_env` gives each lane its own values (a port) via
   `lipok.py lane-env`; `lane_setup` and `lane_teardown` run per lane.
 

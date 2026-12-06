@@ -1,6 +1,8 @@
 # Lipok Resource Hub — implementation plan
 
-Status: **approved with changes (2026-12-04). Phase 0 started; P0 in preparation.**
+Status: **approved with changes (2026-12-04). v1 built: P0.1–P0.5 and phases 1–3. Open: P0.6
+(the user's), spikes 0.1b, 0.2's measurement and 0.6.** Phase 2's and phase 3's exit checks run
+on real data once a repository opts in.
 Architecture: [architecture.md](architecture.md). Spikes: [spikes.md](spikes.md).
 
 Every phase can be switched off without breaking the phases before it. Each phase ends when its
@@ -16,17 +18,17 @@ built.
 
 ## Progress
 
-- [ ] Phase 0 — spikes (0.1 done; 0.6 sampling since 2026-12-04)
-- [ ] P0 — correctness fixes in Lipok itself
-  - [ ] P0.1 `lock run`: all-or-nothing, fair, guaranteed release
-  - [ ] P0.2 the job runner: suspended start, Job Object / process group, labelled cleanup
-  - [ ] P0.3 `gate-run` and the result record
-  - [ ] P0.4 `verify-pr` checks the record: exact SHA, config, verdict
-  - [ ] P0.5 one lock policy for workers and executors (instructions)
+- [ ] Phase 0 — spikes (0.1, 0.3, 0.4, 0.5 answered; 0.2 method ready, not observed; 0.1b and 0.6 open)
+- [ ] P0 — correctness fixes in Lipok itself (P0.6 open)
+  - [x] P0.1 `lock run`: all-or-nothing, fair, guaranteed release (#3)
+  - [x] P0.2 the job runner: suspended start, Job Object / process group, labelled cleanup (#2, #4)
+  - [x] P0.3 `gate-run` and the result record (#7)
+  - [x] P0.4 `verify-pr` checks the record: exact SHA, config, verdict (#9)
+  - [x] P0.5 one lock policy for workers and executors (instructions) (#18)
   - [ ] P0.6 gate scripts with honest exit codes (machine config; with the user's permission)
-- [ ] Phase 1 — observation mode
-- [ ] Phase 2 — resource accounting
-- [ ] Phase 3 — scheduling (end of v1)
+- [x] Phase 1 — observation mode (#6, #8, #13)
+- [x] Phase 2 — resource accounting (#14, #15)
+- [x] Phase 3 — scheduling (end of v1) (#16, #17)
 - [ ] Phase 4 — enforcement
 - [ ] Phase 5 — CI routing
 - [ ] Phase 6 — dashboard
@@ -40,11 +42,11 @@ settings.
 |---|---|---|---|
 | 0.1 | What a Job Object holds: nested jobs, start-before-assign, breakaway, daemons, Docker, WSL | **done**: holds its own descendants only when created suspended; not containers, not daemonised WSL processes, not foreign daemons | the runner (P0.2) |
 | 0.1b | A real emulator gate in a job, and the shared device-bridge server | waits for a time when no emulator gate runs; the user's OK first | `machine_services` |
-| 0.2 | Does the emulator use the GPU headless with `-gpu auto`? | per-process GPU counters while a gate runs (read-only); flag comparison only on an idle machine with the user's OK | the emulator class weight |
-| 0.3 | Which client settings keep an MCP server or plugin out of one project or worktree, per client | open | MCP scoping |
+| 0.2 | Does the emulator use the GPU headless with `-gpu auto`? | **not observed**: no emulator ran in the window; the method (`hub sample --gpu --processes`) works. The flag comparison waits for an idle machine and the user's OK | the emulator class weight |
+| 0.3 | Which client settings keep an MCP server or plugin out of one project or worktree, per client | **done**: each client has a per-project block that needs no global change; on Windows each worktree needs its own local settings file | MCP scoping |
 | 0.4 | Can the most-duplicated container MCP server be shared? | answered: no, it is stdio-only; scope it instead | MCP scoping |
-| 0.5 | Daemon idle timeouts set from outside the project | open | `daemon_policy` |
-| 0.6 | Idle load, peak commit, disk use over a week | **running**: a read-only sampler every 5 min into `~/.lipok/hub/samples/` | the budget; any pagefile sizing |
+| 0.5 | Daemon idle timeouts set from outside the project | **done**: the idle timeouts can be set from outside the project (the tool's user-home properties, a command-line `-D`, an environment variable) for a daemon the build starts fresh; whether a reused daemon takes a new one is untested | `daemon_policy` (idle through env) |
+| 0.6 | Idle load, peak commit, disk use over a week | **running**: a read-only `hub sample` every 5 min into `~/.lipok/hub/samples/`; results go into spikes.md | the budget; any pagefile sizing |
 
 ## P0 — correctness fixes in Lipok itself
 
@@ -212,15 +214,15 @@ hourly sample.
 
 | Risk | Where | Effect | Handled in |
 |---|---|---|---|
-| A gate result is accepted by time, not by commit | `verify-pr`'s gate check compares the output file's mtime with the PR's last commit | a gate run on another tree passes | P0.3–P0.4 |
-| The worker's gate takes no lock | `worker.md` runs the profile's `gate` directly; only executors take locks (`item.md`) | gates of different lanes and projects start together unless each gate script locks itself | P0.3, P0.5 |
-| Lock holders carry no PID | `lock acquire` writes `holder since time` | a dead holder is told from a slow one only by judgement | P0.1 |
-| Waiting on a lock is a sleep loop | `item.md`: `until lock acquire …; do sleep 60; done` | no order, no priority: a waiter may wait forever | P0.1 (FIFO), phase 3 (priorities) |
-| `file_lock` takes over a lock file older than 120 s | `lipok.py` `file_lock` | a critical section longer than 120 s could be entered twice | admission must stay short, no subprocess inside; a test proves it |
-| A gate script that exits 0 on failure | a gate that prints `GATE FAIL` and exits 0; an inline gate ending in `… && echo GATE PASS \|\| echo GATE FAIL` | any caller that trusts the exit code reads a pass | P0.3 detects it; P0.6 fixes the scripts |
-| Gate scripts and lock wrappers without a `trap` | a gate that boots an emulator in the background and kills it on its last line; a wrapper that acquires a lock, runs the gate, releases | killed mid-run, the emulator stays up and the lock leaks | P0.1 + P0.2 |
-| Hand-written lock wrappers per session | ad-hoc scripts in a session's scratchpad that take a Lipok lock around a gate | invisible to every other session; hard-coded worktrees and lanes | `gate-run` replaces them (P0.3) |
-| Stdio-only MCP servers registered at user scope | a container MCP server started with `docker run --rm -i` for every session on the machine | one idle container per session; it cannot be shared without adding a network transport to the server | scope it to the projects that use it (phase 1, after spike 0.3) |
+| A gate result is accepted by time, not by commit | `verify-pr`'s gate check compares the output file's mtime with the PR's last commit | a gate run on another tree passes | P0.3–P0.4: fixed (the record binds the SHA) |
+| The worker's gate takes no lock | `worker.md` runs the profile's `gate` directly; only executors take locks (`item.md`) | gates of different lanes and projects start together unless each gate script locks itself | P0.3, P0.5: fixed (`gate-run` under `gate_resources`) |
+| Lock holders carry no PID | `lock acquire` writes `holder since time` | a dead holder is told from a slow one only by judgement | P0.1: fixed for `lock run` (meta.json); `lock acquire` locks keep the Manager's rule |
+| Waiting on a lock is a sleep loop | `item.md`: `until lock acquire …; do sleep 60; done` | no order, no priority: a waiter may wait forever | P0.1 (FIFO), phase 3 (priorities): fixed; P0.5 removed the loop |
+| `file_lock` takes over a lock file older than 120 s | `lipok.py` `file_lock` | a critical section longer than 120 s could be entered twice | admission must stay short, no subprocess inside; a test proves it: done, with an owner token on the admission lock |
+| A gate script that exits 0 on failure | a gate that prints `GATE FAIL` and exits 0; an inline gate ending in `… && echo GATE PASS \|\| echo GATE FAIL` | any caller that trusts the exit code reads a pass | P0.3 detects it (built); P0.6 fixes the scripts (open) |
+| Gate scripts and lock wrappers without a `trap` | a gate that boots an emulator in the background and kills it on its last line; a wrapper that acquires a lock, runs the gate, releases | killed mid-run, the emulator stays up and the lock leaks | P0.1 + P0.2: fixed for runs through `gate-run`, `lock run` and `hub run` |
+| Hand-written lock wrappers per session | ad-hoc scripts in a session's scratchpad that take a Lipok lock around a gate | invisible to every other session; hard-coded worktrees and lanes | `gate-run` replaces them (P0.3): built |
+| Stdio-only MCP servers registered at user scope | a container MCP server started with `docker run --rm -i` for every session on the machine | one idle container per session; it cannot be shared without adding a network transport to the server | scope it to the projects that use it (phase 1, after spike 0.3): the settings are known; applying them is the user's |
 
 Each of these was found by reading code and configuration on a real machine. None is fixed by
 this plan before its phase. The machine-specific evidence is kept out of the public repository,

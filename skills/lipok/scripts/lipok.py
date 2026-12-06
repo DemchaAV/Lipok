@@ -122,6 +122,14 @@ Commands (each prints its result; the last line is the one to read):
                                                and one whose owner is provably dead reads
                                                `STALE <res>: ... dead`
   lock break <resource> --by H                 remove a dead holder's lock (the Manager only)
+  hub <command> ...                            the resource hub: hands its arguments unchanged
+                                               to lipok_hub.py beside this file (loaded by
+                                               absolute path, run in this process), so its
+                                               output, last line and exit code are that
+                                               script's own; `hub` alone prints lipok_hub.py's
+                                               docstring (exit 2). The hub is off for a
+                                               repository until its hub.json turns it on
+                                               (lipok_hub.py's docstring, docs/resource-hub/)
 
 A holder is <repo>:<key>, compared without its `#<attempt>`: o/r:t1/L1/K1/x#1 and o/r:t1/L1/K1/x#2
 are the same holder; o/r:t1/L1/K1/x and o/q:t1/L1/K1/x are not.
@@ -2197,6 +2205,38 @@ def load_runner():
     return mod
 
 
+def load_hub():
+    """lipok_hub.py beside this file, loaded by absolute path as load_runner loads lipok_runner.py
+    (`python -I` leaves the script folder off sys.path)."""
+    import importlib.util
+    if "lipok_hub" in sys.modules:
+        return sys.modules["lipok_hub"]
+    path = pathlib.Path(__file__).resolve().parent / "lipok_hub.py"
+    spec = importlib.util.spec_from_file_location("lipok_hub", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["lipok_hub"] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except BaseException:
+        del sys.modules["lipok_hub"]
+        raise
+    return mod
+
+
+def cmd_hub(args):
+    """`lipok.py hub <command> ...` is `lipok_hub.py <command> ...`: the arguments go through
+    unchanged and lipok_hub.main's result is returned as it is. Called outside main's exception
+    handling, so whatever lipok_hub.py does not catch ends the process as it would end that
+    script."""
+    try:
+        hub = load_hub()
+    except Exception as e:   # any failure of its module code: the file is not usable
+        path = pathlib.Path(__file__).resolve().parent / "lipok_hub.py"
+        print(f"ERROR cannot load {show_path(path)}: {type(e).__name__}: {e}")
+        return 1
+    return hub.main(["lipok_hub.py", *args])
+
+
 def gate_words(cmd, out):
     """The gate's argument list: `shlex.split(cmd)` first, then <out> replaced inside each word,
     so an <out> with backslashes or spaces stays one argument."""
@@ -2752,6 +2792,8 @@ def main(argv):
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     except (AttributeError, OSError):
         pass
+    if len(argv) >= 2 and argv[1] == "hub":
+        return cmd_hub(list(argv[2:]))
     if len(argv) < 2 or argv[1] not in COMMANDS:
         print(__doc__)
         return 2

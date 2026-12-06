@@ -16,7 +16,7 @@ if [ -d "$T" ] && [ ! -e "$MARK" ] && [ -n "$(ls -A "$T")" ]; then
 fi
 # A rerun starts clean: every path this script creates directly in the test dir is removed by
 # its literal name (test reset-covers-all keeps the list complete); nothing else is touched.
-OWNED="cp cut dest-node dest-sh fakebin foreign gate.txt gf.txt gr home lr nope.txt nopy nowhere pkg profile.bak profile.bak2 proj report.md"
+OWNED="cp cut dest-node dest-sh fakebin foreign gate.txt gf.txt gr home hub lr nope.txt nopy nowhere pkg profile.bak profile.bak2 proj report.md"
 # only plain names (letters, digits, . _ -; never . or ..): nothing can reach outside the test dir
 case " $OWNED " in *" . "*|*" .. "*|*[!" "A-Za-z0-9._-]*) echo "bad OWNED entry in run.sh" >&2; exit 2 ;; esac
 # The checks above are tested by running this script on itself. Such a nested run sets
@@ -1061,6 +1061,52 @@ for f in gate_resources gate_timeout_min gate_probes gate_vars gate_cleanup gate
 done
 ok phrase-profile-resources has 'executors take them with `lipok.py lock run`' "$RF/project-profile.md"
 # end instruction phrases
+
+# lipok.py hub: the arguments go to lipok_hub.py beside lipok.py unchanged; its stdout, stderr,
+# last line and exit code come back unchanged. Both entries run on one temporary LIPOK_HOME.
+HUBPY="$(dirname "$PY")/lipok_hub.py"
+mkdir -p "$T/hub/home/hub" "$T/hub/out"
+hub_both() { # hub_both <name> <expected exit> <args...>: both entries give that exit and the same bytes
+  local name="$1" ex="$2"; shift 2
+  LIPOK_HOME="$T/hub/home" $A hub "$@" > "$T/hub/out/a.out" 2> "$T/hub/out/a.err"; local ra=$?
+  LIPOK_HOME="$T/hub/home" python -I "$HUBPY" "$@" > "$T/hub/out/b.out" 2> "$T/hub/out/b.err"; local rb=$?
+  # the clock moves between the two runs: a record's time and age fields are blanked first
+  for f in a.out b.out; do
+    sed -E 's/"(t|started|heartbeat|since|ended)": "[^"]*"/"\1": "-"/g; s/"([a-z_]*age_s|wait_s)": [0-9.]+/"\1": 0/g' "$T/hub/out/$f" > "$T/hub/out/$f.n"
+  done
+  if [ "$ra" = "$ex" ] && [ "$rb" = "$ex" ] && cmp -s "$T/hub/out/a.out.n" "$T/hub/out/b.out.n" \
+     && cmp -s "$T/hub/out/a.err" "$T/hub/out/b.err"; then PASS=$((PASS+1))
+  else FAIL=$((FAIL+1)); echo "FAIL hub-$name: rc=$ra/$rb (want $ex)"; diff "$T/hub/out/a.out.n" "$T/hub/out/b.out.n" | head -5; fi
+}
+hub_both none 2
+t hub-none-last 0 "USAGE lipok_hub.py <command> ..." -- tail -1 "$T/hub/out/a.out"
+hub_both unknown 2 bogus
+t hub-unknown-last 0 "USAGE unknown hub command: bogus" -- tail -1 "$T/hub/out/a.out"
+hub_both not-built 2 report
+hub_both usage 2 config-check --repo o
+hub_both no-config 3 config-check --repo o/r --json
+t hub-no-config-last 0 "NO HUB CONFIG $T/hub/home/projects/o-r/hub.json" -- tail -1 "$T/hub/out/a.out"
+# status --json with a live reservation in it, so the record compared is not an empty one
+echo '{"cpu": 9, "ws_gb": 16, "commit_gb": 30}' > "$T/hub/home/hub/machine.json"
+t hub-reserve 0 "RESERVED r-" -- env LIPOK_HOME="$T/hub/home" $A hub reserve --repo o/r --class office --holder hubtest
+hub_both status 0 status --json
+t hub-status-has-reservation 0 '"holder": "hubtest"' -- cat "$T/hub/out/a.out"
+# a job's own exit and last line reach the caller through hub run
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) HBE=windows ;; *) HBE=posix ;; esac
+mkdir -p "$T/hub/home/projects/o-r"
+printf 'import sys\nprint("GATE FAIL")\nsys.exit(5)\n' > "$T/hub/out/job.py"
+cat > "$T/hub/home/projects/o-r/hub.json" <<JEOF
+{"repo": "o/r", "jobs": {"fail": {"class": "office", "backend": "$HBE", "cmd": "python -I '$T/hub/out/job.py'",
+  "result": {"exit_code": true, "last_line": "GATE PASS"}}}}
+JEOF
+LIPOK_HOME="$T/hub/home" $A hub run --repo o/r --job fail > "$T/hub/out/run-a.out" 2>&1; ra=$?
+LIPOK_HOME="$T/hub/home" python -I "$HUBPY" run --repo o/r --job fail > "$T/hub/out/run-b.out" 2>&1; rb=$?
+t hub-run-rc 0 "4 4" -- echo "$ra $rb"
+t hub-run-last 0 "GATE FAIL" -- tail -1 "$T/hub/out/run-a.out"
+t hub-run-same-last 0 "" -- test "$(tail -1 "$T/hub/out/run-a.out")" = "$(tail -1 "$T/hub/out/run-b.out")"
+t hub-run-history 0 "2" -- python -I -c "import glob,sys; print(sum(len(open(f).read().splitlines()) for f in glob.glob(sys.argv[1] + '/*.jsonl')))" "$T/hub/home/hub/history"
+# lipok.py's usage names the entry
+t hub-in-usage 2 "hub <command> ..." -- $A
 
 # the reset list names every path this script creates in the test dir, so a rerun starts clean
 # (paths are always written "$T/<literal name>", never "$T/$var")

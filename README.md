@@ -112,7 +112,10 @@ you ── /lipok-task <plan> ──► Manager (the session you talk to)
   red or missing required CI checks, unresolved review threads, a stale gate run, or a file outside
   its chunk's area.
 - After a merge, a lane whose open PR overlaps the merged files gets a `SYNC` (merge, never rebase
-  or force-push). Shared machine resources (a database, an emulator) are taken through locks.
+  or force-push). Shared machine resources (a database, an emulator) are taken through locks:
+  `lipok.py lock run` takes all of them or none, serves waiters in turn and always releases.
+- The worker's gate runs through `lipok.py gate-run`, which owns the gate's process tree and
+  writes a result record bound to the commit; `verify-pr` checks that record.
 
 ### Supervision
 
@@ -135,6 +138,27 @@ The executors do most of the work and spend most of the tokens; on the single-la
 Manager and the worker's own turns took about 15%. `lipok.py usage` prints this split for any task,
 read from the transcripts on disk.
 
+### Resource hub (optional)
+
+On a machine that runs several projects' gates, emulators, containers and agent sessions at once,
+the resource hub (`lipok.py hub …`) adds what per-repository locks cannot: a machine budget,
+process ownership and a record of what each job used. It is **off by default**: a repository opts
+in with one file, `~/.lipok/projects/<owner>-<repo>/hub.json`, and turns scheduling on with
+`"schedule": true` there plus a machine budget in `~/.lipok/hub/machine.json`.
+
+- **Observe** — `hub sample` (CPU, memory, commit, paging, GPU), `hub mcp` (agent sessions and their
+  MCP servers, duplicates, orphans), `hub status` (running jobs, the queue, unmanaged and orphan
+  load), `hub why` (what a job or a lock waits for). Report only: they stop nothing.
+- **Account** — `hub run` runs a job of `hub.json` as the parent of its process tree and records
+  it: a ledger entry with a heartbeat while it runs, a timeout, and a history line (wait,
+  duration, CPU, peak memory, exit, verdict, commit).
+- **Schedule** — with `"schedule": true`, `hub run` waits for admission: the budget, an optional
+  live memory guard and its locks, all or none; a fair queue by priority and age, with backfill and a
+  starvation rule; `hub reserve` for commands the hub does not spawn; `hub reap` ends what a dead
+  owner left, only with proof (a reservation: once its heartbeat stops).
+
+The design and what is not built yet: [docs/resource-hub/](docs/resource-hub/architecture.md).
+
 The full design: [docs/architecture.md](docs/architecture.md).
 
 ## Layout
@@ -147,14 +171,18 @@ skills/lipok/                    the core: SKILL.md, a reference per role, scrip
   references/worker.md           the worker
   references/item.md             the executor
   references/project-profile.md  the project profile's fields
-  scripts/lipok.py               state, keys, verify-pr, stall-check, cut-check, usage, locks
+  scripts/lipok.py               state, keys, verify-pr, stall-check, cut-check, usage, locks,
+                                 lock run, gate-run, and the `hub` entry
+  scripts/lipok_runner.py        the job runner: owned process trees, the gate result record
+  scripts/lipok_hub.py           the resource hub's commands
   scripts/wait-pr.sh             the PR and CI watch
   scripts/watch-session.sh       the worker liveness watch
   scripts/crlf-replace.py        exact edits to files with CRLF line ends
 skills/lipok-task/               the /lipok-task command
 bin/lipok.js, install.sh         installers
-tests/run.sh                     script tests
+tests/run.sh                     script tests (runner.sh: the job runner; hub.sh: the hub)
 docs/architecture.md             how Lipok works
+docs/resource-hub/               the resource hub: architecture, plan, spikes
 docs/design-history.md           how it got there
 ```
 
