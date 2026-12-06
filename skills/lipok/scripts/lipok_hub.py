@@ -9,6 +9,8 @@ Commands (a machine-readable result comes with --json; the last line is the one 
   run      --repo R --job J [--out DIR] [--priority P] [--sha-check|--dirty] [-- cmd...]
                                    run a job as its parent, under admission (built:
                                    without --sha-check, --dirty)
+           --repo R --preflight [--out DIR] [--priority P]
+                                   run R's preflight jobs (ci_role), one hub run each
   reserve  --repo R --class C [--resources a,b] --holder H
                                    reserve for a run the hub does not spawn
   release  --reservation ID        end a reservation
@@ -25,6 +27,7 @@ Commands (a machine-readable result comes with --json; the last line is the one 
   mcp      [--json]                agent sessions, their MCP servers, duplicates, orphans
   reap     [--dry-run] [--json]    end ledger entries whose owner is gone, with proof
   config-check --repo R [--json]   check a repository's hub.json, and machine.json when present
+  ci       plan --repo R [--json]  where each job's check runs under R's ci.mode
 
 Exit codes (Lipok's): 0 done, 1 a file could not be read or written, 2 usage, 3 not found,
 4 refused.
@@ -258,6 +261,22 @@ WARNING on stderr.
            removed. Test knobs: LIPOK_HUB_TEST_CRASH=after-lock|after-ledger|after-start|after-end
            ends the process at once at that point (as a kill would); LIPOK_HUB_TEST_HOLD_S
            stalls an admission inside admit.lock before it writes its entry.
+  preflight `run --repo R --preflight [--out DIR] [--priority P]` runs the jobs whose ci_role
+           is preflight (config-check, below), in name order, one at a time, each exactly as
+           `run --repo R --job <job> [--out DIR] [--priority P]` runs it (the same admission,
+           locks, ledger and history; with --out each writes DIR/<job>.txt), and stops at the
+           first that does not end PASS. It reads ci_role only: with or without hub.json's ci.
+           Last line `PREFLIGHT PASS <n>` (exit 0), or `PREFLIGHT FAIL <job> <verdict>` with that
+           run's exit code; the verdict is its history line's, or NOT RECORDED when it has none
+           or the exit code says otherwise (refused before it started, stopped while waiting or
+           as it started, an unwritable history, lock run failing after the run; its own lines
+           above say which). A run that exits 0 without a PASS line ends the preflight with
+           exit 1. Name order is sorted by code point. No job marked preflight: `NO PREFLIGHT JOBS <path>` (exit 3).
+           --preflight with --job, with `-- cmd...` or with an inner-run option, or given twice,
+           is a usage error.
+  ci       a run of one job (--job) whose route under hub.json's ci.mode is cloud (ci, below)
+           still runs, since the caller chose it, after one line on stderr: `HUB RUN ci: job J
+           is left to cloud CI in mode M`. Without ci in hub.json there is no route and no line.
   Exit code: 0 PASS, 4 FAIL or RESULT MISMATCH, 5 TIMEOUT, 6 KILLED, 1 when the history line
   could not be written. hub run's own summary on stderr is `HUB RUN <verdict> exit=<code>
   reason=<reason> job=<id> history=<file>` (lock run's RELEASED may follow it). A run stopped
@@ -452,6 +471,9 @@ would otherwise be ignored).
                    each; `machine` only for bench.
     env            NAME: one-line value, without secrets; no two names that differ only in case.
     timeout_min    a whole number in 1..10080.   publish_status  true or false.
+    ci_role        preflight, platform or portable (default portable): what the job's check is
+                   to CI routing (ci, below). Read only by `ci plan`, `run --preflight` and the
+                   cloud note of `run`; it changes nothing else.
     result         {exit_code: true|false, last_line: one line}; at least one signal; default
                    {exit_code: true}.
     cleanup        {container_label: true|false}: stop the containers labelled with the job.
@@ -500,13 +522,28 @@ would otherwise be ignored).
   load_job(repo, job, home=None), for `hub run`: the resolved job {repo, job, class, backend,
   cmd, checkout, vector {cpu, ws_gb, commit_gb, pool, resources}, env, timeout_min, result,
   cleanup, probes, daemon_policy, daemon_default (true when daemon_policy is hub.json's
-  gate_daemon_default), publish_status, schedule, mem_limit_bytes (null without
+  gate_daemon_default), publish_status, ci_role, ci_mode (null without ci in hub.json,
+  local-only when ci has no mode), schedule, mem_limit_bytes (null without
   mem_limit), distro (null without), backend_limits (null for posix and windows; for docker and
   wsl {memory_bytes, cpus}, either null)}: the class preset with the job's numbers
   over it, the class's and the job's resources sorted, and for idle:<min> the idle table added
   to env (after the job's own value of a variable). Raises ConfigNotFound (no hub.json or no
   such job), ConfigInvalid (.reasons: the file fails this check), Usage (a bad repo or job
   name), OSError (unreadable; a folder at once).
+
+ci: `ci plan --repo R [--json]` says where each job of R's hub.json is to be checked under the
+file's ci.mode (architecture section 5), from each job's ci_role (config-check, above). It reads
+hub.json and writes nothing; it routes nothing by itself and never changes a repository's mode.
+A mode absent inside ci is local-only. Routes (ci_route):
+  local-only   preflight jobs preflight, every other job local (no cloud CI).
+  hybrid       preflight jobs preflight, platform jobs local, portable jobs cloud.
+  cloud-first  preflight jobs preflight, every other job cloud.
+preflight is a local run before the push (`run --preflight`); local a local run; cloud left to
+the repository's cloud CI. One line per job in name order, `<job> <local|cloud|preflight>
+(<ci_role>)`, last line `CI PLAN mode=<mode> local=<n> cloud=<n> preflight=<n>` (exit 0); with
+--json the record (t, repo, hub, mode, jobs [{job, ci_role, route}], local, cloud, preflight).
+A hub.json without ci: `NO CI MODE <path>` (exit 3); no hub.json: `NO HUB CONFIG <path>` (exit
+3); one that fails config-check: its reasons and `CONFIG FAIL <reasons>` (exit 4), as run.
 
 Importing this module is safe on every OS and under `python -I`: it imports nothing from
 lipok.py or lipok_runner.py at import time and no Windows-only module.
@@ -532,6 +569,7 @@ COMMANDS = (
     "mcp",
     "reap",
     "config-check",
+    "ci",
 )
 
 SAMPLE_INTERVAL = 0.5   # seconds over which CPU %, the paging rate and GPU utilisation are measured
@@ -2485,6 +2523,7 @@ ENV_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
 PROBE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 POOL_NAME = LOCK_NAME
 CI_MODES = ("cloud-first", "hybrid", "local-only")
+CI_ROLES = ("preflight", "platform", "portable")   # a job's ci_role; portable when absent
 DAEMON_POLICY = re.compile(r"none|keep|idle:([0-9]{1,5})")
 IDLE_POLICY = re.compile(r"idle:([0-9]{1,5})")   # gate_daemon_default: an idle policy only
 # The gate classes of architecture section 1 (a full local gate, an emulator gate, a gate in the
@@ -2499,7 +2538,7 @@ TOP_KEYS = ("repo", "checkout", "ci", "jobs", "daemon_idle_env", "schedule", "me
             "gate_daemon_default")
 JOB_KEYS = ("class", "backend", "cmd", "resources", "env", "timeout_min", "result", "cleanup",
             "probes", "daemon_policy", "daemon_idle_env", "publish_status", "cpu", "ws_gb",
-            "commit_gb", "pool", "mem_limit", "distro")
+            "commit_gb", "pool", "mem_limit", "distro", "ci_role")
 MEM_MARGIN_GB = 2       # hub.json mem_limit_margin_gb when absent: what mem_limit "auto" adds
 MEM_FLOOR = 2 ** 20     # the smallest mem_limit, in bytes (1 MiB)
 MACHINE_KEYS = ("cpu", "ws_gb", "commit_gb", "guard", "pools", "priorities", "starvation_min")
@@ -2718,6 +2757,8 @@ def _check_job(name, job, has_top_idle, reasons, top_table=None, margin=MEM_MARG
                 reasons.append(f"{at}.probes.{k}: looks like a secret ({why})")
     if "publish_status" in job and not isinstance(job["publish_status"], bool):
         reasons.append(f"{at}.publish_status: true or false, not {_val(job['publish_status'])}")
+    if "ci_role" in job and job["ci_role"] not in CI_ROLES:
+        reasons.append(f"{at}.ci_role: {_val(job['ci_role'])} is not one of {', '.join(CI_ROLES)}")
     for k in ("cpu", "ws_gb", "commit_gb"):
         hi = CPU_MAX if k == "cpu" else GB_MAX
         if k in job and not _number(job[k], 0, hi, above=(k == "cpu")):
@@ -3030,6 +3071,8 @@ def resolve_job(data, repo, name):
         "probes": dict(job.get("probes", {})), "daemon_policy": policy,
         "daemon_default": from_default,
         "publish_status": job.get("publish_status", False),
+        "ci_role": job.get("ci_role", "portable"),
+        "ci_mode": ci_mode(data),
         "schedule": data.get("schedule") is True,
         "mem_limit_bytes": None if limit is None else int(round(limit * GB)),
         "distro": job.get("distro"),
@@ -3037,6 +3080,98 @@ def resolve_job(data, repo, name):
             "memory_bytes": backend_memory(job, job["class"], data.get("mem_limit_margin_gb", MEM_MARGIN_GB)),
             "cpus": None if isinstance(vector["cpu"], str) else vector["cpu"]},
     }
+
+
+def ci_mode(data):
+    """hub.json's CI mode: None without ci (no routing), local-only when ci has no mode."""
+    ci = data.get("ci")
+    return None if ci is None else ci.get("mode", "local-only")
+
+
+def ci_route(mode, role):
+    """Where a job of ci_role `role` is checked under CI mode `mode`: preflight, local or cloud
+    (the ci paragraph's table)."""
+    if role == "preflight":
+        return "preflight"
+    if mode == "cloud-first" or (mode == "hybrid" and role == "portable"):
+        return "cloud"
+    return "local"
+
+
+class NoCiMode(Exception):
+    """hub.json has no ci object (exit 3)."""
+
+
+def checked_hub(repo, home=None):
+    """(path, data) of `repo`'s hub.json once it passes config-check's file rules. Raises Usage
+    (bad repo), ConfigNotFound (no hub.json), ConfigInvalid, OSError (unreadable)."""
+    path, _ = hub_paths(repo, home)
+    if not path.exists():
+        raise ConfigNotFound(f"NO HUB CONFIG {path.as_posix()}")
+    data, bad = _load_json(path, "hub.json")
+    reasons = [bad] if bad else check_hub(data, repo)
+    if reasons:
+        raise ConfigInvalid(reasons)
+    return path, data
+
+
+def ci_plan(repo, home=None):
+    """The record `hub ci plan` prints: {t, repo, hub, mode, jobs [{job, ci_role, route}] in name
+    order, local, cloud, preflight}. Raises as checked_hub, and NoCiMode without ci."""
+    path, data = checked_hub(repo, home)
+    mode = ci_mode(data)
+    if mode is None:
+        raise NoCiMode(f"NO CI MODE {path.as_posix()}")
+    jobs = []
+    for name in sorted(data["jobs"]):
+        role = data["jobs"][name].get("ci_role", "portable")
+        jobs.append({"job": name, "ci_role": role, "route": ci_route(mode, role)})
+    rec = {"t": _iso(time.time()), "repo": repo, "hub": path.as_posix(), "mode": mode, "jobs": jobs}
+    for route in ("local", "cloud", "preflight"):
+        rec[route] = sum(1 for j in jobs if j["route"] == route)
+    return rec
+
+
+def preflight_jobs(repo, home=None):
+    """(path, the names of `repo`'s jobs whose ci_role is preflight, in name order). Raises as
+    checked_hub; ci itself is not required."""
+    path, data = checked_hub(repo, home)
+    return path, sorted(n for n, j in data["jobs"].items() if j.get("ci_role") == "preflight")
+
+
+def _ci_plan_lines(rec):
+    lines = [f"{j['job']} {j['route']} ({j['ci_role']})" for j in rec["jobs"]]
+    lines.append(f"CI PLAN mode={rec['mode']} local={rec['local']} cloud={rec['cloud']} "
+                 f"preflight={rec['preflight']}")
+    return lines
+
+
+def cmd_ci(args):
+    if args in (["--help"], ["-h"], ["plan", "--help"], ["plan", "-h"]):
+        print(help_text("ci"))
+        return 0
+    use = "hub ci plan --repo R [--json]"
+    if not args or args[0] != "plan":
+        raise Usage(f"{use}: {'a subcommand is required' if not args else 'unknown subcommand ' + args[0]}")
+    opts = _options(args[1:], use, values=("--repo",), flags=("--json",))
+    if not opts.get("--repo"):
+        raise Usage(f"{use}: --repo is required")
+    try:
+        rec = ci_plan(opts["--repo"])
+    except Usage as e:
+        raise Usage(f"{use}: {e}")
+    except (ConfigNotFound, NoCiMode) as e:
+        print(str(e))
+        return 3
+    except ConfigInvalid as e:
+        for r in e.reasons:
+            print(f"  - {r}")
+        print("CONFIG FAIL " + "; ".join(e.reasons))
+        return 4
+    except OSError as e:
+        raise Broken(f"ERROR cannot read the hub configuration: {type(e).__name__}: {e}")
+    print(json.dumps(rec) if "--json" in opts else "\n".join(_ci_plan_lines(rec)))
+    return 0
 
 
 def load_job(repo, job, home=None):
@@ -3056,13 +3191,7 @@ def load_job(repo, job, home=None):
     checked by config-check and by admission, not here."""
     if not isinstance(job, str):
         raise Usage(f"a job name is a string, not {type(job).__name__}")
-    path, _ = hub_paths(repo, home)
-    if not path.exists():
-        raise ConfigNotFound(f"NO HUB CONFIG {path.as_posix()}")
-    data, bad = _load_json(path, "hub.json")
-    reasons = [bad] if bad else check_hub(data, repo)
-    if reasons:
-        raise ConfigInvalid(reasons)
+    path, data = checked_hub(repo, home)
     if job not in data["jobs"]:
         raise ConfigNotFound(f"NO JOB {job} in {path.as_posix()}")
     return resolve_job(data, repo, job)
@@ -3174,6 +3303,7 @@ WS_FIRST_S = 1          # the first working-set sample, after the spawn
 WS_SAMPLE_S = 5         # then one every this many seconds, and one at every heartbeat
 RUN_EXIT = {"PASS": 0, "FAIL": 4, "RESULT MISMATCH": 4, "TIMEOUT": 5, "KILLED": 6}
 RUN_USE = "hub run --repo R --job J [--out DIR] [--priority P] [-- cmd...]"
+PREFLIGHT_USE = "hub run --repo R --preflight [--out DIR] [--priority P]"
 RUN_LATER = ("--sha-check", "--dirty")   # not built yet
 RUN_INNER = ("--job-id", "--control", "--output", "--since")
 RUN_JOB_ID = re.compile(r"h-[0-9]{8}-[0-9]{6}-[0-9a-f]{6}")
@@ -3288,6 +3418,10 @@ def _run_args(args):
         key, eq, val = a.partition("=")
         if a == "--inner":
             inner = True
+        elif a == "--preflight":
+            if a in opts:
+                raise Usage(f"{PREFLIGHT_USE}: --preflight given twice")
+            opts[a] = True
         elif key in names:
             if key in opts:
                 raise Usage(f"{RUN_USE}: {key} given twice")
@@ -3304,6 +3438,21 @@ def _run_args(args):
         i += 1
     if not opts.get("--repo"):
         raise Usage(f"{RUN_USE}: --repo is required")
+    if opts.get("--preflight"):
+        given = [k for k in RUN_INNER if k in opts]
+        clash = ("--job" if "--job" in opts else "-- cmd..." if cmd is not None
+                 else "--inner" if inner else given[0] if given else None)
+        if clash:
+            raise Usage(f"{PREFLIGHT_USE}: --preflight takes no {clash}")
+        try:
+            hub_paths(opts["--repo"])
+        except Usage as e:
+            raise Usage(f"{PREFLIGHT_USE}: {e}")
+        if "--out" in opts and not opts["--out"]:
+            raise Usage(f"{PREFLIGHT_USE}: --out needs a folder")
+        if "--priority" in opts and not JOB_NAME.fullmatch(opts["--priority"]):
+            raise Usage(f"{PREFLIGHT_USE}: --priority is a name (letters, digits, - and _), got {_val(opts['--priority'])}")
+        return opts, False, None
     if not opts.get("--job"):
         raise Usage(f"{RUN_USE}: --job is required")
     given = [k for k in RUN_INNER if opts.get(k)]
@@ -3335,6 +3484,58 @@ def cmd_run(args):
         print(help_text("run"))
         return 0
     opts, inner, cmd = _run_args(args)
+    if opts.get("--preflight"):
+        return run_preflight(opts)
+    return _run_one(opts, inner, cmd)
+
+
+def run_preflight(opts):
+    """`hub run --repo R --preflight`: each preflight job in name order through _run_one, as
+    `--job <job>` with the same --out and --priority; stops at the first run that is not PASS."""
+    repo = opts["--repo"]
+    try:
+        path, names = preflight_jobs(repo)
+    except ConfigNotFound as e:
+        print(str(e))
+        return 3
+    except ConfigInvalid as e:
+        for r in e.reasons:
+            print(f"  - {r}")
+        print("CONFIG FAIL " + "; ".join(e.reasons))
+        return 4
+    except OSError as e:
+        raise Broken(f"ERROR cannot read the hub configuration: {type(e).__name__}: {e}")
+    if not names:
+        print(f"NO PREFLIGHT JOBS {path.as_posix()}")
+        return 3
+    for name in names:
+        one = {"--repo": repo, "--job": name}
+        one.update({k: opts[k] for k in ("--out", "--priority") if k in opts})
+        ids = []
+        try:
+            rc = _run_one(one, False, None, ids)
+        except Usage as e:
+            print(f"USAGE {e}")
+            rc = 2
+        except Broken as e:
+            print(str(e))
+            rc = 1
+        sys.stdout.flush()
+        rec = _history_of(lipok_home() / "hub", ids[-1]) if ids else None
+        verdict = rec.get("verdict") if rec else None
+        if rc != 0 or verdict != "PASS":
+            # a verdict is named only when the exit code says the same (lock run can fail after
+            # an inner run wrote PASS); a run that exits 0 without a PASS line exits 1
+            agrees = verdict is not None and RUN_EXIT.get(verdict) == rc
+            print(f"PREFLIGHT FAIL {name} {verdict if agrees else 'NOT RECORDED'}")
+            return rc if rc != 0 else 1
+    print(f"PREFLIGHT PASS {len(names)}")
+    return 0
+
+
+def _run_one(opts, inner, cmd, ids=None):
+    """One `hub run --job`: `ids`, when given, gets the job id the run takes (none when it is
+    refused before it has one)."""
     repo, name = opts["--repo"], opts["--job"]
     try:
         job = load_job(repo, name)
@@ -3413,14 +3614,16 @@ def cmd_run(args):
     elif priority is not None and not inner:
         _say(f"WARNING --priority {priority} is ignored: a record-only run (no \"schedule\": true in "
              f"hub.json) never waits for the machine")
+    if not inner and job["ci_mode"] is not None and ci_route(job["ci_mode"], job["ci_role"]) == "cloud":
+        _say(f"HUB RUN ci: job {name} is left to cloud CI in mode {job['ci_mode']}")
     try:
         if inner:
             return run_job(job, argv, opts["--output"], opts["--job-id"], opts["--control"],
                            float(opts["--since"]), timeout_s, heartbeat_s, adhoc=adhoc)
         if machine is not None:
             return _run_scheduled(job, name, out, argv, timeout_s, heartbeat_s, machine,
-                                  priority, adhoc)
-        return _run_new(job, name, repo, out, cmd, argv, timeout_s, heartbeat_s, adhoc)
+                                  priority, adhoc, ids)
+        return _run_new(job, name, repo, out, cmd, argv, timeout_s, heartbeat_s, adhoc, ids)
     except OSError as e:
         raise Broken(f"ERROR {type(e).__name__}: {e}")
 
@@ -3431,9 +3634,12 @@ def hashlib_sha256(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def _run_new(job, name, repo, out, cmd, argv, timeout_s, heartbeat_s, adhoc=None):
-    """A new run: its job id; under lock run when the job names resources."""
+def _run_new(job, name, repo, out, cmd, argv, timeout_s, heartbeat_s, adhoc=None, ids=None):
+    """A new run: its job id (added to `ids` when given); under lock run when the job names
+    resources."""
     job_id = _new_id("h")
+    if ids is not None:
+        ids.append(job_id)
     if out:
         os.makedirs(out, exist_ok=True)
     if job["vector"]["resources"]:
@@ -4241,13 +4447,16 @@ def await_admission(job, job_id, machine, since, output, stop, priority=None, ho
 
 
 def _run_scheduled(job, name, out, argv, timeout_s, heartbeat_s, machine, priority=None,
-                   adhoc=None):
+                   adhoc=None, ids=None):
     """A run under admission: wait in this process until admit() takes the job, then run it
-    (run_job) with the admitted ledger entry and the locks admission took."""
+    (run_job) with the admitted ledger entry and the locks admission took. The job id is added
+    to `ids` when given."""
     import shutil
     import tempfile
     L = _lipok()
     job_id = _new_id("h")
+    if ids is not None:
+        ids.append(job_id)
     since = time.time()
     home = lipok_home()
     if out:
@@ -4970,7 +5179,7 @@ def cmd_reap(args):
     return 0
 
 
-IMPLEMENTED = {"run": cmd_run, "sample": cmd_sample, "mcp": cmd_mcp, "status": cmd_status,
+IMPLEMENTED = {"ci": cmd_ci, "run": cmd_run, "sample": cmd_sample, "mcp": cmd_mcp, "status": cmd_status,
                "why": cmd_why, "config-check": cmd_config_check, "reserve": cmd_reserve,
                "release": cmd_release, "heartbeat": cmd_heartbeat, "reap": cmd_reap}
 
