@@ -99,6 +99,15 @@ The interface (architecture section 4):
       final reading kill_tree took just before it ended the tree (kept in `native`), never a
       read of the closed job handle.
 
+  members(handle) -> list[int]
+      The PIDs of the tree's live processes now, the root's among them while it runs: the
+      processes in the Job Object on Windows (JobObjectBasicProcessIdList); elsewhere the
+      group's live members (/proc on Linux, `ps` otherwise; a zombie is not live), so a
+      descendant that left the group with setsid() is not among them. What the caller may do
+      with each PID is what kill_tree does to the whole tree: they are the processes it ends.
+      [] after kill_tree. A handle without `native` is refused with ValueError. Added for the
+      hub's report of what outlived a job's root; nothing else in the runner changes.
+
   memory_limit_skip() -> str or None
       None when spawn can enforce `memory_bytes` on this machine; otherwise the reason it
       cannot, one line, for the caller to print and record before it spawns without the limit.
@@ -400,7 +409,7 @@ def _win():
         ctypes=ctypes, w=w, k32=k32, ExtendedLimit=ExtendedLimit, BasicAccounting=BasicAccounting,
         AssociatePort=AssociatePort, ASSOCIATE_PORT=7, JOB_MEMORY=0x200,
         MSG_PROCESS_MEMORY_LIMIT=9, MSG_JOB_MEMORY_LIMIT=10, INVALID_HANDLE=ctypes.c_void_p(-1).value,
-        BASIC_ACCOUNTING=1, EXTENDED_LIMIT=9, KILL_ON_JOB_CLOSE=0x2000,
+        BASIC_ACCOUNTING=1, PROCESS_ID_LIST=3, EXTENDED_LIMIT=9, MORE_DATA=234, KILL_ON_JOB_CLOSE=0x2000,
         CREATE_SUSPENDED=0x4, CREATE_NEW_PROCESS_GROUP=0x200,
         QUERY_LIMITED=0x1000, SYNCHRONIZE=0x100000, WAIT_OBJECT_0=0, KILLED_EXIT_CODE=1)
     return _W
@@ -501,6 +510,22 @@ def _usage_windows(native):
             "processes": int(acct.ActiveProcesses)}
 
 
+def _members_windows(native):
+    """The PIDs of the processes in the job now (JobObjectBasicProcessIdList)."""
+    w = _win()
+    head = 8 // w.ctypes.sizeof(w.ctypes.c_size_t)   # two DWORD counts, then ULONG_PTR ids
+    n = 64
+    while True:
+        buf = (w.ctypes.c_size_t * (head + n))()
+        if w.k32.QueryInformationJobObject(native.job, w.PROCESS_ID_LIST, w.ctypes.byref(buf),
+                                           w.ctypes.sizeof(buf), None):
+            listed = w.ctypes.cast(buf, w.ctypes.POINTER(w.w.DWORD))[1]
+            return [int(buf[head + i]) for i in range(min(listed, n))]
+        if w.ctypes.get_last_error() != w.MORE_DATA or n >= 1 << 16:
+            raise _win_error("QueryInformationJobObject (process ids)")
+        n *= 4
+
+
 def _drain_port_windows(native):
     """Read every message the job posted so far; a memory-limit message sets `memory_hit`."""
     if not native.port:
@@ -591,6 +616,24 @@ def _usage_posix(pgid):
                 cpu += _cpu_text_seconds(parts[2])
                 count += 1
     return {"cpu_seconds": cpu, "peak_commit_bytes": None, "processes": count}
+
+
+def _members_posix(pgid):
+    """The PIDs of the live (not zombie) processes in process group `pgid`."""
+    if os.path.isdir("/proc/self"):
+        out = []
+        for name in os.listdir("/proc"):
+            if name.isdigit():
+                fields = _stat_fields(int(name))
+                if fields and fields[0] != "Z" and int(fields[2]) == pgid:
+                    out.append(int(name))
+        return sorted(out)
+    out = []
+    for line in _ps("-A", "-o", "pid=,pgid=,stat=").splitlines():
+        parts = line.split()
+        if len(parts) == 3 and parts[1] == str(pgid) and not parts[2].startswith("Z"):
+            out.append(int(parts[0]))
+    return sorted(out)
 
 
 def _group_listed(pgid):
@@ -804,6 +847,14 @@ def usage(handle):
     return _usage_windows(native) if _WINDOWS else _usage_posix(native.pgid)
 
 
+def members(handle):
+    """The PIDs of the tree's live processes, the root's own when it still runs."""
+    native = _need_native(handle, "members")
+    if native.closed:
+        return []
+    return _members_windows(native) if _WINDOWS else _members_posix(native.pgid)
+
+
 def memory_limit_skip():
     """None when spawn can enforce memory_bytes here, else the reason it cannot."""
     return None if _WINDOWS else _cgroup_parent()[1]
@@ -987,4 +1038,4 @@ def _tree_state(cwd):
 
 
 INTERFACE = ("spawn", "alive", "wait", "usage", "kill_tree", "cleanup", "process_start",
-             "memory_limit_skip", "memory_limit_hit")
+             "memory_limit_skip", "memory_limit_hit", "members")
