@@ -160,7 +160,8 @@ WARNING on stderr.
            stderr line each: `HUB RUN survivor pid=<pid> name=<name> start=<start>: in the job's
            tree: killed with it` (or `...: still running after kill_tree` when it still runs
            with the same identity SURVIVOR_SETTLE_S = 3 s later), or `...: outside the job's
-           tree: reported, not killed` (`...: ended with its cgroup` in the Linux case above).
+           tree: reported, not killed` (`...: ended with its cgroup` in the Linux case above,
+           `...: no longer running (ended by itself)` when it exited meanwhile).
            The history line (and an admitted ledger entry, so a recovered line keeps it) carries
            "survivors": [{pid, name, start (ISO, as the process table reads it; null where
            unread), in_job, killed (no longer running with its identity after kill_tree)}]; a
@@ -4381,9 +4382,11 @@ def job_survivors(runner, handle, seen):
     it cannot be read)."""
     try:
         pids = [p for p in runner.members(handle) if p != handle.pid]
-    except (OSError, ValueError) as e:
+    except (OSError, ValueError) as e:   # unknown membership: nothing can be told apart
         _say(f"HUB RUN cannot list the job's processes: {e}")
-        pids = []
+        return []
+    if not pids and not any(p != handle.pid for p in seen):
+        return []   # nothing to look up
     try:
         table = {r["pid"]: r for r in process_table()}
     except (OSError, RuntimeError, ValueError, IndexError):
@@ -4416,11 +4419,13 @@ def settle_survivors(runner, found):
              "killed": not running(s)} for s in found]
 
 
-def _survivor_line(s):
+def _survivor_line(s, cgroup=False):
+    """One stderr line; `cgroup`: the tree had its own cgroup (Linux, mem_limit enforced)."""
     where = (("in the job's tree: killed with it" if s["killed"]
               else "in the job's tree: still running after kill_tree") if s["in_job"]
-             else "outside the job's tree: ended with its cgroup" if s["killed"]
-             else "outside the job's tree: reported, not killed")
+             else "outside the job's tree: reported, not killed" if not s["killed"]
+             else "outside the job's tree: ended with its cgroup" if cgroup
+             else "outside the job's tree: no longer running (ended by itself)")
     return f"HUB RUN survivor pid={s['pid']} name={s['name'] or '?'} start={s['start'] or '?'}: {where}"
 
 
@@ -4610,7 +4615,7 @@ def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s, a
                 if found:
                     survivors = settle_survivors(runner, found)
                     for s in survivors:
-                        _say(_survivor_line(s))
+                        _say(_survivor_line(s, limits is not None and os.name != "nt"))
                     if job.get("daemon_policy") == "keep" and any(s["in_job"] for s in survivors):
                         _say("HUB RUN daemon_policy keep: the job's own processes still end with its "
                              "tree (Windows: its Job Object is closed, KILL_ON_JOB_CLOSE; elsewhere "
