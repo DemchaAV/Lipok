@@ -20,7 +20,8 @@ SK="$HOME/.claude/skills/lipok/scripts"; A="$(command -v python || command -v py
 - `$LS` — your lane state (`<task>/chunks/<K>/lane-state.md`): item, attempt, key, report, PR, your
   watches. You are its only writer, through `$A item`, `$A bump`, `$A set`.
 - `<task>/chunks/<K>/work/<slug>/` — the item's scratch folder (`$ITEM` of the executor): probes,
-  run outputs, the gate's output (`gate-<pr>.txt`), `sabotage-originals/`.
+  run outputs, the gate's output folders (`gate-<pr>/`, `gate-pre/`: `gate-run`'s `--out`),
+  `sabotage-originals/`.
 
 **Every turn** once you have a chunk (not the first turn) starts and ends with `$A set $LS
 turn=$(date -u +%FT%TZ)`. The Manager's watch reads your transcript, and its checks read this
@@ -112,20 +113,32 @@ that these phrases go to the Manager session (name it), and stop.
       It runs in the background; end the turn. One executor at a time; never two items in one tree.
    4. **Its answer** (first line):
       - `ITEM DONE` → step 4.
-      - `ITEM COMMITTED` (`gate_when: before_push`) → the gate as in step 4.1 on the committed tree, with `gate-pre` for `gate-<pr>` (output `<work>/<slug>/gate-pre.txt`). `GATE PASS` → write `GATE: <work>/<slug>/gate-pre.txt` into the report; `$A bump`; a new executor with `CONTINUE: branch <b>, no PR` and `START AT: 9.4` (push, draft PR, PR review). Its `ITEM DONE` → step 4 without 4.1 while HEAD is still the commit the gate ran on; a new commit → 4.1 again. `GATE FAIL` → `$A bump`; a new executor with `CONTINUE: branch <b>, no PR`, `START AT: 1` and the failing steps in `KNOWN:`.
+      - `ITEM COMMITTED` (`gate_when: before_push`) → the gate as in step 4.1 on the committed tree, with `gate-pre` for `gate-<pr>` (`--out <work>/<slug>/gate-pre`). Exit 0 (verdict `PASS`) → write `GATE: <work>/<slug>/gate-pre/gate.txt` into the report; `$A bump`; a new executor with `CONTINUE: branch <b>, no PR` and `START AT: 9.4` (push, draft PR, PR review). Its `ITEM DONE` → step 4 without 4.1 while HEAD is still the commit the gate ran on; a new commit → 4.1 again. Any other end → as in step 4.1, except that the new executor for a failing gate gets `CONTINUE: branch <b>, no PR`, `START AT: 1` and the failing steps in `KNOWN:`.
       - `ITEM DECISION` / `ITEM BLOCKED` → read the report's last block; send `DECISION` /
         `BLOCKED` upward; end the turn.
       - No answer, or an answer the report does not back (HEAD differs, no PR): `$A bump`, a new
         executor with `KNOWN:` saying what the last one left; the third attempt on one item that
         ends the same way is `BLOCKED`.
 4. **To READY.**
-   1. **Gate**, in the background (`run_in_background`), on the final tree, never beside another
-      build in this tree: the profile's `gate` with `<out>` = `<work>/<slug>/gate-<pr>/` (a
-      folder — `mkdir -p` it first), its output captured whole — `<gate> > <work>/<slug>/gate-<pr>.txt 2>&1`; `$A set
-      $LS gate-run=<task id>`. On its exit `$A set $LS gate-run=none`; the file's last line must
-      be `GATE PASS`; then write `GATE: <work>/<slug>/gate-<pr>.txt` (the file, not the folder:
-      `verify-pr` reads its last line) into the report. `GATE FAIL` → `$A bump`, an executor with
-      the failing steps as its `KNOWN:`.
+   1. **Gate**, in the background (`run_in_background`), on the final tree, committed and clean,
+      never beside another build in this tree: `$A gate-run --repo <repo> --out
+      <work>/<slug>/gate-<pr>` — never the bare `gate` command redirected to a file. It runs the
+      profile's `gate` with `<out>` = that folder, under `lock run` on the profile's
+      `gate_resources`, and writes `gate.txt` (the gate's output) and `gate-result.json` (the
+      record) into it; exit 0 only for verdict `PASS`, and its last line is the gate's own. `$A set
+      $LS gate-run=<task id>`. On its exit `$A set $LS gate-run=none`; exit 0 → write `GATE:
+      <work>/<slug>/gate-<pr>/gate.txt` into the report (`verify-pr` checks the `gate-result.json`
+      beside it). Any other exit is another end; read which from the last line and the record:
+      - a refusal (last line `REFUSED …`, nothing ran, no new record): the tree is not clean →
+        find what left it dirty, never delete what is not yours, and run it again; any other
+        refusal (the profile's gate, an `--out` inside the worktree that git does not ignore) →
+        `BLOCKED` upward;
+      - any other end with no new record (`PROFILE …`, `GATE-RUN no record …`, no last line) →
+        run it again if you stopped it yourself, otherwise `BLOCKED` upward;
+      - verdict `KILLED` (your own stop, a pause) → run it again when you go on; `INVALID` (the
+        tree changed during the run) → find what touched it, then run it again;
+      - verdict `FAIL`, `TIMEOUT` or `RESULT MISMATCH` → `$A bump`, an executor with the failing
+        steps from `gate.txt`, or the verdict and its cause, as its `KNOWN:`.
    2. **CI**, read once (SKILL.md, "CI"): `gh pr checks <n> --repo <repo>`. Write the counts into
       the report's `CI:`.
    3. The item profile needs a CI artifact that is not ready yet → arm the PR watch (step 5),
@@ -167,8 +180,9 @@ that these phrases go to the Manager session (name it), and stop.
    - Merge conflict with the base (`gh pr view <n> --json mergeable` is `CONFLICTING`) → as `SYNC`.
 6. **Pause and stop.** `TaskStop` every background task (executor, gate, watch) and kill your own
    survivors (SKILL.md, "Watches and background runs"); if a sabotage was
-   running, make the tree safe (above); release every lock this
-   chunk's keys hold; the item profile's pause cleanup; `$A set $LS paused=yes`; report `PAUSED`
+   running, make the tree safe (above); release every `lock acquire` lock this
+   chunk's keys hold (a `lock run` lock is released by its stopped run, or after a hard kill
+   reclaimed by the next taker); the item profile's pause cleanup; `$A set $LS paused=yes`; report `PAUSED`
    with what was stopped and `git status`. On `STOP` also end the turn and start nothing.
 7. **The chunk's end** — every item `[x]`: write `<task>/chunks/<K>/done.md` — what was done, each
    PR with its link and merge sha, the decisions, what changed in contracts, `P1:` lines found
@@ -182,5 +196,9 @@ that these phrases go to the Manager session (name it), and stop.
   `DECISION`.
 - **CI**: if the user turned Auto-fix on for a PR, arm with `--merge-only` — a second CI poller is
   not allowed.
-- **Locks** (`lipok.py lock`): the executor takes and releases them; on its death you release
-  what its key holds.
+- **Locks** (`lipok.py lock`): the executor takes them with holder `<key>`. When an executor
+  dies, you release only the `lock acquire` locks its key holds (`$A lock release <res> --holder
+  <key> --repo <repo>`). A `lock run` lock (`lock show` prints its `pid=`) frees itself once its
+  owner is provably dead (the next `lock run` or `lock acquire` on it reclaims it), and is never
+  released or broken by hand while its owner is alive or unknown. Your gate's locks are
+  `gate-run`'s own (holder `<repo>:gate-run/<job>`), taken the same way.

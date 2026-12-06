@@ -94,8 +94,11 @@ Read the state and answer in a few lines, one per lane, then what waits on the u
      closed → ask; open → `verify-pr` again.
   4. For each lane whose chunk is not `DONE`/`DROPPED`: re-arm the worker watch and the stall
      watch; send `RESUME <key>` with a note "restart: re-arm your watches, check the PR against GitHub, continue from lane-state". `pending` names a timer that is gone → act as on its exit.
-  5. `lipok.py lock show`: a lock held by a key of this task whose worker is not running →
-     `lock break <resource> --by manager`.
+  5. `lipok.py lock show`. `lock run`'s self-reclaim on proof of death wins: `lock break
+     <resource> --by manager` only on a lock with no meta.json (taken by `lock acquire`; `lock
+     show` prints no `pid=` for it) held by a key of this task whose worker is not running. A
+     lock that `lock show` marks `alive` or `unknown` is left alone; a `STALE` one is left to
+     reclaim itself (the next `lock run` or `lock acquire` on it removes it).
   6. `set paused=no`. Every step is safe to repeat (`booked`, `last-line`).
 - **"stop task"** — what "pause" does, and `STOP <key>` to every worker; `lane_teardown` for
   each lane if the profile has it; write `<task>/final.md` (what was merged, what is open,
@@ -125,7 +128,7 @@ and `quiet_window_min` at the next re-arm of its watches; `max_lanes` matters at
 | Worker's turn died, quiet, stalled, looping | `lane.md`, "Supervision" |
 | Worker session gone | on the user's turn: `lane.md`, "Replace a worker"; the chunk continues from its files and PR |
 | Usage limit (`SESSION LIMIT`) | `lane.md`, "Supervision" — a timer until the reset, then `RESUME`; tell the user "resume" after the reset does the same if the timer is lost |
-| A dead worker holds a lock | `lipok.py lock break <resource> --by manager` (logged in `~/.lipok/locks/broken.log`) |
+| A dead worker holds a lock | `lock run`'s self-reclaim on proof of death wins. A lock with no meta.json (taken by `lock acquire`) whose worker is not running: `lipok.py lock break <resource> --by manager` (logged in `~/.lipok/locks/broken.log`). A lock that `lock show` marks `alive` or `unknown`: left alone; a `STALE` one: left to reclaim itself |
 | PR closed without merge | the worker reports `BLOCKED`; ask: reopen, redo, drop |
 | Base branch red after a merge | hand out nothing new; tell the user with the failing run; a fix is a new item after their yes |
 | This Manager session lost | the user types `/lipok-task` in a new session, which takes the task over (`lipok-task`, step 3). The old workers answer to the old Manager's id from their briefs, and a new session can neither clear them nor claim their trust: tell the user, offer to archive the old lane sessions, and — on their yes, on this user turn — replace every lane's worker (`lane.md`, "Replace a worker") |
