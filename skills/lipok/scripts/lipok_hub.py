@@ -72,6 +72,22 @@ WARNING on stderr.
            own tree with lipok_runner.kill_tree: verdict TIMEOUT, reason timeout. SIGINT,
            SIGTERM, SIGHUP or Ctrl-Break to hub run does the same with verdict KILLED, reason
            killed; the history line is still written.
+  memory   a job with mem_limit (config-check, below) spawns with lipok_runner's limit
+           memory_bytes = the job's mem_limit_bytes, when lipok_runner.memory_limit_skip() is
+           None. Otherwise it runs exactly as without the limit, after one line on stderr:
+           `HUB RUN memory limit skipped: <reason>`. While the job runs, hub run reads
+           lipok_runner.memory_limit_hit (the job's own report of a refused allocation on
+           Windows, an OOM in its cgroup on Linux, never a guess from the exit code) at every
+           wait step; once it is true hub run ends the job's own tree with kill_tree: verdict
+           KILLED, reason memory-limit. A root that exits by itself after a violation (seen in
+           the reading kill_tree took) keeps the verdict of its own result rule; its reason is
+           memory-limit unless that verdict is PASS (a job that handled the refused allocation
+           and passed is not failed for it). A stop request still wins (reason killed), and
+           memory-limit wins over timeout. The ledger entry and the history line carry
+           "mem_limit": {"bytes": N, "enforced": true}, plus "hit": true once a violation was
+           seen, or {"bytes": N, "enforced": false, "skipped": "<reason>"} (also when the job
+           could not start: "the job could not start: <error>"); a job without mem_limit has
+           no such key, and spawns with limits None.
   history  one line per run appended to <LIPOK_HOME>/hub/history/YYYY-MM.jsonl (the month the
            run started, UTC): schema 1, job, repo, job_name, class, wait_s (whole seconds from
            hub run's start to the run's: waiting for its locks and starting lock run; 0
@@ -85,7 +101,8 @@ WARNING on stderr.
            whose launcher exited); sampled WS_FIRST_S after the spawn, then every WS_SAMPLE_S
            seconds and at every heartbeat; null when no sample saw the root), exit (the root's
            code; null when it could not start), verdict, sha (git HEAD of the current folder,
-           or null), reason (exit, timeout, killed). An ad-hoc run (`-- cmd...`) adds "adhoc": true
+           or null), reason (exit, timeout, killed, memory-limit), mem_limit (only for a job
+           with mem_limit, above). An ad-hoc run (`-- cmd...`) adds "adhoc": true
            and cmd_hash (sha256 hex of the JSON list of the words after --, as given), so a
            class's history is not read as the job's own cmd; a run of the job's cmd has neither
            key. Under admission the ledger entry carries the two keys too, so a recovered line
@@ -293,7 +310,9 @@ writes. Report only: it reads the lock and its queue and writes, reclaims or rem
            reason itself.
   running  an admitted or record-only job: its class, vector, locks, age and owner liveness;
   reserved a reservation: holder, class, vector, locks, heartbeat age (stale past REAP_STALE_S);
-  ended    a history line for the id: its verdict and end.
+  ended    a history line for the id: its verdict, its end and its reason (memory-limit for a
+           run ended at its memory limit); for a job with mem_limit, the limit and whether it was
+           enforced or skipped (with the reason).
   An id that none of them knows, and that is no lock folder, is `NOT FOUND <id>` (exit 3).
   Last line: `WHY <id> queued: <reason>` (`queued: may be admitted on its next try` when nothing
   holds it), `WHY <id> running`, `WHY <id> reserved`, `WHY <id> ended <verdict>`, or with --json
@@ -348,8 +367,9 @@ BOM allowed; an unknown key anywhere, or a key twice in one object, is refused (
 would otherwise be ignored).
   hub.json   repo (equal to R), checkout and ci {mode: cloud-first|hybrid|local-only,
              status_context_prefix} (both without secrets), daemon_idle_env, schedule (true or
-             false: run under admission; true needs machine.json), jobs (at least one; a name is letters,
-             digits, - and _). Each job:
+             false: run under admission; true needs machine.json), mem_limit_margin_gb (a
+             number of GB in 0..4096, default MEM_MARGIN_GB = 2: what mem_limit "auto" adds to
+             commit_gb), jobs (at least one; a name is letters, digits, - and _). Each job:
     class          heavy-emulator, build-gate, build-quick, office, vm-gate or bench: a preset of
                    cpu, ws_gb, commit_gb, pool and resources (CLASSES; placeholder numbers until
                    history measures them). bench takes every CPU and the resource `machine`.
@@ -371,6 +391,11 @@ would otherwise be ignored).
                    become the idle time; a variable the job's env already has gets the
                    text after its value (a name that differs from it only in case is refused). The hub knows no tool: the variables and the text that
                    sets a tool's daemon idle timeout are the repository's data.
+    mem_limit      off when absent. "auto": the job's commit_gb (its own, else its class's)
+                   plus mem_limit_margin_gb; a job whose commit_gb is null (bench) has no
+                   "auto" and is refused. Or a number of GB. Either comes to at least 1 MiB
+                   and at most 4096 GB. Resolved to mem_limit_bytes (whole bytes), the
+                   memory_bytes limit hub run gives lipok_runner.spawn (run, "memory").
   A secret: a NAME=value, -Dname=value, --name=value or `--name value` (words split as a POSIX
   shell splits them) whose name ends in token, secret, password, api key, private key, access
   key, secret key or credential(s) after a start, `_`, `.` or `-`, or in pwd after `_`, `.` or
@@ -394,7 +419,8 @@ would otherwise be ignored).
   reasons), jobs mapping each job of a passing hub.json to its resolved form.
   load_job(repo, job, home=None), for `hub run`: the resolved job {repo, job, class, backend,
   cmd, checkout, vector {cpu, ws_gb, commit_gb, pool, resources}, env, timeout_min, result,
-  cleanup, probes, daemon_policy, publish_status, schedule}: the class preset with the job's numbers
+  cleanup, probes, daemon_policy, publish_status, schedule, mem_limit_bytes (null without
+  mem_limit)}: the class preset with the job's numbers
   over it, the class's and the job's resources sorted, and for idle:<min> the idle table added
   to env (after the job's own value of a variable). Raises ConfigNotFound (no hub.json or no
   such job), ConfigInvalid (.reasons: the file fails this check), Usage (a bad repo or job
@@ -2238,6 +2264,8 @@ def why_job(home, jid, now=None):
         rec.update(state="ended", verdict=h.get("verdict"), ended=h.get("ended"), exit=h.get("exit"),
                    reason=h.get("reason"), job_name=h.get("job_name"), repo=h.get("repo"),
                    recovered=h.get("recovered") is True)
+        if isinstance(h.get("mem_limit"), dict):
+            rec["mem_limit"] = h["mem_limit"]
         return rec
     return None
 
@@ -2256,8 +2284,15 @@ def _why_job_lines(r):
         return lines
     if r["state"] == "ended":
         rec = " (recovered)" if r["recovered"] else ""
-        return [f"job {jid} ({r['repo']} {r['job_name']}) ended {r['ended']}: {r['verdict']}, exit "
-                f"{r['exit']}, reason {r['reason']}{rec}", f"WHY {jid} ended {r['verdict']}"]
+        lines = [f"job {jid} ({r['repo']} {r['job_name']}) ended {r['ended']}: {r['verdict']}, exit "
+                 f"{r['exit']}, reason {r['reason']}{rec}"]
+        ml = r.get("mem_limit")
+        if ml:
+            n = ml.get("bytes")
+            size = f"{n / GB:g} GB" if isinstance(n, (int, float)) and not isinstance(n, bool) else "?"
+            lines.append(f"memory limit {size}, " + ("enforced" if ml.get("enforced") is True
+                                                     else f"skipped: {ml.get('skipped')}"))
+        return lines + [f"WHY {jid} ended {r['verdict']}"]
     e = r["entry"]
     if e.get("unreadable"):
         return [f"{jid}: ledger entry cannot be read (it holds admission until it is fixed)",
@@ -2338,10 +2373,12 @@ CPU_MAX = 1024          # logical threads
 GB_MAX = 4096           # ws_gb, commit_gb
 TIMEOUT_MAX = 10080     # timeout_min: a week
 IDLE_MAX = 1440         # idle:<min>: a day
-TOP_KEYS = ("repo", "checkout", "ci", "jobs", "daemon_idle_env", "schedule")
+TOP_KEYS = ("repo", "checkout", "ci", "jobs", "daemon_idle_env", "schedule", "mem_limit_margin_gb")
 JOB_KEYS = ("class", "backend", "cmd", "resources", "env", "timeout_min", "result", "cleanup",
             "probes", "daemon_policy", "daemon_idle_env", "publish_status", "cpu", "ws_gb",
-            "commit_gb", "pool")
+            "commit_gb", "pool", "mem_limit")
+MEM_MARGIN_GB = 2       # hub.json mem_limit_margin_gb when absent: what mem_limit "auto" adds
+MEM_FLOOR = 2 ** 20     # the smallest mem_limit, in bytes (1 MiB)
 MACHINE_KEYS = ("cpu", "ws_gb", "commit_gb", "guard", "pools", "priorities", "starvation_min")
 # Secrets: a name that says so, with a literal value; a value shaped like a known token kind.
 # A secret's name ends in one of these words, after a start, `_`, `.` or `-`: GITHUB_TOKEN,
@@ -2468,7 +2505,7 @@ def _idle_template(where, table, reasons):
             reasons.append(f"{where}.{name}: looks like a secret ({why})")
 
 
-def _check_job(name, job, has_top_idle, reasons, top_table=None):
+def _check_job(name, job, has_top_idle, reasons, top_table=None, margin=MEM_MARGIN_GB):
     at = f"jobs.{name}"
     if not JOB_NAME.fullmatch(name):
         reasons.append(f"{at}: a job name is letters, digits, '-' and '_', starting with a letter or digit")
@@ -2566,6 +2603,19 @@ def _check_job(name, job, has_top_idle, reasons, top_table=None):
         reasons.append(f"{at}.pool: a pool name (lower-case letters, digits, dashes) or null, not {_val(job['pool'])}")
     if "daemon_idle_env" in job:
         _idle_template(f"{at}.daemon_idle_env", job["daemon_idle_env"], reasons)
+    if "mem_limit" in job:
+        limit = job["mem_limit"]
+        if limit == "auto":
+            commit = job.get("commit_gb", CLASSES[cls]["commit_gb"] if cls in CLASSES else None)
+            if cls in CLASSES and commit is None:
+                reasons.append(f"{at}.mem_limit: auto is the job's commit_gb plus mem_limit_margin_gb, "
+                               f"and class {cls} has no commit_gb: give a number of GB")
+            elif _number(commit, 0, GB_MAX) and _number(margin, 0, GB_MAX) \
+                    and not MEM_FLOOR <= int(round((commit + margin) * GB)) <= GB_MAX * GB:
+                reasons.append(f"{at}.mem_limit: auto comes to {commit + margin:g} GB (commit_gb plus "
+                               f"mem_limit_margin_gb), not between 1 MiB and {GB_MAX} GB: give a number of GB")
+        elif not _number(limit, 0, GB_MAX, above=True) or int(round(limit * GB)) < MEM_FLOOR:
+            reasons.append(f"{at}.mem_limit: \"auto\" or a number of GB, at least 1 MiB and at most {GB_MAX}, not {_val(limit)}")
     policy = job.get("daemon_policy", "none")
     m = DAEMON_POLICY.fullmatch(policy) if isinstance(policy, str) else None
     if not m:
@@ -2615,6 +2665,9 @@ def check_hub(data, repo):
                 reasons.append(f"ci.status_context_prefix: looks like a secret ({why})")
     if "schedule" in data and not isinstance(data["schedule"], bool):
         reasons.append(f"schedule: true or false, not {_val(data['schedule'])}")
+    margin = data.get("mem_limit_margin_gb", MEM_MARGIN_GB)
+    if not _number(margin, 0, GB_MAX):
+        reasons.append(f"mem_limit_margin_gb: a number of GB in 0..{GB_MAX}, not {_val(margin)}")
     has_top_idle = "daemon_idle_env" in data   # a broken table is refused once, here
     if has_top_idle:
         _idle_template("daemon_idle_env", data["daemon_idle_env"], reasons)
@@ -2623,7 +2676,7 @@ def check_hub(data, repo):
         reasons.append("jobs: an object with at least one job")
     else:
         for name, job in jobs.items():
-            _check_job(name, job, has_top_idle, reasons, data.get("daemon_idle_env"))
+            _check_job(name, job, has_top_idle, reasons, data.get("daemon_idle_env"), margin)
     return _printable(reasons)
 
 
@@ -2718,6 +2771,9 @@ def resolve_job(data, repo, name):
             # appended to the job's own value with a space, as options variables take it
             env[var] = f"{env[var]} {value}" if env.get(var) else value
     result = job.get("result", {"exit_code": True})
+    limit = job.get("mem_limit")
+    if limit == "auto":
+        limit = vector["commit_gb"] + data.get("mem_limit_margin_gb", MEM_MARGIN_GB)
     return {
         "repo": repo, "job": name, "class": job["class"], "backend": job["backend"],
         "cmd": job["cmd"], "checkout": data.get("checkout"), "vector": vector, "env": env,
@@ -2727,6 +2783,7 @@ def resolve_job(data, repo, name):
         "probes": dict(job.get("probes", {})), "daemon_policy": policy,
         "publish_status": job.get("publish_status", False),
         "schedule": data.get("schedule") is True,
+        "mem_limit_bytes": None if limit is None else int(round(limit * GB)),
     }
 
 
@@ -2734,7 +2791,9 @@ def load_job(repo, job, home=None):
     """The job `job` of `repo`'s hub.json under `home` (default <LIPOK_HOME>), resolved:
     {repo, job, class, backend, cmd, checkout, vector {cpu, ws_gb, commit_gb, pool, resources},
     env, timeout_min, result {exit_code, last_line}, cleanup {container_label}, probes,
-    daemon_policy, publish_status, schedule (hub.json's, false when absent)}. The vector is the class's preset with the job's own numbers
+    daemon_policy, publish_status, schedule (hub.json's, false when absent), mem_limit_bytes
+    (mem_limit in whole bytes, "auto" being commit_gb plus mem_limit_margin_gb; None without
+    mem_limit)}. The vector is the class's preset with the job's own numbers
     over it; resources are the class's and the job's, sorted. daemon_policy idle:<min> adds the
     job's daemon_idle_env table (else the file's) to env, each template's {min}, {s} and {ms}
     filled in, after the job's own value of that variable when it has one. Raises Usage (bad
@@ -2803,7 +2862,8 @@ def _config_lines(rec):
         ws, commit = ("-" if x is None else x for x in (v["ws_gb"], v["commit_gb"]))
         lines.append(f"  {n}: {j['class']} on {j['backend']}, cpu {v['cpu']} ws {ws} GB "
                      f"commit {commit} GB, resources {','.join(v['resources']) or '-'}, "
-                     f"timeout {j['timeout_min'] or '-'} min, daemon {j['daemon_policy']}")
+                     f"timeout {j['timeout_min'] or '-'} min, daemon {j['daemon_policy']}"
+                     + (f", memory limit {j['mem_limit_bytes'] / GB:g} GB" if j.get("mem_limit_bytes") else ""))
     lines += [f"  - {r}" for r in rec["reasons"]]
     lines.append("CONFIG OK" if rec["ok"] else "CONFIG FAIL " + "; ".join(rec["reasons"]))
     return lines
@@ -3422,6 +3482,8 @@ def recover_history(hub, m):
            "sha": m.get("sha"), "reason": m.get("reason") or "parent-died", "recovered": True}
     if m.get("adhoc") is True:
         rec.update(adhoc=True, cmd_hash=m.get("cmd_hash"))
+    if isinstance(m.get("mem_limit"), dict):
+        rec["mem_limit"] = m["mem_limit"]
     path.parent.mkdir(parents=True, exist_ok=True)
     append_line(path, json.dumps(rec))
     return rec
@@ -4010,7 +4072,24 @@ def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s, a
         except (OSError, ValueError, KeyError):
             return cpu
 
-    handle, code, was_stopped, timed_out = None, None, False, False
+    limits, mem = None, {}
+    if job.get("mem_limit_bytes"):
+        skip = runner.memory_limit_skip()
+        if skip:
+            _say(f"HUB RUN memory limit skipped: {skip}")
+            mem = {"mem_limit": {"bytes": job["mem_limit_bytes"], "enforced": False, "skipped": skip}}
+        else:
+            limits = {"memory_bytes": job["mem_limit_bytes"]}
+            mem = {"mem_limit": {"bytes": job["mem_limit_bytes"], "enforced": True}}
+
+    def memory_hit(handle):
+        try:
+            return limits is not None and runner.memory_limit_hit(handle)
+        except (OSError, ValueError) as e:
+            _say(f"HUB RUN cannot read the memory limit: {e}")
+            return False
+
+    handle, code, was_stopped, timed_out, mem_hit, mem_seen = None, None, False, False, False, False
     cpu, peak_commit, peak_ws, duration = 0.0, None, None, 0.0
     began = time.time()
     rc = 1
@@ -4025,20 +4104,23 @@ def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s, a
                      "owner": {"pid": os.getpid(), "pid_start": runner.process_start(os.getpid())},
                      "pid": None, "pid_start": None, "started": _iso(began),
                      "heartbeat": _iso(began), "output": pathlib.Path(output).as_posix(),
-                     "output_size": 0, "cpu_s": 0.0}
+                     "output_size": 0, "cpu_s": 0.0, **mem}
         else:   # what a recovered history line needs, should this process die
             entry = dict(admission, started=_iso(began), heartbeat=_iso(began), sha=sha,
-                         wait_s=max(0, int(began - since)), **marks)
+                         wait_s=max(0, int(began - since)), **marks, **mem)
         L.write_atomic(ledger, json.dumps(entry, indent=2) + "\n")   # the reservation: must exist
         try:
             try:
                 if stopped():
                     was_stopped = True
                 else:
-                    handle = runner.spawn(argv, cwd, job["env"] or None, None, job=job_id,
+                    handle = runner.spawn(argv, cwd, job["env"] or None, limits, job=job_id,
                                           output=output)
             except OSError as e:
                 _say(f"HUB RUN the job could not start: {e}")
+                if limits is not None:   # never recorded as enforced on a job that never ran
+                    mem["mem_limit"] = {"bytes": limits["memory_bytes"], "enforced": False,
+                                        "skipped": f"the job could not start: {e}"}
             start = time.monotonic()
             if handle is not None:
                 entry.update(pid=handle.pid, pid_start=handle.pid_start)
@@ -4061,6 +4143,11 @@ def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s, a
                     runner.kill_tree(handle)   # its own tree only
                     code = runner.wait(handle)
                     break
+                if memory_hit(handle):   # the job's own report, read from the runner
+                    mem_hit = True
+                    runner.kill_tree(handle)
+                    code = runner.wait(handle)
+                    break
                 beat = now >= next_hb
                 if beat or now >= next_ws:
                     peak_ws = sample_ws(handle.pid, peak_ws)
@@ -4079,6 +4166,7 @@ def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s, a
             if handle is not None:
                 reaped = _reaped_cpu(handle.pid, handle.pid_start)   # before kill_tree reaps it
                 runner.kill_tree(handle)   # descendants that outlived the root; idempotent
+                mem_seen = mem_hit or memory_hit(handle)   # the reading kill_tree took
                 try:
                     u = runner.usage(handle)   # the reading kill_tree took
                     cpu = max(cpu, u["cpu_seconds"] + (reaped or 0.0))
@@ -4095,13 +4183,17 @@ def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s, a
         if not os.path.exists(output):
             pathlib.Path(output).write_bytes(b"")
         last = _last_line(output)
-        verdict = run_verdict(job["result"], was_stopped, timed_out, code, last)
-        reason = "killed" if was_stopped else "timeout" if timed_out else "exit"
+        verdict = run_verdict(job["result"], was_stopped or mem_hit, timed_out, code, last)
+        if mem_seen:
+            mem["mem_limit"]["hit"] = True
+        reason = ("killed" if was_stopped else "memory-limit" if mem_hit
+                  else "timeout" if timed_out else "memory-limit" if mem_seen and verdict != "PASS"
+                  else "exit")
         rec = {"schema": RUN_SCHEMA, "job": job_id, "repo": job["repo"], "job_name": job["job"],
                "class": job["class"], "wait_s": max(0, int(began - since)), "started": _iso(began),
                "ended": _iso(time.time()), "duration_s": round(duration, 3),
                "cpu_s": round(cpu, 3), "peak_commit": peak_commit, "peak_ws": peak_ws,
-               "exit": code, "verdict": verdict, "sha": sha, "reason": reason, **marks}
+               "exit": code, "verdict": verdict, "sha": sha, "reason": reason, **marks, **mem}
         path = hub / "history" / f"{rec['started'][:7]}.jsonl"
         rc = RUN_EXIT[verdict]
         if admission is not None:   # the end, kept until the history line is written

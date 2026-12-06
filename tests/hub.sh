@@ -912,6 +912,92 @@ elif check == "why-fixture":
     after = snap()
     after.pop("afile")
     assert after == before, sorted(set(after.items()) ^ set(before.items()))
+elif check == "spawn-limits":
+    # <dir>: run_job in-process with lipok_runner.spawn watched: a job without mem_limit spawns
+    # with limits None and records no mem_limit key in the ledger entry or the history line; a
+    # job with it spawns with memory_bytes where the runner can enforce it, else with None after
+    # the named skip line, and records which.
+    import io, json, pathlib, time
+    os.environ["LIPOK_HOME"] = expected[0]
+    runner = m._runner()
+    seen, entries, real = [], [], runner.spawn
+    def spy(cmd, cwd, env, limits, *, job, output):
+        seen.append(limits)
+        led = pathlib.Path(expected[0], "hub", "ledger", job + ".json")
+        entries.append(json.loads(led.read_text(encoding="utf-8")))
+        return real(cmd, cwd, env, limits, job=job, output=output)
+    runner.spawn = spy
+    data = {"repo": "o/r", "jobs": {
+        "plain": {"class": "office", "backend": "posix", "cmd": "x"},
+        "capped": {"class": "office", "backend": "posix", "cmd": "x", "mem_limit": 0.25}}}
+    assert m.check_hub(data, "o/r") == []
+    argv = [sys.executable, "-I", "-c", "print('GATE PASS')"]
+    hist = lambda: [json.loads(l) for f in sorted(pathlib.Path(expected[0], "hub", "history").glob("*.jsonl"))
+                    for l in f.read_text(encoding="utf-8").splitlines()]
+    err, so = sys.stderr, sys.stdout
+    for i, name in enumerate(("plain", "capped")):
+        job = m.resolve_job(data, "o/r", name)
+        sys.stderr, sys.stdout = io.StringIO(), io.TextIOWrapper(io.BytesIO())
+        try:
+            rc = m.run_job(job, argv, os.path.join(expected[0], name + ".txt"),
+                           "h-20260101-00000%d-abcdef" % i, None, time.time(), None, 30)
+            said = sys.stderr.getvalue()
+        finally:
+            sys.stderr, sys.stdout = err, so
+        assert rc == 0, (name, said)
+        rec = hist()[-1]
+        assert rec["job_name"] == name and rec["reason"] == "exit" and rec["verdict"] == "PASS", rec
+        if name == "plain":
+            assert seen == [None], seen
+            assert "mem_limit" not in rec and "mem_limit" not in entries[-1], (rec, entries[-1])
+            assert "memory limit" not in said, said
+            continue
+        skip_why = runner.memory_limit_skip()
+        if skip_why is None:
+            assert seen[-1] == {"memory_bytes": 2**28}, seen
+            want = {"bytes": 2**28, "enforced": True}
+            assert "memory limit skipped" not in said, said
+        else:
+            assert seen[-1] is None, seen
+            want = {"bytes": 2**28, "enforced": False, "skipped": skip_why}
+            assert "HUB RUN memory limit skipped: " + skip_why + "\n" in said, said
+        assert rec["mem_limit"] == want and entries[-1]["mem_limit"] == want, (rec, entries[-1])
+    # A root that ends by itself after a violation (seen only in kill_tree's reading, as when the
+    # job exits before the next wait step): its own verdict stands; the reason is memory-limit
+    # unless it passed; "hit" is recorded either way. A job that never started is never
+    # recorded as enforced. The runner is stubbed so this holds on every OS.
+    runner.memory_limit_skip = lambda: None
+    runner.memory_limit_hit = lambda h: h.native.closed
+    def bare(cmd, cwd, env, limits, *, job, output):
+        seen.append(limits)
+        if "nostart" in output:
+            raise OSError("stub cannot start")
+        return real(cmd, cwd, env, None, job=job, output=output)
+    runner.spawn = bare
+    capped = m.resolve_job(data, "o/r", "capped")
+    for i, (code, verdict, reason) in enumerate(((0, "PASS", "exit"), (1, "FAIL", "memory-limit"))):
+        sys.stderr, sys.stdout = io.StringIO(), io.TextIOWrapper(io.BytesIO())
+        try:
+            rc = m.run_job(capped, [sys.executable, "-I", "-c", "print('GATE PASS'); raise SystemExit(%d)" % code],
+                           os.path.join(expected[0], "self%d.txt" % i), "h-20260101-00001%d-abcdef" % i,
+                           None, time.time(), None, 30)
+        finally:
+            sys.stderr, sys.stdout = err, so
+        rec = hist()[-1]
+        assert seen[-1] == {"memory_bytes": 2**28}, seen
+        assert (rec["verdict"], rec["reason"], rec["exit"]) == (verdict, reason, code), rec
+        assert rec["mem_limit"] == {"bytes": 2**28, "enforced": True, "hit": True}, rec
+        assert rc == m.RUN_EXIT[verdict], rc
+    sys.stderr, sys.stdout = io.StringIO(), io.TextIOWrapper(io.BytesIO())
+    try:
+        m.run_job(capped, argv, os.path.join(expected[0], "nostart.txt"), "h-20260101-000020-abcdef",
+                  None, time.time(), None, 30)
+    finally:
+        sys.stderr, sys.stdout = err, so
+    rec = hist()[-1]
+    assert rec["verdict"] == "FAIL" and rec["exit"] is None, rec
+    assert rec["mem_limit"] == {"bytes": 2**28, "enforced": False,
+                                "skipped": "the job could not start: stub cannot start"}, rec
 elif check == "config-fixture":
     # <dir>: hub.json rules on parsed data (one break per rule, each refused with its own
     # reason), the resolved job, and load_job on files in <dir> (a home of its own).
@@ -968,6 +1054,26 @@ elif check == "config-fixture":
     v = m.resolve_job(base, "o/r", "vm")
     assert v["vector"] == {"cpu": 2.5, "ws_gb": 0, "commit_gb": 5, "pool": None, "resources": []}, v
     assert v["env"] == {"JOB_OPTS": "t=60"}, v["env"]   # the job's table replaces the file's
+    # mem_limit: off when absent; "auto" is commit_gb (the job's, else the class's) plus the margin
+    # (mem_limit_margin_gb, default 2); a number is GB; resolved to whole bytes
+    GiB = 1024 ** 3
+    assert m.MEM_MARGIN_GB == 2
+    assert all(m.resolve_job(base, "o/r", n)["mem_limit_bytes"] is None for n in base["jobs"])
+    ml = copy.deepcopy(base)
+    ml["jobs"]["gate"]["mem_limit"] = "auto"
+    ml["jobs"]["vm"].update(mem_limit="auto", commit_gb=1.5)
+    ml["jobs"]["quick"]["mem_limit"] = 0.0625
+    ml["jobs"]["bench_1"]["mem_limit"] = 3
+    assert m.check_hub(ml, "o/r") == [], m.check_hub(ml, "o/r")
+    got = {n: m.resolve_job(ml, "o/r", n)["mem_limit_bytes"] for n in ml["jobs"]}
+    assert got == {"gate": 7 * GiB, "vm": int(3.5 * GiB), "quick": 64 * 2**20, "bench_1": 3 * GiB}, got
+    ml["mem_limit_margin_gb"] = 0.5
+    assert m.check_hub(ml, "o/r") == [] and m.resolve_job(ml, "o/r", "gate")["mem_limit_bytes"] == int(5.5 * GiB)
+    ml["mem_limit_margin_gb"] = 0
+    assert m.check_hub(ml, "o/r") == [] and m.resolve_job(ml, "o/r", "gate")["mem_limit_bytes"] == 5 * GiB
+    assert type(m.resolve_job(ml, "o/r", "vm")["mem_limit_bytes"]) is int
+    ml["jobs"]["quick"]["mem_limit"] = 2 ** -10   # exactly 1 MiB: the floor itself passes
+    assert m.check_hub(ml, "o/r") == [] and m.resolve_job(ml, "o/r", "quick")["mem_limit_bytes"] == 2 ** 20
     v4 = copy.deepcopy(base); v4["jobs"]["gate"]["timeout_min"] = 5.0
     assert m.check_hub(v4, "o/r") == [] and type(m.resolve_job(v4, "o/r", "gate")["timeout_min"]) is int
     v2 = copy.deepcopy(base); del v2["jobs"]["vm"]["pool"]
@@ -1076,6 +1182,28 @@ elif check == "config-fixture":
         ("idle-none", top(daemon_idle_env={"X": "-Dt=5"}), "daemon_idle_env.X: names no placeholder"),
         ("idle-secret", top(daemon_idle_env={"X": "--token=a {ms}"}), "daemon_idle_env.X: looks like a secret"),
         ("idle-job", lambda d: d["jobs"]["vm"].update(daemon_idle_env={"X": "-Dt=5"}), "jobs.vm.daemon_idle_env.X: names no placeholder"),
+        ("mem-0", J(mem_limit=0), 'jobs.gate.mem_limit: "auto" or a number of GB, at least 1 MiB and at most 4096, not 0'),
+        ("mem-neg", J(mem_limit=-1), "jobs.gate.mem_limit: \"auto\" or a number of GB, at least 1 MiB and at most 4096, not -1"),
+        ("mem-big", J(mem_limit=4097), "jobs.gate.mem_limit: \"auto\" or a number of GB, at least 1 MiB and at most 4096, not 4097"),
+        ("mem-str", J(mem_limit="8"), "jobs.gate.mem_limit: \"auto\" or a number of GB, at least 1 MiB and at most 4096, not '8'"),
+        ("mem-case", J(mem_limit="AUTO"), "not 'AUTO'"),
+        ("mem-bool", J(mem_limit=True), "jobs.gate.mem_limit: \"auto\" or a number of GB, at least 1 MiB and at most 4096, not True"),
+        ("mem-under-mib", J(mem_limit=0.0009), "not 0.0009"),
+        ("mem-auto-big", lambda d: (d["jobs"]["gate"].update(mem_limit="auto", commit_gb=4096), d.update(mem_limit_margin_gb=1)),
+         "jobs.gate.mem_limit: auto comes to 4097 GB (commit_gb plus mem_limit_margin_gb), not between 1 MiB and 4096 GB"),
+        ("mem-null", J(mem_limit=None), "not None"),
+        ("mem-list", J(mem_limit=[8]), "jobs.gate.mem_limit"),
+        ("mem-nan", J(mem_limit=float("nan")), "jobs.gate.mem_limit"),
+        ("mem-inf", J(mem_limit=float("inf")), "jobs.gate.mem_limit"),
+        ("mem-tiny", J(mem_limit=1e-12), "jobs.gate.mem_limit"),
+        ("mem-auto-bench", lambda d: d["jobs"]["bench_1"].update(mem_limit="auto"),
+         "jobs.bench_1.mem_limit: auto is the job's commit_gb plus mem_limit_margin_gb, and class bench has no commit_gb: give a number of GB"),
+        ("mem-auto-zero", lambda d: (d["jobs"]["gate"].update(mem_limit="auto", commit_gb=0), d.update(mem_limit_margin_gb=0)),
+         "jobs.gate.mem_limit: auto comes to 0 GB"),
+        ("margin-neg", top(mem_limit_margin_gb=-1), "mem_limit_margin_gb: a number of GB in 0..4096, not -1"),
+        ("margin-str", top(mem_limit_margin_gb="2"), "mem_limit_margin_gb: a number of GB in 0..4096, not '2'"),
+        ("margin-null", top(mem_limit_margin_gb=None), "mem_limit_margin_gb: a number of GB in 0..4096, not None"),
+        ("margin-big", top(mem_limit_margin_gb=4097), "mem_limit_margin_gb"),
     ]
     names = set()
     for name, mut, want in cases:
@@ -1705,6 +1833,8 @@ t why-acquired-alone 0 "WHY acq-only owner=none queued=0" -- python -I "$T/alone
 # hub config-check: the rules on parsed data and load_job (probe), then the command line on files
 # in the temp LIPOK_HOME.
 t config-fixture 0 "OK config-fixture" -- "${P[@]}" config-fixture "$T/config"
+mkdir -p "$T/pinhome"
+t spawn-limits 0 "OK spawn-limits" -- "${P[@]}" spawn-limits "$T/pinhome"
 CU="USAGE hub config-check --repo R [--json]"
 CD="$LIPOK_HOME/projects/o-r"; mkdir -p "$CD"
 # the path as the hub prints it (Python's as_posix), whatever form the test dir was given in
@@ -1777,6 +1907,11 @@ if mode == "mem":   # a child holds 300 MB, written page by page so it is reside
     subprocess.run([sys.executable, "-I", "-c", "import time; b = bytearray(300 * 2**20); b[::4096] = b'1' * len(b[::4096]); time.sleep(7)"], check=True)
     print("GATE PASS"); sys.exit(0)
 if mode == "sleep": time.sleep(float(rest[0])); print("GATE PASS"); sys.exit(0)
+if mode == "memcap":   # a child takes up to 256 MB; the job itself ends well whatever happens to it
+    r = subprocess.run([sys.executable, "-I", "-c", "import sys\na = []\ntry:\n    while len(a) < 32: a.append(bytearray(8 << 20))\nexcept MemoryError:\n    print('MEMERR', flush=True); sys.exit(3)\nprint('HELD', flush=True)"])
+    print("CHILD", r.returncode, flush=True)
+    if r.returncode != 0: time.sleep(10)   # held at its limit: the hub ends the run, not this exit
+    print("GATE PASS"); sys.exit(0)
 if mode == "burn":   # a child that burns 3 s of CPU and exits before the parent does
     subprocess.run([sys.executable, "-I", "-c", "import time; t = time.process_time()\nwhile time.process_time() - t < 3: pass"], check=True)
     print("GATE PASS"); sys.exit(0)
@@ -1808,6 +1943,8 @@ cat > "$CD/hub.json" <<JEOF
  "orphan": {"class": "office", "backend": "$BE", "cmd": "$JP orphan"},
  "refenv": {"class": "office", "backend": "$BE", "cmd": "$JP pass", "env": {"A": "x", "B": "\$HOME", "C": "%HOME%"}},
  "sleep": {"class": "office", "backend": "$BE", "cmd": "$JP sleep 3"},
+ "memcap": {"class": "office", "backend": "$BE", "cmd": "$JP memcap", "mem_limit": 0.0625,
+            "result": {"exit_code": true, "last_line": "GATE PASS"}},
  "tree": {"class": "office", "backend": "$BE", "cmd": "$JP tree '$J/late-direct'", "timeout_min": 1},
  "treelock": {"class": "office", "backend": "$BE", "cmd": "$JP tree '$J/late-locked'", "resources": ["hubtest"]},
  "other": {"class": "office", "backend": "$OTHER", "cmd": "$JP pass"}}}
@@ -1910,6 +2047,38 @@ t run-mem-ws 0 "OK" -- python -I -c "import json, sys; r = json.loads(sys.argv[1
 # the CPU of a child that exited before its parent is counted (on Linux through the exited root)
 s run-burn 0 inrepo "${H[@]}" run --repo o/r --job burn
 t run-burn-cpu 0 "" -- python -I -c "import json, sys; r = json.loads(sys.argv[1]); assert r['cpu_s'] >= 2.5, r" "$(HR . burn)"
+# mem_limit: the job is held at 64 MB; on Windows the hub reads the violation from the job itself,
+# kills its own tree and records reason memory-limit (the job's own exit would have been 0, after
+# 10 s). Where the runner cannot enforce it (a Linux without a delegated cgroup, as on CI) the run
+# goes on unchanged after a named skip line, and history says so.
+inrepo "${H[@]}" run --repo o/r --job memcap > "$T/run-memcap.out" 2>&1; rc=$?
+MJID=$(sed -n 's/^HUB RUN .* job=\(h-[0-9a-f-]*\) .*/\1/p' "$T/run-memcap.out" | tr -d '\r')
+"${H[@]}" why "$MJID" > "$T/why-memcap.out" 2>&1; wrc=$?
+cat > "$T/memcap-check.py" <<'PYEOF'
+import json, sys
+rec, out, why, rc, wrc, be = json.loads(sys.argv[1]), open(sys.argv[2]).read(), open(sys.argv[3]).read(), int(sys.argv[4]), int(sys.argv[5]), sys.argv[6]
+skipped = "HUB RUN memory limit skipped: " in out
+assert not (skipped and be == "windows"), out
+assert rec["mem_limit"]["bytes"] == 64 * 2**20, rec
+last = why.strip().splitlines()[-1]
+if skipped:
+    reason = out.split("HUB RUN memory limit skipped: ", 1)[1].splitlines()[0]
+    assert reason.strip() and rec["mem_limit"] == {"bytes": 64 * 2**20, "enforced": False, "skipped": reason}, rec
+    assert rc == 0 and rec["verdict"] == "PASS" and rec["reason"] == "exit" and "HELD" in out, (rc, rec, out)
+    assert "memory limit 0.0625 GB, skipped: " + reason in why and last == "WHY %s ended PASS" % rec["job"], why
+    print("memcap: memory limit skipped (named): " + reason)
+else:
+    assert rec["mem_limit"] == {"bytes": 64 * 2**20, "enforced": True, "hit": True}, rec
+    assert rc == 6 and rec["verdict"] == "KILLED" and rec["reason"] == "memory-limit", (rc, rec, out)
+    assert "reason=memory-limit" in out and "HELD" not in out and rec["duration_s"] < 9, (rec, out)
+    assert "reason memory-limit" in why and "memory limit 0.0625 GB, enforced" in why, why
+    assert last == "WHY %s ended KILLED" % rec["job"] and wrc == 0, (wrc, why)
+    print("memcap: memory limit enforced")
+print("OK")
+PYEOF
+t run-memcap 0 "OK" -- python -I "$T/memcap-check.py" "$(HR . memcap)" "$T/run-memcap.out" "$T/why-memcap.out" "$rc" "$wrc" "$BE"
+python -I "$T/memcap-check.py" "$(HR . memcap)" "$T/run-memcap.out" "$T/why-memcap.out" "$rc" "$wrc" "$BE" 2>&1 | tail -2 | head -1
+t run-memcap-ledger-gone 0 "" -- ledger_empty
 # a process whose launcher exited is still counted in the working set (seen in an earlier sample)
 s run-orphan 0 inrepo "${H[@]}" run --repo o/r --job orphan
 t run-orphan-ws 0 "" -- python -I -c "import json, sys; r = json.loads(sys.argv[1]); assert r['peak_ws'] is not None and r['peak_ws'] > 200 * 2**20, r" "$(HR . orphan)"
