@@ -18,6 +18,12 @@ list of names.
 | `gate` | yes | the full local gate command; its last line is `GATE PASS` or `GATE FAIL: <steps>`; `<out>` is the output folder |
 | `quiet_window_min` | yes | the worker watch's quiet window, above the longest run (the gate) |
 | `gate_minutes` | | how long the gate takes, for the user and the quiet window |
+| `gate_resources` | | lock names `gate-run` takes with `lock run` around the gate (none: no lock) |
+| `gate_timeout_min` | | minutes (a fraction allowed) after which `gate-run` kills the gate: verdict `TIMEOUT`; `gate_minutes` stays the expected duration |
+| `gate_probes` | | `{ "<name>": "<one command>" }`; the first non-blank line of its output goes to the record's `env.probes` |
+| `gate_vars` | | variable names recorded in `env.vars` with their values when set |
+| `gate_cleanup` | | commands run after every end of the gate, `{job}` replaced by the job id, 60 s each; a failing one does not change the verdict, one that changes tracked files makes the run `INVALID` |
+| `gate_record` | | `optional` (default) or `required`; with `required`, `verify-pr` fails a report whose `GATE:` has no `gate-result.json` (`optional` keeps the older last-line rule for it) |
 | `gate_when` | | `before_ready` (default: once, on the final tree, before the PR leaves draft) or `before_push` (when CI minutes are capped) |
 | `module_tests` | | the owning modules' test commands, by area |
 | `author` | yes | `{ "name": …, "email": … }` — the only commit identity |
@@ -33,7 +39,7 @@ list of names.
 | `ask_first` | | kinds of items the Manager asks about before handing out |
 | `infra_failures` | | CI failure signs that are not the change's fault (re-run once) |
 | `required_checks` | | names of the CI checks every PR must show (e.g. `["test", "deploy-preview"]`); `verify-pr` fails while one is not registered, `wait-pr.sh` says `CI-MISSING` instead of `CI-GREEN` |
-| `resources` | | shared, indivisible resources (e.g. `word`); workers lock them with `lipok.py lock` |
+| `resources` | | shared, indivisible resources (e.g. `word`); executors take them with `lipok.py lock run` around the command that needs them (`item.md`, "Shared resources") |
 | `long_run_process` | | a hint for finding a long run's process, e.g. `ps -W \| grep java`; it may match other projects, so the run's own output file decides |
 | `lane_env` | | per-lane environment templates, `{N}` = the lane number; `"3100+{N}"` adds |
 | `lane_setup` / `lane_teardown` | | commands run per lane at deployment / at the end, with `{N}` |

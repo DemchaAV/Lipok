@@ -155,15 +155,29 @@ against GitHub: write what happened, never what should have happened.
 
 ## Shared resources
 
-The profile's `resources` are shared with other lanes and projects on this machine. Take one only
-around the run that needs it, and release it right after, also on failure:
+The profile's `resources` are shared with other lanes and projects on this machine. Take them
+with `lock run` around the one command that needs them, holder `<key>` (the brief's `KEY`):
+
+```bash
+$A lock run <res>[,<res>...] --holder <key> --repo <repo> -- <cmd...>
+```
+
+It takes every named lock or none, serves waiters first come, first served (it waits by itself;
+`--wait-min N` gives up after N minutes with exit 4), runs the command, and releases what it took
+when it ends: a failure, Ctrl-C, SIGTERM or SIGHUP included; after a hard kill the lock stays
+until the next `lock run` or `lock acquire` on it reclaims it as `STALE`. It exits with the
+command's code, and its own lines go to stderr. Run it in the background when the wait may be long.
+
+`lock acquire` / `lock release` only to hold a resource across several commands, with the same
+holder `<key>`, released right after, also on failure; a `lock run` under that hold uses the lock
+and leaves it held:
 
 ```bash
 $A lock acquire <resource> --holder <key> --repo <repo>     # exit 4 = held by someone else
 $A lock release <resource> --holder <key> --repo <repo>
 ```
 
-Held → wait in the background: `until $A lock acquire <resource> --holder <key> --repo <repo>; do sleep 60;
-done`. Never break a lock. One build per tree at a time; do not edit sources while a build or a
+Held → never poll it in a loop: put the commands in one script and give it to `lock run`, which
+waits its turn. Never break a lock. One build per tree at a time; do not edit sources while a build or a
 sabotage runs. Before you return, release every lock you hold and stop every background run you
 started (`TaskStop`), so the worker's tree is quiet.

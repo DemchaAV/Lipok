@@ -1027,6 +1027,41 @@ t gc-profile-empty 4 "gate_cleanup (a list of commands, each one string)" -- $A 
 GP 'gate_cleanup=[]'
 cp "$GR/profile.json" "$P"
 
+# instruction phrases: one lock policy (the role texts say what the scripts do)
+RF="$HERE/../skills/lipok/references"
+# flat <file>: the file as one line, runs of white space as one space, so re-wrapping is harmless
+flat() { tr -s ' \t\r\n' ' ' < "$1"; }
+has() { flat "$2" | grep -qF -- "$1"; }
+hasnt() { ! has "$@"; }
+count() { flat "$2" | grep -oF -- "$1" | wc -l | tr -d ' '; }
+# the worker runs the gate through gate-run; GATE: names gate.txt in its --out folder; exit codes read
+ok phrase-gate-run has '`$A gate-run --repo <repo> --out <work>/<slug>/gate-<pr>` — never the bare `gate` command' "$RF/worker.md"
+ok phrase-gate-txt-path has 'exit 0 → write `GATE: <work>/<slug>/gate-<pr>/gate.txt` into the report' "$RF/worker.md"
+ok phrase-gate-refusal has 'a refusal (last line `REFUSED …`, nothing ran, no new record)' "$RF/worker.md"
+ok phrase-gate-pre has 'Exit 0 (verdict `PASS`) → write `GATE: <work>/<slug>/gate-pre/gate.txt`' "$RF/worker.md"
+ok phrase-no-bare-gate test "$(grep -cE 'gate-(<pr>|pre)\.txt|<gate> >|`GATE (PASS|FAIL)` →' "$RF/worker.md")" = 0
+# executors take shared resources with lock run, holder <key>; acquire only across several commands
+ok phrase-lock-run has '$A lock run <res>[,<res>...] --holder <key> --repo <repo> -- <cmd...>' "$RF/item.md"
+ok phrase-acquire-scope has '`lock acquire` / `lock release` only to hold a resource across several commands, with the same holder `<key>`' "$RF/item.md"
+ok phrase-no-poll-loop test "$(cat "$RF"/*.md "$RF/../SKILL.md" | grep -cE 'until [^;]*lock acquire[^;]*; *do|do sleep')" = 0
+# a dead executor: the worker releases only lock acquire locks; a lock run lock frees itself
+ok phrase-worker-release has 'you release only the `lock acquire` locks its key holds' "$RF/worker.md"
+ok phrase-worker-hands-off has 'never released or broken by hand while its owner is alive or unknown' "$RF/worker.md"
+ok phrase-worker-old-release hasnt 'on its death you release what its key holds' "$RF/worker.md"
+# the Manager breaks only a lock acquire lock of a stopped worker; lock run's reclaim wins
+ok phrase-manager-reclaim test "$(count '`lock run`'"'"'s self-reclaim on proof of death wins' "$RF/manager.md")" = 2
+ok phrase-manager-acquire-only test "$(count 'no meta.json (taken by `lock acquire`' "$RF/manager.md")" = 2
+ok phrase-manager-stale has 'a `STALE` one is left to reclaim itself' "$RF/manager.md"
+ok phrase-manager-old-break hasnt 'whose worker is not running → `lock break <resource> --by manager`' "$RF/manager.md"
+# the stall reading names gate-run's files
+ok phrase-lane-gate-txt has 'whose output file `<out>/gate.txt` grows; its record `gate-result.json` is written beside it' "$RF/lane.md"
+# the profile documents gate-run's fields, and resources go through lock run
+for f in gate_resources gate_timeout_min gate_probes gate_vars gate_cleanup gate_record; do
+  ok "phrase-profile-$f" grep -qF "| \`$f\` |" "$RF/project-profile.md"
+done
+ok phrase-profile-resources has 'executors take them with `lipok.py lock run`' "$RF/project-profile.md"
+# end instruction phrases
+
 # the reset list names every path this script creates in the test dir, so a rerun starts clean
 # (paths are always written "$T/<literal name>", never "$T/$var")
 USED=$(grep -oE '\$\{?T\}?"?/[A-Za-z0-9_.-]*' "$0" | sed -E 's|^\$\{?T\}?"?/||; /^$/d; /^\.lipok-tests$/d' | LC_ALL=C sort -u | tr '\n' ' ')
