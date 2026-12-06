@@ -113,7 +113,8 @@ you ── /lipok-task <plan> ──► Manager (the session you talk to)
   its chunk's area.
 - After a merge, a lane whose open PR overlaps the merged files gets a `SYNC` (merge, never rebase
   or force-push). Shared machine resources (a database, an emulator) are taken through locks:
-  `lipok.py lock run` takes all of them or none, serves waiters in turn and always releases.
+  `lipok.py lock run` takes all of them or none, serves waiters in turn and releases on every
+  exit it can see (after a hard kill the lock reclaims itself once its owner is provably dead).
 - The worker's gate runs through `lipok.py gate-run`, which owns the gate's process tree and
   writes a result record bound to the commit; `verify-pr` checks that record.
 
@@ -142,8 +143,8 @@ read from the transcripts on disk.
 
 On a machine that runs several projects' gates, emulators, containers and agent sessions at once,
 the resource hub (`lipok.py hub …`) adds what per-repository locks cannot: a machine budget,
-process ownership and a record of what each job used. It is **off by default**: a repository opts
-in with one file, `~/.lipok/projects/<owner>-<repo>/hub.json`, and turns scheduling on with
+process ownership and a record of what each job used. Running jobs through it is **off by default**:
+a repository opts in with one file, `~/.lipok/projects/<owner>-<repo>/hub.json`, and turns scheduling on with
 `"schedule": true` there plus a machine budget in `~/.lipok/hub/machine.json`.
 
 - **Observe** — `hub sample` (CPU, memory, commit, paging, GPU), `hub mcp` (agent sessions and their

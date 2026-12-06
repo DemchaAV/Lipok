@@ -126,10 +126,12 @@ Commands (each prints its result; the last line is the one to read):
                                                to lipok_hub.py beside this file (loaded by
                                                absolute path, run in this process), so its
                                                output, last line and exit code are that
-                                               script's own; `hub` alone prints lipok_hub.py's
-                                               docstring (exit 2). The hub is off for a
-                                               repository until its hub.json turns it on
-                                               (lipok_hub.py's docstring, docs/resource-hub/)
+                                               script's own (a lipok_hub.py that cannot be
+                                               loaded is `ERROR cannot load ...`, exit 1);
+                                               `hub` alone prints lipok_hub.py's docstring
+                                               (exit 2). `hub run` is off for a repository
+                                               until its hub.json turns it on (lipok_hub.py's
+                                               docstring, docs/resource-hub/)
 
 A holder is <repo>:<key>, compared without its `#<attempt>`: o/r:t1/L1/K1/x#1 and o/r:t1/L1/K1/x#2
 are the same holder; o/r:t1/L1/K1/x and o/q:t1/L1/K1/x are not.

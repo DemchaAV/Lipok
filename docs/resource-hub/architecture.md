@@ -1,8 +1,9 @@
 # Lipok Resource Hub — architecture
 
-Status: **approved with changes (2026-12-04); v1 built (P0 and phases 1–3).** The hub is off
-for a repository until its `hub.json` turns it on, and scheduling until that file says
-`"schedule": true`; nothing else changes how Lipok runs. What this document designs but v1 does
+Status: **approved with changes (2026-12-04); v1 built (P0 and phases 1–3).** `hub run` is
+off for a repository until its `hub.json` turns it on, and scheduling until that file says
+`"schedule": true`; `hub reserve` needs only `machine.json`, and the observation commands are
+machine-wide and report only. Nothing else changes how Lipok runs. What this document designs but v1 does
 not build is marked **not built in v1**. The command-line contract in full is the docstring of
 `skills/lipok/scripts/lipok_hub.py` (`lipok.py hub` alone prints it); the runner's is the
 docstring of `lipok_runner.py`. Plan: [plan.md](plan.md). Spike results: [spikes.md](spikes.md).
@@ -442,7 +443,8 @@ the optional Lipok profile, so a repository can use the hub without running Lipo
   classes and backends, resources that are real lock names, a `cmd`, `env` and probes without
   secrets, numbers in range, no unknown or repeated key. `"schedule": true` needs `machine.json`.
   It reads and writes nothing else; a repository without `hub.json` is `NO HUB CONFIG <path>`
-  (exit 3) and is untouched by every hub command.
+  (exit 3), and `hub run` refuses it the same way; only `hub reserve` (which needs `machine.json`)
+  takes locks for a repository without one.
 - A Lipok profile adopts the hub without any change to the protocol: its `gate` runs
   `lipok.py hub run --repo R --job gate`, and the output's last line is still the gate's own
   `GATE PASS` / `GATE FAIL`. **Not exercised in v1**, and two things stand in the way as built:

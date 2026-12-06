@@ -2,8 +2,8 @@
 
 ## Unreleased
 
-A machine-wide resource hub, and the correctness fixes in Lipok it builds on. The hub is off for
-a repository until its `hub.json` turns it on; the lock, gate and instruction changes apply to
+A machine-wide resource hub, and the correctness fixes in Lipok it builds on. `hub run` is off for
+a repository until its `hub.json` turns it on (observation is machine-wide and report only); the lock, gate and instruction changes apply to
 every task. Design: [docs/resource-hub/](docs/resource-hub/architecture.md).
 
 ### Locks

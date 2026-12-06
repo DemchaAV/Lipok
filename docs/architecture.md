@@ -357,14 +357,15 @@ returns as `RESUME <key> — <note>` or `DECISION`, or as a drop: a `REDIRECT` d
 - **Machine-wide locks** for indivisible resources (`resources` in the profile, `RESOURCES` in the
   cut): an executor wraps the one command that needs them in `lipok.py lock run <res>[,<res>…]
   --holder <key> --repo R -- <cmd…>` — all the locks or none, served first come first served,
-  released on any exit. `lock acquire|release` is only for holding a resource across several
+  released on every exit it can see (after a hard kill, reclaimed on proof that its owner is
+  dead). `lock acquire|release` is only for holding a resource across several
   commands. A holder is the repository plus the item key without its attempt, so a retry keeps
   its lock. A `lock run` lock records its owner's PID and creation time, and is reclaimed only on
   proof that the owner is dead; that self-reclaim wins. The Manager breaks only a `lock acquire`
   lock (no `meta.json`) whose worker no longer runs (`lock break <resource> --by manager`),
   logged; a lock `lock show` marks alive or unknown is left alone. Across projects on one
   machine, the [resource hub](resource-hub/architecture.md) adds a machine budget, admission and
-  a fair queue on top of these locks; it is off unless a repository's `hub.json` turns it on.
+  a fair queue on top of these locks; its `hub run` is off unless a repository's `hub.json` turns it on.
 - **Per-lane environment**: `lane_env` gives each lane its own values (a port) via
   `lipok.py lane-env`; `lane_setup` and `lane_teardown` run per lane.
 
