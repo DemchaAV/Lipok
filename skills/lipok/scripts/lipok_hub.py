@@ -272,7 +272,8 @@ WARNING on stderr.
            as it started, an unwritable history, lock run failing after the run; its own lines
            above say which). A run that exits 0 without a PASS line ends the preflight with
            exit 1. Name order is sorted by code point. No job marked preflight: `NO PREFLIGHT JOBS <path>` (exit 3).
-           --preflight with --job or with `-- cmd...` is a usage error.
+           --preflight with --job, with `-- cmd...` or with an inner-run option, or given twice,
+           is a usage error.
   ci       a run of one job (--job) whose route under hub.json's ci.mode is cloud (ci, below)
            still runs, since the caller chose it, after one line on stderr: `HUB RUN ci: job J
            is left to cloud CI in mode M`. Without ci in hub.json there is no route and no line.
