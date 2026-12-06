@@ -1,14 +1,14 @@
 """lipok_hub.py - the resource hub's command line. Run with `python -I lipok_hub.py <command> ...`.
 
-Status: `run` (record-only, or under admission with "schedule": true), `sample`, `mcp`, `status --unmanaged` / `--orphans`, `why <lock>`
-and `config-check` are built. Every other command, `status` without either flag and `why` for a name that cannot
-be a lock print `NOT IMPLEMENTED hub <command>` and exit 2 until they are built. The table is the contract of docs/resource-hub/architecture.md, "CLI"; it is
-meant to be reached as `lipok.py hub <command>` once that entry exists.
+Status: every command but `report` is built (`run` without --sha-check and --dirty, which are a
+usage error); `report` prints `NOT IMPLEMENTED hub report` and exits 2 until it is built. The table
+is the contract of docs/resource-hub/architecture.md, "CLI"; it is meant to be reached as
+`lipok.py hub <command>` once that entry exists.
 
 Commands (a machine-readable result comes with --json; the last line is the one to read):
   run      --repo R --job J [--out DIR] [--priority P] [--sha-check|--dirty] [-- cmd...]
                                    run a job as its parent, under admission (built:
-                                   without --priority, --sha-check, --dirty)
+                                   without --sha-check, --dirty)
   reserve  --repo R --class C [--resources a,b] --holder H
                                    reserve for a run the hub does not spawn
   release  --reservation ID        end a reservation
@@ -18,12 +18,12 @@ Commands (a machine-readable result comes with --json; the last line is the one 
                                    daemons, emulators and containers that no running job
                                    owns, --unmanaged heavy processes that belong to no hub
                                    job (architecture sections 1 and 2)
-  why      <job|reservation>       why a job waits, or who holds what it needs
+  why      <job|reservation>       why a job waits, or who holds what it needs (and <lock>)
   sample   [--processes] [--gpu]   one machine sample
   report   [--since T] [--html FILE]
                                    history per job and class
   mcp      [--json]                agent sessions, their MCP servers, duplicates, orphans
-  reap     [--dry-run]             end ledger entries whose owner is gone, with proof
+  reap     [--dry-run] [--json]    end ledger entries whose owner is gone, with proof
   config-check --repo R [--json]   check a repository's hub.json, and machine.json when present
 
 Exit codes (Lipok's): 0 done, 1 a file could not be read or written, 2 usage, 3 not found,
@@ -36,8 +36,12 @@ hub.json it is record-only: no admission, no budget, no queue - it never waits f
 (schedule, below). A repository without hub.json is untouched: `NO HUB CONFIG <path>` (exit 3);
 `NO JOB <job> ...` (exit 3); a hub.json that fails config-check is refused with its reasons,
 last line `CONFIG FAIL <reasons>` (exit 4); a job whose backend is not this machine's (windows
-on Windows, posix elsewhere) is REFUSED (exit 4). --priority, --sha-check and --dirty are not
-built yet and are a usage error.
+on Windows, posix elsewhere) is REFUSED (exit 4). --sha-check and --dirty are not built yet and
+are a usage error. `--priority P` (a name: letters, digits, - and _) places a run under admission
+in line (schedule, step 4): P must be one of machine.json's priorities, else `REFUSED priority P is
+not one of machine.json priorities (...)` (exit 4); without it a run comes after every listed
+priority. A record-only run never waits for the machine: there --priority is ignored, with a
+WARNING on stderr.
   command  the job's cmd split as gate-run splits the profile gate (as lipok.py gate_words:
            shlex.split, POSIX rules, then <out> replaced by --out inside each word; a cmd naming
            <out> needs --out); on Windows the program is found as gate-run finds it (lipok.py
@@ -81,15 +85,21 @@ built yet and are a usage error.
            whose launcher exited); sampled WS_FIRST_S after the spawn, then every WS_SAMPLE_S
            seconds and at every heartbeat; null when no sample saw the root), exit (the root's
            code; null when it could not start), verdict, sha (git HEAD of the current folder,
-           or null), reason (exit, timeout, killed).
+           or null), reason (exit, timeout, killed). An ad-hoc run (`-- cmd...`) adds "adhoc": true
+           and cmd_hash (sha256 hex of the JSON list of the words after --, as given), so a
+           class's history is not read as the job's own cmd; a run of the job's cmd has neither
+           key. Under admission the ledger entry carries the two keys too, so a recovered line
+           keeps them.
   verdict  KILLED, then TIMEOUT; a job that could not start is FAIL; otherwise each signal of
            the job's result rule (exit_code: the code is 0; last_line: the last non-blank output
            line equals it, both stripped): all pass PASS, all fail FAIL, a split RESULT
            MISMATCH.
   schedule with `"schedule": true` (off by default; false is record-only again) the run is
            admitted first (architecture section 1). machine.json must exist and pass
-           config-check (else CONFIG FAIL, exit 4); a job that needs more than the budget or its
-           pool has at all is `REFUSED job J can never be admitted: ...` (exit 4). Each attempt
+           config-check's file rules (else CONFIG FAIL, exit 4); a job that needs more than the budget or its
+           pool has at all, or whose ws_gb plus guard.min_available_gb is more than the machine's
+           physical memory (a guard that could never hold), is `REFUSED job J can never be
+           admitted: ...` (exit 4). Each attempt
            reads the live counters (take_sample, no interval: memory and commit, only when
            machine.json has a guard) and the owners of the ledger, the hub locks and the queue
            (process_start may start `ps` where there is no /proc), then takes
@@ -101,7 +111,10 @@ built yet and are a usage error.
            whose heartbeat is older than REAP_STALE_S = 120 s (LIPOK_HUB_REAP_STALE_S); an owner
            that cannot be checked is never dead. Its locks are released when their meta.json
            names its job; a hub lock (meta.json with a job) whose job has no ledger entry is
-           released on the same proof (its pid and child_pid, its heartbeat). A lock taken by
+           released on the same proof (its pid and child_pid, its heartbeat). A reservation
+           (reserve, below) has no parent process to prove dead: its entry is reaped when its
+           heartbeat is older than REAP_STALE_S alone, and so is a lock of a reservation that has
+           no ledger entry. A lock taken by
            lock acquire or lock run is never released here. Every reap is a line in
            locks/broken.log. A reaped entry whose job was spawned gets its history line from
            what the entry knew, with "recovered": true (reason parent-died and verdict KILLED
@@ -117,21 +130,40 @@ built yet and are a usage error.
            guard.max_commit_pct of the limit (a counter that cannot be read is not checked).
            bench (the resource `machine`) is admitted only when no admitted entry is live, and
            while it runs nothing else is admitted (record-only runs are not counted). A guard
-           that can never hold (min_available_gb above the machine's memory) is not refused: the
-           job waits, and holds the line. Linux under memory overcommit routinely commits past
-           CommitLimit, so max_commit_pct there blocks every job.
-    4 line  no live waiter in queue/ comes before it: priority (its index in machine.json
-           priorities; none yet comes after every listed one), then the time it was first
-           queued, then its job id. No backfill yet.
+           that can never hold for this job's memory is refused before it queues (above);
+           config-check names a min_available_gb at or above the machine's memory. A
+           max_commit_pct the job's commit_gb alone exceeds is not refused (a Windows commit
+           limit grows with the paging file): it waits, and `hub why` names it. Linux under
+           memory overcommit routinely commits past CommitLimit, so max_commit_pct there blocks
+           every job.
+    4 line  the order is priority (its index in machine.json priorities; none comes after every
+           listed one), then the time it was first queued, then its job id. A live waiter
+           before it in that order that has waited starvation_min (machine.json, 20 when
+           absent; LIPOK_HUB_STARVATION_S in seconds, a test knob) or longer holds it back:
+           `starvation hold: head job <id> (<name>) waited <age>; it waits for <its reason>` -
+           nothing of lower or equal priority passes a starved head until the head fits. A head
+           that can never be admitted (a commit guard its own commit_gb breaks, a queue entry
+           without a usable vector) holds nobody. A head that waits only for a lock holds the
+           others too, though they may not need that lock: the rule is the architecture's, and
+           `hub why` names the lock. Otherwise it may pass the
+           waiters before it that are blocked (backfill): it waits only behind one that would
+           be admitted now (fits the budget, its pool and the guard, and none of its resources
+           has a lock folder): `queued behind job <id> (<name>)`. A higher priority still comes
+           first.
     5 locks the job's resources, sorted, all or none, as lock run takes them (lipok.py
            reclaim_if_dead, mkdir, meta.json before holder): like lock run, a lock whose owner is
            proven dead is reclaimed on that proof alone (no heartbeat rule), checked inside
            admit.lock with no process started; a resource a lock run waits for (a live ticket)
-           is not taken. meta.json is {job, pid, pid_start, pid_space,
-           heartbeat, since}, child_pid and child_start once the job runs; holder is
+           is not taken. This holds for hub locks too: lipok.py's lock run reclaims any lock with
+           a pid on proof alone, so a stricter rule here would protect nothing and only let a
+           lock run overtake a waiting hub job; the heartbeat rule of step 1 is for ledger
+           entries, which a lock run never touches. A reservation's lock names no pid and is
+           never reclaimed this way. meta.json is {job, pid, pid_start, pid_space,
+           heartbeat, since}, child_pid and child_start once the job runs ({job, reservation:
+           true, pid_space, heartbeat, since} for a reservation); holder is
            `R:hub/<job id> since <time>`, lipok.py's format.
     6 enter the ledger entry: the record-only fields plus admitted (true), pid_space, locks,
-           priority, enqueued; then, if admit.lock was taken over meanwhile, the entry and the
+           priority (--priority, or null), enqueued; then, if admit.lock was taken over meanwhile, the entry and the
            locks are removed again and the attempt fails.
            A job that does not fit writes queue/<job id>.json (schema 1, job, repo, job_name,
            class, priority, enqueued, vector, reason, pid, pid_start, pid_space, heartbeat),
@@ -201,16 +233,24 @@ mcp: maps agent sessions to their stdio MCP servers. Report only: it starts no p
   and orphans are unknown (null). Last line: `MCP sessions=<n> servers=<n> duplicates=<n>
   orphans=<n|?>`, or with --json the record (t, sessions, duplicates, docker, orphans).
 
-status: `--unmanaged` lists processes at or above --ws-mb (WS_MB) of working set or --commit-mb
-(COMMIT_MB) of commit, each with its parent chain; `--orphans` lists build daemons and watchers
-(a java, javaw, node, bun or deno process whose command line has a main class ending in `Daemon`
-or a `--daemon` argument; or a `--watch`, `--watch=...`, `--watchAll` or `watch` argument), emulators (a process
-named qemu-system* or emulator*) and the running containers (docker ps + inspect, read-only; a
-stdin container's MCP client pid where one is found). Both start with "no hub ledger yet: every
-process counts as unmanaged": until the hub keeps a ledger no process belongs to a hub job.
-Report only. Last line: `STATUS unmanaged=<n> processes=<n> containers=<n|?>` (the parts asked
-for), or with --json the record (t, ledger, note, unmanaged, orphans). `status` with neither flag
-stays `NOT IMPLEMENTED hub status`.
+status: reads <LIPOK_HOME>/hub/ledger and hub/queue and lists the running jobs (admitted, or
+record-only), the reservations and the waiters in line order, each with its age; a job's owner
+(hub run) is alive, dead or unknown by liveness, a reservation whose heartbeat is older than
+REAP_STALE_S is marked stale, a waiter shows the reason it last wrote. A ledger file that cannot
+be read is listed as unreadable (it holds admission); a queue file that cannot be read is skipped. `--unmanaged` lists processes at or above --ws-mb (WS_MB)
+of working set or --commit-mb (COMMIT_MB) of commit, each with its parent chain; `--orphans`
+lists build daemons and watchers (a java, javaw, node, bun or deno process whose command line has
+a main class ending in `Daemon` or a `--daemon` argument; or a `--watch`, `--watch=...`,
+`--watchAll` or `watch` argument), emulators (a process named qemu-system* or emulator*) and the
+running containers (docker ps + inspect, read-only; a stdin container's MCP client pid where one
+is found). For both, a process in the tree of a running job's owner or root, each proven alive
+(pid and creation time), is managed and left out; a daemon whose launcher exited has left that
+tree and is listed. The first line says how many jobs that is: `ledger: no hub job running:
+every process counts as unmanaged`, or `ledger: <n> hub job(s) running: processes in their
+trees are managed`. Report only (it starts no process; process_start may start `ps` where there
+is no /proc). Last line: `STATUS running=<n> reservations=<n> queued=<n>` without a flag; with
+flags `STATUS unmanaged=<n> processes=<n> containers=<n|?>` (the parts asked for), or with --json
+the record (t, ledger {running, reservations, queue}, note, unmanaged, orphans).
 
 why: `why <lock> [--json]` explains a lock under <LIPOK_HOME>/locks/<lock>/, the folder lipok.py
 writes. Report only: it reads the lock and its queue and writes, reclaims or removes nothing.
@@ -228,12 +268,77 @@ writes. Report only: it reads the lock and its queue and writes, reclaims or rem
            with its holder, age and pid state; one that lipok.py drops on its next poll (owner
            dead; not provably alive and quiet for TICKET_QUIET_S plus ten of its polls;
            unreadable for more than a minute) is marked stale.
+           A reservation's lock (meta.json with reservation: true) reads `owner    reservation
+           <id>: released with it (...)`.
   A lock name is lipok.py's: lower-case letters, digits and dashes. A name with a path
   separator or `..` is a usage error (exit 2). A lock name with no lock folder is `NOT FOUND
-  <name>` (exit 3). Any other name may be a job or a reservation, which come with the hub
-  ledger: `NOT IMPLEMENTED hub why` (exit 2).
+  <name>` (exit 3); so is a name that is neither (exit 3).
   Last line: `WHY <lock> owner=<alive|STALE|unknown|none> queued=<n>`, or with --json the
   record (t, lock, holder, since, age_s, owner, queue).
+  `why <job|reservation> [--json]`: a hub run job id (h-<UTC time>-<hex>) or a reservation id
+  (r-...), looked up in hub/ledger, then hub/queue, then the history; a lock folder of that name
+  is read only when none of them knows the id. Report only, as above.
+  queued   the reason it waits now, computed from the files as admission would (the ledger
+           without what step 1 would reap, the queue without what it would drop, machine.json,
+           the live counters, the lock folders), in admission's order: an unreadable ledger
+           entry; bench (`bench job <id> is running: admission is closed`, `bench needs an empty
+           ledger: <n> job(s) running`); the budget (`cpu 7/9 reserved, needs 4`, the pool's
+           likewise); the guard (`guard: <x> GB available, needs ...`, `guard: commit would be
+           ...`, with `; it can never hold for this job` when the job's own share alone breaks
+           it); the line (`starvation hold: head job <id> (<name>) waited <age>`, `queued behind
+           job <id> (<name>)`); a lock (`lock <name> held by <holder> for <age>, pid <alive|dead|
+           unknown>`, or `no owner pid (lock acquire)`, or `a lock run waits for it`). Also its
+           place in line, how long it has waited, its priority, the reason it last wrote and the
+           liveness of its process. A machine.json that is missing or fails config-check is the
+           reason itself.
+  running  an admitted or record-only job: its class, vector, locks, age and owner liveness;
+  reserved a reservation: holder, class, vector, locks, heartbeat age (stale past REAP_STALE_S);
+  ended    a history line for the id: its verdict and end.
+  An id that none of them knows, and that is no lock folder, is `NOT FOUND <id>` (exit 3).
+  Last line: `WHY <id> queued: <reason>` (`queued: may be admitted on its next try` when nothing
+  holds it), `WHY <id> running`, `WHY <id> reserved`, `WHY <id> ended <verdict>`, or with --json
+  the record (t, id, state, ...).
+
+reserve: `reserve --repo R --class C [--resources a,b] --holder H` reserves the class's vector (its
+preset, as config-check resolves a job of that class without overrides; --resources are added to the class's own, sorted, lock names
+as config-check takes them, `machine` only for bench) for a command the hub does not spawn (an
+agent that streams a build in its own tool). It needs machine.json only: R names the holder of
+its locks, and no hub.json (nor its "schedule") is read, so a repository whose runs are
+record-only can still reserve. It goes through the same admission as `hub run`
+(schedule, steps 1-6: machine.json must exist and pass config-check, never_fits refuses, the line
+with its starvation rule, the locks all or none) and waits in this process meanwhile, its queue
+entry naming this process. H is the caller's name for it: one line, printable, at most 200
+characters. Admitted, it writes ledger/<id>.json {schema, job (r-<UTC time>-<hex>), repo,
+job_name and holder (H), class, vector, reservation: true, owner null, pid null, pid_start null,
+started, heartbeat, admitted: true, pid_space, locks, priority null, enqueued} and prints
+`RESERVED <id>` (exit 0). Nothing ends with this process: the reservation lasts until `release`,
+or until its heartbeat is older than REAP_STALE_S (2 minutes), when the next admission or `hub
+reap` ends it. A reservation has no Job Object and no parent the hub could prove dead, so the
+heartbeat is the only proof: the caller runs `heartbeat <id>` well within 2 minutes (every 30 s,
+as hub run does). A stop request while queued: `HUB RESERVE <id> not admitted (stopped while
+queued)` (exit 4). machine.json missing or failing: CONFIG FAIL (exit 4).
+
+release: `release --reservation ID` ends a reservation under admit.lock (taken over after
+RESERVATION_ADMIT_STALE_S = 30 s, so a crashed holder's lock cannot outlast a beating
+reservation; release and heartbeat only shrink or keep what is reserved): its locks whose meta.json
+names it are removed (another holder's never), then its ledger entry; `RELEASED <id> locks=<the names removed,
+or none>` (exit 0; a lock another reclaimer held at that moment is left, and reaped later). No entry: `NOT FOUND <id>` (exit 3: released, or reaped after its heartbeat
+stopped); a hub run job's entry is REFUSED (exit 4: its parent ends it).
+
+heartbeat: `heartbeat ID` rewrites a reservation's heartbeat to now, under admit.lock (as release
+takes it), so a
+reap that read the old text never removes the refreshed entry; `HEARTBEAT <id> <time>` (exit 0).
+No entry: `NOT FOUND <id>` (exit 3: the caller must stop, its reservation is gone); a hub run
+job is REFUSED (exit 4); an unreadable entry exits 1.
+
+reap: `reap [--dry-run] [--json]` runs admission's step 1 on demand: the survey outside admit.lock
+(the same proof: an owner and job root provably dead and a heartbeat older than REAP_STALE_S; a
+reservation by its heartbeat alone; an orphan hub lock by its owner's proof; a waiter provably
+dead, or not provably alive and quiet for QUEUE_QUIET_S), then under admit.lock the reap and the
+drop of those waiters, each in locks/broken.log as admission writes it. `--dry-run` takes no
+lock and changes nothing: it prints what would be reaped and why. Last line `REAP reaped=<n>
+dropped=<n>` or `REAP dry-run reap=<n> drop=<n>`, or with --json the record (t, dry_run,
+reaped [{kind job|reservation|lock|queue, id, why}], dropped).
 
 config-check: `config-check --repo R [--json]` checks <LIPOK_HOME>/projects/<owner>-<repo>/hub.json
 and, when present, <LIPOK_HOME>/hub/machine.json (architecture sections 1, 2 and 7). It reads
@@ -281,7 +386,9 @@ would otherwise be ignored).
   machine.json  cpu, ws_gb, commit_gb (above 0), guard {min_available_gb 0..4096,
              max_commit_pct above 0 up to 100}, pools {name: {cpu, ws_gb, commit_gb above 0}},
              priorities (distinct names), starvation_min (1..10080). Every pool a job resolves
-             to must be one of its pools.
+             to must be one of its pools. A guard.min_available_gb at or above this machine's
+             physical memory (read as `hub sample` reads it; not checked when it cannot be read)
+             is refused: no job could ever be admitted.
   Last line: `CONFIG OK` (exit 0) or `CONFIG FAIL <reasons joined by "; ">` (exit 4), each
   reason also on its own line above; with --json the record (t, repo, hub, machine, jobs, ok,
   reasons), jobs mapping each job of a passing hub.json to its resolved form.
@@ -1012,7 +1119,7 @@ DAEMON_CLASS = re.compile(r"(?:^|\.)[A-Za-z_$][\w$]*Daemon$")  # a main class: .
 EMULATOR = re.compile(r"^(?:qemu-system|emulator)")
 CONTAINER_SKEW_S = 30   # a container is created up to this long before its client's start (clocks)
 WS_MB, COMMIT_MB = 512, 1024   # `hub status --unmanaged` thresholds, MB
-LEDGER_NOTE = "no hub ledger yet: every process counts as unmanaged"
+NO_JOB_NOTE = "ledger: no hub job running: every process counts as unmanaged"
 # docker run options that take no value (every other option takes one)
 _RUN_BOOL_LONG = {"--interactive", "--tty", "--detach", "--rm", "--init", "--privileged",
                   "--publish-all", "--read-only", "--no-healthcheck", "--oom-kill-disable",
@@ -1511,20 +1618,92 @@ def orphan_kind(row):
     return None
 
 
-def status_report(table, containers, docker_reason=None, unmanaged=False, orphans=False,
-                  ws_min=WS_MB << 20, commit_min=COMMIT_MB << 20):
-    """The `hub status --unmanaged/--orphans` record. Until the hub keeps a ledger, no process
-    and no container belongs to a hub job."""
+def ledger_view(home, now, runner=None, space=None):
+    """`hub status`'s view of <home>/hub/ledger and hub/queue: {running, reservations, queue}.
+    A running job carries owner_state and root_state (liveness of hub run and of the job's root,
+    'unknown' without `runner`) and the pids proven alive; a reservation its heartbeat age and
+    whether it is stale; the queue is in line order. Report only."""
+    hub = home / "hub"
+    view = {"running": [], "reservations": [], "queue": []}
+    for p in sorted((hub / "ledger").glob("*.json")):
+        _, m = _record(p)
+        if m is None:
+            view["running"].append({"job": p.name[:-5], "unreadable": True})
+            continue
+        e = {k: m.get(k) for k in ("job", "repo", "job_name", "class", "vector", "started",
+                                   "heartbeat", "locks", "priority")}
+        e["heartbeat_age_s"] = _age(m.get("heartbeat"), now)
+        if is_reservation(m):
+            e["holder"] = m.get("holder")
+            e["stale"] = _stale(m.get("heartbeat"), now,
+                                _env_seconds("LIPOK_HUB_REAP_STALE_S", REAP_STALE_S))
+            view["reservations"].append(e)
+            continue
+        owner = m.get("owner") if isinstance(m.get("owner"), dict) else {}
+        space_of = m.get("pid_space", space)   # a record-only entry names none: this machine's
+        e["admitted"] = m.get("admitted") is True
+        e["pid"], e["alive_pids"] = m.get("pid"), []
+        for key, pid, start in (("owner_state", owner.get("pid"), owner.get("pid_start")),
+                                ("root_state", m.get("pid"), m.get("pid_start"))):
+            st = "unknown" if runner is None or pid is None else liveness(
+                {"pid": pid, "pid_start": start, "pid_space": space_of}, runner, space)
+            e[key] = st if pid is not None else None
+            if st == "alive":
+                e["alive_pids"].append(pid)
+        view["running"].append(e)
+    waiters = []
+    for p in sorted((hub / "queue").glob("*.json")):
+        _, q = _record(p)
+        if q is None:
+            continue
+        waiters.append({k: q.get(k) for k in ("job", "repo", "job_name", "class", "priority",
+                                              "enqueued", "reason", "reservation")})
+    ranks = _priorities(home)
+    view["queue"] = sorted(waiters, key=lambda q: queue_key(q, ranks))
+    for q in view["queue"]:
+        q["waited_s"] = _age(q.get("enqueued"), now)
+    return view
+
+
+def _priorities(home):
+    """machine.json's priorities as far as they read, else the default; for ordering a view."""
+    _, m = _record(home / "hub" / "machine.json")
+    pr = (m or {}).get("priorities")
+    return pr if isinstance(pr, list) and all(isinstance(x, str) for x in pr) else ["default"]
+
+
+def managed_pids(table, view):
+    """The pids in the trees of the running jobs' owners and roots that are proven alive."""
     tree = Tree(table)
-    rec = {"t": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "ledger": False,
-           "note": LEDGER_NOTE}
+    rows = {r["pid"]: r for r in table}
+    out = set()
+    for e in view["running"]:
+        for pid in e.get("alive_pids") or []:
+            if pid in rows:
+                out.update(r["pid"] for r in tree.subtree(rows[pid]))
+    return out
+
+
+def status_report(table, containers, docker_reason=None, unmanaged=False, orphans=False,
+                  ws_min=WS_MB << 20, commit_min=COMMIT_MB << 20, view=None):
+    """The `hub status --unmanaged/--orphans` record. A process in the tree of a running job of
+    `view` (ledger_view) whose owner or root is proven alive is managed and left out."""
+    tree = Tree(table)
+    view = view or {"running": [], "reservations": [], "queue": []}
+    managed = managed_pids(table, view)
+    live = [e for e in view["running"] if e.get("alive_pids")]
+    note = (f"ledger: {len(live)} hub job(s) running: processes in their trees are managed"
+            if live else NO_JOB_NOTE)
+    rec = {"t": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), "ledger": view,
+           "note": note}
 
     def chain(row):
         return [{"pid": a["pid"], "name": a.get("name")} for a in tree.ancestors(row, limit=8)]
     if unmanaged:
         def over(r, key, least):   # an unread number is never heavy
             return r.get(key) is not None and r[key] >= least
-        heavy = [r for r in table if over(r, "ws", ws_min) or over(r, "commit", commit_min)]
+        heavy = [r for r in table if (over(r, "ws", ws_min) or over(r, "commit", commit_min))
+                 and r["pid"] not in managed]
         heavy.sort(key=lambda r: (-(r.get("commit") or 0), -(r.get("ws") or 0), r["pid"]))
         rec["unmanaged"] = {"ws_min": ws_min, "commit_min": commit_min, "processes": [
             {"pid": r["pid"], "ppid": r.get("ppid"), "name": r.get("name"), "ws": r.get("ws"),
@@ -1532,7 +1711,7 @@ def status_report(table, containers, docker_reason=None, unmanaged=False, orphan
     if orphans:
         procs = []
         for r in sorted(table, key=lambda r: r["pid"]):
-            k = orphan_kind(r)
+            k = orphan_kind(r) if r["pid"] not in managed else None
             if k:
                 procs.append({"pid": r["pid"], "kind": k[0], "marker": k[1], "name": r.get("name"),
                               "ws": r.get("ws"), "commit": r.get("commit"), "start": r.get("start"),
@@ -1549,8 +1728,41 @@ def status_report(table, containers, docker_reason=None, unmanaged=False, orphan
     return rec
 
 
+def _gbs(v):
+    return "-" if v is None else f"{v:g}" if isinstance(v, (int, float)) else str(v)
+
+
+def _ledger_lines(view):
+    """The running jobs, the reservations and the queue of a ledger_view, one line each."""
+    lines = []
+    for e in view["running"]:
+        if e.get("unreadable"):
+            lines.append(f"running   {e['job']}  ledger entry cannot be read (holds admission)")
+            continue
+        v = e.get("vector") or {}
+        mode = "admitted" if e.get("admitted") else "record-only"
+        lines.append(f"running   {e['job']} {e.get('repo')} {e.get('job_name')} ({e.get('class')}, "
+                     f"{mode}) cpu {_gbs(v.get('cpu'))} ws {_gbs(v.get('ws_gb'))} commit "
+                     f"{_gbs(v.get('commit_gb'))}, locks {','.join(e.get('locks') or []) or '-'}, "
+                     f"since {e.get('started')}, owner {e.get('owner_state')}"
+                     + (f", job pid {e['pid']} {e.get('root_state')}" if e.get("pid") is not None else ""))
+    for e in view["reservations"]:
+        v = e.get("vector") or {}
+        lines.append(f"reserved  {e['job']} {e.get('repo')} by {e.get('holder')} ({e.get('class')}) "
+                     f"cpu {_gbs(v.get('cpu'))} ws {_gbs(v.get('ws_gb'))} commit "
+                     f"{_gbs(v.get('commit_gb'))}, locks {','.join(e.get('locks') or []) or '-'}, "
+                     f"heartbeat {_ago(e.get('heartbeat_age_s'))} ago"
+                     + ("  STALE: reaped on the next admission" if e.get("stale") else ""))
+    for i, q in enumerate(view["queue"], 1):
+        kind = "reservation" if q.get("reservation") else "job"
+        lines.append(f"queued {i:>2} {kind} {q.get('job')} {q.get('repo')} {q.get('job_name')} "
+                     f"({q.get('class')}, priority {q.get('priority') or 'none'}) waited "
+                     f"{_ago(q.get('waited_s'))}: {q.get('reason')}")
+    return lines
+
+
 def _status_lines(rec):
-    lines = [rec["note"]]
+    lines = [rec["note"]] + _ledger_lines(rec["ledger"])
     tail = ["STATUS"]
     u = rec.get("unmanaged")
     if u is not None:
@@ -1582,10 +1794,7 @@ def cmd_status(args):
     if args in (["--help"], ["-h"]):
         print(help_text("status"))
         return 0
-    if "--unmanaged" not in args and "--orphans" not in args:
-        print("NOT IMPLEMENTED hub status")   # jobs, reservations and the queue come with the ledger
-        return 2
-    use = "hub status --unmanaged [--ws-mb N] [--commit-mb N] | --orphans [--json]"
+    use = "hub status [--json] [--orphans] [--unmanaged [--ws-mb N] [--commit-mb N]]"
     flags = {"--unmanaged": False, "--orphans": False, "--json": False}
     mb = {"--ws-mb": WS_MB, "--commit-mb": COMMIT_MB}
     i = 0
@@ -1608,11 +1817,26 @@ def cmd_status(args):
         i += 1
     if not flags["--unmanaged"] and any(a.split("=")[0] in mb for a in args):
         raise Usage(f"{use}: --ws-mb and --commit-mb go with --unmanaged")
+    home, now = lipok_home(), time.time()
+    view0 = ledger_view(home, now)
+    runner = _runner() if view0["running"] else None   # loaded only when a job is to be judged
+    view = ledger_view(home, now, runner, pid_space()) if runner else view0
+    if not flags["--unmanaged"] and not flags["--orphans"]:
+        rec = {"t": _iso(now), "ledger": view,
+               "note": (f"ledger: {len(view['running'])} hub job(s) running" if view["running"]
+                        else "ledger: no hub job running")}
+        if flags["--json"]:
+            print(json.dumps(rec))
+        else:
+            print("\n".join([rec["note"]] + _ledger_lines(view) + [
+                f"STATUS running={len(view['running'])} reservations={len(view['reservations'])} "
+                f"queued={len(view['queue'])}"]))
+        return 0
     table = _table()
     containers, why = docker_containers() if flags["--orphans"] else (None, None)
     rec = status_report(table, containers, why, unmanaged=flags["--unmanaged"],
                         orphans=flags["--orphans"], ws_min=mb["--ws-mb"] << 20,
-                        commit_min=mb["--commit-mb"] << 20)
+                        commit_min=mb["--commit-mb"] << 20, view=view)
     print(json.dumps(rec) if flags["--json"] else "\n".join(_status_lines(rec)))
     return 0
 
@@ -1832,7 +2056,10 @@ def why_lock(locks, name, now=None):
             m = "unreadable"
         if isinstance(m, dict) and isinstance(m.get("since"), str):
             rec["since"] = rec["since"] or m["since"]
-        if isinstance(m, dict) and "pid" not in m:
+        if isinstance(m, dict) and m.get("reservation") is True and "pid" not in m:
+            rec["owner"] = {"meta": True, "pid": None, "state": "none", "child_pid": None,
+                            "child_state": None, "reservation": str(m.get("job"))}
+        elif isinstance(m, dict) and "pid" not in m:
             # lipok.py (show_lock, run_owner) treats it as a lock with no owner pid
             rec["owner"] = {"meta": True, "pid": None, "state": "none", "child_pid": None,
                             "child_state": None, "reason": "meta.json names no pid"}
@@ -1869,6 +2096,9 @@ def _why_lines(rec):
              f"since    {rec['since'] or '?'} ({_ago(rec['age_s'])} ago)"]
     if not o["meta"]:
         lines.append("owner    no owner pid (lock acquire): only the Manager or the user breaks it")
+    elif o.get("reservation"):
+        lines.append(f"owner    reservation {o['reservation']}: released with it (release, or reaped "
+                     f"when its heartbeat stops)")
     elif o["state"] == "none":
         lines.append(f"owner    no owner pid ({o['reason']}): only the Manager or the user breaks it")
     elif o.get("reason"):
@@ -1883,11 +2113,165 @@ def _why_lines(rec):
     return lines
 
 
+def lock_reason(locks, names, now):
+    """The first of `names` that admission could not take now, as `hub why` names it: `lock <n>
+    held by <holder> for <age>, <owner>`, or `lock <n>: a lock run waits for it (<holder>)`;
+    None when every one is free. Read-only (why_lock)."""
+    for n in names:
+        if not (isinstance(n, str) and LOCK_NAME.fullmatch(n)):
+            continue
+        rec, tickets = why_lock(locks, n, now)
+        if rec is not None:
+            o = rec["owner"]
+            if not o["meta"]:
+                who = "no owner pid (lock acquire)"
+            elif o.get("reservation"):
+                who = f"reservation {o['reservation']}"
+            elif o["state"] == "none" or o.get("reason"):
+                who = f"owner {o.get('reason') or 'names no pid'}"
+            elif o["state"] == "dead":
+                who = "pid dead (reclaimed on the next try)"
+            else:
+                who = f"pid {o['state']}"
+            return f"lock {n} held by {rec['holder']} for {_ago(rec['age_s'])}, {who}"
+        waiting = [t for t in tickets if not t["stale"]]
+        if waiting:
+            return f"lock {n}: a lock run waits for it ({waiting[0]['holder']})"
+    return None
+
+
+def waiting_reason(home, q, now):
+    """Why waiter `q` (its queue entry) waits now, computed from the files as admission would,
+    without acting: the ledger less what step 1 would reap, the queue less what it would drop,
+    machine.json, the live counters, the lock folders. A dict: reason (None when nothing holds
+    it), place, waiting, pid_state."""
+    hub, locks = home / "hub", home / "locks"
+    runner, space = _runner(), pid_space()
+    stale_s = _env_seconds("LIPOK_HUB_REAP_STALE_S", REAP_STALE_S)
+    reapable, droppable = survey(home, now, runner, space, stale_s)
+    live = []
+    for p in sorted((hub / "ledger").glob("*.json")):
+        text, m = _record(p)
+        if m is None:
+            live.append({"job": p.name[:-5], "admitted": True, "unreadable": True})
+        elif text not in reapable and m.get("admitted") is True:
+            live.append(m)
+    others = []
+    for p in sorted((hub / "queue").glob("*.json")):
+        text, w = _record(p)
+        if w is not None and w.get("job") != q.get("job") and text not in droppable:
+            others.append(w)
+    out = {"pid_state": liveness({"pid": q.get("pid"), "pid_start": q.get("pid_start"),
+                                  "pid_space": q.get("pid_space")}, runner, space),
+           "place": None, "waiting": len(others) + 1, "reason": None}
+    mpath = hub / "machine.json"
+    if not mpath.exists():
+        out["reason"] = f"no {mpath.as_posix()} (the machine budget): admission cannot run"
+        return out
+    data, bad = _load_json(mpath, "machine.json")
+    v = q.get("vector")
+    pool = v.get("pool") if isinstance(v, dict) else None
+    bad = [bad] if bad else check_machine(data, [pool] if isinstance(pool, str) else [])
+    if bad:
+        out["reason"] = "machine.json fails config-check: " + "; ".join(bad)
+        return out
+    out["place"] = 1 + len(queue_ahead(q, others, data.get("priorities", ["default"])))
+    if not isinstance(v, dict) or not isinstance(v.get("resources"), list):
+        out["reason"] = "its queue entry has no usable vector"
+        return out
+    counters = _live_counters(data)
+    try:
+        never = never_fits(v, data, counters)
+        out["reason"] = (f"can never be admitted: {never}" if never else
+                         fit_reason(v, live, data, counters)
+                         or line_reason(q, others, live, data, counters, locks, now, starvation_s(data))
+                         or lock_reason(locks, v["resources"], now))
+    except (TypeError, ValueError, KeyError, AttributeError) as e:
+        out["reason"] = f"its queue entry cannot be judged ({type(e).__name__}: {e})"
+    return out
+
+
+def _history_of(hub, jid):
+    """The last history line of job `jid`, or None."""
+    found = None
+    for f in sorted((hub / "history").glob("*.jsonl")):
+        try:
+            text = _text(f)
+        except (OSError, ValueError):
+            continue
+        for line in text.splitlines():
+            if f'"job": "{jid}"' in line:
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(r, dict) and r.get("job") == jid:
+                    found = r
+    return found
+
+
+def why_job(home, jid, now=None):
+    """The record `hub why <job|reservation>` prints, or None when neither the ledger, the queue
+    nor the history knows `jid`."""
+    now = time.time() if now is None else now
+    hub = home / "hub"
+    rec = {"t": _iso(now), "id": jid}
+    lp = hub / "ledger" / f"{jid}.json"
+    if lp.exists():
+        _, m = _record(lp)
+        view = ledger_view(home, now, _runner(), pid_space())
+        e = next((x for x in view["running"] + view["reservations"] if x.get("job") == jid),
+                 {"job": jid, "unreadable": True})
+        rec.update(state="reserved" if m is not None and is_reservation(m) else "running", entry=e)
+        return rec
+    _, q = _record(hub / "queue" / f"{jid}.json")
+    if q is not None:
+        rec.update(state="queued", job_name=q.get("job_name"), repo=q.get("repo"),
+                   class_=q.get("class"), priority=q.get("priority"), vector=q.get("vector"),
+                   reservation=q.get("reservation") is True, pid=q.get("pid"),
+                   waited_s=_age(q.get("enqueued"), now), said=q.get("reason"),
+                   said_age_s=_age(q.get("heartbeat"), now), **waiting_reason(home, q, now))
+        rec["class"] = rec.pop("class_")
+        return rec
+    h = _history_of(hub, jid)
+    if h is not None:
+        rec.update(state="ended", verdict=h.get("verdict"), ended=h.get("ended"), exit=h.get("exit"),
+                   reason=h.get("reason"), job_name=h.get("job_name"), repo=h.get("repo"),
+                   recovered=h.get("recovered") is True)
+        return rec
+    return None
+
+
+def _why_job_lines(r):
+    jid = r["id"]
+    if r["state"] == "queued":
+        kind = "reservation" if r["reservation"] else "job"
+        place = "?" if r["place"] is None else r["place"]
+        lines = [f"{kind} {jid} ({r['repo']} {r['job_name']}, {r['class']}, priority "
+                 f"{r['priority'] or 'none'}) queued {_ago(r['waited_s'])} ago, {place} of "
+                 f"{r['waiting']} in line, pid {r['pid']} {r['pid_state']}",
+                 f"waits for  {r['reason'] or 'nothing: may be admitted on its next try'}",
+                 f"last said  {r['said']} ({_ago(r['said_age_s'])} ago)"]
+        lines.append(f"WHY {jid} queued: {r['reason'] or 'may be admitted on its next try'}")
+        return lines
+    if r["state"] == "ended":
+        rec = " (recovered)" if r["recovered"] else ""
+        return [f"job {jid} ({r['repo']} {r['job_name']}) ended {r['ended']}: {r['verdict']}, exit "
+                f"{r['exit']}, reason {r['reason']}{rec}", f"WHY {jid} ended {r['verdict']}"]
+    e = r["entry"]
+    if e.get("unreadable"):
+        return [f"{jid}: ledger entry cannot be read (it holds admission until it is fixed)",
+                f"WHY {jid} {r['state']}"]
+    return _ledger_lines({"running": [e] if r["state"] == "running" else [],
+                          "reservations": [e] if r["state"] == "reserved" else [],
+                          "queue": []}) + [f"WHY {jid} {r['state']}"]
+
+
 def cmd_why(args):
     if args in (["--help"], ["-h"]):
         print(help_text("why"))
         return 0
-    use = "hub why <lock> [--json]"
+    use = "hub why <lock|job|reservation> [--json]"
     as_json = False
     names = []
     for a in args:
@@ -1902,10 +2286,18 @@ def cmd_why(args):
     name = names[0]
     if not name or "\0" in name or "/" in name or "\\" in name or ".." in name or name in (".",):
         raise Usage(f"{use}: not a lock name: {name!r}")
+    if RUN_JOB_ID.fullmatch(name) or RES_ID.fullmatch(name):
+        try:
+            r = why_job(lipok_home(), name)
+        except OSError as e:
+            raise Broken(f"ERROR {type(e).__name__}: {e}")
+        if r is not None:
+            print(json.dumps(r) if as_json else "\n".join(_why_job_lines(r)))
+            return 0
     if not LOCK_NAME.fullmatch(name):
-        print(f"{name} is not a lock name; jobs and reservations come with the hub ledger")
-        print("NOT IMPLEMENTED hub why")
-        return 2
+        print(f"{name} is not a lock name, a job id (h-...) or a reservation id (r-...)")
+        print(f"NOT FOUND {name}")
+        return 3
     rec, queue = why_lock(lipok_home() / "locks", name)
     if rec is None:
         if queue:
@@ -2379,11 +2771,28 @@ def config_check(repo, home=None):
         machine = mpath.as_posix()
         mdata, mbad = _load_json(mpath, "machine.json")
         pools = [j["vector"]["pool"] for j in jobs.values() if j["vector"]["pool"]]
-        reasons += [mbad] if mbad else check_machine(mdata, pools)
+        mreasons = [mbad] if mbad else check_machine(mdata, pools)
+        reasons += mreasons or guard_reasons(mdata)
     elif not reasons and data.get("schedule") is True:
         reasons.append(f"schedule: true needs {mpath.as_posix()} (the machine budget)")
     return {"t": _iso(time.time()), "repo": repo, "hub": path.as_posix(), "machine": machine,
             "jobs": jobs, "ok": not reasons, "reasons": reasons}
+
+
+def guard_reasons(machine):
+    """A machine.json guard that no job could ever pass: min_available_gb at or above this
+    machine's physical memory (read as `hub sample` reads it; [] when it cannot be read)."""
+    floor = (machine.get("guard") or {}).get("min_available_gb")
+    if floor is None:
+        return []
+    try:
+        total = (take_sample(interval=0).get("memory") or {}).get("physical_total")
+    except Exception:   # a counter API failing: not checked, as admission skips that guard
+        return []
+    if isinstance(total, (int, float)) and total > 0 and floor >= total / GB:
+        return [f"machine.json guard.min_available_gb: {floor:g} is not below this machine's "
+                f"physical memory ({total / GB:.1f} GB): no job could ever be admitted"]
+    return []
 
 
 def _config_lines(rec):
@@ -2448,10 +2857,11 @@ HEARTBEAT_S = 30        # the parent rewrites its ledger entry this often (LIPOK
 WS_FIRST_S = 1          # the first working-set sample, after the spawn
 WS_SAMPLE_S = 5         # then one every this many seconds, and one at every heartbeat
 RUN_EXIT = {"PASS": 0, "FAIL": 4, "RESULT MISMATCH": 4, "TIMEOUT": 5, "KILLED": 6}
-RUN_USE = "hub run --repo R --job J [--out DIR] [-- cmd...]"
-RUN_LATER = ("--priority", "--sha-check", "--dirty")   # not built yet
+RUN_USE = "hub run --repo R --job J [--out DIR] [--priority P] [-- cmd...]"
+RUN_LATER = ("--sha-check", "--dirty")   # not built yet
 RUN_INNER = ("--job-id", "--control", "--output", "--since")
 RUN_JOB_ID = re.compile(r"h-[0-9]{8}-[0-9]{6}-[0-9a-f]{6}")
+RES_ID = re.compile(r"r-[0-9]{8}-[0-9]{6}-[0-9a-f]{6}")   # a reservation (reserve)
 
 
 def _lipok():
@@ -2555,7 +2965,7 @@ def _run_args(args):
         args, cmd = args[:i], args[i + 1:]
         if not cmd:
             raise Usage(f"{RUN_USE}: nothing after --")
-    names = ("--repo", "--job", "--out") + RUN_INNER
+    names = ("--repo", "--job", "--out", "--priority") + RUN_INNER
     opts, inner, i = {}, False, 0
     while i < len(args):
         a = args[i]
@@ -2591,6 +3001,8 @@ def _run_args(args):
         raise Usage(f"{RUN_USE}: --job is letters, digits, - and _, got {_val(opts['--job'])}")
     if "--out" in opts and not opts["--out"]:
         raise Usage(f"{RUN_USE}: --out needs a folder")
+    if "--priority" in opts and not JOB_NAME.fullmatch(opts["--priority"]):
+        raise Usage(f"{RUN_USE}: --priority is a name (letters, digits, - and _), got {_val(opts['--priority'])}")
     if inner:
         try:
             since = float(opts["--since"])
@@ -2652,7 +3064,8 @@ def cmd_run(args):
     timeout_s = None if job["timeout_min"] is None else job["timeout_min"] * 60
     timeout_s = _env_seconds("LIPOK_HUB_TIMEOUT_S", timeout_s)
     heartbeat_s = _env_seconds("LIPOK_HUB_HEARTBEAT_S", HEARTBEAT_S)
-    machine = None
+    machine, priority = None, opts.get("--priority")
+    adhoc = None if cmd is None else hashlib_sha256(json.dumps(list(cmd)))
     if job["schedule"] and not inner:
         try:
             machine = load_machine(job)
@@ -2663,24 +3076,39 @@ def cmd_run(args):
             return 4
         except OSError as e:
             raise Broken(f"ERROR cannot read the hub configuration: {type(e).__name__}: {e}")
-        never = never_fits(job["vector"], machine)
+        ranks = machine.get("priorities", [])
+        if priority is not None and priority not in ranks:
+            print(f"REFUSED priority {priority} is not one of machine.json priorities "
+                  f"({', '.join(ranks) or 'none listed'})")
+            return 4
+        never = never_fits(job["vector"], machine, _live_counters(machine))
         if never:
             print(f"REFUSED job {name} can never be admitted: {never}")
             return 4
+    elif priority is not None and not inner:
+        _say(f"WARNING --priority {priority} is ignored: a record-only run (no \"schedule\": true in "
+             f"hub.json) never waits for the machine")
     try:
         if inner:
             return run_job(job, argv, opts["--output"], opts["--job-id"], opts["--control"],
-                           float(opts["--since"]), timeout_s, heartbeat_s)
+                           float(opts["--since"]), timeout_s, heartbeat_s, adhoc=adhoc)
         if machine is not None:
-            return _run_scheduled(job, name, out, argv, timeout_s, heartbeat_s, machine)
-        return _run_new(job, name, repo, out, cmd, argv, timeout_s, heartbeat_s)
+            return _run_scheduled(job, name, out, argv, timeout_s, heartbeat_s, machine,
+                                  priority, adhoc)
+        return _run_new(job, name, repo, out, cmd, argv, timeout_s, heartbeat_s, adhoc)
     except OSError as e:
         raise Broken(f"ERROR {type(e).__name__}: {e}")
 
 
-def _run_new(job, name, repo, out, cmd, argv, timeout_s, heartbeat_s):
+def hashlib_sha256(text):
+    """The sha256 hex digest of `text` (UTF-8): the cmd_hash of an ad-hoc run."""
+    import hashlib
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _run_new(job, name, repo, out, cmd, argv, timeout_s, heartbeat_s, adhoc=None):
     """A new run: its job id; under lock run when the job names resources."""
-    job_id = f"h-{datetime.now(timezone.utc):%Y%m%d-%H%M%S}-{os.urandom(3).hex()}"
+    job_id = _new_id("h")
     if out:
         os.makedirs(out, exist_ok=True)
     if job["vector"]["resources"]:
@@ -2690,7 +3118,8 @@ def _run_new(job, name, repo, out, cmd, argv, timeout_s, heartbeat_s):
     control = tempfile.mkdtemp(prefix="lipok-hub-run-")
     try:
         output = os.path.join(out, f"{name}.txt") if out else os.path.join(control, "output.txt")
-        return run_job(job, argv, output, job_id, None, time.time(), timeout_s, heartbeat_s)
+        return run_job(job, argv, output, job_id, None, time.time(), timeout_s, heartbeat_s,
+                       adhoc=adhoc)
     finally:
         shutil.rmtree(control, ignore_errors=True)
 
@@ -2793,6 +3222,7 @@ ADMIT_STALE_S = 120     # admit.lock older than this is taken over (lipok.py fil
 REAP_STALE_S = 120      # a reservation or a hub lock is reaped only with a heartbeat this old
 ADMIT_POLL_S = 15       # a waiting job tries again after ADMIT_POLL_S..2*ADMIT_POLL_S seconds
 QUEUE_QUIET_S = 300     # a queue entry whose owner is not provably alive is dropped this stale
+STARVATION_MIN = 20     # machine.json starvation_min when absent (architecture section 1)
 CRASH_POINTS = ("after-lock", "after-ledger", "after-start", "after-end")   # LIPOK_HUB_TEST_CRASH
 DIMENSIONS = ("cpu", "ws_gb", "commit_gb")
 GB = 1024 ** 3
@@ -2929,18 +3359,23 @@ def survey(home, now, runner, space, stale_s):
     /proc: (reapable, droppable), the exact texts of the ledger entries and hub lock meta.json files
     whose owner is provably dead (entry_dead; owner_state for a lock) with a heartbeat older than
     `stale_s`, and of the queue entries whose owner is provably dead, or not provably alive and
-    quiet for QUEUE_QUIET_S. A dead identity never comes back, and a file whose text is unchanged
-    has the same heartbeat, so admission acts on a file only while its text is still one of these."""
+    quiet for QUEUE_QUIET_S. A reservation, and a reservation's lock, needs only the stale
+    heartbeat: it has no process to prove dead. A dead identity never comes back, and a file whose
+    text is unchanged has the same heartbeat, so admission acts on a file only while its text is
+    still one of these."""
     hub = home / "hub"
     reapable, droppable = set(), set()
     for p in sorted((hub / "ledger").glob("*.json")):
         text, m = _record(p)
-        if m is not None and _stale(m.get("heartbeat"), now, stale_s) and entry_dead(m, runner, space):
+        if m is None or not _stale(m.get("heartbeat"), now, stale_s):
+            continue
+        if is_reservation(m) or entry_dead(m, runner, space):
             reapable.add(text)
     for d in _lock_dirs(home / "locks"):
         text, m = _record(d / "meta.json")
-        if (m is not None and isinstance(m.get("job"), str) and _stale(m.get("heartbeat"), now, stale_s)
-                and owner_state(m, runner, space)[0] == "dead"):
+        if m is None or not isinstance(m.get("job"), str) or not _stale(m.get("heartbeat"), now, stale_s):
+            continue
+        if m.get("reservation") is True or owner_state(m, runner, space)[0] == "dead":
             reapable.add(text)
     for p in sorted((hub / "queue").glob("*.json")):
         text, q = _record(p)
@@ -2952,6 +3387,12 @@ def survey(home, now, runner, space, stale_s):
         if state == "dead" or (state != "alive" and quiet):
             droppable.add(text)
     return reapable, droppable
+
+
+def is_reservation(m):
+    """True for a ledger entry `reserve` wrote: admitted, reservation true, a reservation id."""
+    return (m.get("reservation") is True and m.get("admitted") is True
+            and isinstance(m.get("job"), str) and RES_ID.fullmatch(m["job"]) is not None)
 
 
 def recover_history(hub, m):
@@ -2979,6 +3420,8 @@ def recover_history(hub, m):
            "duration_s": duration, "cpu_s": m.get("cpu_s", 0.0), "peak_commit": m.get("peak_commit"),
            "peak_ws": m.get("peak_ws"), "exit": m.get("exit"), "verdict": m.get("verdict") or "KILLED",
            "sha": m.get("sha"), "reason": m.get("reason") or "parent-died", "recovered": True}
+    if m.get("adhoc") is True:
+        rec.update(adhoc=True, cmd_hash=m.get("cmd_hash"))
     path.parent.mkdir(parents=True, exist_ok=True)
     append_line(path, json.dumps(rec))
     return rec
@@ -2986,11 +3429,14 @@ def recover_history(hub, m):
 
 def release_hub_locks(L, locks, names, job_id, pid=None):
     """Remove the locks in `names` whose meta.json names job `job_id` (and `pid`, when given); a
-    lock without hub metadata, or another job's, is left alone."""
+    lock without hub metadata, or another job's, is left alone. Returns the names removed."""
+    out = []
     for n in names:
         if isinstance(n, str) and LOCK_NAME.fullmatch(n):
-            _remove_hub_lock(L, locks, n, lambda m: m.get("job") == job_id
-                             and (pid is None or m.get("pid") == pid))
+            if _remove_hub_lock(L, locks, n, lambda m: m.get("job") == job_id
+                                and (pid is None or m.get("pid") == pid)):
+                out.append(n)
+    return out
 
 
 def _remove_hub_lock(L, locks, n, check):
@@ -3007,11 +3453,13 @@ def _remove_hub_lock(L, locks, n, check):
         return False
 
 
-def reap(L, home, reapable, say):
+def reap(L, home, reapable, say, done=None):
     """Admission step 1, under admit.lock: end every ledger entry and every hub lock whose text is
     in `reapable` (survey). A reaped entry's locks are released when their meta.json names its job;
     a hub lock with no ledger entry for its job (an admission that died before writing one) is
-    released by itself. Each reap is a line in locks/broken.log. Returns the ledger entries left."""
+    released by itself. Each reap is a line in locks/broken.log, and a record {kind, id, why}
+    appended to `done` when given. Returns the ledger entries left."""
+    done = [] if done is None else done
     hub, locks = home / "hub", home / "locks"
     stamp = _iso(time.time())
     left = []
@@ -3030,7 +3478,8 @@ def reap(L, home, reapable, say):
             continue
         job = str(m.get("job"))
         owner = m.get("owner") if isinstance(m.get("owner"), dict) else {}
-        rec = recover_history(hub, m)
+        res = is_reservation(m)
+        rec = None if res else recover_history(hub, m)
         names = m.get("locks") if isinstance(m.get("locks"), list) else []
         release_hub_locks(L, locks, names, m.get("job"))
         try:
@@ -3038,10 +3487,17 @@ def reap(L, home, reapable, say):
         except OSError as e:   # left for the next admission: same text, and its history is there
             say(f"WARNING cannot remove {p.as_posix()}: {e}")
             continue
-        log(f"ledger {job} reaped by hub: owner pid {owner.get('pid')} and job pid {m.get('pid')} "
-            f"dead, heartbeat {m.get('heartbeat')}; locks {','.join(map(str, names)) or 'none'}"
-            + (" (history recovered)" if rec else ""))
-        say(f"HUB RUN reaped job {job} (owner dead)" + (", history recovered" if rec else ""))
+        why = (f"heartbeat {m.get('heartbeat')} stopped (a reservation has no process to prove dead)"
+               if res else f"owner pid {owner.get('pid')} and job pid {m.get('pid')} dead, "
+               f"heartbeat {m.get('heartbeat')}")
+        log(f"{'reservation' if res else 'ledger'} {job} reaped by hub: {why}; locks "
+            f"{','.join(map(str, names)) or 'none'}" + (" (history recovered)" if rec else ""))
+        if res:
+            say(f"HUB reaped reservation {job} (heartbeat stopped)")
+        else:
+            say(f"HUB RUN reaped job {job} (owner dead)" + (", history recovered" if rec else ""))
+        done.append({"kind": "reservation" if res else "job", "id": job, "why": why,
+                     "locks": [n for n in names if isinstance(n, str)]})
     jobs = {m.get("job") for m in left}
     for d in _lock_dirs(locks):
         text, m = _record(d / "meta.json")
@@ -3052,10 +3508,33 @@ def reap(L, home, reapable, say):
         except (OSError, L.Broken):
             was = "? (holder unreadable)"
         if _remove_hub_lock(L, locks, d.name, lambda cur: cur == m):
-            log(f"{d.name} held by [{was}] reaped by hub: job {m.get('job')} pid {m.get('pid')} dead, "
-                f"heartbeat {m.get('heartbeat')}")
-            say(f"HUB RUN reaped lock {d.name} of job {m.get('job')} (owner dead)")
+            why = (f"reservation {m.get('job')} has no ledger entry, heartbeat {m.get('heartbeat')}"
+                   if m.get("reservation") is True else
+                   f"job {m.get('job')} pid {m.get('pid')} dead, heartbeat {m.get('heartbeat')}")
+            log(f"{d.name} held by [{was}] reaped by hub: {why}")
+            say(f"HUB RUN reaped lock {d.name} of job {m.get('job')} "
+                + ("(reservation gone)" if m.get("reservation") is True else "(owner dead)"))
+            done.append({"kind": "lock", "id": d.name, "why": why})
     return left
+
+
+def drop_waiters(hub, droppable, me=None):
+    """The live waiters in queue/ (records), after removing every entry whose text is in
+    `droppable` (survey) and skipping `me` (a job id). Returns (waiters, dropped ids)."""
+    others, dropped = [], []
+    for p in sorted((hub / "queue").glob("*.json")):
+        text, q = _record(p)
+        if q is None or q.get("job") == me:
+            continue
+        if text in droppable:
+            try:
+                p.unlink()
+                dropped.append(str(q.get("job")))
+            except OSError:
+                pass
+            continue
+        others.append(q)
+    return others, dropped
 
 
 def _amount(vector, dim, machine):
@@ -3067,9 +3546,17 @@ def _amount(vector, dim, machine):
     return x if isinstance(x, (int, float)) and not isinstance(x, bool) else 0
 
 
-def never_fits(vector, machine):
+def never_fits(vector, machine, counters=None):
     """Why a job could never be admitted on this budget (it needs more than the machine or its
-    pool has at all), or None."""
+    pool has at all, or its ws_gb plus guard.min_available_gb is more than the physical memory in
+    `counters`, a take_sample reading), or None."""
+    total = ((counters or {}).get("memory") or {}).get("physical_total")
+    floor = (machine.get("guard") or {}).get("min_available_gb")
+    if floor is not None and isinstance(total, (int, float)) and total > 0:
+        need = _amount(vector, "ws_gb", machine)
+        if need + floor > total / GB:
+            return (f"guard.min_available_gb {floor:g} plus ws_gb {need:g} is more than this "
+                    f"machine's physical memory {total / GB:.1f} GB")
     for dim in DIMENSIONS:
         need = _amount(vector, dim, machine)
         if need > machine[dim]:
@@ -3115,9 +3602,11 @@ def fit_reason(vector, live, machine, counters):
             return (f"guard: {avail:.1f} GB available, needs {need:g} GB plus "
                     f"{guard['min_available_gb']:g} GB headroom")
     if "max_commit_pct" in guard and com.get("available") and com.get("limit"):
-        pct = (com["total"] + _amount(vector, "commit_gb", machine) * GB) * 100 / com["limit"]
+        need = _amount(vector, "commit_gb", machine) * GB
+        pct = (com["total"] + need) * 100 / com["limit"]
         if pct > guard["max_commit_pct"]:
-            return f"guard: commit would be {pct:.0f}% of its limit, at most {guard['max_commit_pct']:g}%"
+            never = "; it can never hold for this job" if need * 100 / com["limit"] > guard["max_commit_pct"] else ""
+            return f"guard: commit would be {pct:.0f}% of its limit, at most {guard['max_commit_pct']:g}%{never}"
     return None
 
 
@@ -3129,12 +3618,88 @@ def queue_key(q, priorities):
 
 
 def queue_ahead(me, others, priorities):
-    """The first waiter in `others` that comes before `me` in line, or None. No backfill yet: a
-    job waits while any live waiter is ahead of it, whether or not that one fits."""
+    """The waiters in `others` that come before `me` in line, in line order."""
     mine = queue_key(me, priorities)
-    ahead = sorted((q for q in others if queue_key(q, priorities) < mine),
-                   key=lambda q: queue_key(q, priorities))
-    return ahead[0] if ahead else None
+    return sorted((q for q in others if queue_key(q, priorities) < mine),
+                  key=lambda q: queue_key(q, priorities))
+
+
+def starvation_s(machine):
+    """How long a waiter may be passed: machine.json starvation_min (STARVATION_MIN when absent),
+    in seconds; LIPOK_HUB_STARVATION_S (seconds) replaces it, a test knob."""
+    return _env_seconds("LIPOK_HUB_STARVATION_S", machine.get("starvation_min", STARVATION_MIN) * 60)
+
+
+def waiter_fits(q, live, machine, counters, locks):
+    """True when waiter `q` would be admitted now on its own: its vector fits the budget, its pool
+    and the guard, and none of its resources has a lock folder. A queue entry without a usable
+    vector is blocked (it can be passed)."""
+    v = q.get("vector")
+    if not isinstance(v, dict) or not isinstance(v.get("resources"), list):
+        return False
+    try:
+        if fit_reason(v, live, machine, counters) is not None:
+            return False
+    except (TypeError, ValueError, KeyError, AttributeError):
+        return False
+    return not any(isinstance(n, str) and LOCK_NAME.fullmatch(n) and (locks / n).is_dir()
+                   for n in v["resources"])
+
+
+def commit_never(vector, machine, counters):
+    """The guard reason when the job's own commit_gb alone is above max_commit_pct of the commit
+    limit in `counters` (it can never hold at this limit, whatever runs), else None."""
+    guard, com = machine.get("guard") or {}, (counters or {}).get("commit") or {}
+    if "max_commit_pct" not in guard or not com.get("available") or not com.get("limit"):
+        return None
+    need = _amount(vector, "commit_gb", machine) * GB
+    if need * 100 / com["limit"] <= guard["max_commit_pct"]:
+        return None
+    return (f"guard: its own commit is {need * 100 / com['limit']:.0f}% of the limit, at most "
+            f"{guard['max_commit_pct']:g}%; it can never hold for this job")
+
+
+def head_reason(q, live, machine, counters, locks):
+    """What waiter `q` waits for now on its own (fit_reason, else the first of its resources with
+    a lock folder), None when it would be admitted, or "can never hold" for an entry without a
+    usable vector (it can never be admitted from that entry)."""
+    v = q.get("vector")
+    if not isinstance(v, dict) or not isinstance(v.get("resources"), list):
+        return "a queue entry without a usable vector: it can never hold"
+    try:
+        never = commit_never(v, machine, counters)
+        if never:   # checked first: fit_reason reaches the guard only once the budget fits
+            return never
+        r = fit_reason(v, live, machine, counters)
+    except (TypeError, ValueError, KeyError, AttributeError):
+        return "a queue entry without a usable vector: it can never hold"
+    if r is not None:
+        return r
+    held = [n for n in v["resources"] if isinstance(n, str) and LOCK_NAME.fullmatch(n) and (locks / n).is_dir()]
+    return f"lock {held[0]}" if held else None
+
+
+def line_reason(me, others, live, machine, counters, locks, now, starve_s):
+    """Admission step 4: None when `me` may go, else why not. Line order is queue_key. A waiter
+    before `me` that has waited `starve_s` or longer (from its enqueued time to `now`) holds it
+    back (nothing of lower or equal priority passes a starved head), unless that head can never be
+    admitted (head_reason says "can never hold"); otherwise `me` may pass the
+    waiters before it that are blocked (backfill), and waits only behind one that would be
+    admitted now (waiter_fits)."""
+    ahead = queue_ahead(me, others, machine.get("priorities", ["default"]))
+    for q in ahead:
+        t = _epoch(q.get("enqueued")) if isinstance(q.get("enqueued"), str) else None
+        if t is None or now - t < starve_s:
+            continue
+        waits = head_reason(q, live, machine, counters, locks)
+        if waits is not None and "can never hold" in waits:
+            continue   # it would hold the line forever: hub why names it on the head itself
+        return (f"starvation hold: head job {q.get('job')} ({q.get('job_name')}) waited "
+                f"{_ago(int(now - t))}" + (f"; it waits for {waits}" if waits else ""))
+    for q in ahead:
+        if waiter_fits(q, live, machine, counters, locks):
+            return f"queued behind job {q.get('job')} ({q.get('job_name')})"
+    return None
 
 
 def take_locks(L, locks, names, meta, holder):
@@ -3166,7 +3731,7 @@ def take_locks(L, locks, names, meta, holder):
                     except (OSError, L.Broken):   # gone or unreadable as it was read
                         blocker = (n, "? (holder unreadable)")
             if blocker:
-                release_hub_locks(L, locks, taken, meta["job"], meta["pid"])
+                release_hub_locks(L, locks, taken, meta["job"], meta.get("pid"))
                 return [], blocker
             try:
                 L.write_atomic(d / "meta.json", json.dumps(dict(meta, since=L.now())) + "\n")
@@ -3177,20 +3742,23 @@ def take_locks(L, locks, names, meta, holder):
             L.write_atomic(d / "holder", f"{holder} since {L.now()}\n")
             _crash("after-lock")
     except BaseException:
-        release_hub_locks(L, locks, taken, meta["job"], meta["pid"])
+        release_hub_locks(L, locks, taken, meta["job"], meta.get("pid"))
         raise
     return taken, None
 
 
-def admit(job, job_id, ident, machine, counters, surveyed, enqueued, output, say):
+def admit(job, job_id, ident, machine, counters, surveyed, enqueued, output, say, priority=None,
+          holder=None):
     """One admission attempt (architecture section 1) under admit.lock: reap, sum the live
     reservations, fit (budget, pool, live guard), the line, the locks, the ledger entry. Returns
     (entry, None) when admitted, or (None, reason) after writing queue/<job>.json with the reason.
     Nothing in here starts a process or touches the network. The entry is written and then
     admit.lock's ownership is checked: a holder taken over meanwhile (it held the lock past
     LIPOK_HUB_ADMIT_STALE_S) removes its entry and its locks and tries again, so a successor that
-    read the ledger before the entry existed never shares the budget with it."""
+    read the ledger before the entry existed never shares the budget with it. With `holder` the
+    attempt is a reservation's (reserve): its entry and its locks name no process."""
     L = _lipok()
+    res = holder is not None
     home = lipok_home()
     hub, locks = home / "hub", home / "locks"
     reapable, droppable = surveyed
@@ -3202,29 +3770,21 @@ def admit(job, job_id, ident, machine, counters, surveyed, enqueued, output, say
         if took_over:
             say(f"HUB RUN took over admit.lock (older than {stale_s:g}s)")
         live = [m for m in reap(L, home, reapable, say) if m.get("admitted") is True]
-        others = []
-        for p in sorted((hub / "queue").glob("*.json")):
-            text, q = _record(p)
-            if q is None or q.get("job") == job_id:
-                continue
-            if text in droppable:
-                try:
-                    p.unlink()
-                except OSError:
-                    pass
-                continue
-            others.append(q)
-        me = {"job": job_id, "priority": None, "enqueued": enqueued}
+        others, _ = drop_waiters(hub, droppable, job_id)
+        me = {"job": job_id, "priority": priority, "enqueued": enqueued}
         reason = fit_reason(job["vector"], live, machine, counters)
         if reason is None:
-            ahead = queue_ahead(me, others, machine.get("priorities", ["default"]))
-            if ahead is not None:
-                reason = f"queued behind job {ahead.get('job')} ({ahead.get('job_name')})"
+            reason = line_reason(me, others, live, machine, counters, locks, time.time(),
+                                 starvation_s(machine))
         if reason is None:
-            meta = {"job": job_id, "pid": ident["pid"], "pid_start": ident["pid_start"],
-                    "pid_space": ident["pid_space"], "heartbeat": _iso(time.time())}
-            holder = f"{job['repo']}:hub/{job_id}"
-            taken, blocker = take_locks(L, locks, job["vector"]["resources"], meta, holder)
+            if res:
+                meta = {"job": job_id, "reservation": True, "pid_space": ident["pid_space"],
+                        "heartbeat": _iso(time.time())}
+            else:
+                meta = {"job": job_id, "pid": ident["pid"], "pid_start": ident["pid_start"],
+                        "pid_space": ident["pid_space"], "heartbeat": _iso(time.time())}
+            taken, blocker = take_locks(L, locks, job["vector"]["resources"], meta,
+                                        f"{job['repo']}:hub/{job_id}")
             if blocker is not None:
                 reason = f"lock {blocker[0]} held by {blocker[1]}"
         if reason is None:
@@ -3232,24 +3792,32 @@ def admit(job, job_id, ident, machine, counters, surveyed, enqueued, output, say
                 if hold:
                     time.sleep(hold)   # test knob: a holder that stalls inside admission
                 now = _iso(time.time())
-                entry = {"schema": RUN_SCHEMA, "job": job_id, "repo": job["repo"],
-                         "job_name": job["job"], "class": job["class"], "vector": job["vector"],
-                         "owner": {"pid": ident["pid"], "pid_start": ident["pid_start"]},
-                         "pid": None, "pid_start": None, "started": now, "heartbeat": now,
-                         "output": pathlib.Path(output).as_posix(), "output_size": 0, "cpu_s": 0.0,
-                         "admitted": True, "pid_space": ident["pid_space"], "locks": taken,
-                         "priority": None, "enqueued": enqueued}
+                if res:
+                    entry = {"schema": RUN_SCHEMA, "job": job_id, "repo": job["repo"],
+                             "job_name": holder, "holder": holder, "class": job["class"],
+                             "vector": job["vector"], "reservation": True, "owner": None,
+                             "pid": None, "pid_start": None, "started": now, "heartbeat": now,
+                             "admitted": True, "pid_space": ident["pid_space"], "locks": taken,
+                             "priority": priority, "enqueued": enqueued}
+                else:
+                    entry = {"schema": RUN_SCHEMA, "job": job_id, "repo": job["repo"],
+                             "job_name": job["job"], "class": job["class"], "vector": job["vector"],
+                             "owner": {"pid": ident["pid"], "pid_start": ident["pid_start"]},
+                             "pid": None, "pid_start": None, "started": now, "heartbeat": now,
+                             "output": pathlib.Path(output).as_posix(), "output_size": 0,
+                             "cpu_s": 0.0, "admitted": True, "pid_space": ident["pid_space"],
+                             "locks": taken, "priority": priority, "enqueued": enqueued}
                 L.write_atomic(ledger, json.dumps(entry, indent=2) + "\n")
                 if not owned():
                     _unlink(ledger)
-                    release_hub_locks(L, locks, taken, job_id, ident["pid"])
+                    release_hub_locks(L, locks, taken, job_id, meta.get("pid"))
                     return None, "admit.lock was taken over during this admission; trying again"
             except BaseException:
                 try:
                     _unlink(ledger)
                 except OSError:
                     pass
-                release_hub_locks(L, locks, taken, job_id, ident["pid"])
+                release_hub_locks(L, locks, taken, job_id, meta.get("pid"))
                 raise
             try:   # best effort: _run_scheduled removes it again at the end
                 _unlink(qfile)
@@ -3257,8 +3825,9 @@ def admit(job, job_id, ident, machine, counters, surveyed, enqueued, output, say
                 pass
             return entry, None
         L.write_atomic(qfile, json.dumps({
-            "schema": RUN_SCHEMA, "job": job_id, "repo": job["repo"], "job_name": job["job"],
-            "class": job["class"], "priority": None, "enqueued": enqueued, "vector": job["vector"],
+            "schema": RUN_SCHEMA, "job": job_id, "repo": job["repo"],
+            "job_name": holder if res else job["job"], **({"reservation": True} if res else {}),
+            "class": job["class"], "priority": priority, "enqueued": enqueued, "vector": job["vector"],
             "reason": reason, "pid": ident["pid"], "pid_start": ident["pid_start"],
             "pid_space": ident["pid_space"], "heartbeat": _iso(time.time())}, indent=2) + "\n")
         return None, reason
@@ -3290,76 +3859,105 @@ def _live_counters(machine):
         return {}
 
 
-def _run_scheduled(job, name, out, argv, timeout_s, heartbeat_s, machine):
-    """A run under admission: wait in this process until admit() takes the job, then run it
-    (run_job) with the admitted ledger entry and the locks admission took."""
+def _new_id(prefix):
+    """A job id (h-...) or a reservation id (r-...): the UTC time and six hex digits."""
+    return f"{prefix}-{datetime.now(timezone.utc):%Y%m%d-%H%M%S}-{os.urandom(3).hex()}"
+
+
+def _enqueued(since):
+    return _iso(since)[:-1] + f".{int(since * 1000) % 1000:03d}Z"   # FIFO within a second
+
+
+def await_admission(job, job_id, machine, since, output, stop, priority=None, holder=None,
+                    tag="HUB RUN"):
+    """Wait in this process until admit() takes the job (or the reservation, with `holder`):
+    the admitted ledger entry, or None when a stop request came first. The queue entry is removed
+    on every exit; the ledger entry is the caller's."""
     import random
-    import shutil
-    import tempfile
-    L, runner = _lipok(), _runner()
-    job_id = f"h-{datetime.now(timezone.utc):%Y%m%d-%H%M%S}-{os.urandom(3).hex()}"
-    since = time.time()
+    runner = _runner()
     home = lipok_home()
-    if out:
-        os.makedirs(out, exist_ok=True)
     poll = _env_seconds("LIPOK_HUB_ADMIT_POLL_S", ADMIT_POLL_S)
     stale_s = _env_seconds("LIPOK_HUB_REAP_STALE_S", REAP_STALE_S)
-    stop = [0]
-    old = L.gate_stop_signals(stop)
-    control = tempfile.mkdtemp(prefix="lipok-hub-run-")
-    output = os.path.join(out, f"{name}.txt") if out else os.path.join(control, "output.txt")
     space = pid_space()
     ident = {"pid": os.getpid(), "pid_start": runner.process_start(os.getpid()), "pid_space": space,
              "stopped": lambda: bool(stop[0])}
-    enqueued = _iso(since)[:-1] + f".{int(since * 1000) % 1000:03d}Z"   # FIFO within a second
-    told, entry = None, None
+    enqueued = _enqueued(since)
+    told = None
     qfile = home / "hub" / "queue" / f"{job_id}.json"
     try:
         while True:
             if stop[0]:
-                print(f"HUB RUN job {job_id} did not start (stopped while queued)")
-                return 4
+                return None
             counters = _live_counters(machine)
             surveyed = survey(home, time.time(), runner, space, stale_s)
             try:
                 entry, reason = admit(job, job_id, ident, machine, counters, surveyed, enqueued,
-                                      output, _say)
+                                      output, _say, priority, holder)
             except _Stopped:
                 continue
             if entry is not None:
-                break
+                return entry
             if reason != told:
-                _say(f"HUB RUN queued job {job_id}: {reason}")
+                _say(f"{tag} queued {'reservation' if holder is not None else 'job'} {job_id}: {reason}")
                 told = reason
             end = time.time() + random.uniform(poll, 2 * poll)
             while not stop[0] and time.time() < end:
                 time.sleep(min(0.2, max(0.0, end - time.time())))
+    finally:
+        try:
+            qfile.unlink()
+        except OSError:
+            pass
+
+
+def _run_scheduled(job, name, out, argv, timeout_s, heartbeat_s, machine, priority=None,
+                   adhoc=None):
+    """A run under admission: wait in this process until admit() takes the job, then run it
+    (run_job) with the admitted ledger entry and the locks admission took."""
+    import shutil
+    import tempfile
+    L = _lipok()
+    job_id = _new_id("h")
+    since = time.time()
+    home = lipok_home()
+    if out:
+        os.makedirs(out, exist_ok=True)
+    stop = [0]
+    old = L.gate_stop_signals(stop)
+    control = tempfile.mkdtemp(prefix="lipok-hub-run-")
+    output = os.path.join(out, f"{name}.txt") if out else os.path.join(control, "output.txt")
+    entry = None
+    try:
+        entry = await_admission(job, job_id, machine, since, output, stop, priority)
+        if entry is None:
+            print(f"HUB RUN job {job_id} did not start (stopped while queued)")
+            return 4
         _say(f"HUB RUN admitted job {job_id} after {int(time.time() - since)}s")
         _crash("after-ledger")
         return run_job(job, argv, output, job_id, None, since, timeout_s, heartbeat_s,
-                       admission=entry, stop=stop)
+                       admission=entry, stop=stop, adhoc=adhoc)
     finally:
-        paths = [qfile] + ([home / "hub" / "ledger" / f"{job_id}.json"] if entry is not None else [])
-        for p in paths:   # run_job removes the entry itself; it is left only by an error before
+        if entry is not None:   # run_job removes the entry itself; it is left only by an error before
             try:
-                p.unlink()
+                (home / "hub" / "ledger" / f"{job_id}.json").unlink()
             except OSError:
                 pass
-        if entry is not None:
             release_hub_locks(L, home / "locks", entry.get("locks") or [], job_id, os.getpid())
         L.gate_restore_signals(old)
         shutil.rmtree(control, ignore_errors=True)
 
 
 def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s, admission=None,
-            stop=None):
+            stop=None, adhoc=None):
     """Run the job once as its parent: the ledger entry, the spawn, the heartbeat, the timeout,
     the working-set samples, the history line; the job's output echoed to stdout last. Under
     admission, `admission` is the ledger entry admit() wrote and `stop` the stop flag the caller's
     signal handlers set: the entry gets the additive fields, the locks admission took get the
-    job's root and every heartbeat in their meta.json, and they are released at the end."""
+    job's root and every heartbeat in their meta.json, and they are released at the end. `adhoc`,
+    the cmd_hash of an ad-hoc run (`-- cmd`), marks its history line (and an admitted entry)."""
     import shutil
     L, runner = _lipok(), _runner()
+    marks = {} if adhoc is None else {"adhoc": True, "cmd_hash": adhoc}
     cwd = os.getcwd()
     hub = lipok_home() / "hub"
     locks = lipok_home() / "locks"
@@ -3430,7 +4028,7 @@ def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s, a
                      "output_size": 0, "cpu_s": 0.0}
         else:   # what a recovered history line needs, should this process die
             entry = dict(admission, started=_iso(began), heartbeat=_iso(began), sha=sha,
-                         wait_s=max(0, int(began - since)))
+                         wait_s=max(0, int(began - since)), **marks)
         L.write_atomic(ledger, json.dumps(entry, indent=2) + "\n")   # the reservation: must exist
         try:
             try:
@@ -3503,7 +4101,7 @@ def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s, a
                "class": job["class"], "wait_s": max(0, int(began - since)), "started": _iso(began),
                "ended": _iso(time.time()), "duration_s": round(duration, 3),
                "cpu_s": round(cpu, 3), "peak_commit": peak_commit, "peak_ws": peak_ws,
-               "exit": code, "verdict": verdict, "sha": sha, "reason": reason}
+               "exit": code, "verdict": verdict, "sha": sha, "reason": reason, **marks}
         path = hub / "history" / f"{rec['started'][:7]}.jsonl"
         rc = RUN_EXIT[verdict]
         if admission is not None:   # the end, kept until the history line is written
@@ -3549,8 +4147,279 @@ def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s, a
             L.gate_restore_signals(old)
 
 
+# --- reserve, release, heartbeat, reap ----------------------------------------------------------
+
+RESERVE_USE = "hub reserve --repo R --class C [--resources a,b] --holder H"
+# release and heartbeat take over an admit.lock older than this (a crashed holder's), well before a
+# reservation that kept beating would go stale (REAP_STALE_S); they only shrink what is reserved
+RESERVATION_ADMIT_STALE_S = 30
+HOLDER_MAX = 200
+
+
+def _options(args, use, values=(), flags=()):
+    """{name: value or True} of `args`: each of `values` once, as `--x v` or `--x=v`; each of
+    `flags` alone. Usage on anything else."""
+    opts, i = {}, 0
+    while i < len(args):
+        a = args[i]
+        key, eq, val = a.partition("=")
+        if a in flags:
+            opts[a] = True
+        elif key in values:
+            if key in opts:
+                raise Usage(f"{use}: {key} given twice")
+            if not eq:
+                if i + 1 >= len(args):
+                    raise Usage(f"{use}: {key} needs a value")
+                i += 1
+                val = args[i]
+            opts[key] = val
+        else:
+            raise Usage(f"{use}: unknown argument {a}")
+        i += 1
+    return opts
+
+
+def reservation_job(repo, cls, resources):
+    """The job-shaped record admission takes for a reservation: the class preset (CLASSES), with
+    `resources` added to the class's own, sorted."""
+    c = CLASSES[cls]
+    vector = {k: c[k] for k in ("cpu", "ws_gb", "commit_gb", "pool")}
+    vector["resources"] = sorted(set(c["resources"]) | set(resources))
+    return {"repo": repo, "job": cls, "class": cls, "vector": vector}
+
+
+def cmd_reserve(args):
+    if args in (["--help"], ["-h"]):
+        print(help_text("reserve"))
+        return 0
+    use = RESERVE_USE
+    o = _options(args, use, ("--repo", "--class", "--resources", "--holder"))
+    for k in ("--repo", "--class", "--holder"):
+        if not o.get(k):
+            raise Usage(f"{use}: {k} is required")
+    try:
+        hub_paths(o["--repo"])
+    except Usage as e:
+        raise Usage(f"{use}: {e}")
+    cls = o["--class"]
+    if cls not in CLASSES:
+        raise Usage(f"{use}: --class {_val(cls)} is not a class ({', '.join(CLASSES)})")
+    holder = o["--holder"]
+    if not _line(holder) or not holder.isprintable() or len(holder) > HOLDER_MAX:
+        raise Usage(f"{use}: --holder is one printable line of at most {HOLDER_MAX} characters")
+    res = [r for r in o.get("--resources", "").split(",") if r] if "--resources" in o else []
+    if "--resources" in o and not res:
+        raise Usage(f"{use}: --resources needs lock names")
+    for r in res:
+        if not LOCK_NAME.fullmatch(r):
+            raise Usage(f"{use}: --resources {_val(r)} is not a lock name (lower-case letters, digits, dashes)")
+    if len(set(res)) != len(res):
+        raise Usage(f"{use}: --resources names a lock twice")
+    if "machine" in res and cls != "bench":
+        raise Usage(f"{use}: --resources machine is reserved for the bench class")
+    job = reservation_job(o["--repo"], cls, res)
+    try:
+        machine = load_machine(job)
+    except ConfigInvalid as e:
+        for r in e.reasons:
+            print(f"  - {r}")
+        print("CONFIG FAIL " + "; ".join(e.reasons))
+        return 4
+    except OSError as e:
+        raise Broken(f"ERROR cannot read the hub configuration: {type(e).__name__}: {e}")
+    never = never_fits(job["vector"], machine, _live_counters(machine))
+    if never:
+        print(f"REFUSED class {cls} can never be admitted: {never}")
+        return 4
+    L = _lipok()
+    rid = _new_id("r")
+    stop = [0]
+    old = L.gate_stop_signals(stop)
+    since = time.time()
+    try:
+        entry = await_admission(job, rid, machine, since, None, stop, holder=holder,
+                                tag="HUB RESERVE")
+    except OSError as e:
+        raise Broken(f"ERROR {type(e).__name__}: {e}")
+    finally:
+        L.gate_restore_signals(old)
+    if entry is None:
+        print(f"HUB RESERVE {rid} not admitted (stopped while queued)")
+        return 4
+    _say(f"HUB RESERVE admitted {rid} after {int(time.time() - since)}s: class {cls}, locks "
+         f"{','.join(entry['locks']) or 'none'}; run `heartbeat {rid}` within "
+         f"{int(REAP_STALE_S)}s, and `release --reservation {rid}` at the end")
+    print(f"RESERVED {rid}")
+    return 0
+
+
+def _reservation_entry(rid, verb):
+    """(path, text, entry) of reservation `rid` for release/heartbeat, read under admit.lock by
+    the caller; (path, None, None) when there is none. Refused for a hub run's entry; Broken when
+    the entry cannot be read."""
+    path = lipok_home() / "hub" / "ledger" / f"{rid}.json"
+    try:
+        text = _text(path)
+    except FileNotFoundError:
+        return path, None, None
+    except (OSError, ValueError) as e:
+        raise Broken(f"ERROR cannot read {path.as_posix()}: {e}")
+    try:
+        m = json.loads(text)
+    except ValueError as e:
+        raise Broken(f"ERROR cannot read {path.as_posix()}: {e}")
+    if not isinstance(m, dict) or not is_reservation(m):
+        raise _Refused(f"REFUSED {rid} is not a reservation (a hub run's parent keeps its entry; "
+                       f"it cannot {verb} it)")
+    return path, text, m
+
+
+class _Refused(Exception):
+    """A refusal with its line (exit 4)."""
+
+
+def _reservation_cmd(rid, verb, act):
+    """Run act(path, entry) on reservation `rid` under admit.lock: 0, 3 (no such reservation) or
+    4 (not a reservation)."""
+    home = lipok_home()
+    stale_s = min(_env_seconds("LIPOK_HUB_ADMIT_STALE_S", ADMIT_STALE_S), RESERVATION_ADMIT_STALE_S)
+    try:
+        with admit_lock(home / "hub" / "admit.lock", stale_s) as (owned, took_over):
+            path, _, m = _reservation_entry(rid, verb)
+            if m is None:
+                print(f"NOT FOUND {rid} (no such reservation: released, or reaped after its "
+                      f"heartbeat stopped)")
+                return 3
+            print(act(path, m))
+            return 0
+    except _Refused as e:
+        print(str(e))
+        return 4
+    except OSError as e:
+        raise Broken(f"ERROR {type(e).__name__}: {e}")
+
+
+def _id_arg(name, use):
+    if not RES_ID.fullmatch(name):
+        raise Usage(f"{use}: not a reservation id (r-<UTC time>-<hex>): {_val(name)}")
+    return name
+
+
+def cmd_release(args):
+    if args in (["--help"], ["-h"]):
+        print(help_text("release"))
+        return 0
+    use = "hub release --reservation ID"
+    o = _options(args, use, ("--reservation",))
+    if not o.get("--reservation"):
+        raise Usage(f"{use}: --reservation is required")
+    rid = _id_arg(o["--reservation"], use)
+    L = _lipok()
+
+    def act(path, m):
+        names = [n for n in (m.get("locks") or []) if isinstance(n, str)]
+        gone = release_hub_locks(L, lipok_home() / "locks", names, rid)
+        _unlink(path)
+        return f"RELEASED {rid} locks={','.join(gone) or 'none'}"
+    return _reservation_cmd(rid, "release", act)
+
+
+def cmd_heartbeat(args):
+    if args in (["--help"], ["-h"]):
+        print(help_text("heartbeat"))
+        return 0
+    use = "hub heartbeat ID"
+    if len(args) != 1 or args[0].startswith("-"):
+        raise Usage(f"{use}: one reservation id")
+    rid = _id_arg(args[0], use)
+    L = _lipok()
+
+    def act(path, m):
+        m["heartbeat"] = _iso(time.time())
+        L.write_atomic(path, json.dumps(m, indent=2) + "\n")
+        return f"HEARTBEAT {rid} {m['heartbeat']}"
+    return _reservation_cmd(rid, "heartbeat", act)
+
+
+def reap_plan(home, reapable, droppable, now):
+    """What reap() and the queue drop would do with these survey sets, without doing it:
+    [{kind, id, why}] for the reaps and for the drops."""
+    hub, locks = home / "hub", home / "locks"
+    reaps, drops, kept = [], [], set()
+    for p in sorted((hub / "ledger").glob("*.json")):
+        text, m = _record(p)
+        if m is None or text not in reapable:
+            kept.add(p.name[:-5] if m is None else m.get("job"))
+            continue
+        hb = m.get("heartbeat")
+        if is_reservation(m):
+            why = f"heartbeat {hb} ({_ago(_age(hb, now))} ago) stopped; a reservation has no process to prove dead"
+        else:
+            owner = m.get("owner") if isinstance(m.get("owner"), dict) else {}
+            why = (f"owner pid {owner.get('pid')} and job pid {m.get('pid')} dead, heartbeat {hb} "
+                   f"({_ago(_age(hb, now))} ago)")
+        names = [n for n in (m.get("locks") or []) if isinstance(n, str)]
+        reaps.append({"kind": "reservation" if is_reservation(m) else "job", "id": m.get("job"),
+                      "why": why, "locks": names})
+    with_entry = {(r["id"], n) for r in reaps for n in r["locks"]}   # released with their entry
+    for d in _lock_dirs(locks):
+        text, m = _record(d / "meta.json")
+        if (m is None or text not in reapable or m.get("job") in kept
+                or (m.get("job"), d.name) in with_entry):
+            continue
+        why = (f"reservation {m.get('job')} has no ledger entry, heartbeat {m.get('heartbeat')}"
+               if m.get("reservation") is True else
+               f"job {m.get('job')} pid {m.get('pid')} dead, heartbeat {m.get('heartbeat')}")
+        reaps.append({"kind": "lock", "id": d.name, "why": why})
+    for p in sorted((hub / "queue").glob("*.json")):
+        text, q = _record(p)
+        if q is not None and text in droppable:
+            drops.append({"kind": "queue", "id": q.get("job"),
+                          "why": f"waiter pid {q.get('pid')} provably dead, or not provably alive "
+                                 f"and quiet for {_ago(int(QUEUE_QUIET_S))}"})
+    return reaps, drops
+
+
+def cmd_reap(args):
+    if args in (["--help"], ["-h"]):
+        print(help_text("reap"))
+        return 0
+    use = "hub reap [--dry-run] [--json]"
+    o = _options(args, use, (), ("--dry-run", "--json"))
+    home = lipok_home()
+    runner, space, now = _runner(), pid_space(), time.time()
+    stale_s = _env_seconds("LIPOK_HUB_REAP_STALE_S", REAP_STALE_S)
+    try:
+        reapable, droppable = survey(home, now, runner, space, stale_s)
+        if o.get("--dry-run"):
+            reaps, drops = reap_plan(home, reapable, droppable, now)
+            lines = [f"would reap {r['kind']} {r['id']}: {r['why']}" for r in reaps]
+            lines += [f"would drop waiter {d['id']}: {d['why']}" for d in drops]
+            lines.append(f"REAP dry-run reap={len(reaps)} drop={len(drops)}")
+        else:
+            L = _lipok()
+            reaps, said = [], []
+            stale_admit = _env_seconds("LIPOK_HUB_ADMIT_STALE_S", ADMIT_STALE_S)
+            with admit_lock(home / "hub" / "admit.lock", stale_admit) as (owned, took_over):
+                reap(L, home, reapable, said.append, reaps)
+                _, dropped = drop_waiters(home / "hub", droppable)
+            drops = [{"kind": "queue", "id": j, "why": "dropped"} for j in dropped]
+            lines = said + [f"dropped waiter {j}" for j in dropped]
+            lines.append(f"REAP reaped={len(reaps)} dropped={len(drops)}")
+    except OSError as e:
+        raise Broken(f"ERROR {type(e).__name__}: {e}")
+    if o.get("--json"):
+        print(json.dumps({"t": _iso(now), "dry_run": bool(o.get("--dry-run")), "reaped": reaps,
+                          "dropped": drops}))
+    else:
+        print("\n".join(lines))
+    return 0
+
+
 IMPLEMENTED = {"run": cmd_run, "sample": cmd_sample, "mcp": cmd_mcp, "status": cmd_status,
-               "why": cmd_why, "config-check": cmd_config_check}
+               "why": cmd_why, "config-check": cmd_config_check, "reserve": cmd_reserve,
+               "release": cmd_release, "heartbeat": cmd_heartbeat, "reap": cmd_reap}
 
 
 def main(argv):
