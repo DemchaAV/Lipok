@@ -82,7 +82,9 @@ WARNING on stderr.
            enforced false)}; a posix or windows job has no such key. "enforced" says the limits
            were handed to docker or systemd, which enforce them; an OOM inside them is not read
            back; a job that could not start records enforced false, skipped "the job could
-           not start: <error>".
+           not start: <error>" (or "the job did not start", stopped before its spawn).
+           Docker's swap is not capped: without a --memory-swap docker allows as much swap
+           again as --memory, and a job's own --memory-swap stands.
   locks    a job whose resources are not empty re-enters itself under `lipok.py lock run
            <resources> --holder hub/<job id> --repo R`, as gate-run does: all or none, released
            by lock run on every exit; lock run's lines go to stderr. On Windows a run stopped
@@ -1311,6 +1313,11 @@ def redact(words):
     return out
 
 
+def _option_word(word):
+    """True for a word that starts an option; a negative number (`--memory-swap -1`) is a value."""
+    return word.startswith("-") and not re.match(r"-\d", word)
+
+
 def _container_run(opts):
     """(interactive, detached, name, image, args) from the words after `docker run`."""
     inter = det = False
@@ -1330,7 +1337,7 @@ def _container_run(opts):
             else:
                 if not eq:   # an option this list misses must not eat the next option (-i)
                     val = opts[i + 1] if i + 1 < len(opts) else None
-                    if val is not None and val.startswith("-"):
+                    if val is not None and _option_word(val):
                         val = None
                     else:
                         i += 1
@@ -2718,7 +2725,7 @@ def docker_owned_options(words):
         if a.startswith("--"):
             key, eq, val = a.partition("=")
             nxt = opts[j + 1] if j + 1 < end else None
-            eats = not eq and key not in _RUN_BOOL_LONG and nxt is not None and not nxt.startswith("-")
+            eats = not eq and key not in _RUN_BOOL_LONG and nxt is not None and not _option_word(nxt)
             if key in ("--memory", "--cpus", "--cpu-period", "--cpu-quota"):
                 found.append(key)
             elif key == "--label" and label(val if eq else (nxt if eats else "")):
@@ -4406,6 +4413,12 @@ def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s, a
                     entry["backend_limit"] = blim
                 if limits is not None or blim is not None:
                     note(entry)
+            if handle is None and blim is not None and blim["enforced"]:   # stopped first
+                for k in ("label", "unit"):
+                    blim.pop(k, None)
+                blim.update(enforced=False, skipped="the job did not start")
+                entry["backend_limit"] = blim
+                note(entry)
             start = time.monotonic()
             if handle is not None:
                 entry.update(pid=handle.pid, pid_start=handle.pid_start)

@@ -1191,6 +1191,20 @@ elif check == "backends":
     rec = hist("dk")
     assert rec["exit"] is None and rec["backend_limit"]["enforced"] is False and "label" not in rec["backend_limit"], rec
     assert rec["backend_limit"]["skipped"].startswith("the job could not start: "), rec
+    # stopped before its spawn: nothing ran, so nothing is recorded as enforced either
+    ctl = os.path.join(home, "ctl")
+    os.makedirs(ctl, exist_ok=True)
+    open(os.path.join(ctl, "stop"), "w").close()
+    sys.stderr, sys.stdout = io.StringIO(), io.TextIOWrapper(io.BytesIO())
+    try:
+        m.run_job(dj, ["docker", "run", "img"], os.path.join(home, "dkstop.txt"),
+                  "h-20260101-000500-abcdef", ctl, time.time(), None, 30)
+    finally:
+        sys.stderr, sys.stdout = err, so
+    rec = hist("dk")
+    assert rec["job"] == "h-20260101-000500-abcdef" and rec["verdict"] == "KILLED", rec
+    assert rec["backend_limit"]["enforced"] is False and rec["backend_limit"]["skipped"] == "the job did not start" \
+        and "label" not in rec["backend_limit"], rec
     # the CLI: wsl runs on Windows only; there the same argv reaches the fake
     reset()
     rc, out = run("wl", env={"FAKE_WSL_SYSTEMD": "on", "FAKE_WSL_STOP": "5"})
@@ -1305,6 +1319,10 @@ elif check == "config-fixture":
     assert own("docker run -m1g --cpus 2 --label lipok.job=a img") == ["-m", "--cpus", "--label lipok.job"]
     assert own("docker run -- --memory img") == []
     assert own("docker run --name n -itm 1g img") == ["-m"]
+    # a negative number is a value: the option after it is still read
+    assert own("docker run --memory-swap -1 --memory 1g img") == ["--memory"]
+    assert own("docker run --memory-swap -1 -m 1g img") == ["-m"]
+    assert m._container_run("--memory-swap -1 img x".split())[3] == "img"
     v4 = copy.deepcopy(base); v4["jobs"]["gate"]["timeout_min"] = 5.0
     assert m.check_hub(v4, "o/r") == [] and type(m.resolve_job(v4, "o/r", "gate")["timeout_min"]) is int
     v2 = copy.deepcopy(base); del v2["jobs"]["vm"]["pool"]

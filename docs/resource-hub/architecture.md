@@ -213,7 +213,7 @@ reservation is live, and holds the scheduler closed while it runs, so its number
   | Outside the job | Why | What the hub does |
   |---|---|---|
   | a daemon the job *connected to* but did not start | it runs in another process tree | jobs use an isolated daemon (their own tool home, or incompatible JVM args) or none; `hub status --unmanaged` lists foreign daemons |
-  | containers | `docker run` is only a client; the container lives in the Docker VM and survived the job in both attached and `-d` modes | `--label lipok.job=<id>`; stop by label on exit; reap by label after a crash |
+  | containers | `docker run` is only a client; the container lives in the Docker VM and survived the job in both attached and `-d` modes | `--label lipok.job=<id>`; stop by label on exit; reap by label after a crash (not built in v1) |
   | daemonised processes in WSL (`setsid`, `nohup`, services) | they survive `wsl.exe`'s death | where systemd is on, the job runs in its own `systemd-run --user` scope, stopped by its unit name on exit; elsewhere they outlive it (a process group or PID file inside the VM is not built in v1) |
   | shared machine services a job may start on first use (a device-bridge server, a language server) | if started inside the job, closing the job kills them for every other user | started by the job's caller *outside* any job before the job runs; the runner never starts or stops them, and a job never owns them (a `machine_services` declaration that starts them is not built in v1) |
   | a process that demands breakaway | without `BREAKAWAY_OK` its creation fails | the job fails with a named reason; the hub never grants breakaway |
@@ -327,7 +327,7 @@ outside any job.
 | `windows` | native processes; Git Bash scripts | Job Object | exact per job (CPU, peak commit); working set sampled | Job memory limit (phase 4, opt-in) |
 | `posix` | native processes on Linux and other POSIX systems | new session and process group | best effort over the live group; working set sampled | — |
 | `wsl` | `wsl.exe -d <distro> --exec …` (the job's env named in `WSLENV`) | its scope unit where systemd is on; `wsl.exe` in the host Job Object | counted against the `wsl-vm` pool; per-job only with cgroups | `systemd-run` scope `MemoryMax` where systemd is on |
-| `docker` | `docker run --label lipok.job=<id>` | the label | `docker stats` by label | `--memory`, `--cpus` |
+| `docker` | `docker run --label lipok.job=<id>` | the label | `docker stats` by label (not built in v1) | `--memory`, `--cpus` |
 | `gha` | nothing local: defers to cloud CI | — | the run's duration from `gh` | — |
 
 `windows`, `posix`, `docker` and `wsl` are built; `gha` is **not built in v1**, and
