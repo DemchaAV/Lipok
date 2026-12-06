@@ -1039,11 +1039,11 @@ ok phrase-gate-run has '`$A gate-run --repo <repo> --out <work>/<slug>/gate-<pr>
 ok phrase-gate-txt-path has 'exit 0 → write `GATE: <work>/<slug>/gate-<pr>/gate.txt` into the report' "$RF/worker.md"
 ok phrase-gate-refusal has 'a refusal (last line `REFUSED …`, nothing ran, no new record)' "$RF/worker.md"
 ok phrase-gate-pre has 'Exit 0 (verdict `PASS`) → write `GATE: <work>/<slug>/gate-pre/gate.txt`' "$RF/worker.md"
-ok phrase-no-bare-gate test "$(grep -cE 'gate-(<pr>|pre)\.txt|<gate> >|`GATE (PASS|FAIL)` →' "$RF/worker.md")" = 0
+ok phrase-no-bare-gate test "$(flat "$RF/worker.md" | grep -cE 'gate-(<pr>|pre)\.txt|<gate> >|`GATE (PASS|FAIL)` →')" = 0
 # executors take shared resources with lock run, holder <key>; acquire only across several commands
 ok phrase-lock-run has '$A lock run <res>[,<res>...] --holder <key> --repo <repo> -- <cmd...>' "$RF/item.md"
 ok phrase-acquire-scope has '`lock acquire` / `lock release` only to hold a resource across several commands, with the same holder `<key>`' "$RF/item.md"
-ok phrase-no-poll-loop test "$(cat "$RF"/*.md "$RF/../SKILL.md" | grep -cE 'until [^;]*lock acquire[^;]*; *do|do sleep')" = 0
+ok phrase-no-poll-loop test "$(for f in "$RF"/*.md "$RF/../SKILL.md"; do flat "$f"; echo; done | grep -cE 'until [^;]*lock acquire[^;]*; *do|do sleep')" = 0
 # a dead executor: the worker releases only lock acquire locks; a lock run lock frees itself
 ok phrase-worker-release has 'you release only the `lock acquire` locks its key holds' "$RF/worker.md"
 ok phrase-worker-hands-off has 'never released or broken by hand while its owner is alive or unknown' "$RF/worker.md"
@@ -1054,7 +1054,7 @@ ok phrase-manager-acquire-only test "$(count 'no meta.json (taken by `lock acqui
 ok phrase-manager-stale has 'a `STALE` one is left to reclaim itself' "$RF/manager.md"
 ok phrase-manager-old-break hasnt 'whose worker is not running → `lock break <resource> --by manager`' "$RF/manager.md"
 # the stall reading names gate-run's files
-ok phrase-lane-gate-txt has 'whose output file `<out>/gate.txt` grows; its record `gate-result.json` is written beside it' "$RF/lane.md"
+ok phrase-lane-gate-txt has 'whose output file `<out>/gate.txt` (`<out>` is its `--out` folder, `<work>/<slug>/gate-<pr>/`) grows; its record `gate-result.json` is written beside it' "$RF/lane.md"
 # the profile documents gate-run's fields, and resources go through lock run
 for f in gate_resources gate_timeout_min gate_probes gate_vars gate_cleanup gate_record; do
   ok "phrase-profile-$f" grep -qF "| \`$f\` |" "$RF/project-profile.md"

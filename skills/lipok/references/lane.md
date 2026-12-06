@@ -195,7 +195,7 @@ Check the worker (`get_session`) and its `lane-state.md` before saying anything.
 
 **Waiting is not idling.** The worker is legitimately waiting, and sends nothing upward, while its
 lane-state names a live wait: `watch` (its PR watch — CI or the merge; `wait-pr.sh` writes nothing
-until it exits) or `gate-run` (the gate run by `gate-run`, whose output file `<out>/gate.txt` grows; its record
+until it exits) or `gate-run` (the gate run by `gate-run`, whose output file `<out>/gate.txt` (`<out>` is its `--out` folder, `<work>/<slug>/gate-<pr>/`) grows; its record
 `gate-result.json` is written beside it when the run ends). A worker that is not running, names no wait, holds an item that is not `MERGED`/`REVIEWED`, while its chunk is `WORKING`, has stopped without telling anyone: that is the **silent idle**. A lane that waits on you or the user (`chunk-status` `PLAN`, `DECISION`, `BLOCKED`, or `pr-status: READY`) is waiting, not idle.
 
 | Watch line | What to do |

@@ -23,7 +23,7 @@ list of names.
 | `gate_probes` | | `{ "<name>": "<one command>" }`; the first non-blank line of its output goes to the record's `env.probes` |
 | `gate_vars` | | variable names recorded in `env.vars` with their values when set |
 | `gate_cleanup` | | commands run after every end of the gate, `{job}` replaced by the job id, 60 s each; a failing one does not change the verdict, one that changes tracked files makes the run `INVALID` |
-| `gate_record` | | `optional` (default) or `required`; with `required`, `verify-pr` fails a report whose `GATE:` has no `gate-result.json` (`optional` keeps the older last-line rule for it) |
+| `gate_record` | | `optional` (default) or `required`; with `required`, `verify-pr` fails a report whose `GATE:` has no `gate-result.json` (`optional` keeps the older rule for it: last line `GATE PASS`, newer than the head commit) |
 | `gate_when` | | `before_ready` (default: once, on the final tree, before the PR leaves draft) or `before_push` (when CI minutes are capped) |
 | `module_tests` | | the owning modules' test commands, by area |
 | `author` | yes | `{ "name": …, "email": … }` — the only commit identity |

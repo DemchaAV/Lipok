@@ -128,14 +128,17 @@ that these phrases go to the Manager session (name it), and stop.
       record) into it; exit 0 only for verdict `PASS`, and its last line is the gate's own. `$A set
       $LS gate-run=<task id>`. On its exit `$A set $LS gate-run=none`; exit 0 → write `GATE:
       <work>/<slug>/gate-<pr>/gate.txt` into the report (`verify-pr` checks the `gate-result.json`
-      beside it). Exit 4 is every other end; read which from the last line and the record:
+      beside it). Any other exit is another end; read which from the last line and the record:
       - a refusal (last line `REFUSED …`, nothing ran, no new record): the tree is not clean →
         find what left it dirty, never delete what is not yours, and run it again; any other
-        refusal (the profile's gate, an `--out` inside the worktree) → `BLOCKED` upward;
+        refusal (the profile's gate, an `--out` inside the worktree that git does not ignore) →
+        `BLOCKED` upward;
+      - any other end with no new record (`PROFILE …`, `GATE-RUN no record …`, no last line) →
+        run it again if you stopped it yourself, otherwise `BLOCKED` upward;
       - verdict `KILLED` (your own stop, a pause) → run it again when you go on; `INVALID` (the
         tree changed during the run) → find what touched it, then run it again;
       - verdict `FAIL`, `TIMEOUT` or `RESULT MISMATCH` → `$A bump`, an executor with the failing
-        steps (from `gate.txt`) as its `KNOWN:`.
+        steps from `gate.txt`, or the verdict and its cause, as its `KNOWN:`.
    2. **CI**, read once (SKILL.md, "CI"): `gh pr checks <n> --repo <repo>`. Write the counts into
       the report's `CI:`.
    3. The item profile needs a CI artifact that is not ready yet → arm the PR watch (step 5),
@@ -198,4 +201,4 @@ that these phrases go to the Manager session (name it), and stop.
   <key> --repo <repo>`). A `lock run` lock (`lock show` prints its `pid=`) frees itself once its
   owner is provably dead (the next `lock run` or `lock acquire` on it reclaims it), and is never
   released or broken by hand while its owner is alive or unknown. Your gate's locks are
-  `gate-run`'s own (holder `gate-run/<job>`), taken the same way.
+  `gate-run`'s own (holder `<repo>:gate-run/<job>`), taken the same way.
