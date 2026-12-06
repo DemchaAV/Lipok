@@ -5,7 +5,8 @@
 # LIPOK_HOME, `hub config-check` with load_job on hub.json and machine.json files there, `hub run`
 # record-only and under admission ("schedule": true): budget, bench, guard, queue, crash recovery,
 # admit.lock takeover, concurrent runs; the line (backfill, starvation, --priority), hub why for
-# jobs and reservations, hub status from the ledger, hub reap, reserve/release/heartbeat.
+# jobs and reservations, hub status from the ledger, hub reap, reserve/release/heartbeat; CI
+# routing (ci_role, hub ci plan, hub run --preflight, the cloud note).
 # Usage: bash tests/hub.sh <path to lipok_hub.py> <empty test dir>
 set -u
 PY="$1"; T="$2"
@@ -25,7 +26,7 @@ cp "$(dirname "$PY")/lipok.py" "$T/a b/lipok.py"   # hub run reuses gate-run's h
 H=(python -I "$T/a b/lipok_hub.py")
 
 # The table of docs/resource-hub/architecture.md, "CLI".
-CMDS="run reserve release heartbeat status why sample report mcp reap config-check"
+CMDS="run reserve release heartbeat status why sample report mcp reap config-check ci"
 STUBS="report"
 for c in $STUBS; do
   t "stub-$c" 2 "NOT IMPLEMENTED hub $c" -- "${H[@]}" "$c"
@@ -3144,4 +3145,163 @@ sleep 2.5
 s adhoc-crash-reap 0 env LIPOK_HUB_REAP_STALE_S=1 LIPOK_HUB_ADMIT_STALE_S=1 "${H[@]}" reap
 t adhoc-crash-hist 0 "OK" -- python -I -c "import json, sys; r = json.loads(sys.argv[1]); assert len(r) == 1 and r[0]['recovered'] is True and r[0]['adhoc'] is True and len(r[0]['cmd_hash']) == 64, r; print('OK')" "$(hist_of "$AJID")"
 t queue-ledger-gone 0 "" -- ledger_empty
+# CI routing: the job key ci_role (config-check, load_job), `hub ci plan` under each ci.mode, `hub run
+# --preflight`, and the stderr note of a --job run routed to cloud. A hub.json without ci routes
+# nothing: no plan, no note (the runs above are all without ci and run exactly as before).
+CR_U="USAGE hub ci plan --repo R [--json]"
+PU="USAGE hub run --repo R --preflight [--out DIR] [--priority P]"
+CIJ="$LIPOK_HOME/projects/o-ci"; mkdir -p "$CIJ"
+# ciconf <mode json or "none"> [extra jobs]: o/ci's hub.json with one job of each ci_role, plus
+# "plain" without ci_role (portable by default)
+ciconf() {
+  local ci=""
+  [ "$1" != none ] && ci="\"ci\": $1,"
+  cat > "$CIJ/hub.json" <<JEOF
+{"repo": "o/ci", $ci "jobs": {
+ "pre": {"class": "office", "backend": "$BE", "cmd": "$JP pass", "ci_role": "preflight"},
+ "plat": {"class": "office", "backend": "$BE", "cmd": "$JP pass", "ci_role": "platform"},
+ "port": {"class": "office", "backend": "$BE", "cmd": "$JP pass", "ci_role": "portable"},
+ "plain": {"class": "office", "backend": "$BE", "cmd": "$JP pass"}${2:-}}}
+JEOF
+}
+# config-check: ci_role is one of three words, or absent; load_job resolves ci_role and ci_mode
+ciconf none
+t ci-role-ok 0 "CONFIG OK" -- "${H[@]}" config-check --repo o/ci
+s ci-role-json 0 "${H[@]}" config-check --repo o/ci --json
+t ci-role-json-rec 0 "OK" -- python -I -c "import json,sys; j=json.loads(open(sys.argv[1],encoding='utf-8').read().splitlines()[-1])['jobs']; assert [j[n]['ci_role'] for n in ('pre','plat','port','plain')]==['preflight','platform','portable','portable'], j; assert all(v['ci_mode'] is None for v in j.values()), j; print('OK')" "$T/ci-role-json.out"
+ciconf '{}' ', "bad": {"class": "office", "backend": "'"$BE"'", "cmd": "x", "ci_role": "cloud"}, "worse": {"class": "office", "backend": "'"$BE"'", "cmd": "x", "ci_role": ["preflight"]}'
+t ci-role-bad 4 "CONFIG FAIL jobs.bad.ci_role: 'cloud' is not one of preflight, platform, portable; jobs.worse.ci_role: a list is not one of preflight, platform, portable" -- "${H[@]}" config-check --repo o/ci
+t ci-role-bad-run 4 "CONFIG FAIL jobs.bad.ci_role: 'cloud' is not one of preflight, platform, portable; jobs.worse.ci_role: a list is not one of preflight, platform, portable" -- "${H[@]}" run --repo o/ci --job pre
+t ci-plan-config-fail 4 "CONFIG FAIL jobs.bad.ci_role: 'cloud' is not one of preflight, platform, portable; jobs.worse.ci_role: a list is not one of preflight, platform, portable" -- "${H[@]}" ci plan --repo o/ci
+t ci-preflight-config-fail 4 "CONFIG FAIL jobs.bad.ci_role: 'cloud' is not one of preflight, platform, portable; jobs.worse.ci_role: a list is not one of preflight, platform, portable" -- "${H[@]}" run --repo o/ci --preflight
+# hub ci plan: usage, not found, no ci
+t ci-help 0 "" -- python -I -c "import subprocess, sys; o = subprocess.run(sys.argv[1:], capture_output=True, text=True).stdout; assert o.startswith('ci: ') and 'cloud-first  preflight jobs preflight, every other job cloud.' in o, o" "${H[@]}" ci --help
+t ci-plan-help 0 "" -- python -I -c "import subprocess, sys; o = subprocess.run(sys.argv[1:], capture_output=True, text=True).stdout; assert o.startswith('ci: '), o" "${H[@]}" ci plan --help
+t ci-no-sub 2 "$CR_U: a subcommand is required" -- "${H[@]}" ci
+t ci-bad-sub 2 "$CR_U: unknown subcommand route" -- "${H[@]}" ci route --repo o/ci
+t ci-no-repo 2 "$CR_U: --repo is required" -- "${H[@]}" ci plan
+t ci-bad-repo 2 "$CR_U: --repo must be owner/name, got 'o'" -- "${H[@]}" ci plan --repo o
+t ci-unknown 2 "$CR_U: unknown argument --job" -- "${H[@]}" ci plan --repo o/ci --job pre
+t ci-no-config 3 "NO HUB CONFIG $CH/projects/o-none/hub.json" -- "${H[@]}" ci plan --repo o/none
+ciconf none
+t ci-no-mode 3 "NO CI MODE $CH/projects/o-ci/hub.json" -- "${H[@]}" ci plan --repo o/ci
+t ci-no-mode-json 3 "NO CI MODE $CH/projects/o-ci/hub.json" -- "${H[@]}" ci plan --repo o/ci --json
+# the routes: ci without mode is local-only; every role under every mode
+ciconf '{}'
+s ci-plan-default 0 "${H[@]}" ci plan --repo o/ci
+t ci-plan-default-out 0 "plain local (portable)|plat local (platform)|port local (portable)|pre preflight (preflight)|CI PLAN mode=local-only local=3 cloud=0 preflight=1" -- sh -c "tr -d '\r' < '$T/ci-plan-default.out' | paste -sd'|' -"
+ciconf '{"mode": "local-only"}'
+t ci-plan-local 0 "CI PLAN mode=local-only local=3 cloud=0 preflight=1" -- "${H[@]}" ci plan --repo o/ci
+ciconf '{"mode": "hybrid", "status_context_prefix": "local/"}'
+s ci-plan-hybrid 0 "${H[@]}" ci plan --repo o/ci
+t ci-plan-hybrid-out 0 "plain cloud (portable)|plat local (platform)|port cloud (portable)|pre preflight (preflight)|CI PLAN mode=hybrid local=1 cloud=2 preflight=1" -- sh -c "tr -d '\r' < '$T/ci-plan-hybrid.out' | paste -sd'|' -"
+ciconf '{"mode": "cloud-first"}'
+s ci-plan-cloud 0 "${H[@]}" ci plan --repo o/ci
+t ci-plan-cloud-out 0 "plain cloud (portable)|plat cloud (platform)|port cloud (portable)|pre preflight (preflight)|CI PLAN mode=cloud-first local=0 cloud=3 preflight=1" -- sh -c "tr -d '\r' < '$T/ci-plan-cloud.out' | paste -sd'|' -"
+s ci-plan-json 0 "${H[@]}" ci plan --repo o/ci --json
+t ci-plan-json-rec 0 "OK" -- python -I -c "import json,sys; r=json.loads(open(sys.argv[1],encoding='utf-8').read().splitlines()[-1]); assert set(r)=={'t','repo','hub','mode','jobs','local','cloud','preflight'}, r; assert r['repo']=='o/ci' and r['mode']=='cloud-first' and (r['local'],r['cloud'],r['preflight'])==(0,3,1), r; assert r['jobs'][3]=={'job':'pre','ci_role':'preflight','route':'preflight'} and r['jobs'][1]=={'job':'plat','ci_role':'platform','route':'cloud'}, r; assert r['hub'].endswith('projects/o-ci/hub.json'), r; print('OK')" "$T/ci-plan-json.out"
+# ci plan writes nothing, runs nothing
+t ci-plan-ran-nothing 0 "NONE" -- HR . pre
+# the cloud note: a --job run routed to cloud still runs, after one stderr line; no line otherwise
+s ci-note-cloud 0 inrepo "${H[@]}" run --repo o/ci --job plat
+t ci-note-cloud-line 0 "1" -- sh -c "grep -c '^HUB RUN ci: job plat is left to cloud CI in mode cloud-first' '$T/ci-note-cloud.out'"
+t ci-note-cloud-ran 0 "GATE PASS" -- tail -1 "$T/ci-note-cloud.out"
+t ci-note-cloud-hist 0 '"PASS"' -- HR verdict plat
+s ci-note-pre 0 inrepo "${H[@]}" run --repo o/ci --job pre
+t ci-note-pre-none 1 "" -- grep -q "HUB RUN ci:" "$T/ci-note-pre.out"
+ciconf '{"mode": "hybrid"}' ', "lockedport": {"class": "office", "backend": "'"$BE"'", "cmd": "'"$JP"' pass", "resources": ["hubtest"]}'
+s ci-note-hybrid-port 0 inrepo "${H[@]}" run --repo o/ci --job port
+t ci-note-hybrid-port-line 0 "" -- grep -q "^HUB RUN ci: job port is left to cloud CI in mode hybrid$" "$T/ci-note-hybrid-port.out"
+s ci-note-hybrid-plat 0 inrepo "${H[@]}" run --repo o/ci --job plat
+t ci-note-hybrid-plat-none 1 "" -- grep -q "HUB RUN ci:" "$T/ci-note-hybrid-plat.out"
+# under lock run the run re-enters itself: the note is said once, by the outer run
+s ci-note-locked 0 inrepo "${H[@]}" run --repo o/ci --job lockedport
+t ci-note-locked-once 0 "1" -- sh -c "grep -c '^HUB RUN ci: job lockedport' '$T/ci-note-locked.out'"
+ciconf '{}'
+s ci-note-local 0 inrepo "${H[@]}" run --repo o/ci --job port
+t ci-note-local-none 1 "" -- grep -q "HUB RUN ci:" "$T/ci-note-local.out"
+ciconf none
+s ci-note-off 0 inrepo "${H[@]}" run --repo o/ci --job port
+t ci-note-off-none 1 "" -- grep -q "HUB RUN ci:" "$T/ci-note-off.out"
+# hub run --preflight: usage
+t pre-with-job 2 "$PU: --preflight takes no --job" -- "${H[@]}" run --repo o/ci --preflight --job pre
+t pre-with-cmd 2 "$PU: --preflight takes no -- cmd..." -- "${H[@]}" run --repo o/ci --preflight -- python -I x
+t pre-with-inner 2 "$PU: --preflight takes no --inner" -- "${H[@]}" run --repo o/ci --preflight --inner
+t pre-no-repo 2 "$RU: --repo is required" -- "${H[@]}" run --preflight
+t pre-twice 2 "$PU: --preflight given twice" -- "${H[@]}" run --repo o/ci --preflight --preflight
+t pre-with-inner-opt 2 "$PU: --preflight takes no --job-id" -- "${H[@]}" run --repo o/ci --preflight --job-id h-20260101-000000-abcdef
+t pre-bad-repo 2 "$PU: --repo must be owner/name, got 'o'" -- "${H[@]}" run --repo o --preflight
+t pre-bad-priority 2 "$PU: --priority is a name (letters, digits, - and _), got '../x'" -- "${H[@]}" run --repo o/ci --preflight --priority ../x
+t pre-value 2 "$RU: unknown argument --preflight=yes" -- "${H[@]}" run --repo o/ci --preflight=yes
+t pre-no-config 3 "NO HUB CONFIG $CH/projects/o-none/hub.json" -- "${H[@]}" run --repo o/none --preflight
+# no job marked preflight
+cat > "$CIJ/hub.json" <<JEOF
+{"repo": "o/ci", "ci": {"mode": "hybrid"}, "jobs": {"a": {"class": "office", "backend": "$BE", "cmd": "$JP pass", "ci_role": "platform"}}}
+JEOF
+t pre-none 3 "NO PREFLIGHT JOBS $CH/projects/o-ci/hub.json" -- "${H[@]}" run --repo o/ci --preflight
+# the preflight jobs run in name order, one hub run each; the others do not run; ci is not needed
+cat > "$CIJ/hub.json" <<JEOF
+{"repo": "o/ci", "jobs": {
+ "zz-pre": {"class": "office", "backend": "$BE", "cmd": "$JP echo zz <out>", "ci_role": "preflight"},
+ "aa-pre": {"class": "office", "backend": "$BE", "cmd": "$JP echo aa <out>", "ci_role": "preflight"},
+ "mm-pre": {"class": "office", "backend": "$BE", "cmd": "$JP pass", "ci_role": "preflight", "resources": ["hubtest"]},
+ "other": {"class": "office", "backend": "$BE", "cmd": "$JP pass", "ci_role": "portable"}}}
+JEOF
+s pre-pass 0 inrepo "${H[@]}" run --repo o/ci --preflight --out "$T/pre-out"
+t pre-pass-last 0 "PREFLIGHT PASS 3" -- tail -1 "$T/pre-pass.out"
+t pre-pass-order 0 "aa-pre mm-pre zz-pre" -- python -I -c "
+import glob, json, os
+recs = [json.loads(l) for f in sorted(glob.glob(os.path.join(os.environ['LIPOK_HOME'], 'hub', 'history', '*.jsonl'))) for l in open(f, encoding='utf-8').read().splitlines()]
+recs = [r for r in recs if r['repo'] == 'o/ci' and r['job_name'] in ('aa-pre', 'mm-pre', 'zz-pre', 'other')]
+assert all(r['verdict'] == 'PASS' for r in recs), recs
+print(' '.join(r['job_name'] for r in recs))"
+t pre-pass-outs 0 "" -- test -f "$T/pre-out/aa-pre.txt" -a -f "$T/pre-out/mm-pre.txt" -a -f "$T/pre-out/zz-pre.txt" -a ! -e "$T/pre-out/other.txt"
+t pre-pass-ledger 0 "" -- ledger_empty
+# the first run that is not PASS stops the line: its verdict and exit code; later jobs do not run
+cat > "$CIJ/hub.json" <<JEOF
+{"repo": "o/ci", "ci": {"mode": "cloud-first"}, "jobs": {
+ "p1": {"class": "office", "backend": "$BE", "cmd": "$JP pass", "ci_role": "preflight"},
+ "p2": {"class": "office", "backend": "$BE", "cmd": "$JP fail", "ci_role": "preflight"},
+ "p3": {"class": "office", "backend": "$BE", "cmd": "$JP pass", "ci_role": "preflight"},
+ "q1": {"class": "office", "backend": "$BE", "cmd": "$JP mismatch", "result": {"exit_code": true, "last_line": "GATE PASS"}, "ci_role": "preflight"},
+ "q2": {"class": "office", "backend": "$BE", "cmd": "$JP pass", "ci_role": "platform"}}}
+JEOF
+s pre-fail 4 inrepo "${H[@]}" run --repo o/ci --preflight
+t pre-fail-last 0 "PREFLIGHT FAIL p2 FAIL" -- tail -1 "$T/pre-fail.out"
+t pre-fail-p1-ran 0 '"PASS"' -- HR verdict p1
+t pre-fail-p3-not 0 "NONE" -- HR . p3
+t pre-fail-q1-not 0 "NONE" -- HR . q1
+t pre-fail-no-note 1 "" -- grep -q "HUB RUN ci:" "$T/pre-fail.out"
+cat > "$CIJ/hub.json" <<JEOF
+{"repo": "o/ci", "jobs": {
+ "q1": {"class": "office", "backend": "$BE", "cmd": "$JP mismatch", "result": {"exit_code": true, "last_line": "GATE PASS"}, "ci_role": "preflight"}}}
+JEOF
+s pre-mismatch 4 inrepo "${H[@]}" run --repo o/ci --preflight
+t pre-mismatch-last 0 "PREFLIGHT FAIL q1 RESULT MISMATCH" -- tail -1 "$T/pre-mismatch.out"
+# a run refused before it has a job id has no history line: NOT RECORDED, with its own exit code
+cat > "$CIJ/hub.json" <<JEOF
+{"repo": "o/ci", "jobs": {
+ "r1": {"class": "office", "backend": "$BE", "cmd": "$JP pass", "ci_role": "preflight", "env": {"A": "\$HOME"}},
+ "r2": {"class": "office", "backend": "$BE", "cmd": "$JP echo <out>", "ci_role": "preflight"}}}
+JEOF
+s pre-refused 4 inrepo "${H[@]}" run --repo o/ci --preflight
+t pre-refused-last 0 "PREFLIGHT FAIL r1 NOT RECORDED" -- tail -1 "$T/pre-refused.out"
+t pre-refused-says 0 "" -- grep -q "^REFUSED job r1 env A" "$T/pre-refused.out"
+cat > "$CIJ/hub.json" <<JEOF
+{"repo": "o/ci", "jobs": {
+ "r2": {"class": "office", "backend": "$BE", "cmd": "$JP echo <out>", "ci_role": "preflight"}}}
+JEOF
+s pre-usage 2 inrepo "${H[@]}" run --repo o/ci --preflight
+t pre-usage-last 0 "PREFLIGHT FAIL r2 NOT RECORDED" -- tail -1 "$T/pre-usage.out"
+t pre-usage-says 0 "" -- grep -qxF "$RU: the command names <out>; give --out DIR" "$T/pre-usage.out"
+# under admission ("schedule": true, the machine.json above) each preflight run is admitted as --job's
+cat > "$CIJ/hub.json" <<JEOF
+{"repo": "o/ci", "schedule": true, "jobs": {
+ "s1": {"class": "office", "backend": "$BE", "cmd": "$JP pass", "ci_role": "preflight", "cpu": 0.1, $Z},
+ "s2": {"class": "office", "backend": "$BE", "cmd": "$JP fail", "ci_role": "preflight", "cpu": 0.1, $Z}}}
+JEOF
+s pre-sched 4 inrepo "${QR[@]}" run --repo o/ci --preflight --priority gate
+t pre-sched-last 0 "PREFLIGHT FAIL s2 FAIL" -- tail -1 "$T/pre-sched.out"
+t pre-sched-admitted 0 "2" -- sh -c "grep -c '^HUB RUN admitted job h-' '$T/pre-sched.out'"
+t pre-sched-ledger 0 "" -- ledger_empty
 echo "PASS=$PASS FAIL=$FAIL"
