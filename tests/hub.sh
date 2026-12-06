@@ -1458,6 +1458,9 @@ elif check == "queue-fixture":
         com2 = {"commit": {"available": True, "total": 10 * m.GB, "limit": 100 * m.GB}}
         nv = {"cpu": 1, "ws_gb": 0, "commit_gb": 60, "pool": None, "resources": []}
         assert m.line_reason(me, [w("h-nv", None, 60, nv)], busy, cm2, com2, locks, T0 + 5000, 600) is None   # commit can never hold
+        assert m.line_reason(me, [w("h-nv", None, 60, dict(nv, cpu=2))], busy, cm2, com2, locks, T0 + 5000, 600) is None   # ... also while the budget is busy
+        assert m.commit_never(nv, cm2, com2) == "guard: its own commit is 60% of the limit, at most 50%; it can never hold for this job"
+        assert m.commit_never(dict(nv, commit_gb=45), cm2, com2) is None and m.commit_never(nv, mach, com2) is None
         assert m.line_reason(me, [w("h-nv", None, 60, dict(nv, commit_gb=45))], busy, cm2, com2, locks, T0 + 5000, 600).startswith(
             "starvation hold: head job h-nv (n-h-nv) waited 1h22m; it waits for guard: commit would be 55%")
         assert line(me, [dict(w("h-old", None, 60, v(4)), enqueued=None)], busy, 5000) is None   # no time: last in line
@@ -2312,7 +2315,7 @@ cat > "$QJ/hub.json" <<JEOF
  "pa": {"class": "office", "backend": "$BE", "cmd": "$AP pa 0.3 '$AJ/fair'", "cpu": 2, $Z},
  "pb": {"class": "office", "backend": "$BE", "cmd": "$AP pb 0.3 '$AJ/fair'", "cpu": 2, $Z},
  "rl": {"class": "office", "backend": "$BE", "cmd": "$AP rl 0.3 '$AJ/rl'", "cpu": 0.1, $Z, "resources": ["hubres-a"]},
- "slow": {"class": "office", "backend": "$BE", "cmd": "$JP sleep 3", "cpu": 0.5, $Z},
+ "slow": {"class": "office", "backend": "$BE", "cmd": "$JP sleep 10", "cpu": 0.5, $Z},
  "c": {"class": "office", "backend": "$BE", "cmd": "$AP c 1 '$AJ/mix'", $Z}}}
 JEOF
 echo '{"cpu": 2, "ws_gb": 8, "commit_gb": 8, "priorities": ["gate"]}' > "$MJ"

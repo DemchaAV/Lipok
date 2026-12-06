@@ -143,7 +143,9 @@ WARNING on stderr.
            `starvation hold: head job <id> (<name>) waited <age>; it waits for <its reason>` -
            nothing of lower or equal priority passes a starved head until the head fits. A head
            that can never be admitted (a commit guard its own commit_gb breaks, a queue entry
-           without a usable vector) holds nobody. Otherwise it may pass the
+           without a usable vector) holds nobody. A head that waits only for a lock holds the
+           others too, though they may not need that lock: the rule is the architecture's, and
+           `hub why` names the lock. Otherwise it may pass the
            waiters before it that are blocked (backfill): it waits only behind one that would
            be admitted now (fits the budget, its pool and the guard, and none of its resources
            has a lock folder): `queued behind job <id> (<name>)`. A higher priority still comes
@@ -300,7 +302,9 @@ writes. Report only: it reads the lock and its queue and writes, reclaims or rem
 reserve: `reserve --repo R --class C [--resources a,b] --holder H` reserves the class's vector (its
 preset, as config-check resolves a job of that class without overrides; --resources are added to the class's own, sorted, lock names
 as config-check takes them, `machine` only for bench) for a command the hub does not spawn (an
-agent that streams a build in its own tool). It goes through the same admission as `hub run`
+agent that streams a build in its own tool). It needs machine.json only: R names the holder of
+its locks, and no hub.json (nor its "schedule") is read, so a repository whose runs are
+record-only can still reserve. It goes through the same admission as `hub run`
 (schedule, steps 1-6: machine.json must exist and pass config-check, never_fits refuses, the line
 with its starvation rule, the locks all or none) and waits in this process meanwhile, its queue
 entry naming this process. H is the caller's name for it: one line, printable, at most 200
@@ -1631,7 +1635,8 @@ def ledger_view(home, now, runner=None, space=None):
         e["heartbeat_age_s"] = _age(m.get("heartbeat"), now)
         if is_reservation(m):
             e["holder"] = m.get("holder")
-            e["stale"] = _stale(m.get("heartbeat"), now, REAP_STALE_S)
+            e["stale"] = _stale(m.get("heartbeat"), now,
+                                _env_seconds("LIPOK_HUB_REAP_STALE_S", REAP_STALE_S))
             view["reservations"].append(e)
             continue
         owner = m.get("owner") if isinstance(m.get("owner"), dict) else {}
@@ -3641,6 +3646,19 @@ def waiter_fits(q, live, machine, counters, locks):
                    for n in v["resources"])
 
 
+def commit_never(vector, machine, counters):
+    """The guard reason when the job's own commit_gb alone is above max_commit_pct of the commit
+    limit in `counters` (it can never hold at this limit, whatever runs), else None."""
+    guard, com = machine.get("guard") or {}, (counters or {}).get("commit") or {}
+    if "max_commit_pct" not in guard or not com.get("available") or not com.get("limit"):
+        return None
+    need = _amount(vector, "commit_gb", machine) * GB
+    if need * 100 / com["limit"] <= guard["max_commit_pct"]:
+        return None
+    return (f"guard: its own commit is {need * 100 / com['limit']:.0f}% of the limit, at most "
+            f"{guard['max_commit_pct']:g}%; it can never hold for this job")
+
+
 def head_reason(q, live, machine, counters, locks):
     """What waiter `q` waits for now on its own (fit_reason, else the first of its resources with
     a lock folder), None when it would be admitted, or "can never hold" for an entry without a
@@ -3649,6 +3667,9 @@ def head_reason(q, live, machine, counters, locks):
     if not isinstance(v, dict) or not isinstance(v.get("resources"), list):
         return "a queue entry without a usable vector: it can never hold"
     try:
+        never = commit_never(v, machine, counters)
+        if never:   # checked first: fit_reason reaches the guard only once the budget fits
+            return never
         r = fit_reason(v, live, machine, counters)
     except (TypeError, ValueError, KeyError, AttributeError):
         return "a queue entry without a usable vector: it can never hold"
