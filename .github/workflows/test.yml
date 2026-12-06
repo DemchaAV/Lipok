@@ -28,7 +28,7 @@ jobs:
           node-version: "20"
       - name: Syntax
         run: |
-          python -I -m py_compile skills/lipok/scripts/lipok.py skills/lipok/scripts/crlf-replace.py skills/lipok/scripts/lipok_runner.py skills/lipok/scripts/lipok_hub.py
+          python -I -m py_compile skills/lipok/scripts/lipok.py skills/lipok/scripts/crlf-replace.py skills/lipok/scripts/lipok_runner.py skills/lipok/scripts/lipok_hub.py skills/lipok/scripts/lipok_hub_report.py
           bash -n skills/lipok/scripts/wait-pr.sh skills/lipok/scripts/watch-session.sh install.sh
           node --check bin/lipok.js
       - name: Script tests
@@ -64,4 +64,15 @@ jobs:
             T="$RUNNER_TEMP/lipok-hub-tests"
           fi
           out=$(bash tests/hub.sh "$PY" "$T" 2>&1); echo "$out"
+          echo "$out" | tail -1 | grep -q ' FAIL=0$'
+      - name: Hub report tests
+        run: |
+          if command -v cygpath >/dev/null 2>&1; then
+            PY=$(cygpath -w "$PWD/skills/lipok/scripts/lipok_hub_report.py")
+            T=$(cygpath -m "$RUNNER_TEMP/lipok-hub-report-tests")
+          else
+            PY="$PWD/skills/lipok/scripts/lipok_hub_report.py"
+            T="$RUNNER_TEMP/lipok-hub-report-tests"
+          fi
+          out=$(bash tests/hub_report.sh "$PY" "$T" 2>&1); echo "$out"
           echo "$out" | tail -1 | grep -q ' FAIL=0$'
