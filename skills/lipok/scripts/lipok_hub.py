@@ -137,11 +137,37 @@ WARNING on stderr.
            code; null when it could not start), verdict, sha (git HEAD of the current folder,
            or null), reason (exit, timeout, killed, memory-limit), mem_limit (only for a job
            with mem_limit, above), backend_limit (only for a docker or wsl job, backends
-           above). An ad-hoc run (`-- cmd...`) adds "adhoc": true
+           above), survivors (only when some process outlived the root, survivors below).
+           An ad-hoc run (`-- cmd...`) adds "adhoc": true
            and cmd_hash (sha256 hex of the JSON list of the words after --, as given), so a
            class's history is not read as the job's own cmd; a run of the job's cmd has neither
            key. Under admission the ledger entry carries the two keys too, so a recovered line
            keeps them.
+  survivors when the job's root exits by itself (not when hub run ended the tree: timeout, a
+           stop request, the memory limit), hub run lists, before kill_tree, the processes still
+           running: those in the job's own tree (lipok_runner.members: its Job Object on Windows,
+           its process group elsewhere), and any process an earlier working-set sample saw in the
+           tree that still runs with the same start but is outside it now (a POSIX descendant
+           that called setsid(); found only if a sample saw it). A process gone by then is left
+           out. kill_tree then ends the tree, so exactly the first kind: they are provably the
+           job's own (in its Job Object, which no descendant can leave without a breakaway right
+           the runner never grants, or in its process group, an id the kernel does not reuse
+           while any member lives). The hub never signals the second kind; only on Linux, for a
+           job with its own cgroup (mem_limit enforced), does kill_tree's cgroup.kill end it too,
+           since setsid() leaves the group but not the cgroup. Nothing else is signalled: a
+           machine service started outside the job is outside its tree (a `machine_services`
+           declaration does not exist in v1), and the hub kills by no name or pattern. One
+           stderr line each: `HUB RUN survivor pid=<pid> name=<name> start=<start>: in the job's
+           tree: killed with it` (or `...: still running after kill_tree` when it still runs
+           with the same identity SURVIVOR_SETTLE_S = 3 s later), or `...: outside the job's
+           tree: reported, not killed` (`...: ended with its cgroup` in the Linux case above).
+           The history line (and an admitted ledger entry, so a recovered line keeps it) carries
+           "survivors": [{pid, name, start (ISO, as the process table reads it; null where
+           unread), in_job, killed (no longer running with its identity after kill_tree)}]; a
+           run where nothing outlived the root has no such key. daemon_policy keep does not keep
+           them: a job's own processes end with its tree on every OS (Windows closes its Job
+           Object with KILL_ON_JOB_CLOSE whatever the hub does; elsewhere kill_tree kills its
+           group), and a keep job with survivors gets one more line saying so.
   verdict  KILLED, then TIMEOUT; a job that could not start is FAIL; otherwise each signal of
            the job's result rule (exit_code: the code is 0; last_line: the last non-blank output
            line equals it, both stripped): all pass PASS, all fail FAIL, a split RESULT
@@ -348,7 +374,8 @@ writes. Report only: it reads the lock and its queue and writes, reclaims or rem
   ended    a history line for the id: its verdict, its end and its reason (memory-limit for a
            run ended at its memory limit); for a job with mem_limit, the limit and whether it was
            enforced or skipped (with the reason); for a docker or wsl job, its backend limits
-           and their label or unit, or why they were skipped.
+           and their label or unit, or why they were skipped; for a run that left survivors,
+           how many, in and outside its tree, and how many were killed.
   An id that none of them knows, and that is no lock folder, is `NOT FOUND <id>` (exit 3).
   Last line: `WHY <id> queued: <reason>` (`queued: may be admitted on its next try` when nothing
   holds it), `WHY <id> running`, `WHY <id> reserved`, `WHY <id> ended <verdict>`, or with --json
@@ -405,7 +432,8 @@ would otherwise be ignored).
              status_context_prefix} (both without secrets), daemon_idle_env, schedule (true or
              false: run under admission; true needs machine.json), mem_limit_margin_gb (a
              number of GB in 0..4096, default MEM_MARGIN_GB = 2: what mem_limit "auto" adds to
-             commit_gb), jobs (at least one; a name is letters, digits, - and _). Each job:
+             commit_gb), gate_daemon_default (idle:<min>, 1..1440; off when absent), jobs (at
+             least one; a name is letters, digits, - and _). Each job:
     class          heavy-emulator, build-gate, build-quick, office, vm-gate or bench: a preset of
                    cpu, ws_gb, commit_gb, pool and resources (CLASSES; placeholder numbers until
                    history measures them). bench takes every CPU and the resource `machine`.
@@ -433,7 +461,15 @@ would otherwise be ignored).
                    table, the job's or the file's: NAME: template, where {min}, {s} and {ms}
                    become the idle time; a variable the job's env already has gets the
                    text after its value (a name that differs from it only in case is refused). The hub knows no tool: the variables and the text that
-                   sets a tool's daemon idle timeout are the repository's data.
+                   sets a tool's daemon idle timeout are the repository's data. A job of a gate
+                   class (GATE_CLASSES: heavy-emulator, build-gate, vm-gate - the full local gate,
+                   the emulator gate and the gate in the WSL VM of architecture section 1) that
+                   declares no daemon_policy gets hub.json's gate_daemon_default when the file
+                   has one, and then needs a daemon_idle_env table (the job's or the file's)
+                   like any idle job; a file whose jobs have no table at all is refused with the
+                   key. Without the key such a job keeps none, whatever daemon_idle_env says; a
+                   job that declares daemon_policy (none included) keeps its own; build-quick,
+                   office and bench never take the default.
     mem_limit      off when absent. "auto": the job's commit_gb (its own, else its class's)
                    plus mem_limit_margin_gb; a job whose commit_gb is null (bench) has no
                    "auto" and is refused. Or a number of GB. Either comes to at least 1 MiB
@@ -462,7 +498,8 @@ would otherwise be ignored).
   reasons), jobs mapping each job of a passing hub.json to its resolved form.
   load_job(repo, job, home=None), for `hub run`: the resolved job {repo, job, class, backend,
   cmd, checkout, vector {cpu, ws_gb, commit_gb, pool, resources}, env, timeout_min, result,
-  cleanup, probes, daemon_policy, publish_status, schedule, mem_limit_bytes (null without
+  cleanup, probes, daemon_policy, daemon_default (true when daemon_policy is hub.json's
+  gate_daemon_default), publish_status, schedule, mem_limit_bytes (null without
   mem_limit), distro (null without), backend_limits (null for posix and windows; for docker and
   wsl {memory_bytes, cpus}, either null)}: the class preset with the job's numbers
   over it, the class's and the job's resources sorted, and for idle:<min> the idle table added
@@ -2316,6 +2353,8 @@ def why_job(home, jid, now=None):
         for k in ("mem_limit", "backend_limit"):
             if isinstance(h.get(k), dict):
                 rec[k] = h[k]
+        if isinstance(h.get("survivors"), list) and h["survivors"]:
+            rec["survivors"] = h["survivors"]
         return rec
     return None
 
@@ -2355,6 +2394,13 @@ def _why_job_lines(r):
         bl = r.get("backend_limit")
         if bl:
             lines.append(_backend_limit_line(bl))
+        sv = [x for x in r.get("survivors") or [] if isinstance(x, dict)]
+        if sv:
+            own = [x for x in sv if x.get("in_job") is True]
+            out = [x for x in sv if x.get("in_job") is not True]
+            killed = lambda xs: sum(1 for x in xs if x.get("killed") is True)
+            lines.append(f"survivors {len(sv)} after the root exited: {len(own)} in the job's tree "
+                         f"({killed(own)} killed), {len(out)} outside it ({killed(out)} ended)")
         return lines + [f"WHY {jid} ended {r['verdict']}"]
     e = r["entry"]
     if e.get("unreadable"):
@@ -2439,12 +2485,17 @@ PROBE_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]*")
 POOL_NAME = LOCK_NAME
 CI_MODES = ("cloud-first", "hybrid", "local-only")
 DAEMON_POLICY = re.compile(r"none|keep|idle:([0-9]{1,5})")
+IDLE_POLICY = re.compile(r"idle:([0-9]{1,5})")   # gate_daemon_default: an idle policy only
+# The gate classes of architecture section 1 (a full local gate, an emulator gate, a gate in the
+# WSL VM): the jobs hub.json's gate_daemon_default applies to when they declare no daemon_policy.
+GATE_CLASSES = ("heavy-emulator", "build-gate", "vm-gate")
 IDLE_MARKS = {"{min}": 1, "{s}": 60, "{ms}": 60000}   # an idle template's placeholders, per minute
 CPU_MAX = 1024          # logical threads
 GB_MAX = 4096           # ws_gb, commit_gb
 TIMEOUT_MAX = 10080     # timeout_min: a week
 IDLE_MAX = 1440         # idle:<min>: a day
-TOP_KEYS = ("repo", "checkout", "ci", "jobs", "daemon_idle_env", "schedule", "mem_limit_margin_gb")
+TOP_KEYS = ("repo", "checkout", "ci", "jobs", "daemon_idle_env", "schedule", "mem_limit_margin_gb",
+            "gate_daemon_default")
 JOB_KEYS = ("class", "backend", "cmd", "resources", "env", "timeout_min", "result", "cleanup",
             "probes", "daemon_policy", "daemon_idle_env", "publish_status", "cpu", "ws_gb",
             "commit_gb", "pool", "mem_limit", "distro")
@@ -2576,7 +2627,8 @@ def _idle_template(where, table, reasons):
             reasons.append(f"{where}.{name}: looks like a secret ({why})")
 
 
-def _check_job(name, job, has_top_idle, reasons, top_table=None, margin=MEM_MARGIN_GB):
+def _check_job(name, job, has_top_idle, reasons, top_table=None, margin=MEM_MARGIN_GB,
+               gate_default=None):
     at = f"jobs.{name}"
     if not JOB_NAME.fullmatch(name):
         reasons.append(f"{at}: a job name is letters, digits, '-' and '_', starting with a letter or digit")
@@ -2691,13 +2743,19 @@ def _check_job(name, job, has_top_idle, reasons, top_table=None, margin=MEM_MARG
     _check_backend(at, job, backend, cls, margin, reasons)
     policy = job.get("daemon_policy", "none")
     m = DAEMON_POLICY.fullmatch(policy) if isinstance(policy, str) else None
+    from_default = "daemon_policy" not in job and gate_default is not None and cls in GATE_CLASSES
+    if from_default:   # checked once at the top; here only what this job adds to it
+        policy, m = gate_default, IDLE_POLICY.fullmatch(gate_default)
     if not m:
         reasons.append(f"{at}.daemon_policy: none, keep or idle:<min>, not {_val(policy)}")
     elif m.group(1) is not None:
-        if not 1 <= int(m.group(1)) <= IDLE_MAX:
+        if not from_default and not 1 <= int(m.group(1)) <= IDLE_MAX:
             reasons.append(f"{at}.daemon_policy: idle minutes in 1..{IDLE_MAX}, not {m.group(1)}")
         if "daemon_idle_env" not in job and not has_top_idle:
-            reasons.append(f"{at}.daemon_policy: {policy} needs a daemon_idle_env table (the job's or the file's)")
+            reasons.append(f"{at}: gate_daemon_default {policy} applies to this {cls} job (it declares "
+                           f"no daemon_policy) and needs a daemon_idle_env table (the job's or the file's)"
+                           if from_default else
+                           f"{at}.daemon_policy: {policy} needs a daemon_idle_env table (the job's or the file's)")
         table = job.get("daemon_idle_env", top_table)
         env = job.get("env", {})
         if isinstance(table, dict) and isinstance(env, dict):
@@ -2843,12 +2901,24 @@ def check_hub(data, repo):
     has_top_idle = "daemon_idle_env" in data   # a broken table is refused once, here
     if has_top_idle:
         _idle_template("daemon_idle_env", data["daemon_idle_env"], reasons)
+    gate_default = data.get("gate_daemon_default")
+    if "gate_daemon_default" in data:
+        gm = IDLE_POLICY.fullmatch(gate_default) if isinstance(gate_default, str) else None
+        if not gm or not 1 <= int(gm.group(1)) <= IDLE_MAX:
+            reasons.append(f"gate_daemon_default: idle:<min> with minutes in 1..{IDLE_MAX}, not {_val(gate_default)}")
+            gate_default = None   # refused once, here; the jobs are checked as without it
     jobs = data.get("jobs")
     if not isinstance(jobs, dict) or not jobs:
         reasons.append("jobs: an object with at least one job")
     else:
         for name, job in jobs.items():
-            _check_job(name, job, has_top_idle, reasons, data.get("daemon_idle_env"), margin)
+            _check_job(name, job, has_top_idle, reasons, data.get("daemon_idle_env"), margin,
+                       gate_default)
+        takers = [n for n, j in jobs.items() if isinstance(j, dict) and "daemon_policy" not in j
+                  and j.get("class") in GATE_CLASSES]
+        if gate_default is not None and not takers and not has_top_idle:
+            reasons.append(f"gate_daemon_default: {gate_default} needs a daemon_idle_env table: the "
+                           f"file's, or the own table of each gate job that takes it (none does)")
     return _printable(reasons)
 
 
@@ -2933,6 +3003,10 @@ def resolve_job(data, repo, name):
     vector["resources"] = sorted(set(cls["resources"]) | set(job.get("resources", [])))
     env = dict(job.get("env", {}))
     policy = job.get("daemon_policy", "none")
+    from_default = ("daemon_policy" not in job and "gate_daemon_default" in data
+                    and job["class"] in GATE_CLASSES)
+    if from_default:
+        policy = data["gate_daemon_default"]
     if policy.startswith("idle:"):
         minutes = int(policy[5:])
         table = job.get("daemon_idle_env", data.get("daemon_idle_env"))
@@ -2953,6 +3027,7 @@ def resolve_job(data, repo, name):
         "result": {"exit_code": result.get("exit_code", False), "last_line": result.get("last_line")},
         "cleanup": {"container_label": job.get("cleanup", {}).get("container_label", False)},
         "probes": dict(job.get("probes", {})), "daemon_policy": policy,
+        "daemon_default": from_default,
         "publish_status": job.get("publish_status", False),
         "schedule": data.get("schedule") is True,
         "mem_limit_bytes": None if limit is None else int(round(limit * GB)),
@@ -2967,7 +3042,9 @@ def load_job(repo, job, home=None):
     """The job `job` of `repo`'s hub.json under `home` (default <LIPOK_HOME>), resolved:
     {repo, job, class, backend, cmd, checkout, vector {cpu, ws_gb, commit_gb, pool, resources},
     env, timeout_min, result {exit_code, last_line}, cleanup {container_label}, probes,
-    daemon_policy, publish_status, schedule (hub.json's, false when absent), mem_limit_bytes
+    daemon_policy (the job's; else gate_daemon_default for a gate class; else none),
+    daemon_default (true when it is gate_daemon_default), publish_status, schedule (hub.json's,
+    false when absent), mem_limit_bytes
     (mem_limit in whole bytes, "auto" being commit_gb plus mem_limit_margin_gb; None without
     mem_limit), distro, backend_limits (docker and wsl: {memory_bytes, cpus}; else None)}. The vector is the class's preset with the job's own numbers
     over it; resources are the class's and the job's, sorted. daemon_policy idle:<min> adds the
@@ -3039,6 +3116,7 @@ def _config_lines(rec):
         lines.append(f"  {n}: {j['class']} on {j['backend']}, cpu {v['cpu']} ws {ws} GB "
                      f"commit {commit} GB, resources {','.join(v['resources']) or '-'}, "
                      f"timeout {j['timeout_min'] or '-'} min, daemon {j['daemon_policy']}"
+                     + (" (gate_daemon_default)" if j.get("daemon_default") else "")
                      + (f", memory limit {j['mem_limit_bytes'] / GB:g} GB" if j.get("mem_limit_bytes") else "")
                      + (f", distro {j['distro']}" if j.get("distro") else ""))
     lines += [f"  - {r}" for r in rec["reasons"]]
@@ -3671,6 +3749,8 @@ def recover_history(hub, m):
     for k in ("mem_limit", "backend_limit"):
         if isinstance(m.get(k), dict):
             rec[k] = m[k]
+    if isinstance(m.get("survivors"), list) and m["survivors"]:
+        rec["survivors"] = m["survivors"]
     path.parent.mkdir(parents=True, exist_ok=True)
     append_line(path, json.dumps(rec))
     return rec
@@ -4287,6 +4367,63 @@ def backend_argv(job, argv, job_id):
             + ["--"] + argv), rec, None
 
 
+SURVIVOR_SETTLE_S = 3   # how long hub run waits to see a killed survivor gone
+
+
+def job_survivors(runner, handle, seen):
+    """The processes still running once the job's root has exited by itself, before kill_tree:
+    each {pid, name, start, in_job, and "identity" (process_start's, kept to check the kill)}.
+    in_job true: in the job's own tree, as runner.members lists it (its Job Object; its process
+    group elsewhere), so kill_tree ends it. in_job false: a process an earlier working-set sample
+    saw in the tree (`seen`, pid -> start) that still runs with that start but is no longer in it
+    (a POSIX descendant that called setsid()): reported, never signalled by the hub. A process
+    already gone (no identity) is left out. name and start are the process table's (None where
+    it cannot be read)."""
+    try:
+        pids = [p for p in runner.members(handle) if p != handle.pid]
+    except (OSError, ValueError) as e:
+        _say(f"HUB RUN cannot list the job's processes: {e}")
+        pids = []
+    try:
+        table = {r["pid"]: r for r in process_table()}
+    except (OSError, RuntimeError, ValueError, IndexError):
+        table = {}
+    found = [{"pid": p, "name": table.get(p, {}).get("name"), "start": table.get(p, {}).get("start"),
+              "in_job": True, "identity": runner.process_start(p)} for p in pids]
+    for p, start in sorted(seen.items()):
+        r = table.get(p)
+        if p != handle.pid and p not in pids and r is not None and start and r.get("start") == start:
+            found.append({"pid": p, "name": r.get("name"), "start": start, "in_job": False,
+                          "identity": runner.process_start(p)})
+    return [f for f in found if f["identity"] is not None]   # None: gone already, nothing to report
+
+
+def settle_survivors(runner, found):
+    """After kill_tree: the history records of `found`, each {pid, name, start, in_job, killed};
+    killed is true when the process no longer runs with the identity it had before kill_tree (it
+    waits up to SURVIVOR_SETTLE_S for the job's own tree to go). One outside the tree is normally
+    still running; on Linux a tree with its own cgroup (mem_limit) is ended through cgroup.kill,
+    which also reaches a descendant that left the process group, and the record says so."""
+    own = [s for s in found if s["in_job"]]
+
+    def running(s):
+        return s["identity"] is not None and runner.process_start(s["pid"]) == s["identity"]
+
+    end = time.monotonic() + SURVIVOR_SETTLE_S
+    while any(running(s) for s in own) and time.monotonic() < end:
+        time.sleep(0.05)
+    return [{"pid": s["pid"], "name": s["name"], "start": s["start"], "in_job": s["in_job"],
+             "killed": not running(s)} for s in found]
+
+
+def _survivor_line(s):
+    where = (("in the job's tree: killed with it" if s["killed"]
+              else "in the job's tree: still running after kill_tree") if s["in_job"]
+             else "outside the job's tree: ended with its cgroup" if s["killed"]
+             else "outside the job's tree: reported, not killed")
+    return f"HUB RUN survivor pid={s['pid']} name={s['name'] or '?'} start={s['start'] or '?'}: {where}"
+
+
 def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s, admission=None,
             stop=None, adhoc=None):
     """Run the job once as its parent: the ledger entry, the spawn, the heartbeat, the timeout,
@@ -4308,14 +4445,14 @@ def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s, a
         old = L.gate_stop_signals(stop)
     held = list(admission.get("locks") or []) if admission else []
     stop_file = os.path.join(control, "stop") if control else None
-    members = {}
+    seen = {}   # pid -> start of every process a working-set sample saw in the tree
 
     def stopped():
         return bool(stop[0]) or (stop_file is not None and os.path.exists(stop_file))
 
     def sample_ws(pid, peak):
         try:
-            ws = tree_working_set(process_table(), pid, members)
+            ws = tree_working_set(process_table(), pid, seen)
         except (OSError, RuntimeError, ValueError, IndexError):
             return peak
         return ws if peak is None or (ws is not None and ws > peak) else peak
@@ -4369,6 +4506,7 @@ def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s, a
             return False
 
     handle, code, was_stopped, timed_out, mem_hit, mem_seen = None, None, False, False, False, False
+    ended_by_hub, survivors = False, []
     cpu, peak_commit, peak_ws, duration = 0.0, None, None, 0.0
     began = time.time()
     rc = 1
@@ -4437,12 +4575,14 @@ def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s, a
                 now = time.monotonic()
                 if not stopped() and memory_hit(handle):   # the job's own report; before the
                     mem_hit = True                          # timeout, which it wins over
+                    ended_by_hub = True
                     runner.kill_tree(handle)
                     code = runner.wait(handle)
                     break
                 if stopped() or (timeout_s is not None and now - start >= timeout_s):
                     was_stopped = stopped()
                     timed_out = not was_stopped
+                    ended_by_hub = True
                     runner.kill_tree(handle)   # its own tree only
                     code = runner.wait(handle)
                     break
@@ -4463,7 +4603,18 @@ def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s, a
         finally:
             if handle is not None:
                 reaped = _reaped_cpu(handle.pid, handle.pid_start)   # before kill_tree reaps it
+                found = []
+                if code is not None and not ended_by_hub:   # the root exited by itself
+                    found = job_survivors(runner, handle, seen)
                 runner.kill_tree(handle)   # descendants that outlived the root; idempotent
+                if found:
+                    survivors = settle_survivors(runner, found)
+                    for s in survivors:
+                        _say(_survivor_line(s))
+                    if job.get("daemon_policy") == "keep" and any(s["in_job"] for s in survivors):
+                        _say("HUB RUN daemon_policy keep: the job's own processes still end with its "
+                             "tree (Windows: its Job Object is closed, KILL_ON_JOB_CLOSE; elsewhere "
+                             "its process group is killed)")
                 mem_seen = mem_hit or memory_hit(handle)   # the reading kill_tree took
                 try:
                     u = runner.usage(handle)   # the reading kill_tree took
@@ -4495,11 +4646,15 @@ def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s, a
                "ended": _iso(time.time()), "duration_s": round(duration, 3),
                "cpu_s": round(cpu, 3), "peak_commit": peak_commit, "peak_ws": peak_ws,
                "exit": code, "verdict": verdict, "sha": sha, "reason": reason, **marks, **mem}
+        if survivors:
+            rec["survivors"] = survivors
         path = hub / "history" / f"{rec['started'][:7]}.jsonl"
         rc = RUN_EXIT[verdict]
         if admission is not None:   # the end, kept until the history line is written
             entry.update({k: rec[k] for k in ("ended", "duration_s", "cpu_s", "peak_commit",
                                               "peak_ws", "exit", "verdict", "reason")})
+            if survivors:   # a recovered line keeps them
+                entry["survivors"] = survivors
             note(entry)
             _crash("after-end")   # admission only, as every crash point
         try:

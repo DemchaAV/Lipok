@@ -1272,6 +1272,57 @@ elif check == "config-fixture":
     v = m.resolve_job(base, "o/r", "vm")
     assert v["vector"] == {"cpu": 2.5, "ws_gb": 0, "commit_gb": 5, "pool": None, "resources": []}, v
     assert v["env"] == {"JOB_OPTS": "t=60"}, v["env"]   # the job's table replaces the file's
+    # gate_daemon_default: off when absent. A gate-class job that declares no daemon_policy keeps
+    # none although the file has a daemon_idle_env table (pinned: no change without the key).
+    assert m.GATE_CLASSES == ("heavy-emulator", "build-gate", "vm-gate"), m.GATE_CLASSES
+    gd = copy.deepcopy(base)
+    gd["jobs"].update({
+        "g2": {"class": "build-gate", "backend": "posix", "cmd": "g"},
+        "emu": {"class": "heavy-emulator", "backend": "posix", "cmd": "e"},
+        "vm2": {"class": "vm-gate", "backend": "posix", "cmd": "v", "pool": None},
+        "vmown": {"class": "vm-gate", "backend": "posix", "cmd": "v", "pool": None,
+                  "daemon_idle_env": {"JOB_OPTS": "t={s}"}},
+        "q2": {"class": "build-quick", "backend": "posix", "cmd": "q"},
+        "off": {"class": "office", "backend": "posix", "cmd": "o"},
+        "bn": {"class": "bench", "backend": "posix", "cmd": "b"},
+        "gnone": {"class": "build-gate", "backend": "posix", "cmd": "g", "daemon_policy": "none"}})
+    assert m.check_hub(gd, "o/r") == [], m.check_hub(gd, "o/r")
+    pol = lambda d, n: (lambda r: (r["daemon_policy"], r["daemon_default"], r["env"]))(m.resolve_job(d, "o/r", n))
+    for n in ("g2", "emu", "vm2", "vmown", "q2", "off", "bn", "gnone"):
+        assert pol(gd, n) == ("none", False, {}), (n, pol(gd, n))
+    assert pol(gd, "gate")[:2] == ("idle:3", False) and pol(gd, "bench_1")[:2] == ("keep", False)
+    # with the key: the gate classes that declare nothing take it, with the idle table filled in
+    gd["gate_daemon_default"] = "idle:5"
+    assert m.check_hub(gd, "o/r") == [], m.check_hub(gd, "o/r")
+    filled = {"TOOL_OPTS": "-Dtool.idle=300000", "OTHER_OPTS": "idle=5m,300s"}
+    for n in ("g2", "emu", "vm2"):
+        assert pol(gd, n) == ("idle:5", True, filled), (n, pol(gd, n))
+    assert pol(gd, "vmown") == ("idle:5", True, {"JOB_OPTS": "t=300"}), pol(gd, "vmown")   # its own table
+    for n in ("q2", "off", "bn", "gnone"):   # not a gate class, or it declares its own (none)
+        assert pol(gd, n) == ("none", False, {}), (n, pol(gd, n))
+    assert pol(gd, "gate") == ("idle:3", False, g["env"]) and pol(gd, "bench_1") == ("keep", False, {})
+    assert pol(gd, "vm") == ("idle:1", False, {"JOB_OPTS": "t=60"})
+    lines = m._config_lines({"hub": "h", "machine": None, "reasons": [], "ok": True,
+                             "jobs": {n: m.resolve_job(gd, "o/r", n) for n in ("g2", "gnone")}})
+    assert "daemon idle:5 (gate_daemon_default)" in lines[2] and lines[3].endswith("daemon none"), lines
+    # the key needs a daemon_idle_env table: per job that takes it, or once when none does
+    mini = {"repo": "o/r", "gate_daemon_default": "idle:5",
+            "jobs": {"g": {"class": "build-gate", "backend": "posix", "cmd": "g"}}}
+    assert m.check_hub(mini, "o/r") == [
+        "jobs.g: gate_daemon_default idle:5 applies to this build-gate job (it declares no daemon_policy) "
+        "and needs a daemon_idle_env table (the job's or the file's)"], m.check_hub(mini, "o/r")
+    mini["jobs"]["g"]["daemon_idle_env"] = {"X": "{s}"}
+    assert m.check_hub(mini, "o/r") == [] and pol(mini, "g") == ("idle:5", True, {"X": "300"})
+    mini["jobs"] = {"g": {"class": "build-gate", "backend": "posix", "cmd": "g", "daemon_policy": "none"},
+                    "q": {"class": "build-quick", "backend": "posix", "cmd": "q"}}
+    assert m.check_hub(mini, "o/r") == [
+        "gate_daemon_default: idle:5 needs a daemon_idle_env table: the file's, or the own table of "
+        "each gate job that takes it (none does)"], m.check_hub(mini, "o/r")
+    mini["jobs"]["q"]["daemon_idle_env"] = {"X": "{min}"}   # a table no job of the key uses
+    assert len(m.check_hub(mini, "o/r")) == 1, m.check_hub(mini, "o/r")
+    del mini["jobs"]["q"]["daemon_idle_env"]
+    mini["daemon_idle_env"] = {"X": "{min}"}
+    assert m.check_hub(mini, "o/r") == [] and pol(mini, "g") == ("none", False, {})
     # mem_limit: off when absent; "auto" is commit_gb (the job's, else the class's) plus the margin
     # (mem_limit_margin_gb, default 2); a number is GB; resolved to whole bytes
     GiB = 1024 ** 3
@@ -1444,6 +1495,18 @@ elif check == "config-fixture":
         ("policy-0", J(daemon_policy="idle:0"), "jobs.gate.daemon_policy: idle minutes in 1..1440, not 0"),
         ("policy-big", J(daemon_policy="idle:1441"), "idle minutes in 1..1440, not 1441"),
         ("policy-no-table", top(daemon_idle_env=None), "jobs.gate.daemon_policy: idle:3 needs a daemon_idle_env table"),
+        ("gdd-word", top(gate_daemon_default="idle"), "gate_daemon_default: idle:<min> with minutes in 1..1440, not 'idle'"),
+        ("gdd-0", top(gate_daemon_default="idle:0"), "gate_daemon_default: idle:<min> with minutes in 1..1440, not 'idle:0'"),
+        ("gdd-big", top(gate_daemon_default="idle:1441"), "not 'idle:1441'"),
+        ("gdd-keep", top(gate_daemon_default="keep"), "gate_daemon_default: idle:<min> with minutes in 1..1440, not 'keep'"),
+        ("gdd-none", top(gate_daemon_default="none"), "not 'none'"),
+        ("gdd-type", top(gate_daemon_default=5), "gate_daemon_default: idle:<min> with minutes in 1..1440, not 5"),
+        ("gdd-no-table", lambda d: (d.update(gate_daemon_default="idle:5"), d.pop("daemon_idle_env"),
+                                    d["jobs"]["gate"].pop("daemon_policy")),
+         "jobs.gate: gate_daemon_default idle:5 applies to this build-gate job (it declares no daemon_policy) and needs a daemon_idle_env table"),
+        ("gdd-env-case", lambda d: (d.update(gate_daemon_default="idle:5"), d["jobs"]["gate"].pop("daemon_policy"),
+                                    d["jobs"]["gate"].update(env={"Tool_Opts": "-Xmx1g"})),
+         "jobs.gate.env.Tool_Opts: differs only in case from the idle table's TOOL_OPTS"),
         ("idle-type", top(daemon_idle_env={}), "daemon_idle_env: an object of NAME: template, not an empty object"),
         ("idle-name", top(daemon_idle_env={"1X": "{ms}"}), "daemon_idle_env: '1X' is not an environment variable name"),
         ("idle-value", top(daemon_idle_env={"X": 3}), "daemon_idle_env.X: a one-line string, not int"),
@@ -1996,6 +2059,120 @@ elif check == "queue-fixture":
         assert m.why_job(home, "h-20260101-000009-0000ff", now) is None
     finally:
         live_p.kill(); live_p.wait()
+elif check == "survivors":
+    # <dir> <hub copy>: what outlives a job's root. A child still in the job's own tree (its Job
+    # Object, its process group) is reported and killed with the tree; a POSIX child that left the
+    # group with setsid() is reported and left alone; a process outside the job is never touched;
+    # a run where nothing outlived the root has no survivors key; daemon_policy keep still ends
+    # the job's own processes, and says so. Every process here is the test's own, killed by its PID.
+    import json, pathlib, subprocess, time
+    home, hub = expected[0], expected[1]
+    os.environ["LIPOK_HOME"] = home
+    runner = m._runner()
+    nt = os.name == "nt"
+    be = "windows" if nt else "posix"
+    d = pathlib.Path(home)
+    (d / "projects" / "o-s").mkdir(parents=True, exist_ok=True)
+    job = d / "survive.py"
+    job.write_text(
+        "import subprocess, sys, time\n"
+        "mode, flag = sys.argv[1], sys.argv[2]\n"
+        "if mode == 'plain': print('GATE PASS'); sys.exit(0)\n"
+        "code = 'import sys, time; time.sleep(float(sys.argv[2])); open(sys.argv[1], \"w\").close(); time.sleep(30)'\n"
+        "esc = mode.startswith('escape')\n"
+        "kw = {'start_new_session': True} if esc else {}\n"
+        "p = subprocess.Popen([sys.executable, '-I', '-c', code, flag, '11' if esc else '4.5'], **kw)\n"
+        "print('CHILD', p.pid, flush=True)\n"
+        "time.sleep(7.0 if esc else 0.3)   # escape: two working-set samples (1 s, 6 s) see it first\n"
+        "print('GATE PASS'); sys.exit(0)\n", encoding="utf-8")
+    py = pathlib.Path(sys.executable).as_posix()
+    def cmd(mode):
+        return f"'{py}' -I '{job.as_posix()}' {mode} '{(d / (mode + '.flag')).as_posix()}'"
+    jobs = {mode: {"class": "build-gate", "backend": be, "cmd": cmd(mode)}
+            for mode in ("outlive", "escape", "plain")}
+    jobs["outkeep"] = dict(jobs["outlive"], cmd=cmd("keep"), daemon_policy="keep")
+    jobs["escapecg"] = dict(jobs["escape"], cmd=cmd("escapecg"), mem_limit=1)
+    (d / "projects" / "o-s" / "hub.json").write_text(json.dumps({"repo": "o/s", "jobs": jobs}), encoding="utf-8")
+    def hist(name):
+        recs = [json.loads(l) for f in sorted((d / "hub" / "history").glob("*.jsonl"))
+                for l in f.read_text(encoding="utf-8").splitlines()]
+        return [r for r in recs if r["job_name"] == name][-1]
+    def run(name):
+        r = subprocess.run([sys.executable, "-I", hub, "run", "--repo", "o/s", "--job", name],
+                           capture_output=True, text=True, env=dict(os.environ), timeout=120)
+        cpid = [int(l.split()[1]) for l in r.stdout.splitlines() if l.startswith("CHILD ")]
+        return r, (cpid[0] if cpid else None), hist(name)
+    foreign = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(60)"])
+    fstart = runner.process_start(foreign.pid)
+    try:
+        # nothing outlives the root: no key, no line
+        r, _, rec = run("plain")
+        assert r.returncode == 0 and "survivors" not in rec and "HUB RUN survivor" not in r.stderr, (r.stderr, rec)
+        for name, keep in (("outlive", False), ("outkeep", True)):
+            t0 = time.monotonic()
+            r, cpid, rec = run(name)
+            assert r.returncode == 0 and r.stdout.rstrip().splitlines()[-1] == "GATE PASS", (r.stdout, r.stderr)
+            assert rec["verdict"] == "PASS" and rec["reason"] == "exit" and rec["exit"] == 0, rec
+            sv = rec.get("survivors")
+            assert sv and len(sv) == 1 and sv[0]["pid"] == cpid, (cpid, sv, r.stderr)
+            s0 = sv[0]
+            assert s0["in_job"] is True and s0["killed"] is True, s0
+            assert set(s0) == {"pid", "name", "start", "in_job", "killed"} and "python" in (s0["name"] or "").lower(), s0
+            assert isinstance(s0["start"], str) and s0["start"].endswith("Z"), s0
+            line = f"HUB RUN survivor pid={cpid} name={s0['name']} start={s0['start']}: in the job's tree: killed with it"
+            assert line in r.stderr.splitlines(), r.stderr
+            assert ("HUB RUN daemon_policy keep: the job's own processes still end with its tree" in r.stderr) == keep, r.stderr
+            # the child would write its flag 4.5 s after it started, had it outlived the run
+            time.sleep(max(0, 5.5 - (time.monotonic() - t0)))
+            flag = d / ("keep.flag" if keep else "outlive.flag")
+            assert not flag.exists(), "the job's own survivor outlived the run"
+            w = subprocess.run([sys.executable, "-I", hub, "why", rec["job"]], capture_output=True, text=True,
+                               env=dict(os.environ))
+            assert "survivors 1 after the root exited: 1 in the job's tree (1 killed), 0 outside it (0 ended)" \
+                in w.stdout, w.stdout
+        # a reaped entry's recovered line keeps them
+        ent = {"job": "h-20260101-000400-abcdef", "pid": 1, "started": "2026-01-01T00:04:00Z", "repo": "o/s",
+               "job_name": "outlive", "class": "build-gate", "survivors": rec["survivors"]}
+        assert m.recover_history(d / "hub", ent)["survivors"] == rec["survivors"]
+        # setsid: out of the group, reported and left alone (POSIX; a Windows Job Object holds every
+        # descendant). With its own cgroup (Linux, mem_limit enforced) kill_tree's cgroup.kill ends it
+        # too, and the record says so.
+        if nt:
+            print("SKIP survivors-escape: Windows: no descendant can leave the job's Job Object")
+        try:
+            m.process_table()
+            table = True
+        except RuntimeError:
+            table = False
+        if not nt and not table:
+            print("SKIP survivors-escape: no process table on " + sys.platform)
+        cg_skip = runner.memory_limit_skip()
+        if not nt and table and cg_skip:
+            print("SKIP survivors-escape-cgroup: the memory limit is skipped here: " + cg_skip)
+        for name in ([] if nt or not table else ["escape"] + ([] if cg_skip else ["escapecg"])):
+            r, cpid, rec = run(name)
+            try:
+                ended = name == "escapecg"
+                sv = rec.get("survivors")
+                assert sv and len(sv) == 1 and sv[0]["pid"] == cpid, (name, cpid, sv, r.stderr)
+                assert sv[0]["in_job"] is False and sv[0]["killed"] is ended, (name, sv)
+                assert f"HUB RUN survivor pid={cpid} " in r.stderr and ("outside the job's tree: "
+                    + ("ended with its cgroup" if ended else "reported, not killed")) in r.stderr, r.stderr
+                flag = d / (name + ".flag")
+                end = time.monotonic() + 10
+                while not flag.exists() and time.monotonic() < end:
+                    time.sleep(0.1)
+                assert flag.exists() is not ended, (name, "the child outside the group: killed" if not ended
+                                                    else "outlived its cgroup")
+            finally:
+                if cpid:
+                    try:
+                        os.kill(cpid, 9)   # the test's own child, by its PID
+                    except ProcessLookupError:
+                        pass
+        assert runner.process_start(foreign.pid) == fstart, "a process outside the job was touched"
+    finally:
+        foreign.kill(); foreign.wait()
 else:
     raise SystemExit("unknown check " + check)
 print("OK " + check)
@@ -2106,6 +2283,9 @@ mkdir -p "$T/pinhome"
 t spawn-limits 0 "OK spawn-limits" -- "${P[@]}" spawn-limits "$T/pinhome"
 mkdir -p "$T/behome"
 t backends 0 "OK backends" -- "${P[@]}" backends "$T/behome" "$T/a b/lipok_hub.py"
+mkdir -p "$T/svhome"
+t survivors 0 "OK survivors" -- "${P[@]}" survivors "$T/svhome" "$T/a b/lipok_hub.py"
+printf '%s\n' "$out" | grep '^SKIP ' || true   # a platform-only part, named
 CU="USAGE hub config-check --repo R [--json]"
 CD="$LIPOK_HOME/projects/o-r"; mkdir -p "$CD"
 # the path as the hub prints it (Python's as_posix), whatever form the test dir was given in
@@ -2418,6 +2598,9 @@ t run-heartbeat-ledger-gone 0 "" -- ledger_empty
 LIPOK_HUB_TIMEOUT_S=1.5 s run-timeout 5 inrepo "${H[@]}" run --repo o/r --job tree
 t run-timeout-verdict 0 '"TIMEOUT" "timeout"' -- echo "$(HR verdict tree) $(HR reason tree)"
 t run-timeout-code 0 "" -- test "$(HR exit tree)" != null
+# the hub ended the tree itself: no survivors are looked for, so none are reported
+t run-timeout-no-survivors 0 "" -- python -I -c "import json, sys; r = json.loads(sys.argv[1]); assert 'survivors' not in r, r" "$(HR . tree)"
+t run-timeout-no-survivor-line 1 "" -- grep -q "HUB RUN survivor" "$T/run-timeout.out"
 t run-timeout-ledger-gone 0 "" -- ledger_empty
 # the same under lock run: the lock is free afterwards
 LIPOK_HUB_TIMEOUT_S=1.5 s run-timeout-locked 5 inrepo "${H[@]}" run --repo o/r --job treelock

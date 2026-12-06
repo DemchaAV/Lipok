@@ -64,11 +64,11 @@ elif check == "no-lipok":
     ok()
 elif check == "interface":
     assert m.INTERFACE == ("spawn", "alive", "wait", "usage", "kill_tree", "cleanup",
-                           "process_start", "memory_limit_skip", "memory_limit_hit"), m.INTERFACE
+                           "process_start", "memory_limit_skip", "memory_limit_hit", "members"), m.INTERFACE
     sig = inspect.signature(m.spawn).parameters
     assert list(sig) == ["cmd", "cwd", "env", "limits", "job", "output"], list(sig)
     assert [p.kind for p in sig.values()][4:] == [inspect.Parameter.KEYWORD_ONLY] * 2
-    for name in ("alive", "usage", "kill_tree", "memory_limit_hit"):
+    for name in ("alive", "usage", "kill_tree", "memory_limit_hit", "members"):
         assert list(inspect.signature(getattr(m, name)).parameters) == ["handle"], name
     sig = inspect.signature(m.wait).parameters
     assert list(sig) == ["handle", "timeout"] and sig["timeout"].default is None, list(sig)
@@ -319,6 +319,13 @@ elif check == "wait-alive":
     t0 = time.monotonic()
     assert m.wait(h, 0.3) is None and time.monotonic() - t0 < 2
     assert m.alive(h) and m.alive(rebuilt)
+    assert m.members(h) == [h.pid], m.members(h)   # a running root is a member of its tree
+    try:
+        m.members(rebuilt)
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("members on a handle without native")
     assert not m.alive(m.Handle(h.job, h.pid, h.pid_start + 1))
     code = m.wait(h, 30)
     assert code == (259 if WIN else 259 % 256), code
@@ -351,7 +358,8 @@ elif check == "pid-start":
     assert m.process_start(0) is None and m.process_start(-5) is None
     ok()
 elif check == "tree-exit":
-    # The root exits and leaves background children; kill_tree ends them; usage counts them.
+    # The root exits and leaves background children; kill_tree ends them; usage counts them;
+    # members lists them (and not the exited root), and nothing after kill_tree.
     h = m.spawn(tree(2, 0), ".", None, None, job="j-te", output="te.txt")
     procs = kids("te.txt", 2)
     assert m.wait(h, 30) == 0
@@ -359,8 +367,10 @@ elif check == "tree-exit":
     assert all(m.process_start(p) == s for p, s in procs), "children died with the root"
     u = m.usage(h)   # the two children; the exited root is not live (a zombie on POSIX)
     assert u["processes"] == 2 and type(u["cpu_seconds"]) is float, u
+    assert sorted(m.members(h)) == sorted(p for p, _ in procs), (m.members(h), procs)
     try:
         m.kill_tree(h)
+        assert m.members(h) == [], m.members(h)
         m.kill_tree(h)   # idempotent
         assert gone(procs), "children outlived kill_tree"
         assert m.usage(h) == m.usage(h) and m.usage(h)["processes"] >= 2
