@@ -988,12 +988,20 @@ elif check == "spawn-limits":
         assert (rec["verdict"], rec["reason"], rec["exit"]) == (verdict, reason, code), rec
         assert rec["mem_limit"] == {"bytes": 2**28, "enforced": True, "hit": True}, rec
         assert rc == m.RUN_EXIT[verdict], rc
+    notes, real_write = [], m._lipok().write_atomic
+    def watch(path, text):   # every ledger write of the job that cannot start
+        if "h-20260101-000020-abcdef" in str(path):
+            notes.append(json.loads(text))
+        return real_write(path, text)
+    m._lipok().write_atomic = watch
     sys.stderr, sys.stdout = io.StringIO(), io.TextIOWrapper(io.BytesIO())
     try:
         m.run_job(capped, argv, os.path.join(expected[0], "nostart.txt"), "h-20260101-000020-abcdef",
                   None, time.time(), None, 30)
     finally:
         sys.stderr, sys.stdout = err, so
+        m._lipok().write_atomic = real_write
+    assert notes and notes[-1]["mem_limit"]["enforced"] is False, notes   # what a recovered line copies
     rec = hist()[-1]
     assert rec["verdict"] == "FAIL" and rec["exit"] is None, rec
     assert rec["mem_limit"] == {"bytes": 2**28, "enforced": False,
@@ -1197,7 +1205,7 @@ elif check == "config-fixture":
         ("mem-inf", J(mem_limit=float("inf")), "jobs.gate.mem_limit"),
         ("mem-tiny", J(mem_limit=1e-12), "jobs.gate.mem_limit"),
         ("mem-auto-bench", lambda d: d["jobs"]["bench_1"].update(mem_limit="auto"),
-         "jobs.bench_1.mem_limit: auto is the job's commit_gb plus mem_limit_margin_gb, and class bench has no commit_gb: give a number of GB"),
+         "jobs.bench_1.mem_limit: auto is the job's commit_gb plus mem_limit_margin_gb, and its commit_gb is null (class bench): give a number of GB"),
         ("mem-auto-zero", lambda d: (d["jobs"]["gate"].update(mem_limit="auto", commit_gb=0), d.update(mem_limit_margin_gb=0)),
          "jobs.gate.mem_limit: auto comes to 0 GB"),
         ("margin-neg", top(mem_limit_margin_gb=-1), "mem_limit_margin_gb: a number of GB in 0..4096, not -1"),

@@ -106,8 +106,9 @@ The interface (architecture section 4):
       caller's own cgroup (the 0:: line of /proc/self/cgroup) lists `memory` in its
       cgroup.subtree_control, and that folder and its cgroup.procs are writable. The kernel's
       "no internal processes" rule lets only the root cgroup hold processes and hand `memory`
-      to children, so in practice this is None only for a caller in the root cgroup (root on
-      the host, or a container whose cgroup namespace places it at /). A delegated user
+      to children, so in practice this is None only for a caller sitting in the host's real
+      root cgroup (rare: not a systemd session, and not a container, whose cgroup namespace
+      root is still a non-root cgroup to the kernel). A delegated user
       cgroup (a login session, a systemd Delegate= unit, a CI service) holds the caller itself
       and always gives a reason; the runner never enables a controller in a cgroup it did not
       create. Other systems: always a reason.

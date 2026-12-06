@@ -2609,7 +2609,8 @@ def _check_job(name, job, has_top_idle, reasons, top_table=None, margin=MEM_MARG
             commit = job.get("commit_gb", CLASSES[cls]["commit_gb"] if cls in CLASSES else None)
             if cls in CLASSES and commit is None:
                 reasons.append(f"{at}.mem_limit: auto is the job's commit_gb plus mem_limit_margin_gb, "
-                               f"and class {cls} has no commit_gb: give a number of GB")
+                               f"and its commit_gb is null"
+                               + ("" if "commit_gb" in job else f" (class {cls})") + ": give a number of GB")
             elif _number(commit, 0, GB_MAX) and _number(margin, 0, GB_MAX) \
                     and not MEM_FLOOR <= int(round((commit + margin) * GB)) <= GB_MAX * GB:
                 reasons.append(f"{at}.mem_limit: auto comes to {commit + margin:g} GB (commit_gb plus "
@@ -4121,6 +4122,8 @@ def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s, a
                 if limits is not None:   # never recorded as enforced on a job that never ran
                     mem["mem_limit"] = {"bytes": limits["memory_bytes"], "enforced": False,
                                         "skipped": f"the job could not start: {e}"}
+                    entry["mem_limit"] = mem["mem_limit"]
+                    note(entry)
             start = time.monotonic()
             if handle is not None:
                 entry.update(pid=handle.pid, pid_start=handle.pid_start)
@@ -4137,15 +4140,15 @@ def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s, a
                     was_stopped = stopped()   # the job may die of the same event first
                     break
                 now = time.monotonic()
+                if not stopped() and memory_hit(handle):   # the job's own report; before the
+                    mem_hit = True                          # timeout, which it wins over
+                    runner.kill_tree(handle)
+                    code = runner.wait(handle)
+                    break
                 if stopped() or (timeout_s is not None and now - start >= timeout_s):
                     was_stopped = stopped()
                     timed_out = not was_stopped
                     runner.kill_tree(handle)   # its own tree only
-                    code = runner.wait(handle)
-                    break
-                if memory_hit(handle):   # the job's own report, read from the runner
-                    mem_hit = True
-                    runner.kill_tree(handle)
                     code = runner.wait(handle)
                     break
                 beat = now >= next_hb
@@ -4186,6 +4189,7 @@ def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s, a
         verdict = run_verdict(job["result"], was_stopped or mem_hit, timed_out, code, last)
         if mem_seen:
             mem["mem_limit"]["hit"] = True
+            entry["mem_limit"] = mem["mem_limit"]   # a recovered line keeps it
         reason = ("killed" if was_stopped else "memory-limit" if mem_hit
                   else "timeout" if timed_out else "memory-limit" if mem_seen and verdict != "PASS"
                   else "exit")
