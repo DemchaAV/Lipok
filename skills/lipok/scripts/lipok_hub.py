@@ -28,9 +28,12 @@ Commands (a machine-readable result comes with --json; the last line is the one 
   reap     [--dry-run] [--json]    end ledger entries whose owner is gone, with proof
   config-check --repo R [--json]   check a repository's hub.json, and machine.json when present
   ci       plan --repo R [--json]  where each job's check runs under R's ci.mode
+  publish-status <job> --repo R --record <gate-result.json or its folder> [--publish] [--json]
+                                   set a passed gate record as a commit status (dry-run
+                                   unless --publish)
 
-Exit codes (Lipok's): 0 done, 1 a file could not be read or written, 2 usage, 3 not found,
-4 refused.
+Exit codes (Lipok's): 0 done, 1 a file could not be read or written, or (publish-status) gh
+failed, 2 usage, 3 not found, 4 refused.
 
 run: `run --repo R --job J [--out DIR] [-- cmd...]` runs one job of R's hub.json (load_job,
 below) in the current folder as its parent, and records it. Without `"schedule": true` in
@@ -545,6 +548,35 @@ the repository's cloud CI. One line per job in name order, `<job> <local|cloud|p
 A hub.json without ci: `NO CI MODE <path>` (exit 3); no hub.json: `NO HUB CONFIG <path>` (exit
 3); one that fails config-check: its reasons and `CONFIG FAIL <reasons>` (exit 4), as run.
 
+publish-status: `publish-status <job> --repo R --record <gate-result.json or its folder>
+[--publish] [--json]` sets one commit status on GitHub for a gate run that passed: the record
+gate-run wrote (lipok_runner.GATE_RESULT_FIELDS, schema 1; --record names its folder, or a file
+beside it, as verify-pr's GATE: does; a path that does not exist is refused as no record). It
+needs hub.json's ci object and the job's publish_status: true; without either it is REFUSED
+(exit 4) with the reason named, before any record is read. The record is trusted only as
+verify-pr trusts it: lipok.py's gate_record_failures with the head taken from the record's own
+sha (schema-1 shape, sha 40 hex, verdict PASS, tree.before and tree.after clean, config.sha256
+equal to the hash the current Lipok profile's gate gets at that sha, gate_config_at, so the
+commit must be in the profile's main_checkout; output a file beside the record with
+output_sha256), and further its job_name equal to <job>, its repo equal to R, and its job id a
+plain id (letters, digits, '.', '_', '-', up to 64); the record read again after the check must
+be the one checked. No Lipok profile for R (none, unreadable, or one for another repository) is
+a refusal too. Each failure is a line `  - <reason>`, the last line `REFUSED <reasons joined by
+"; ">` (exit 4). A record that holds gives the status: context ci.status_context_prefix
+(STATUS_PREFIX = "local/" when absent) followed by <job>, as given; state success (only a PASS
+gets here); description `<record job id> config <first 12 hex of config.sha256>` (no path, no
+secret); target the record's sha exactly. Without --publish nothing is sent: it prints the call,
+`gh api -X POST repos/R/statuses/<sha> -f state=success -f context=<context> -f
+description=<description>` (quoted as a POSIX shell splits it), and last `PUBLISH DRY-RUN
+<context> <sha12>` (exit 0). --publish runs that call (gh, or $LIPOK_GH as verify-pr runs it;
+GH_TIMEOUT_S = 120 s): `PUBLISHED <context> <sha12>` (exit 0), or `PUBLISH FAILED <context>
+<sha12> (gh exit <n>): <the last GH_TAIL = 300 characters of its stderr>` (exit 1), or `PUBLISH
+FAILED <context> <sha12>: cannot run <program>: <error>` when gh cannot start or times out (exit
+1). --json prints the record instead of the two lines (t, repo, job, sha, context, state,
+description, argv, published); a refusal is printed as above. No hub.json: `NO HUB CONFIG
+<path>`; no such job: `NO JOB <job> in <path>` (exit 3); a hub.json that fails config-check:
+`CONFIG FAIL <reasons>` (exit 4). It writes no file.
+
 Importing this module is safe on every OS and under `python -I`: it imports nothing from
 lipok.py or lipok_runner.py at import time and no Windows-only module.
 """
@@ -570,6 +602,7 @@ COMMANDS = (
     "reap",
     "config-check",
     "ci",
+    "publish-status",
 )
 
 SAMPLE_INTERVAL = 0.5   # seconds over which CPU %, the paging rate and GPU utilisation are measured
@@ -3174,6 +3207,160 @@ def cmd_ci(args):
     return 0
 
 
+PUBLISH_USE = "hub publish-status <job> --repo R --record <gate-result.json or its folder> [--publish] [--json]"
+STATUS_PREFIX = "local/"          # ci.status_context_prefix when absent
+STATUS_JOB_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")   # a record's job id in a description
+GH_TIMEOUT_S = 120                # one `gh api` call gets this long
+GH_TAIL = 300                     # characters of gh's stderr kept in a failure line
+
+
+def record_path(given):
+    """The gate-result.json `--record` names: the file in a folder, or the one beside a file
+    (verify-pr's rule: gate-result.json itself, gate.txt, or a redirect kept in that folder); a
+    path that does not exist is returned as given, so the refusal names it."""
+    p = pathlib.Path(given)
+    if p.is_dir():
+        return p / "gate-result.json"
+    return p.parent / "gate-result.json" if p.is_file() else p
+
+
+def publish_refusals(repo, job, data, path):
+    """Why `job` of `repo` (its passed hub.json `data`) may not publish the record at `path`:
+    (reasons, record). The config gates first (ci, publish_status: no record is read without
+    them), then the Lipok profile, then lipok.py's gate_record_failures with head = the record's
+    own sha, then the record's job_name and repo, and a job id fit for a status description."""
+    reasons = []
+    if data.get("ci") is None:
+        reasons.append("hub.json has no ci object: status publishing is off")
+    if data["jobs"][job].get("publish_status") is not True:
+        reasons.append(f"job {job} does not have publish_status: true")
+    if reasons:
+        return reasons, None
+    L = _lipok()
+    try:
+        _, prof = L.load_profile(repo)
+    except (L.NotFound, L.Broken, OSError) as e:
+        return [f"no Lipok profile for {repo} ({e}): the gate's current config hash cannot be "
+                f"checked"], None
+    if not isinstance(prof, dict):
+        return [f"the Lipok profile for {repo} is not a JSON object"], None
+    if prof.get("repo") not in (None, repo):
+        return [f"the Lipok profile is for {prof.get('repo')!r}, not {repo}"], None
+    if not path.is_file():
+        return [f"no gate record: {path.as_posix()} is not a file"], None
+    try:
+        record = L.read_json(path)
+    except (OSError, L.Broken):
+        record = None   # gate_record_failures names it
+    rec = record if isinstance(record, dict) else {}
+    sha = rec.get("sha") if isinstance(rec.get("sha"), str) else ""
+    reasons = list(L.gate_record_failures(path, sha, prof))
+    try:
+        again = L.read_json(path)
+    except (OSError, L.Broken):
+        again = None
+    if not reasons and again != record:
+        reasons.append(f"gate record {path.as_posix()} changed while it was checked")
+    if isinstance(rec.get("job_name"), str) and rec["job_name"] != job:
+        reasons.append(f"gate record job_name is {rec['job_name']!r}, not {job}")
+    if isinstance(rec.get("repo"), str) and rec["repo"] != repo:
+        reasons.append(f"gate record repo is {rec['repo']!r}, not {repo}")
+    if isinstance(rec.get("job"), str) and not STATUS_JOB_ID.fullmatch(rec["job"]):
+        reasons.append(f"gate record job id {rec['job'][:40]!r} is not a plain id (letters, "
+                       f"digits, '.', '_', '-'; up to 64)")
+    return _printable(reasons), rec
+
+
+def status_argv(repo, sha, context, description):
+    """The gh call that sets commit status `context` on `sha`: gh, or $LIPOK_GH as verify-pr
+    runs it (tests)."""
+    return shlex.split(os.environ.get("LIPOK_GH", "gh")) + [
+        "api", "-X", "POST", f"repos/{repo}/statuses/{sha}", "-f", "state=success",
+        "-f", f"context={context}", "-f", f"description={description}"]
+
+
+def _shown(argv):
+    """argv as one line a POSIX shell would split back into the same words."""
+    return " ".join(shlex.quote(w) for w in argv)
+
+
+def cmd_publish_status(args):
+    if args in (["--help"], ["-h"]):
+        print(help_text("publish-status"))
+        return 0
+    job, rest = None, []
+    i = 0
+    while i < len(args):   # the one positional, wherever it stands; values follow their option
+        a = args[i]
+        if a in ("--repo", "--record") and i + 1 < len(args):
+            rest += [a, args[i + 1]]
+            i += 2
+            continue
+        if not a.startswith("-") and job is None:
+            job = a
+        else:
+            rest.append(a)
+        i += 1
+    opts = _options(rest, PUBLISH_USE, values=("--repo", "--record"), flags=("--publish", "--json"))
+    if job is None:
+        raise Usage(f"{PUBLISH_USE}: a job is required")
+    if not JOB_NAME.fullmatch(job):
+        raise Usage(f"{PUBLISH_USE}: job {job!r} is not a job name (letters, digits, - and _)")
+    for k in ("--repo", "--record"):
+        if not opts.get(k):
+            raise Usage(f"{PUBLISH_USE}: {k} is required")
+    repo = opts["--repo"]
+    try:
+        path, data = checked_hub(repo)
+    except Usage as e:
+        raise Usage(f"{PUBLISH_USE}: {e}")
+    except ConfigNotFound as e:
+        print(str(e))
+        return 3
+    except ConfigInvalid as e:
+        for r in e.reasons:
+            print(f"  - {r}")
+        print("CONFIG FAIL " + "; ".join(e.reasons))
+        return 4
+    except OSError as e:
+        raise Broken(f"ERROR cannot read the hub configuration: {type(e).__name__}: {e}")
+    if job not in data["jobs"]:
+        print(f"NO JOB {job} in {path.as_posix()}")
+        return 3
+    reasons, rec = publish_refusals(repo, job, data, record_path(opts["--record"]))
+    if reasons:
+        for r in reasons:
+            print(f"  - {r}")
+        print("REFUSED " + "; ".join(reasons))
+        return 4
+    sha = rec["sha"]
+    context = data["ci"].get("status_context_prefix", STATUS_PREFIX) + job
+    description = f"{rec['job']} config {rec['config']['sha256'][:12]}"
+    argv = status_argv(repo, sha, context, description)
+    out = {"t": _iso(time.time()), "repo": repo, "job": job, "sha": sha, "context": context,
+           "state": "success", "description": description, "argv": argv,
+           "published": False}
+    if "--publish" in opts:
+        import subprocess
+        try:
+            p = subprocess.run(argv, capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=GH_TIMEOUT_S)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            print(f"PUBLISH FAILED {context} {sha[:12]}: cannot run {argv[0]}: {type(e).__name__}: {e}")
+            return 1
+        if p.returncode != 0:
+            tail = " ".join((p.stderr or p.stdout or "").split())[-GH_TAIL:]
+            print(f"PUBLISH FAILED {context} {sha[:12]} (gh exit {p.returncode}): {tail}")
+            return 1
+        out["published"] = True
+    if "--json" in opts:
+        print(json.dumps(out))
+    else:
+        print(_shown(argv))
+        print(f"{'PUBLISHED' if out['published'] else 'PUBLISH DRY-RUN'} {context} {sha[:12]}")
+    return 0
+
+
 def load_job(repo, job, home=None):
     """The job `job` of `repo`'s hub.json under `home` (default <LIPOK_HOME>), resolved:
     {repo, job, class, backend, cmd, checkout, vector {cpu, ws_gb, commit_gb, pool, resources},
@@ -5181,7 +5368,8 @@ def cmd_reap(args):
 
 IMPLEMENTED = {"ci": cmd_ci, "run": cmd_run, "sample": cmd_sample, "mcp": cmd_mcp, "status": cmd_status,
                "why": cmd_why, "config-check": cmd_config_check, "reserve": cmd_reserve,
-               "release": cmd_release, "heartbeat": cmd_heartbeat, "reap": cmd_reap}
+               "release": cmd_release, "heartbeat": cmd_heartbeat, "reap": cmd_reap,
+               "publish-status": cmd_publish_status}
 
 
 def main(argv):

@@ -6,7 +6,8 @@
 # record-only and under admission ("schedule": true): budget, bench, guard, queue, crash recovery,
 # admit.lock takeover, concurrent runs; the line (backfill, starvation, --priority), hub why for
 # jobs and reservations, hub status from the ledger, hub reap, reserve/release/heartbeat; CI
-# routing (ci_role, hub ci plan, hub run --preflight, the cloud note).
+# routing (ci_role, hub ci plan, hub run --preflight, the cloud note); hub publish-status on
+# gate-run records with a fake gh.
 # Usage: bash tests/hub.sh <path to lipok_hub.py> <empty test dir>
 set -u
 PY="$1"; T="$2"
@@ -26,7 +27,7 @@ cp "$(dirname "$PY")/lipok.py" "$T/a b/lipok.py"   # hub run reuses gate-run's h
 H=(python -I "$T/a b/lipok_hub.py")
 
 # The table of docs/resource-hub/architecture.md, "CLI".
-CMDS="run reserve release heartbeat status why sample report mcp reap config-check ci"
+CMDS="run reserve release heartbeat status why sample report mcp reap config-check ci publish-status"
 STUBS="report"
 for c in $STUBS; do
   t "stub-$c" 2 "NOT IMPLEMENTED hub $c" -- "${H[@]}" "$c"
@@ -3304,4 +3305,243 @@ s pre-sched 4 inrepo "${QR[@]}" run --repo o/ci --preflight --priority gate
 t pre-sched-last 0 "PREFLIGHT FAIL s2 FAIL" -- tail -1 "$T/pre-sched.out"
 t pre-sched-admitted 0 "2" -- sh -c "grep -c '^HUB RUN admitted job h-' '$T/pre-sched.out'"
 t pre-sched-ledger 0 "" -- ledger_empty
+# hub publish-status: a gate-run record set as a commit status. Records come from gate-run itself
+# (the copied lipok.py) in a temp repository that is the temp profile's main_checkout; gh is a
+# fake that records its argv (LIPOK_GH on every OS, and on PATH where a script can stand for gh).
+# The real gh is never run: every call here names the fake, and the dry-runs check its log.
+PSU="USAGE hub publish-status <job> --repo R --record <gate-result.json or its folder> [--publish] [--json]"
+PSD="$T/ps"; PSR="$T/psrepo"; mkdir -p "$PSD/bin" "$PSR"
+PSJ="$LIPOK_HOME/projects/o-ps"; mkdir -p "$PSJ"
+cat > "$PSD/fakegh.py" <<'PYEOF'
+import json, os, sys
+with open(os.environ["PSG_LOG"], "a", encoding="utf-8") as f:
+    f.write(json.dumps(sys.argv[1:]) + "\n")
+sys.stderr.write(os.environ.get("PSG_ERR", ""))
+sys.exit(int(os.environ.get("PSG_EXIT", "0")))
+PYEOF
+printf '#!/bin/sh\nexec python -I "%s" "$@"\n' "$PSD/fakegh.py" > "$PSD/bin/gh"; chmod +x "$PSD/bin/gh"
+( cd "$PSR" && git init -q && git config core.autocrlf false && printf 'print("step")\nprint("GATE PASS")\n' > gate.py \
+  && git add gate.py && git -c user.name=t -c user.email=t@t commit -qm init )
+PSH=$(git -C "$PSR" rev-parse HEAD)
+PSRP=$(python -I -c "import pathlib, sys; print(pathlib.Path(sys.argv[1]).as_posix())" "$PSR")
+psprof() { # psprof <gate> [repo]: the temp Lipok profile of o/ps
+  cat > "$PSJ/project.json" <<JEOF
+{"repo": "${2:-o/ps}", "main_checkout": "$PSRP", "base_branch": "main", "gate": "$1",
+ "quiet_window_min": 20, "author": {"name": "t", "email": "t@t"}}
+JEOF
+}
+PSGATE="python -I gate.py <out>"
+psprof "$PSGATE"
+(cd "$PSR" && python -I "$T/a b/lipok.py" gate-run --repo o/ps --out "$PSD/ok" > "$PSD/gate-run.out" 2>&1)
+t ps-record-made 0 "" -- python -I -c "import json, sys; r = json.load(open(sys.argv[1], encoding='utf-8')); assert r['verdict'] == 'PASS' and r['sha'] == sys.argv[2] and r['job_name'] == 'gate', r" "$PSD/ok/gate-result.json" "$PSH"
+PSJOB=$(python -I -c "import json, sys; print(json.load(open(sys.argv[1], encoding='utf-8'))['job'])" "$PSD/ok/gate-result.json" | tr -d '\r')
+PSCFG=$(python -I -c "import json, sys; print(json.load(open(sys.argv[1], encoding='utf-8'))['config']['sha256'][:12])" "$PSD/ok/gate-result.json" | tr -d '\r')
+# psedit <name> <key=json>...: a copy of the good record folder with record keys changed (a.b for nested)
+cat > "$PSD/edit.py" <<'PYEOF'
+import json, os, shutil, sys
+src, dst = sys.argv[1], sys.argv[2]
+os.makedirs(dst, exist_ok=True)
+for n in ("gate.txt", "gate-result.json"):
+    shutil.copyfile(os.path.join(src, n), os.path.join(dst, n))
+p = os.path.join(dst, "gate-result.json")
+r = json.load(open(p, encoding="utf-8"))
+for kv in sys.argv[3:]:
+    k, v = kv.split("=", 1)
+    *path, last = k.split(".")
+    d = r
+    for x in path:
+        d = d[x]
+    d[last] = json.loads(v)
+json.dump(r, open(p, "w", encoding="utf-8"))
+PYEOF
+psedit() { local n="$1"; shift; python -I "$PSD/edit.py" "$PSD/ok" "$PSD/$n" "$@"; }
+psconf() { # psconf <ci json or "none">: o/ps's hub.json
+  local ci=""
+  [ "$1" != none ] && ci="\"ci\": $1,"
+  cat > "$PSJ/hub.json" <<JEOF
+{"repo": "o/ps", $ci "jobs": {
+ "gate": {"class": "office", "backend": "$BE", "cmd": "x", "publish_status": true},
+ "nopub": {"class": "office", "backend": "$BE", "cmd": "x"},
+ "off": {"class": "office", "backend": "$BE", "cmd": "x", "publish_status": false},
+ "other": {"class": "office", "backend": "$BE", "cmd": "x", "publish_status": true}}}
+JEOF
+}
+PSLOG="$PSD/gh.log"
+PS() { env LIPOK_GH="python -I '$PSD/fakegh.py'" PSG_LOG="$PSLOG" "${H[@]}" publish-status "$@"; }
+gh_quiet() { [ ! -s "$PSLOG" ]; }
+REFU() { printf 'REFUSED %s' "$1"; }
+# help, usage, not found, a config that fails
+t ps-help 0 "" -- python -I -c "import subprocess, sys; o = subprocess.run(sys.argv[1:], capture_output=True, text=True).stdout; assert o.startswith('publish-status: ') and 'PUBLISH DRY-RUN' in o and 'publish_status: true' in o, o" "${H[@]}" publish-status --help
+t ps-no-job 2 "$PSU: a job is required" -- PS --repo o/ps --record "$PSD/ok"
+t ps-no-repo 2 "$PSU: --repo is required" -- PS gate --record "$PSD/ok"
+t ps-no-record 2 "$PSU: --record is required" -- PS gate --repo o/ps
+t ps-bad-job 2 "$PSU: job 'a/b' is not a job name (letters, digits, - and _)" -- PS a/b --repo o/ps --record "$PSD/ok"
+t ps-two-jobs 2 "$PSU: unknown argument other" -- PS gate other --repo o/ps --record "$PSD/ok"
+t ps-unknown 2 "$PSU: unknown argument --force" -- PS gate --repo o/ps --record "$PSD/ok" --force
+t ps-repo-twice 2 "$PSU: --repo given twice" -- PS gate --repo o/ps --repo=o/ps --record "$PSD/ok"
+t ps-bad-repo 2 "$PSU: --repo must be owner/name, got 'o'" -- PS gate --repo o --record "$PSD/ok"
+t ps-no-config 3 "NO HUB CONFIG $CH/projects/o-none/hub.json" -- PS gate --repo o/none --record "$PSD/ok"
+psconf '{"mode": "hybrid"}'
+t ps-no-such-job 3 "NO JOB nojob in $CH/projects/o-ps/hub.json" -- PS nojob --repo o/ps --record "$PSD/ok"
+psconf '{"mode": "fast"}'
+t ps-config-fail 4 "CONFIG FAIL ci.mode: 'fast' is not one of cloud-first, hybrid, local-only" -- PS gate --repo o/ps --record "$PSD/ok"
+# without ci, or without publish_status: true, nothing is read and nothing is sent
+psconf none
+t ps-no-ci 4 "$(REFU "hub.json has no ci object: status publishing is off")" -- PS gate --repo o/ps --record "$PSD/ok" --publish
+t ps-no-ci-gh 0 "" -- gh_quiet
+psconf '{}'
+t ps-no-flag 4 "$(REFU "job nopub does not have publish_status: true")" -- PS nopub --repo o/ps --record "$PSD/ok" --publish
+t ps-flag-false 4 "$(REFU "job off does not have publish_status: true")" -- PS off --repo o/ps --record "$PSD/ok" --publish
+psconf none
+t ps-both-off 4 "$(REFU "hub.json has no ci object: status publishing is off; job nopub does not have publish_status: true")" -- PS nopub --repo o/ps --record "$PSD/missing"
+t ps-off-gh 0 "" -- gh_quiet
+# the good record: dry-run (the default) prints the call and sends nothing; ci without a prefix is local/
+psconf '{}'
+PSARGS="api -X POST repos/o/ps/statuses/$PSH -f state=success -f context=local/gate -f 'description=$PSJOB config $PSCFG'"
+s ps-dry 0 PS gate --repo o/ps --record "$PSD/ok"
+t ps-dry-last 0 "PUBLISH DRY-RUN local/gate ${PSH:0:12}" -- tail -1 "$T/ps-dry.out"
+t ps-dry-argv 0 "" -- sh -c "tr -d '\r' < '$T/ps-dry.out' | grep -qxF \"python -I $PSD/fakegh.py $PSARGS\""
+t ps-dry-gh 0 "" -- gh_quiet
+t ps-record-gate-txt 0 "PUBLISH DRY-RUN local/gate ${PSH:0:12}" -- PS gate --repo o/ps --record "$PSD/ok/gate.txt"
+t ps-record-file 0 "PUBLISH DRY-RUN local/gate ${PSH:0:12}" -- PS --record "$PSD/ok/gate-result.json" gate --repo=o/ps
+t ps-desc-shape 0 "" -- sh -c "printf '%s\n' '$PSJOB $PSCFG' | grep -qE '^j-[0-9]{8}-[0-9]{6}-[0-9a-f]{4} [0-9a-f]{12}$'"
+psconf '{"mode": "cloud-first", "status_context_prefix": "lab ci/"}'
+t ps-prefix 0 "PUBLISH DRY-RUN lab ci/gate ${PSH:0:12}" -- PS gate --repo o/ps --record "$PSD/ok"
+s ps-json 0 PS gate --repo o/ps --record "$PSD/ok" --json
+t ps-json-rec 0 "OK" -- python -I -c "
+import json, sys
+r = json.loads(open(sys.argv[1], encoding='utf-8').read().splitlines()[-1])
+want = ['api', '-X', 'POST', 'repos/o/ps/statuses/' + sys.argv[2], '-f', 'state=success', '-f', 'context=lab ci/gate', '-f', 'description=' + sys.argv[3]]
+assert r['argv'][3:] == want and r['published'] is False and r['state'] == 'success' and r['context'] == 'lab ci/gate', r
+assert r['sha'] == sys.argv[2] and r['job'] == 'gate' and r['repo'] == 'o/ps' and r['description'] == sys.argv[3], r
+print('OK')" "$T/ps-json.out" "$PSH" "$PSJOB config $PSCFG"
+t ps-json-gh 0 "" -- gh_quiet
+# --publish runs the call: the fake records exactly these words
+psconf '{"mode": "hybrid"}'
+t ps-publish 0 "PUBLISHED local/gate ${PSH:0:12}" -- PS gate --repo o/ps --record "$PSD/ok" --publish
+t ps-publish-argv 0 "OK" -- python -I -c "
+import json, sys
+calls = [json.loads(l) for l in open(sys.argv[1], encoding='utf-8')]
+want = ['api', '-X', 'POST', 'repos/o/ps/statuses/' + sys.argv[2], '-f', 'state=success', '-f', 'context=local/gate', '-f', 'description=' + sys.argv[3]]
+assert calls == [want], calls
+print('OK')" "$PSLOG" "$PSH" "$PSJOB config $PSCFG"
+rm -f "$PSLOG"
+s ps-publish-json 0 PS gate --repo o/ps --record "$PSD/ok" --publish --json
+t ps-publish-json-rec 0 "OK" -- python -I -c "import json, sys; r = json.loads(open(sys.argv[1], encoding='utf-8').read().splitlines()[-1]); assert r['published'] is True, r; print('OK')" "$T/ps-publish-json.out"
+rm -f "$PSLOG"
+export PSG_EXIT=1 PSG_ERR=$'gh: HTTP 422:\nNo commit found for SHA\n'
+t ps-gh-fails 1 "PUBLISH FAILED local/gate ${PSH:0:12} (gh exit 1): gh: HTTP 422: No commit found for SHA" -- PS gate --repo o/ps --record "$PSD/ok" --publish
+export PSG_EXIT=3 PSG_ERR="$(python -I -c "print('x' * 400 + 'END')")"
+s ps-gh-tail 1 PS gate --repo o/ps --record "$PSD/ok" --publish
+unset PSG_EXIT PSG_ERR
+t ps-gh-tail-cut 0 "OK" -- python -I -c "
+import sys
+l = open(sys.argv[1], encoding='utf-8').read().splitlines()[-1]
+head, tail = l.split(' (gh exit 3): ', 1)
+assert head == 'PUBLISH FAILED local/gate ' + sys.argv[2] and len(tail) == 300 and tail.endswith('END'), l
+print('OK')" "$T/ps-gh-tail.out" "${PSH:0:12}"
+rm -f "$PSLOG"
+s ps-gh-missing 1 env LIPOK_GH="no-such-gh-lipok-test" "${H[@]}" publish-status gate --repo o/ps --record "$PSD/ok" --publish
+t ps-gh-missing-line 0 "" -- grep -q "^PUBLISH FAILED local/gate ${PSH:0:12}: cannot run no-such-gh-lipok-test" "$T/ps-gh-missing.out"
+# gh found on PATH (a script stands for it only where the OS runs one by name)
+case "$BE" in
+  posix)
+    [ -x "$PSD/bin/gh" ] || { echo "FAIL ps-path: the fake gh is not executable"; exit 1; }
+    s ps-path-dry 0 env -u LIPOK_GH GH_HOST=invalid.invalid GH_TOKEN=x PSG_LOG="$PSLOG" PATH="$PSD/bin:$PATH" "${H[@]}" publish-status gate --repo o/ps --record "$PSD/ok"
+    t ps-path-dry-argv 0 "" -- grep -qxF "gh $PSARGS" "$T/ps-path-dry.out"
+    t ps-path-dry-gh 0 "" -- gh_quiet
+    t ps-path-publish 0 "PUBLISHED local/gate ${PSH:0:12}" -- env -u LIPOK_GH GH_HOST=invalid.invalid GH_TOKEN=x PSG_LOG="$PSLOG" PATH="$PSD/bin:$PATH" "${H[@]}" publish-status gate --repo o/ps --record "$PSD/ok" --publish
+    t ps-path-publish-log 0 "1" -- sh -c "grep -c '\"repos/o/ps/statuses/$PSH\"' '$PSLOG'"
+    rm -f "$PSLOG" ;;
+  *) echo "SKIP gh on PATH: Windows starts only an .exe by name (LIPOK_GH covers it)" ;;
+esac
+# every way a record fails verify-pr's trust, and the record's own job, repo and id
+mkdir -p "$PSD/empty"
+t ps-rec-none 4 "$(REFU "no gate record: $(python -I -c "import pathlib, sys; print(pathlib.Path(sys.argv[1]).as_posix())" "$PSD/empty")/gate-result.json is not a file")" -- PS gate --repo o/ps --record "$PSD/empty" --publish
+PSMISS=$(python -I -c "import pathlib, sys; print(pathlib.Path(sys.argv[1]).as_posix())" "$PSD/ok/missing.txt")
+t ps-rec-missing-file 4 "$(REFU "no gate record: $PSMISS is not a file")" -- PS gate --repo o/ps --record "$PSD/ok/missing.txt" --publish
+mkdir -p "$PSD/junk"; printf 'not json\n' > "$PSD/junk/gate-result.json"
+s ps-rec-junk 4 PS gate --repo o/ps --record "$PSD/junk" --publish
+t ps-rec-junk-says 0 "" -- grep -q "^REFUSED gate record .*gate-result.json cannot be read" "$T/ps-rec-junk.out"
+psedit shape 'extra=1'
+s ps-rec-shape 4 PS gate --repo o/ps --record "$PSD/shape" --publish
+t ps-rec-shape-says 0 "" -- grep -q "is not a schema-1 record: extra extra" "$T/ps-rec-shape.out"
+psedit schema 'schema=2'
+s ps-rec-schema 4 PS gate --repo o/ps --record "$PSD/schema" --publish
+t ps-rec-schema-says 0 "" -- grep -q "is not a schema-1 record: schema 2" "$T/ps-rec-schema.out"
+psedit shortsha 'sha="abc123"'
+s ps-rec-sha 4 PS gate --repo o/ps --record "$PSD/shortsha" --publish
+t ps-rec-sha-says 0 "" -- grep -qF "gate record is for abc123" "$T/ps-rec-sha.out"
+psedit nocommit 'sha="0123456789abcdef0123456789abcdef01234567"'
+s ps-rec-nocommit 4 PS gate --repo o/ps --record "$PSD/nocommit" --publish
+t ps-rec-nocommit-says 0 "" -- grep -qF "0123456789ab is not in the main checkout" "$T/ps-rec-nocommit.out"
+psedit fail 'verdict="FAIL"'
+t ps-rec-verdict 4 "$(REFU "gate record verdict is FAIL, not PASS")" -- PS gate --repo o/ps --record "$PSD/fail" --publish
+psedit before 'tree.before="dirty:aa"'
+t ps-rec-before 4 "$(REFU "gate record tree.before is dirty:aa, not clean")" -- PS gate --repo o/ps --record "$PSD/before" --publish
+psedit after 'tree.after="dirty:bb"'
+t ps-rec-after 4 "$(REFU "gate record tree.after is dirty:bb, not clean")" -- PS gate --repo o/ps --record "$PSD/after" --publish
+psedit cfg 'config.sha256="'"$(printf '0%.0s' $(seq 64))"'"'
+s ps-rec-config 4 PS gate --repo o/ps --record "$PSD/cfg" --publish
+t ps-rec-config-says 0 "" -- grep -qF "gate record config 000000000000 is not the current gate's $PSCFG (a file the gate names changed)" "$T/ps-rec-config.out"
+psprof "$PSGATE --strict"
+s ps-rec-gate-changed 4 PS gate --repo o/ps --record "$PSD/ok" --publish
+t ps-rec-gate-changed-says 0 "" -- grep -qF "is not the current gate's" "$T/ps-rec-gate-changed.out"
+t ps-rec-gate-changed-why 0 "" -- grep -qF "(the gate command changed)" "$T/ps-rec-gate-changed.out"
+psprof "$PSGATE"
+psedit edited; echo GATE PASS >> "$PSD/edited/gate.txt"
+s ps-rec-output 4 PS gate --repo o/ps --record "$PSD/edited" --publish
+t ps-rec-output-says 0 "" -- grep -qF "does not match the record's output_sha256" "$T/ps-rec-output.out"
+psedit gone; rm -f "$PSD/gone/gate.txt"
+s ps-rec-output-gone 4 PS gate --repo o/ps --record "$PSD/gone" --publish
+t ps-rec-output-gone-says 0 "" -- grep -qF "gate.txt is missing" "$T/ps-rec-output-gone.out"
+t ps-rec-job-name 4 "$(REFU "gate record job_name is 'gate', not other")" -- PS other --repo o/ps --record "$PSD/ok" --publish
+psedit otherrepo 'repo="o/x"'
+t ps-rec-repo 4 "$(REFU "gate record repo is 'o/x', not o/ps")" -- PS gate --repo o/ps --record "$PSD/otherrepo" --publish
+psedit jobpath 'job="../x/y"'
+t ps-rec-job-id 4 "$(REFU "gate record job id '../x/y' is not a plain id (letters, digits, '.', '_', '-'; up to 64)")" -- PS gate --repo o/ps --record "$PSD/jobpath" --publish
+psedit verdictnl 'verdict="FAIL\nPUBLISHED local/gate x"'
+s ps-rec-verdict-nl 4 PS gate --repo o/ps --record "$PSD/verdictnl" --publish
+t ps-rec-verdict-nl-one-line 0 "" -- sh -c "! grep -q '^PUBLISHED' '$T/ps-rec-verdict-nl.out' && grep -qF 'verdict is FAIL\nPUBLISHED' '$T/ps-rec-verdict-nl.out'"
+psedit two 'verdict="FAIL"' 'repo="o/x"'
+t ps-rec-two 4 "$(REFU "gate record verdict is FAIL, not PASS; gate record repo is 'o/x', not o/ps")" -- PS gate --repo o/ps --record "$PSD/two" --publish
+s ps-rec-two-lines 4 PS gate --repo o/ps --record "$PSD/two"
+t ps-rec-two-each 0 "2" -- sh -c "grep -c '^  - gate record' '$T/ps-rec-two-lines.out'"
+# a record swapped while it is checked is refused: gate_record_failures passes, then the file changes
+cat > "$PSD/swap.py" <<'PYEOF'
+import importlib.util, json, pathlib, sys
+spec = importlib.util.spec_from_file_location("lipok_hub", sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+L = m._lipok()
+rec = pathlib.Path(sys.argv[2]) / "gate-result.json"
+real = L.gate_record_failures
+def swapped(path, head, prof):
+    out = real(path, head, prof)
+    d = json.loads(rec.read_text(encoding="utf-8")); d["job_name"] = "other"
+    rec.write_text(json.dumps(d), encoding="utf-8")
+    return out
+L.gate_record_failures = swapped
+data = json.loads((pathlib.Path(sys.argv[3]) / "hub.json").read_text(encoding="utf-8"))
+reasons, _ = m.publish_refusals("o/ps", "gate", data, rec)
+assert len(reasons) == 1 and reasons[0].endswith("changed while it was checked"), reasons
+print("OK")
+PYEOF
+psedit swap
+t ps-rec-swapped 0 "OK" -- python -I "$PSD/swap.py" "$T/a b/lipok_hub.py" "$PSD/swap" "$PSJ"
+t ps-rec-gh 0 "" -- gh_quiet
+# the Lipok profile decides the current gate: none, or one for another repository, is a refusal
+psprof "$PSGATE" o/other
+t ps-prof-other 4 "$(REFU "the Lipok profile is for 'o/other', not o/ps")" -- PS gate --repo o/ps --record "$PSD/ok" --publish
+rm -f "$PSJ/project.json"
+t ps-prof-none 4 "$(REFU "no Lipok profile for o/ps (NO PROFILE $CH/projects/o-ps/project.json): the gate's current config hash cannot be checked")" -- PS gate --repo o/ps --record "$PSD/ok" --publish
+mkdir -p "$PSJ/project.json"
+s ps-prof-dir 4 PS gate --repo o/ps --record "$PSD/ok" --publish
+t ps-prof-dir-says 0 "" -- grep -q "^REFUSED no Lipok profile for o/ps (" "$T/ps-prof-dir.out"
+rmdir "$PSJ/project.json"
+printf '{not json' > "$PSJ/project.json"
+s ps-prof-junk 4 PS gate --repo o/ps --record "$PSD/ok" --publish
+t ps-prof-junk-says 0 "" -- grep -q "^REFUSED no Lipok profile for o/ps (ERROR .*project.json is not valid JSON" "$T/ps-prof-junk.out"
+psprof "$PSGATE"
+t ps-prof-back 0 "PUBLISH DRY-RUN local/gate ${PSH:0:12}" -- PS gate --repo o/ps --record "$PSD/ok"
+t ps-prof-gh 0 "" -- gh_quiet
 echo "PASS=$PASS FAIL=$FAIL"
