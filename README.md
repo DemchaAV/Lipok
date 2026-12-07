@@ -157,6 +157,21 @@ a repository opts in with one file, `~/.lipok/projects/<owner>-<repo>/hub.json`,
   live memory guard and its locks, all or none; a fair queue by priority and age, with backfill and a
   starvation rule; `hub reserve` for commands the hub does not spawn; `hub reap` ends what a dead
   owner left, only with proof (a reservation: once its heartbeat stops).
+- **Enforce** — each opt-in per job or per file: a memory limit on the job's whole tree
+  (`mem_limit`), killed with the named reason `memory-limit` where the OS can enforce it; `docker`
+  and `wsl` backends that get the limits and a job label; `gate_daemon_default` for gate jobs; a
+  report of processes that outlive a job's root. Lipok executors run long builds through
+  `hub run` when the repository has a `hub.json`.
+- **Route CI** — with `ci` in `hub.json`: `ci.mode` (`cloud-first`, `hybrid`, `local-only`) and
+  each job's `ci_role` say where its check runs (`hub ci plan`); `hub run --preflight` runs the
+  local checks before a push; `hub publish-status` turns a passed `gate-run` record into a commit
+  status (a dry run without `--publish`); an infrastructure failure is re-run once, a code failure
+  never; in a `hybrid` repository a long-queued portable job is offered to cloud CI, never moved. The hub never switches a
+  mode: the repository's owner does, with a
+  [decision record](docs/resource-hub/cloud-first-decision.md).
+- **Report** — `hub report --html --out FILE [--days N]` writes one static page from the ledger,
+  history and samples: jobs, waits and durations, failures, weight drift, the MCP footprint and
+  machine pressure.
 
 The design and what is not built yet: [docs/resource-hub/](docs/resource-hub/architecture.md).
 
@@ -176,14 +191,17 @@ skills/lipok/                    the core: SKILL.md, a reference per role, scrip
                                  lock run, gate-run, and the `hub` entry
   scripts/lipok_runner.py        the job runner: owned process trees, the gate result record
   scripts/lipok_hub.py           the resource hub's commands
+  scripts/lipok_hub_report.py    the hub's report page (`hub report`)
   scripts/wait-pr.sh             the PR and CI watch
   scripts/watch-session.sh       the worker liveness watch
   scripts/crlf-replace.py        exact edits to files with CRLF line ends
 skills/lipok-task/               the /lipok-task command
 bin/lipok.js, install.sh         installers
-tests/run.sh                     script tests (runner.sh: the job runner; hub.sh: the hub)
+tests/run.sh                     script tests (runner.sh: the job runner; hub.sh: the hub;
+                                 hub_report.sh: the report page)
 docs/architecture.md             how Lipok works
-docs/resource-hub/               the resource hub: architecture, plan, spikes
+docs/resource-hub/               the resource hub: architecture, plan, spikes, the cloud-first
+                                 decision record
 docs/design-history.md           how it got there
 ```
 

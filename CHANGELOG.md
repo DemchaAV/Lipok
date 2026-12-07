@@ -57,6 +57,57 @@ every task. Design: [docs/resource-hub/](docs/resource-hub/architecture.md).
   [--dry-run]` ends what a dead owner left; `hub status` and `hub why` show running jobs,
   reservations and why each waiter waits.
 
+### Resource hub — enforcement
+- `mem_limit` on a job (`"auto"`: its `commit_gb` plus hub.json's `mem_limit_margin_gb`, default
+  2; or GB) limits its whole tree: the Job Object's job memory limit on Windows, a cgroup v2
+  child on Linux where the runner can create one (otherwise `HUB RUN memory limit skipped:
+  <reason>` and the job runs as before). At the limit `hub run` ends the job's tree: verdict
+  `KILLED`, reason `memory-limit`, in the ledger, the history (`mem_limit`) and `hub why`. The
+  runner gains `memory_bytes`, `memory_limit_skip()` and `memory_limit_hit()`.
+- The `docker` and `wsl` backends. A `docker` job's own `docker run` gets `--label
+  lipok.job=<id>`, `--memory` and `--cpus` from the hub (its own memory, CPU or label options are
+  refused), and only the containers with that label are stopped after it. A `wsl` job runs as
+  `wsl.exe -d <distro> --exec …` (`distro` is required), inside a `systemd-run --user --scope`
+  unit with `MemoryMax` and `CPUQuota` where `systemctl --user` answers in the distro, else after a
+  `HUB RUN wsl limit skipped: <reason>` line. Both record `backend_limit`; an OOM inside them is
+  not read back. `gha` is still refused.
+- hub.json's `gate_daemon_default: "idle:<min>"` gives that daemon policy to every job of a gate
+  class (`heavy-emulator`, `build-gate`, `vm-gate`) without one of its own. Processes that outlive
+  a job's root are reported (`HUB RUN survivor …`, history `survivors`, `hub why`): those in the
+  job's tree end with it, the others are never signalled (on Linux a
+  job in its own cgroup ends them with it); `daemon_policy: keep` does not keep the
+  job's own processes. The runner gains `members()`.
+
+### Resource hub — CI routing
+- `ci.mode` (`cloud-first`, `hybrid`, `local-only`) and a `ci_role` per job (`preflight`,
+  `platform`, `portable` by default) route each check: `hub ci plan --repo R` prints the routes;
+  `hub run --repo R --preflight` runs the preflight jobs in name order and stops at the first that
+  does not pass (`PREFLIGHT PASS <n>`, `PREFLIGHT FAIL <job> <verdict>`, `PREFLIGHT STOPPED <job>
+  <verdict>`); a `hub run --job` routed to the cloud still runs, after a `HUB RUN ci:` line.
+- `hub publish-status <job> --repo R --record <record> [--publish]` sets a passed `gate-run`
+  record as the commit status `<prefix><job>` (`local/` by default) on the record's own SHA. It
+  trusts the record only through `verify-pr`'s record check with the Lipok profile's gate hash at
+  that SHA, and only for a job with `publish_status: true` whose name is the record's `job_name`.
+  A dry run unless `--publish`; it does not consult the job's ci route.
+- With `ci` in hub.json, a run that fails by its own exit and whose output matches one of the
+  Lipok profile's `infra_failures` runs once more (with `--out`, the first output kept as
+  `<job>.attempt1.txt`); a code failure is never re-run. History `retry` records which.
+- `ci.defer_after_min`: for a `hybrid` repository, a queued `portable` job under admission gets a
+  wait estimate from the median durations of the classes running and waiting ahead of it, and
+  past the threshold one `HUB RUN OFFER` line (once more past twice it). The job keeps waiting;
+  the queue entry records `wait_estimate`, the queue, ledger and history record `offer`, and
+  `hub why` shows them.
+- Moving a repository to `cloud-first` is its owner's decision, with the template
+  `docs/resource-hub/cloud-first-decision.md`; the hub never switches a mode.
+
+### Resource hub — report
+- `lipok_hub_report.py`, reached as `hub report --html --out FILE [--days N] [--json]`: one
+  static, self-contained page from the ledger, history and samples (jobs and runs by repo and
+  class, waits and durations per class, failures by reason, weight drift, the MCP footprint,
+  machine pressure), each section with a "no data" state. With `--html` the last line is
+  `REPORT <path>`; exits 0, 1 (not written), 2 (usage), 3 (nothing to report), 4 (refused:
+  `--out` a folder or inside the hub folder). It reads the hub's files and writes only the page.
+
 ### Spikes
 - Recorded in `docs/resource-hub/spikes.md`: daemon idle timeouts set from outside a project
   (0.5), per-client settings that keep an MCP server out of one project or worktree (0.3), and the
@@ -69,12 +120,19 @@ every task. Design: [docs/resource-hub/](docs/resource-hub/architecture.md).
   Manager breaks only `lock acquire` locks of workers that no longer run.
 - `SKILL.md` lists `lipok.py hub`, and the docs describe what is built: `docs/architecture.md`,
   `docs/resource-hub/`, README, CONTRIBUTING.
+- Long builds go through the hub: when a repository has a `hub.json`, an executor runs a long
+  build or test run as `hub run --repo <repo> --job <job> --out … [-- <cmd…>]`, never inside a
+  `lock run` or `lock acquire` hold on the job's resources (`item.md`, "Long builds through the
+  hub"). The worker's gate is never wrapped in `hub run`; a profile gate that calls `hub run`
+  must share no lock with `gate_resources` and no `--out` with `gate-run`, or the worker stops
+  `BLOCKED` (`worker.md`, step 4.1).
 
 ### Tests
 - `tests/run.sh` marks its folder with `.lipok-tests`, clears only the paths it creates on a
   rerun, and refuses an unmarked non-empty folder. `tests/runner.sh` and `tests/hub.sh` test the
-  job runner and the hub; CI runs all three on Ubuntu and Windows. `tests/run.sh` checks that
-  `lipok.py hub` and `lipok_hub.py` give the same output and exit code.
+  job runner and the hub, `tests/hub_report.sh` the report page; CI runs all four on Ubuntu and
+  Windows. `tests/run.sh` checks that `lipok.py hub` and `lipok_hub.py` give the same output and
+  exit code, and pins the long-build and gate-nesting rules' phrases.
 
 ## 1.0.0 — 2026-11-15
 

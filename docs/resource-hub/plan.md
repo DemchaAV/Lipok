@@ -1,8 +1,10 @@
 # Lipok Resource Hub — implementation plan
 
-Status: **approved with changes (2026-12-04). v1 built: P0.1–P0.5 and phases 1–3. Open: P0.6
-(the user's), spikes 0.1b, 0.2's measurement and 0.6.** Phase 2's and phase 3's exit checks run
-on real data once a repository opts in.
+Status: **approved with changes (2026-12-04). v1 built: P0.1–P0.5 and phases 1–3. Phases 4–6
+built (#20–#29), except 5.5 (a decision per repository; none made) and the optional `act`
+backend (5.6). Open: P0.6 (the user's), spikes 0.1b,
+0.2's measurement and 0.6, and the exit checks that need weeks of real use.** Phase 2's to phase
+5's exit checks run on real data once a repository opts in.
 Architecture: [architecture.md](architecture.md). Spikes: [spikes.md](spikes.md).
 
 Every phase can be switched off without breaking the phases before it. Each phase ends when its
@@ -29,9 +31,19 @@ built.
 - [x] Phase 1 — observation mode (#6, #8, #13)
 - [x] Phase 2 — resource accounting (#14, #15)
 - [x] Phase 3 — scheduling (end of v1) (#16, #17)
-- [ ] Phase 4 — enforcement
-- [ ] Phase 5 — CI routing
-- [ ] Phase 6 — dashboard
+- [ ] Phase 4 — enforcement (built; exit open: limits stable for two weeks)
+  - [x] 4.1 job memory limit, `mem_limit` (#21)
+  - [x] 4.2 `docker` and `wsl` backends with limits and a job label (#22)
+  - [x] 4.3 `gate_daemon_default` for gate classes; survivors reported (#23)
+  - [x] 4.4 long builds through `hub run` in the executor's instructions; the gate never nests in it (#29)
+- [ ] Phase 5 — CI routing (built; exit open: a month of local/cloud agreement per switched repository)
+  - [x] 5.1 `ci.mode`, `ci_role`, `hub ci plan`, `hub run --preflight` (#24)
+  - [x] 5.2 `hub publish-status` (#25); adding the context to `required_checks` is each profile owner's edit
+  - [x] 5.3 infra-only retry, history `retry` (#26)
+  - [x] 5.4 the deferral offer, `ci.defer_after_min` (#27)
+  - [ ] 5.5 switching a repository to `cloud-first` — the template is [cloud-first-decision.md](cloud-first-decision.md); no repository switched
+  - [ ] 5.6 `act` backend (optional) — not built
+- [x] Phase 6 — dashboard: `lipok_hub_report.py` (#20), reached as `hub report` (#28)
 
 ## Phase 0 — spikes (read-only, throwaway scripts)
 
@@ -184,7 +196,20 @@ Goal: a job cannot take more than it reserved.
    `worker.md` / `item.md`, with a test or check behind every rule).
 
 Exit: no job killed for its limit that would have passed (each kill reviewed); limits stable for
-two weeks.
+two weeks. **Open** (needs real use).
+
+Built: 1 as `mem_limit` (`"auto"` = the job's `commit_gb` + hub.json's `mem_limit_margin_gb`,
+default 2; or GB): the Windows Job Object limit, a cgroup v2 child on Linux only where the runner
+can create one (otherwise a named skip line), the kill recorded as verdict `KILLED`, reason
+`memory-limit` (#21). 2 as the `docker` backend (`--label lipok.job=<id>`, `--memory`, `--cpus`
+added to the job's `docker run`) and the `wsl` backend (`distro`; a `systemd-run --user --scope`
+unit with `MemoryMax` and `CPUQuota` where systemd answers, else a named skip), recorded as
+`backend_limit` (#22). 3 as hub.json's `gate_daemon_default` for jobs of the gate classes that
+declare no `daemon_policy`, plus a report of the processes that outlive a job's root
+(`survivors`) (#23). 4 in `references/item.md`, "Long builds through the hub", and
+`references/worker.md`, step 4.1 (#29). Not built: a memory limit for a job in a delegated Linux
+session; reading an OOM back from docker or systemd; a sweep of cgroups or labelled containers
+left by a crashed run.
 
 ## Phase 5 — CI routing
 
@@ -202,13 +227,31 @@ Goal: run each check where it is cheapest and still trusted.
    CI result.
 
 Exit: for each switched repository, a month in which no PR merged green locally and red in the
-cloud, or the other way round, without a known cause.
+cloud, or the other way round, without a known cause. **Open**: no repository has switched; the
+record of that month is part of [cloud-first-decision.md](cloud-first-decision.md).
+
+Built: 1 as `ci.mode` with each job's `ci_role` (`preflight`, `platform`, `portable`), `hub ci
+plan` and `hub run --preflight` (#24). 2 as `hub publish-status <job> --repo R --record …
+[--publish]`: dry-run by default, it trusts a `gate-run` record only through `verify-pr`'s own
+record check with the Lipok profile's gate hash at the record's commit, and the record's
+`job_name` must be the job (#25). 3 as an infra-only re-run, matched against the Lipok profile's
+`infra_failures`, recorded as history `retry` (#26). 4 as `ci.defer_after_min`: a `HUB RUN
+OFFER` line for a queued portable job of a `hybrid` repository, recorded as `offer`
+(the queue entry also as `wait_estimate`); the job keeps waiting (#27). 5 is a decision record per repository:
+[cloud-first-decision.md](cloud-first-decision.md); the hub never switches a mode by itself. 6 is
+not built.
 
 ## Phase 6 — dashboard
 
 `hub report --html`: a static page with jobs, waits, durations, failures by reason, weight drift,
 the MCP footprint and machine pressure over time. No server; regenerated by `hub report` or by the
 hourly sample.
+
+Built: `lipok_hub_report.py` (#20), reached as `hub report --html --out FILE [--days N] [--json]`
+(#28). The page groups runs by repo and class, waits and durations per class, and drift per class
+and job. Regenerating it from the hourly sample is not built: run `hub report` (by hand or from
+the same scheduled task). History lines carry no vector, so drift for a job without a ledger
+entry compares against the class preset.
 
 ## Risks found while preparing this plan
 
