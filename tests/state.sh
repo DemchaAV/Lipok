@@ -583,6 +583,14 @@ if check == "import-fixtures":   # <fixtures dir> <work dir>
     # headings indented up to three spaces count (CommonMark); four is not a heading
     text = "  ## Progress\n- [ ] A\n    ## Not a heading\n- [ ] B\n   ## Next\n- [ ] C\n"
     assert [e["title"] for e in m.parse_checklist(text)] == ["A", "B"]
+    # a bare "##" is an empty heading: it ends the section too
+    assert [e["title"] for e in m.parse_checklist("## Progress\n- [ ] A\n##\n- [ ] B\n")] == ["A"]
+    try:   # a lone carriage return inside an item line is the checklist's fault
+        m.parse_checklist("## Progress\n- [ ] a\rb\n")
+    except m.Refused as e:
+        assert e.reason == "bad checklist", e
+    else:
+        raise AssertionError("a CR inside a title")
     # a fence closes only on the same character: a ``` inside ~~~ does not end it
     text = ("## Progress\n~~~\n- [ ] In\n```\n- [ ] Still in\n~~~ not a close\n~~~~\n- [ ] Out\n"
             "```text\n# not the end\n```\n- [ ] Out two\n")
@@ -663,6 +671,18 @@ elif check == "import-crash":   # <fixtures dir> <work dir>
     os.makedirs(os.path.dirname(changed), exist_ok=True)
     open(changed, "w", encoding="utf-8").write("## Progress\n- [ ] Stage one renamed\n")
     refused("source changed", m.import_plan, REPO, "t1", changed, home=home)
+    # a child added to the file under a parent the cut import already marked [x]: imported
+    home = os.path.join(w, "crash-grown")
+    H = home
+    grown = os.path.join(w, "grown", "nested.md")
+    os.makedirs(os.path.dirname(grown), exist_ok=True)
+    fresh(home, plan=grown)
+    open(m.events_path(REPO, "t1", home), "wb").write(b"\n".join(full[:13]) + b"\n")   # 2 merged
+    src = open(os.path.join(fx, "nested.md"), "rb").read()
+    open(grown, "wb").write(src.replace(b"\t- [x] Tabbed step\n", b"\t- [x] Tabbed step\n\t- [ ] Added since\n"))
+    m.add(REPO, "t1", "3", "Later", home=home)
+    it = items(same(home))
+    assert (it["2.2"]["title"], it["2.2"]["status"], it["3.1"]["title"]) == ("Added since", "pending", "Later"), it
 elif check == "auto-import":   # <fixtures dir> <work dir>
     fx, w = args
     home = os.path.join(w, "auto")

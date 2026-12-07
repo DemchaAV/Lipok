@@ -198,7 +198,8 @@ replays, and the last event wins.
   no event that undoes it. The repair is by hand — remove the line from the log and replay — and
   is not supported by any command.
 - **`item.added` is refused** under a `merged` or `dropped` parent (a final item takes no new
-  children), when a `deps` id does not exist or is `dropped` (a merged dep is satisfied, a
+  children; an import's own lines are exempt, so a finished stage of a checklist keeps its
+  sub-items), when a `deps` id does not exist or is `dropped` (a merged dep is satisfied, a
   dropped one never will be), or when its id is not the next free one (Ids, below) or is taken.
   A new item names no dep that could lead back to it (none depends on it yet); a dep on its own
   id is refused as a cycle.
@@ -524,7 +525,10 @@ writer that holds both takes `plan.json.lock` first; none takes `task.json.lock`
 `plan.json.lock`. While `add` waits for `task.json.lock` (up to 30 s, if another writer holds
 it that long) it holds the plan's lock, and other writers of the task wait with it. An
 `item.added` written through `emit` raises `plan_version` the same way; every other event leaves
-`task.json` alone.
+`task.json` alone (`item.edited` and `item.dropped` included). `plan_version` is a counter
+these writers raise; a writer that sets it to a number it read earlier (`task-set
+plan_version=N`) can overwrite a raise made in between, so it is raised, not set, once the
+state is wired in.
 
 | Name | Does |
 |---|---|
@@ -551,7 +555,7 @@ lock. Every refusal is a `Refused` with one of these reasons, and nothing is app
 | Reason | When |
 |---|---|
 | `unknown event`, `unknown field` | a name or a field the vocabulary does not have, or a field the event does not carry |
-| `bad field` | a field of the wrong type, a bad `role`, `session`, repo or task, `pending` or another unknown status for `set_status` (or an `id` among its fields), `plan.imported`, a `source` on `item.added` or `migrated` given to `emit`, `add` or `set_status`, a `plan.imported` whose `source` is not null exactly when `items` is 0 |
+| `bad field` | a field of the wrong type, a bad `role`, `session`, repo or task, `pending` or another unknown status for `set_status` (or an `id` among its fields), a `plan.imported` (with its required fields; without them `missing field` comes first), a `source` on `item.added` or `migrated` given to `emit`, `add` or `set_status`, a `plan.imported` whose `source` is not null exactly when `items` is 0 |
 | `missing field` | a required field (the vocabulary) left out of an event that is not migrated |
 | `no such task` | the task's folder does not exist (it is never created by a write) |
 | `bad task.json` | `task.json` is there but not a JSON object (the import reads its `plan`, `add` raises its `plan_version`) |

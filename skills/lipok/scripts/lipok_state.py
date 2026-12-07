@@ -825,7 +825,8 @@ class _State:
 def _check(state, rec, imported=False):
     """Refuse `rec` when the writer's rules (schema.md, "Transitions" and "Ids") do not allow it
     in `state`. Migrated records are exempt. `imported`: an item.added of an import, whose id
-    comes from the checklist (new and under an existing parent, not the next free one)."""
+    comes from the checklist (new, under an existing parent, which may be final: a finished
+    stage of the checklist, or one an unfinished import already marked; not the next free id)."""
     if rec.get("migrated") is True:
         return
     name, items = rec["event"], state.items
@@ -848,7 +849,7 @@ def _check(state, rec, imported=False):
         if parent is not None:
             if parent not in items:
                 raise Refused("no such item", f"parent {parent}")
-            if items[parent]["status"] in FINAL:
+            if items[parent]["status"] in FINAL and not imported:   # a checklist's [x] parent
                 raise Refused("final parent", f"{parent} is {items[parent]['status']}")
         if not imported and item_id != state.next_id(parent):
             raise Refused("not next id", f"{item_id}; the next under "
@@ -1138,7 +1139,7 @@ def _fences(lines):
             yield n, line, True
         else:
             yield n, line, False
-END_RE = re.compile(r"[ ]{0,3}#{1,2}[ \t]")
+END_RE = re.compile(r"[ ]{0,3}#{1,2}(?:[ \t]|$)")
 ITEM_LINE_RE = re.compile(r"([ \t]*)[-*+][ \t]+\[([ ~>xX])\][ \t]+(.*?)[ \t]*")
 NUMBER_RE = re.compile(r"([1-9][0-9]*(?:\.[1-9][0-9]*)*)([.):])?[ \t]+(\S.*)")
 
@@ -1195,6 +1196,8 @@ def parse_checklist(text):
             item_id, title = f"{prefix}{max(last, default=0) + 1}", body
         if not title:
             raise Refused("bad checklist", f"line {n + 1}: an empty title")
+        if "\r" in title:
+            raise Refused("bad checklist", f"line {n + 1}: a carriage return inside the line")
         if item_id in ids:
             raise Refused("bad checklist", f"line {n + 1}: id {item_id} twice")
         ids.add(item_id)
