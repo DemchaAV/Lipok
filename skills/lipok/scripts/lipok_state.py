@@ -58,6 +58,7 @@ REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 TASK_RE = re.compile(r"t[1-9][0-9]*")
 NAME_RE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*")   # a session id as a file name
 RESERVED_RE = re.compile(r"(?i)con|prn|aux|nul|com[0-9]|lpt[0-9]")   # Windows device names
+GLUE_RE = re.compile(rb'\{[ \t]*"')   # where a glued record can start (read_events)
 TS_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 
 
@@ -114,18 +115,17 @@ def append_line(path, line):
 
     ValueError for a line that holds a newline or a carriage return, or that is longer than
     MAX_LINE bytes with its newline: one line is one record, and a write that small is not split
-    by a local file system. A file whose last byte is not a newline ends in a torn line (a writer
-    killed mid-write): the write then starts with a newline, so the new record stays a line of
-    its own. Two writers that both see the torn end add one blank line between them, which
-    readers skip. OSError for a failed or short write (tests fake os.write on POSIX and
-    kernel32's WriteFile on Windows to reach it; a real short write is not provoked)."""
+    by a local file system. It writes exactly those bytes and reads nothing first: a check of the
+    file's last byte races with another writer's append still in flight, so a torn end left by
+    a writer killed mid-write is not repaired here. The next record is then glued onto that
+    fragment, and read_events recovers it (stats "glued"). OSError for a failed or short write
+    (tests fake os.write on POSIX and kernel32's WriteFile on Windows to reach it; a real short
+    write is not provoked)."""
     if not isinstance(line, str) or "\n" in line or "\r" in line:
         raise ValueError("append_line: one line, no newline or carriage return")
     data = (line + "\n").encode("utf-8")
     if len(data) > MAX_LINE:
         raise ValueError(f"append_line: {len(data)} bytes, more than {MAX_LINE}")
-    if _torn_end(path):
-        data = b"\n" + data
     if sys.platform != "win32":
         fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
         try:
@@ -158,19 +158,6 @@ def append_line(path, line):
             raise OSError(f"short write: {done.value} of {len(data)} bytes")
     finally:
         k32.CloseHandle(handle)
-
-
-def _torn_end(path):
-    """True when `path` exists, is not empty and its last byte is not a newline."""
-    try:
-        with open(path, "rb") as f:
-            f.seek(0, os.SEEK_END)
-            if f.tell() == 0:
-                return False
-            f.seek(-1, os.SEEK_END)
-            return f.read(1) != b"\n"
-    except FileNotFoundError:
-        return False
 
 
 # ---------------------------------------------------------------- reading
@@ -206,13 +193,18 @@ def is_schema1(rec):
 
 def read_events(path):
     """Read a task log. Returns (records, stats): the schema-1 records in file order, and
-    {"lines", "records", "blank", "invalid", "other_schema", "torn"} counts.
+    {"lines", "records", "blank", "invalid", "other_schema", "torn", "glued"} counts.
 
-    A last line without its newline is torn (its writer died mid-write) and counted in "torn",
-    whatever it holds. A line that is not UTF-8 JSON of an object with a string "event" and a
-    string "ts" is "invalid"; an object whose schema is not 1 is "other_schema". Neither stops
-    the read. A missing file is no records. Other OSError (unreadable) propagates."""
-    stats = {"lines": 0, "records": 0, "blank": 0, "invalid": 0, "other_schema": 0, "torn": 0}
+    A last line without its newline is torn (its writer died mid-write, or is still writing) and
+    counted in "torn", whatever it holds. A line that is not JSON but ends in a JSON object
+    starting at a later '{"' is "glued": a torn fragment with the next append written onto it.
+    The object at its end (from the first such '{' whose rest parses) is read as a line of its own,
+    and so is the fragment when it is a whole object itself; a fragment that is not is lost.
+    A line that is not UTF-8 JSON of an object with a string "event" and a string "ts" is
+    "invalid"; an object whose schema is not 1 is "other_schema". None of these stops the read.
+    A missing file is no records. Other OSError (unreadable) propagates."""
+    stats = {"lines": 0, "records": 0, "blank": 0, "invalid": 0, "other_schema": 0, "torn": 0,
+             "glued": 0}
     try:
         data = pathlib.Path(path).read_bytes()
     except FileNotFoundError:
@@ -220,16 +212,8 @@ def read_events(path):
     parts = data.split(b"\n")
     tail = parts.pop()   # after the last newline: b"" when the file ends whole
     records = []
-    for raw in parts:
-        stats["lines"] += 1
-        if not raw.strip():
-            stats["blank"] += 1
-            continue
-        try:
-            rec = parse_json(raw.decode("utf-8"))
-        except (UnicodeDecodeError, ValueError):
-            stats["invalid"] += 1
-            continue
+
+    def keep(rec):
         if not isinstance(rec, dict):
             stats["invalid"] += 1
         elif not is_schema1(rec):
@@ -238,11 +222,50 @@ def read_events(path):
             stats["invalid"] += 1
         else:
             records.append(rec)
+
+    for raw in parts:
+        stats["lines"] += 1
+        if not raw.strip():
+            stats["blank"] += 1
+            continue
+        try:
+            rec = parse_json(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            split = _unglue(raw)
+            if split is None:
+                stats["invalid"] += 1
+            else:
+                stats["glued"] += 1
+                for rec in split:
+                    keep(rec)
+            continue
+        keep(rec)
     if tail:
         stats["lines"] += 1
         stats["torn"] += 1
     stats["records"] = len(records)
     return records, stats
+
+
+def _unglue(raw):
+    """[fragment object, glued object] or [glued object] for a line that is a torn fragment
+    with a whole JSON object appended to it; None when no such object ends the line. Only lines
+    no longer than two records are tried: a fragment is shorter than one. A record has keys, so
+    only a '{' followed by a quote (spaces between allowed) can start it."""
+    if len(raw) > 2 * MAX_LINE:
+        return None
+    for start in GLUE_RE.finditer(raw, 1):
+        i = start.start()
+        try:
+            last = parse_json(raw[i:].decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            continue
+        try:
+            first = parse_json(raw[:i].decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            return [last]
+        return [first, last] if isinstance(first, dict) else [last]
+    return None
 
 
 # ---------------------------------------------------------------- replay
@@ -525,7 +548,8 @@ def main(argv):
             _out(dump_plan(replay(records, task)))
         else:
             print("EVENTS " + " ".join(f"{k}={stats[k]}" for k in
-                                       ("lines", "records", "blank", "invalid", "other_schema", "torn")))
+                                       ("lines", "records", "blank", "invalid", "other_schema", "torn",
+                                        "glued")))
         return 0
     if argv == ["sessions"]:
         try:

@@ -4,8 +4,9 @@
 # unknown fields and records of other schemas are skipped and counted; replay is in file order,
 # deterministic and byte-stable (two replays, a replay of a copied log and the committed
 # plan.json agree); every rule of replay that ignores an event; sessions; paths under
-# LIPOK_HOME; append_line's limits, its torn-end repair, and two processes appending 1000 lines
-# each to one file with no line lost or torn; the module loads alone under -I.
+# LIPOK_HOME; append_line's limits, a record appended onto a torn end read back from the glued
+# line, and two processes appending 1000 lines each to one file with no line lost, torn or
+# blank; the module loads alone under -I.
 # The fixture log also holds events a writer refuses but replay applies (id `5` added after `3`,
 # not the next free id; `item.blocked` on item 2 and `item.decision` on item 3.1 while they are
 # `pending`): replay checks no writer rule, and these are not examples of legal transitions.
@@ -68,7 +69,8 @@ if check == "top-imports":
         assert set(names) <= allowed, names
 elif check == "fixture-events":
     recs, st = m.read_events(args[0])
-    assert st == {"lines": 35, "records": 29, "blank": 1, "invalid": 1, "other_schema": 3, "torn": 1}, st
+    assert st == {"lines": 35, "records": 29, "blank": 1, "invalid": 1, "other_schema": 3, "torn": 1,
+                  "glued": 0}, st
     assert all(m.is_schema1(r) for r in recs) and len(recs) == 29
     assert recs[0]["event"] == "task.created" and recs[-1]["event"] == "session.seen", recs[-1]
 elif check == "fixture-plan":
@@ -130,10 +132,21 @@ elif check == "invalid-lines":
     before = open(p, "rb").read()
     recs, st = m.read_events(p)
     assert len(recs) == 1 and st == {"lines": 11, "records": 1, "blank": 1, "invalid": 9,
-                                     "other_schema": 0, "torn": 0}, st
+                                     "other_schema": 0, "torn": 0, "glued": 0}, st
     assert open(p, "rb").read() == before   # a reader never writes
     assert m.read_events(os.path.join(d, "missing.jsonl")) == ([], {"lines": 0, "records": 0,
-        "blank": 0, "invalid": 0, "other_schema": 0, "torn": 0})
+        "blank": 0, "invalid": 0, "other_schema": 0, "torn": 0, "glued": 0})
+    # a line that ends in an object after a later "{" is glued; that object is read as a line
+    q = os.path.join(d, "glued.jsonl")
+    write(q, ['{"schema": 1, "ts": "x", "ev' + json.dumps(ev("item.added", id="1", title="A")),
+              'junk {"schema": 1, "a": 1}', '{"cut": "{" ' + json.dumps(ev("item.added", id="2", title="{B}")),
+              "{" * 9000 + json.dumps(ev("item.added", id="3", title="C")), '{"a": 1} [2]',
+              '{"a": {"b": 1, ' + json.dumps(ev("item.added", id="4", title="D")),
+              '{"cut' + '{ 	' + json.dumps(ev("item.added", id="5", title="E"))[1:]])
+    recs, st = m.read_events(q)
+    assert [r["id"] for r in recs] == ["1", "2", "4", "5"], recs
+    assert st == {"lines": 7, "records": 4, "blank": 0, "invalid": 3, "other_schema": 0,
+                  "torn": 0, "glued": 5}, st
 elif check == "torn":
     d = args[0]
     p = os.path.join(d, "torn.jsonl")
@@ -147,18 +160,22 @@ elif check == "torn":
         f.write(json.dumps(ev("item.added", id="2", title="B")).encode())
     recs, st = m.read_events(q)
     assert [r["id"] for r in recs] == ["1"] and st["torn"] == 1, st
-    # ... and once the next append ends it, that whole object is a record like any other
+    # ... the next append is glued onto it, and both whole objects are read back from that line
+    size = os.path.getsize(q)
     m.append_line(q, json.dumps(ev("session.seen")))
+    assert open(q, "rb").read()[size:size + 1] == b"{"   # append_line writes no repair newline
     recs, st = m.read_events(q)
-    assert [r["event"] for r in recs] == ["item.added", "item.added", "session.seen"] and st["torn"] == 0, st
-    # the next append starts on a line of its own; the fragment is then one invalid line
+    assert [r["event"] for r in recs] == ["item.added", "item.added", "session.seen"], recs
+    assert st["torn"] == 0 and st["glued"] == 1 and st["lines"] == 2 and st["invalid"] == 0, st
+    # a cut fragment is lost; the record glued onto it is read, and replay applies it
     m.append_line(p, json.dumps(ev("item.dropped", id="2")))
     recs, st = m.read_events(p)
-    assert st["torn"] == 0 and st["invalid"] == 2 and len(recs) == 30, st
+    assert st["torn"] == 0 and st["glued"] == 1 and st["invalid"] == 1 and len(recs) == 30, st
+    assert st["lines"] == 35 and st["blank"] == 1, st
     assert recs[-1]["event"] == "item.dropped" and R(recs)["items"][1]["status"] == "dropped"
-    m.append_line(p, json.dumps(ev("item.dropped", id="3")))   # a whole end: no blank line added
+    m.append_line(p, json.dumps(ev("item.dropped", id="3")))   # a whole end: a line of its own
     recs, st2 = m.read_events(p)
-    assert st2["blank"] == st["blank"] and len(recs) == 31, st2
+    assert st2["blank"] == 1 and st2["glued"] == 1 and st2["lines"] == 36 and len(recs) == 31, st2
 elif check == "file-order":
     # file order, not ts: the later line wins although its ts is earlier
     a = BASE + [ev("item.ready", id="1", ts="2026-12-02T00:00:00Z"),
@@ -373,8 +390,9 @@ elif check == "append-concurrent":
                                f, str(w), str(n)]) for w in range(2)]
     assert all(p.wait() == 0 for p in procs)
     recs, st = m.read_events(f)
+    # append_line reads nothing before it writes, so no blank line and no glued line, ever
     assert st == {"lines": 2 * n, "records": 2 * n, "blank": 0, "invalid": 0, "other_schema": 0,
-                  "torn": 0}, st
+                  "torn": 0, "glued": 0}, st
     seen = {(r["w"], r["i"]) for r in recs}
     assert len(seen) == 2 * n and seen == {(str(w), i) for w in range(2) for i in range(n)}
     for w in "01":   # each writer's lines arrive in its own order
@@ -441,8 +459,8 @@ t cli-replay-task 0 "" -- cmp "$T/replay4.json" "$PLAN"
 t cli-replay-other-task 0 '  "task": "t2",' -- sh -c '"$@" | grep "\"task\""' _ "${S[@]}" replay "$LOG" --task t2
 t cli-replay-bad-task 2 "USAGE --task must be t<n>" -- "${S[@]}" replay "$LOG" --task x1
 t cli-replay-no-task 2 "USAGE replay: the log's folder is not t<n>; name the task with --task T" -- "${S[@]}" replay "$T/a b/events.jsonl"
-t cli-events 0 "EVENTS lines=35 records=29 blank=1 invalid=1 other_schema=3 torn=1" -- "${S[@]}" events "$LOG"
-t cli-events-missing 0 "EVENTS lines=0 records=0 blank=0 invalid=0 other_schema=0 torn=0" -- "${S[@]}" events "$T/none.jsonl"
+t cli-events 0 "EVENTS lines=35 records=29 blank=1 invalid=1 other_schema=3 torn=1 glued=0" -- "${S[@]}" events "$LOG"
+t cli-events-missing 0 "EVENTS lines=0 records=0 blank=0 invalid=0 other_schema=0 torn=0 glued=0" -- "${S[@]}" events "$T/none.jsonl"
 t cli-plan 0 "PLAN items=5" -- "${S[@]}" plan "$PLAN"
 t cli-plan-missing 1 "ERROR $T/none.json: missing" -- "${S[@]}" plan "$T/none.json"
 t cli-plan-nonascii 1 "ERROR $T/\\xe9.json: missing" -- "${S[@]}" plan "$T/é.json"

@@ -46,11 +46,27 @@ Each event names its session, so a per-session view is a filter.
 ## Events (`events.jsonl`)
 
 One JSON object per line, UTF-8, LF. Each line is written by `append_line`: one write of at most
-4096 bytes with its newline (plus one leading newline when it repairs a torn end, below), so
-concurrent writers never interleave or split a line. A line with a newline or carriage return in
-it, or a longer one, is refused before anything is written. `lipok_state.append_line` is the
-canonical writer of these logs: it is the hub's `append_line` algorithm plus the line checks and
-the torn-end repair, and the hub's own copy, for its own files, does not have to follow it.
+4096 bytes with its newline, so concurrent writers never interleave or split a line. A line with
+a newline or carriage return in it, or a longer one, is refused before anything is written.
+`lipok_state.append_line` is the canonical writer of these logs: it is the hub's `append_line`
+algorithm plus the line checks, and the hub's own copy, for its own files, does not have to
+follow it.
+
+**What `append_line` promises.** It writes the caller's line and one newline, those bytes only,
+and reads nothing before it writes; it takes no lock. Any number of processes appending at once
+leave exactly one line per call, each whole, none lost, and no blank line between them (the
+tests run two processes × 1000 lines on Linux and Windows and require exactly 2000 lines, 2000
+records and 0 blank, invalid, torn and glued lines).
+
+It does not repair a torn end (a writer killed mid-write, below). A repair would read the
+file's last byte and start its own write with a newline when that byte is not one; but that read
+races with another process's append still in flight — on Linux a reader can see only part of
+another process's append, its last byte not yet a newline — so ordinary concurrent appends would add a
+blank line whenever the race hits (measured: 25 to 97 blank lines in 2000 appends). A repair
+made reliable would need one exclusive lock that every appender takes, which gives up the
+lock-free append for a case that only a crash produces. The reader handles that case instead:
+the next record is written onto the fragment, and `read_events` reads it back from the glued
+line (Reader rules).
 
 Fields every event has:
 
@@ -364,11 +380,23 @@ not session files.
 ## Reader rules for the log
 
 - A **torn last line** — the file does not end with a newline, because its writer died
-  mid-write — is skipped and counted, whatever it holds. `append_line` that meets such an end
-  starts its own write with a newline, so the next record stays whole; two writers meeting it at
-  once leave one blank line, which readers skip. The fragment is then an ordinary line: invalid
-  when it is cut short, and a record like any other in the rare case that only its newline was
-  missing.
+  mid-write or is still writing (a reader running beside an append can see part of it) — is
+  skipped and counted (`torn`), whatever it holds. One `torn` is not proof of a crash; the same
+  line read again later may be whole.
+- After a crash the next append is written onto the fragment, so the line becomes the fragment
+  and a whole record: a **glued** line. A line that is not JSON is read as glued when, from some
+  `{` after its first byte that a quote follows (spaces between allowed: a record has keys), the
+  rest of the line is one JSON object; the first such `{` splits it. The object after the split
+  is read as a line of its own (a record, another schema or invalid, as for any line), and so is
+  the fragment before it when it is a whole object itself (only its newline was missing); a
+  fragment cut short is lost, and the line counts once in `glued`. Lines longer than 8192 bytes
+  (two records) are not split: they are invalid. The split never starts inside the fragment
+  when the record's first key starts with a letter, as every event's does: the record's opening
+  `{` would then sit inside a string of the fragment, closed by the record's first quote and
+  followed by a letter where JSON wants `:`, `,` or `}`; or in a value position, where the
+  record closes itself and leaves the fragment's own `{` open; anywhere else it is a syntax
+  error at once. A crash therefore costs the record being written, not the next one — unless a
+  second crash leaves another fragment on the same line and the line grows past 8192 bytes.
 - A line that is not UTF-8 JSON of an object with a string `event` and a string `ts` is
   **invalid**: skipped and counted (a byte-order mark before the first line makes it invalid; the
   writer never writes one). A record of another schema is skipped and counted. Blank lines are
@@ -385,8 +413,8 @@ Standard library only; it imports nothing from `lipok.py` and loads on its own.
 | `task_dir(repo, task, home=None)` | `<home>/projects/<owner>-<repo>/tasks/<task>`; `ValueError` for a repo that is not `owner/name` or a task that is not `t<n>` |
 | `events_path(repo, task, home=None)`, `plan_path(…)` | that folder's `events.jsonl`, `plan.json` |
 | `sessions_dir(home=None)`, `session_path(id, home=None)` | `<home>/sessions`, `<home>/sessions/<id>.json`; `ValueError` for an id the Sessions rules refuse |
-| `append_line(path, line)` | `None`; one write as above; `ValueError` for a newline, a carriage return or more than 4096 bytes; `OSError` for a failed or short write |
-| `read_events(path)` | `(records, stats)`: the schema-1 records in file order; `stats` = `{"lines", "records", "blank", "invalid", "other_schema", "torn"}`. `OSError` other than a missing file propagates |
+| `append_line(path, line)` | `None`; one write of the line and its newline, nothing read first, no blank line ever added (as above); `ValueError` for a newline, a carriage return or more than 4096 bytes; `OSError` for a failed or short write |
+| `read_events(path)` | `(records, stats)`: the schema-1 records in file order, those read back from glued lines included; `stats` = `{"lines", "records", "blank", "invalid", "other_schema", "torn", "glued"}`: counts of lines, except that an object read back from a glued line is counted again in `records`, `other_schema` or `invalid`. `OSError` other than a missing file propagates |
 | `replay(records, task)` | the plan of `task` (required: the log's folder names it) as a dict, as above; `records` are dicts, as `read_events` returns them; `ValueError` for a `task` that is not `t<n>` |
 | `dump_plan(plan)` | its canonical text (a `str`, ASCII, ending in `\n`) |
 | `load_plan(path)` | `(plan, None)` for a schema-1 `plan.json`; `(None, why)` when missing, unreadable, not JSON, another schema, or without an `items` list of objects or a non-negative integer `events` |
