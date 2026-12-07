@@ -75,7 +75,7 @@ every task. Design: [docs/resource-hub/](docs/resource-hub/architecture.md).
   class (`heavy-emulator`, `build-gate`, `vm-gate`) without one of its own. Processes that outlive
   a job's root are reported (`HUB RUN survivor …`, history `survivors`, `hub why`): those in the
   job's tree end with it, the others are never signalled (on Linux a
-  job in its own cgroup ends them with it); `daemon_policy: keep` does not keep the
+  job in its own cgroup ends them with it, where the kernel has `cgroup.kill`); `daemon_policy: keep` does not keep the
   job's own processes. The runner gains `members()`.
 
 ### Resource hub — CI routing

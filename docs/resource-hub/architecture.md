@@ -259,7 +259,8 @@ reservation is live, and holds the scheduler closed while it runs, so its number
 - **Survivors.** When a job's root exits by itself, `hub run` lists the processes still running
   before it ends the tree: those in the job's own tree (its Job Object, or its process group) are
   provably the job's and end with it; one an earlier sample saw in the tree that has left it (a
-  POSIX descendant that called `setsid()`) is reported, never signalled (on Linux, a job in its own cgroup ends it with that cgroup). One `HUB RUN survivor …`
+  POSIX descendant that called `setsid()`) is reported, never signalled (on Linux, a job in its own cgroup ends it with that cgroup, where the kernel has
+  `cgroup.kill`). One `HUB RUN survivor …`
   line each on stderr, and the history line carries `survivors` `[{pid, name, start, in_job,
   killed}]`; `hub why` counts them.
 - **Daemons.** A gate that must not leave a build-tool daemon behind runs with a `daemon_policy`:
@@ -425,7 +426,7 @@ The route of a job follows from the two:
 - **`hub run --repo R --preflight [--out DIR] [--priority P]`** runs every `preflight` job in name
   order, one `hub run` each (the same admission, locks, ledger and history), and stops at the
   first that does not pass: last line `PREFLIGHT PASS <n>` (exit 0), `PREFLIGHT FAIL <job>
-  <verdict>` with that run's exit code, or `PREFLIGHT STOPPED <job> <verdict>` (exit 6) after a stop
+  <verdict>` (the verdict may be `NOT RECORDED`) with that run's exit code, or `PREFLIGHT STOPPED <job> <verdict>` (exit 6) after a stop
   request; a run that exits 0 without a PASS line ends it with exit 1. It reads `ci_role` only, with or without `ci`; no job marked preflight is
   `NO PREFLIGHT JOBS <path>` (exit 3). A `hub run --job J` whose route is cloud still runs, since
   the caller chose it, after one stderr line `HUB RUN ci: job J is left to cloud CI in mode M`.
@@ -500,7 +501,8 @@ cannot be read on this OS is `{"available": false, "reason": …}`, and the comm
   commit against the job's own ledger vector where one exists, else the class preset; ad-hoc runs
   left out); the MCP footprint from `--processes` samples; machine pressure over time. Each
   section says "no data" when its source is empty. It is a file, not a server, and it writes
-  nothing else. `--json` prints the computed record. Last line `REPORT <path>` (exit 0); nothing in
+  nothing else. `--json` prints the computed record. With `--html` the last line is `REPORT <path>` (exit
+  0); nothing in
   range is `NOTHING TO REPORT …` (exit 3, no file); an `--out` that is a folder or lies inside the
   hub folder is `REFUSED` (exit 4). Drift for a job with no ledger entry compares against the
   class preset, since history lines carry no vector, so a hub.json override can read as drift.
@@ -693,7 +695,7 @@ written; its own lines go to stderr, so
 `hub run … > f 2>&1` ends with the job's last line. A code alone is not enough (4 is also a
 refusal, 3 `NO HUB CONFIG` or `NO JOB`): the stderr line `HUB RUN <verdict> exit=<code> …`, or a
 refusal's last line, names what happened. `hub run --preflight` ends `PREFLIGHT PASS <n>` (exit
-0), `PREFLIGHT FAIL <job> <verdict>` (that run's exit code), `PREFLIGHT STOPPED <job> <verdict>`
+0), `PREFLIGHT FAIL <job> <verdict|NOT RECORDED>` (that run's exit code), `PREFLIGHT STOPPED <job> <verdict>`
 (exit 6) or `NO PREFLIGHT JOBS <path>` (exit 3). `--priority` names one of `machine.json`'s
 priorities and matters only under admission (a record-only run ignores it with a warning).
 

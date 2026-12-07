@@ -159,7 +159,7 @@ a repository opts in with one file, `~/.lipok/projects/<owner>-<repo>/hub.json`,
   owner left, only with proof (a reservation: once its heartbeat stops).
 - **Enforce** — each opt-in per job or per file: a memory limit on the job's whole tree
   (`mem_limit`), killed with the named reason `memory-limit` where the OS can enforce it; `docker`
-  and `wsl` backends that get the limits and a job label; `gate_daemon_default` for gate jobs; a
+  and `wsl` backends that get the limits (docker a job label, wsl its own scope unit); `gate_daemon_default` for gate jobs; a
   report of processes that outlive a job's root. Lipok executors run long builds through
   `hub run` when the repository has a `hub.json`.
 - **Route CI** — with `ci` in `hub.json`: `ci.mode` (`cloud-first`, `hybrid`, `local-only`) and

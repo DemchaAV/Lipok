@@ -86,7 +86,8 @@ other way round, without a known cause. Every PR merged in the month is listed.
 
 ## 6. How to revert
 
-1. The owner edits hub.json's `ci.mode` back to `<old mode>` and restores `required_checks` and
+1. The owner edits hub.json's `ci.mode` back to `<old mode>` (or removes the `ci` object when §1
+   had none: `ci` alone also turns on retries and `publish-status`) and restores `required_checks` and
    `gate` in the Lipok profile to the "before" values above.
 2. `hub config-check --repo owner/name` ends `CONFIG OK`.
 3. `hub ci plan --repo owner/name` matches the output in §1 again.
