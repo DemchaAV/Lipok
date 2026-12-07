@@ -874,7 +874,9 @@ def stat_key(path):
 
 
 class Cache:
-    """What the served page reads from the state files, kept between requests: a task log's
+    """What the served page reads through lipok_state, kept between requests (the page's other
+    small files - task.json, lane states, chunk plans, report heads, the hub's ledger - are read
+    on each page load, which happens only on a change or a reload): a task log's
     records and counts with the offset read up to, each plan.json and session file parsed, and
     each replay. It stands in for lipok_state in build(): read_events, load_plan, replay and
     list_sessions keep lipok_state's signatures and results; every other name is lipok_state's
@@ -1043,8 +1045,9 @@ class Cache:
         return records, skipped
 
 class Watcher:
-    """The watched files, one stat pass per poll: every entry of sessions/, hub/ledger and
-    hub/queue, the newest two day files of hub/samples (the ones the page reads), projects/ and each project's tasks/ (--repo's only) on every
+    """The watched files, one stat pass per poll: every entry of every file in sessions/ (ended
+    ones included), hub/ledger, hub/queue and hub/machine.json, the newest two day files of
+    hub/samples (the ones the page reads), projects/ and each project's tasks/ (--repo's only) on every
     poll; and of each task folder (t<n>, --task's only) with its lanes/<N>/, chunks/<K>/ and
     chunks/<K>/reports/ - on every poll for a hot task (a file of it changed within HOT_SEC, or
     an open session file names it), on every COLD_EVERY-th poll for the others. A folder counts
@@ -1113,6 +1116,13 @@ class Watcher:
         self.entries(self.home / "sessions", top)
         for sub in ("ledger", "queue"):
             self.entries(self.home / "hub" / sub, top)
+        mj = self.home / "hub" / "machine.json"   # the queue's priorities
+        self.stats += 1
+        try:
+            s = os.stat(mj)
+            top.append((str(mj), s.st_size, s.st_mtime_ns))
+        except OSError:
+            pass
         try:   # samples: only the newest two day files, the ones the page reads
             days = sorted(n for n in os.listdir(self.home / "hub" / "samples") if SAMPLES_NAME.fullmatch(n))
         except OSError:
@@ -1316,7 +1326,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
         try:
             gen = srv.look()
             given = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("g", [])
-            seen = int(given[0]) if len(given) == 1 and given[0].isdigit() else gen
+            seen = int(given[0]) if len(given) == 1 and re.fullmatch(r"[0-9]{1,18}", given[0]) else gen
             quiet = time.monotonic()
             self.wfile.write(b"retry: 3000\n: ready\n\n"
                              + (b"event: changed\ndata: changed\n\n" if seen != gen else b""))

@@ -626,6 +626,9 @@ try:
         assert st_ == 200 and b == b"" and h["content-type"] == "text/event-stream", (st_, h)
         assert req(port, "GET", "/nope?t=" + tok)[0] == 404
         assert req(port, "GET", "/?t=" + urllib.parse.quote(tok) + "&other=1")[0] == 200
+        for g in ("%C2%B2", "x", "-1", "9" * 40):   # an odd generation: the stream still starts
+            c = Stream(port, tok, g)
+            c.close()
         out = finish(p)
         assert out.count(tok) == 1, "nothing logs a request: " + out
 
@@ -658,6 +661,7 @@ try:
         t1 = os.path.join(HOME, "projects", "acme-widgets", "tasks", "t1")
         for d in ("chunks/K1/notes", "chunks/K1/work/x", "chunks/K1/reports"):
             os.makedirs(os.path.join(t1, d))
+        os.makedirs(os.path.join(HOME, "hub"))
         before = set(files(HOME))
         p, url, port, tok = start(HOME)
         # a change between building a page and opening its stream is still sent
@@ -684,6 +688,7 @@ try:
         for what, act in (
                 ("events.jsonl", lambda: open(os.path.join(t1, "events.jsonl"), "a").write("\n")),
                 ("a session file", lambda: open(os.path.join(HOME, "sessions", "local_new.json"), "w").write("{}")),
+                ("hub/machine.json", lambda: open(os.path.join(HOME, "hub", "machine.json"), "w").write("{}")),
                 ("a report", lambda: open(os.path.join(t1, "chunks/K1/reports/r.md"), "w").write("STATUS: WORKING\n")),
                 ("plan.json removed", lambda: os.remove(os.path.join(t1, "plan.json")))):
             s.buf = b""
@@ -691,7 +696,7 @@ try:
             act()
             assert s.wait(lambda b: CHANGED in b, 10), "no changed after %s: %r" % (what, s.buf)
             took.append(time.monotonic() - t0)
-        made |= {"file sessions/local_new.json", "file projects/acme-widgets/tasks/t1/chunks/K1/reports/r.md"}
+        made |= {"file sessions/local_new.json", "file hub/machine.json", "file projects/acme-widgets/tasks/t1/chunks/K1/reports/r.md"}
         assert req(port, "GET", "/?t=" + tok)[0] == 200
         snap = files(HOME)
         time.sleep(1.5)   # the server keeps looking; it writes nothing
