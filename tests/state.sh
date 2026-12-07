@@ -1624,7 +1624,7 @@ elif check == "segments":   # <work dir>: the log rolls into segments past the l
     assert m.read_events_from(ep, end1 + 10)[2] is None   # shorter than the start: read it whole again
     assert m.read_events_from(ep, end1 - 3)[2] is None    # not a line start
     assert m.read_events_from(ep, end1, "0" * 64)[2] is None   # the bytes before the start changed
-    assert m.read_events_from(ep, end1, tail1, dict(starts1, **{"0": 0}))[2] == end1
+    assert m.read_events_from(ep, end1, tail1, {**starts1, max(starts1) + 5: end1})[2] is None   # a segment gone
     moved = dict(starts1)
     moved[max(moved)] += 1
     assert m.read_events_from(ep, end1, tail1, moved)[2] is None   # a segment starts elsewhere
