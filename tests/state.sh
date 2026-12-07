@@ -19,7 +19,14 @@
 # two processes running the same keyed commands, a migration's keyed records run twice);
 # plan.json built from its offset against a full replay, byte for byte, after a torn tail and a
 # crash between append and snapshot, and a full replay whenever the snapshot is missing, of
-# another shape or no longer describes the log (offset-mismatched); the write CLI.
+# another shape or no longer describes the log (offset-mismatched); the write CLI. Segments,
+# with a limit of a few hundred bytes: the log sealed into events.<n>.jsonl, read as one file
+# (the same records, counts and plan as the segments' concatenation); a write after a seal reads
+# only the new bytes; keys in a sealed segment stay taken; a crash before and after the rename;
+# a torn end not sealed; a reader overtaken by a seal reads again; a rename Windows refuses under
+# a reader; a record appended to a file after it was sealed, found by the next reader; lock-free
+# appends racing two sealing writers, none lost; read_events_from going on from its end across
+# seals, and its segment starts moved by a late record; emit on a log of 62 segments (TIMING).
 # The fixture log also holds events a writer refuses but replay applies (id `5` added after `3`,
 # not the next free id; `item.blocked` on item 2 and `item.decision` on item 3.1 while they are
 # `pending`): replay checks no writer rule, and these are not examples of legal transitions.
@@ -1515,6 +1522,456 @@ elif check == "cli":   # <work dir> <fixtures dir>: the write commands from a sh
         ("ready", 12, "local_w1", ["1", "2"], ["1.1"]), it["4"]
     recs, _ = m.read_events(m.events_path(REPO, "t1", home))
     assert recs[-1]["role"] == "user" and recs[-1]["session"] is None
+elif check == "segments":   # <work dir>: the log rolls into segments past the limit
+    w = args[0]
+    home = os.path.join(w, "segments")
+    H = home
+    td = fresh(home)
+    os.environ[m.SEGMENT_ENV] = "400"
+    ep, pp = m.events_path(REPO, "t1", home), m.plan_path(REPO, "t1", home)
+    assert m.segment_limit() == 400
+    for bad in ("0", "-5", "x", "", "4e2", "٣"):   # not a positive integer: the constant
+        os.environ[m.SEGMENT_ENV] = bad
+        assert m.segment_limit() == m.SEGMENT_LIMIT == 8 * 1024 * 1024, bad
+    os.environ[m.SEGMENT_ENV] = "400"
+
+    def sealed():
+        return sorted(int(n.split(".")[1]) for n in os.listdir(td) if m.SEGMENT_RE.fullmatch(n))
+
+    def whole_log():
+        return b"".join(open(p, "rb").read() for _n, p in m.log_segments(ep) if os.path.exists(p))
+    # rotation with a tiny limit: every sealed segment holds the limit or more and ends whole
+    m.add(REPO, "t1", None, "One", home=home, key="add:one")
+    # a log of one file: segment 0 and no base, as before segments; a base on segment 0 is not a
+    # snapshot this engine writes, so it is replayed in full
+    plan = same(home)
+    assert plan["log"]["segment"] == 0 and "base" not in plan["log"] and sealed() == []
+    one_file = json.loads(open(pp, "rb").read())
+    del one_file["log"]["plan"]
+    assert m.current_plan(REPO, "t1", home)[1] == "snapshot"
+    open(pp, "w", encoding="utf-8", newline="\n").write(m.dump_plan(dict(one_file, log=dict(one_file["log"], base=0))))
+    assert m.current_plan(REPO, "t1", home)[1] == "replayed"
+    m.rebuild(REPO, "t1", home)
+    m.set_status(REPO, "t1", "1", "handed_out", chunk="K1", lane=1, home=home)
+    m.set_status(REPO, "t1", "1", "working", home=home)
+    for i in range(29):
+        emit(home, "gate.passed", verdict=f"v{i}", key=f"gate:{i}")
+        plan = same(home)
+        assert plan["log"]["segment"] == m.log_segments(ep)[-1][0]
+        assert m.current_plan(REPO, "t1", home)[1] == "snapshot"
+    # a reader overtaken by a seal while it reads (no lock) reads again: never half the old layout
+    os.environ[m.SEGMENT_ENV] = "100000"
+    emit(home, "gate.passed", verdict="a live record", key="gate:29")
+    os.environ[m.SEGMENT_ENV] = "400"
+    want = m.read_events(ep)
+    real_read, hit = m._read_from, []
+
+    def sealing_read(p, start):
+        if not hit and os.path.basename(p) != "events.jsonl":   # mid-read: a writer seals the live file
+            hit.append(1)
+            os.rename(ep, os.path.join(td, f"events.{m.log_segments(ep)[-1][0]}.jsonl"))
+        return real_read(p, start)
+    m._read_from = sealing_read
+    try:
+        assert m.read_events(ep) == want and hit
+    finally:
+        m._read_from = real_read
+    m.rebuild(REPO, "t1", home)
+    nums = sealed()
+    assert nums == list(range(len(nums))) and len(nums) >= 5, nums
+    for n in nums:
+        b = open(os.path.join(td, f"events.{n}.jsonl"), "rb").read()
+        assert len(b) >= 400 and b.endswith(b"\n"), (n, len(b))
+    assert [n for n, _p in m.log_segments(ep)] == nums + [nums[-1] + 1]
+    assert m.log_segments(os.path.join(td, "other.jsonl")) == [(0, m.pathlib.Path(td, "other.jsonl"))]
+    plan = same(home)
+    assert plan["log"]["base"] + plan["log"]["offset"] == len(whole_log())
+    assert plan["events"] == 34 and len(plan["keys"]) == 31
+    # all segments read as one file: the same records, counts and plan as their concatenation
+    cat = os.path.join(w, "seg-cat", "t1")
+    os.makedirs(cat, exist_ok=True)
+    open(os.path.join(cat, "events.jsonl"), "wb").write(whole_log())
+    assert m.read_events(ep) == m.read_events(os.path.join(cat, "events.jsonl"))
+    one = m.replay_log(os.path.join(cat, "events.jsonl"), "t1")
+    seg = m.replay_log(ep, "t1")
+    assert one["log"]["segment"] == 0 and "base" not in one["log"]
+    assert one["log"]["offset"] == seg["log"]["base"] + seg["log"]["offset"] and one["log"]["tail"] == seg["log"]["tail"]
+    assert {k: v for k, v in one.items() if k != "log"} == {k: v for k, v in seg.items() if k != "log"}
+    # the CLI reads every segment too
+    r = subprocess.run([sys.executable, "-I", path, "events", ep], capture_output=True, text=True)
+    assert "records=34" in r.stdout.split(), r.stdout
+    r = subprocess.run([sys.executable, "-I", path, "replay", ep], capture_output=True)
+    assert r.stdout.replace(b"\r\n", b"\n") == open(pp, "rb").read(), r.stdout[-300:]
+    # read_events_from: from 0 it is read_events, with the end, the segments' starts and the hash
+    # before the end; from an end it returned, across seals made since, it gives the rest: the two
+    # parts are the whole, and every check passes (a seal is not a change of what was read)
+    whole_recs, whole_stats = m.read_events(ep)
+    recs0, stats0, end0, starts0, tail0 = m.read_events_from(ep, 0)
+    assert (recs0, stats0, end0) == (whole_recs, whole_stats, len(whole_log()))
+    assert sorted(starts0) == [n for n, _p in m.log_segments(ep)] and starts0[0] == 0
+    assert tail0 == __import__("hashlib").sha256(whole_log()[-m.LOG_WINDOW:]).hexdigest()
+    empty = m.read_events(os.path.join(w, "none.jsonl"))[1]
+    assert m.read_events_from(ep, end0, tail0, starts0)[:3] == ([], empty, end0)
+    os.environ[m.SEGMENT_ENV] = "300"
+    for k in range(8):   # more records, and more seals
+        emit(home, "gate.passed", verdict=f"from {k}")
+    os.environ[m.SEGMENT_ENV] = "400"
+    assert max(sealed()) >= max(starts0)   # the earlier live segment is sealed now
+    recs1, stats1, end1, starts1, tail1 = m.read_events_from(ep, end0, tail0, starts0)
+    assert [r["verdict"] for r in recs1] == [f"from {k}" for k in range(8)] and stats1["records"] == 8
+    assert recs0 + recs1 == m.read_events(ep)[0] and end1 == len(whole_log())
+    assert all(starts1[n] == st0 for n, st0 in starts0.items()), (starts0, starts1)
+    assert m.read_events_from(ep, end1 + 10)[2] is None   # shorter than the start: read it whole again
+    assert m.read_events_from(ep, end1 - 3)[2] is None    # not a line start
+    assert m.read_events_from(ep, end1, "0" * 64)[2] is None   # the bytes before the start changed
+    assert m.read_events_from(ep, end1, tail1, {**starts1, max(starts1) + 5: end1})[2] is None   # a segment gone
+    moved = dict(starts1)
+    moved[max(moved)] += 1
+    assert m.read_events_from(ep, end1, tail1, moved)[2] is None   # a segment starts elsewhere
+    for bad in (-1, "0", 1.0, True):
+        try:
+            m.read_events_from(ep, bad)
+            raise AssertionError(bad)
+        except ValueError:
+            pass
+    with open(ep, "ab") as f:   # a torn last line: counted in this call only, not read, the end before it
+        f.write(b'{"schema":1,"ts":"2026-')
+    r = m.read_events_from(ep, end1, tail1, starts1)
+    assert r[0] == [] and r[1]["torn"] == r[1]["lines"] == 1 and r[2] == end1 and r[4] == tail1
+    emit(home, "gate.passed", verdict="glued on")
+    r = m.read_events_from(ep, end1, tail1, starts1)
+    assert [x["verdict"] for x in r[0]] == ["glued on"] and r[1]["glued"] == 1 and r[1]["torn"] == 0
+    same(home)
+    # a log replaced by another, longer one: the hash before the start differs, so read it whole
+    cat2 = os.path.join(w, "seg-replaced", "t1")
+    os.makedirs(cat2, exist_ok=True)
+    rp = os.path.join(cat2, "events.jsonl")
+    lines = [json.dumps({"schema": 1, "ts": CLOCK, "event": "gate.passed", "task": "t1", "session": None,
+                         "role": "user", "verdict": f"r{k}"}) for k in range(5)]
+    open(rp, "w", newline="\n").write("\n".join(lines[:2]) + "\n")
+    _r, _s, e, sts, tl = m.read_events_from(rp, 0)
+    open(rp, "w", newline="\n").write("\n".join(reversed(lines)) + "\n")   # longer, other bytes
+    assert m.read_events_from(rp, e, tl, sts)[2] is None
+    assert m.read_events_from(rp, e)[2] is not None   # without the hash it is not seen (documented)
+    # a seal in the middle of a read (a writer renames the live file): read again, never a spurious None
+    real_read, hit = m._read_from, []
+
+    def sealing(p_, start_):
+        if not hit and os.path.basename(p_) == "events.jsonl" and os.path.exists(ep):
+            hit.append(1)
+            os.rename(ep, os.path.join(td, f"events.{m.log_segments(ep)[-1][0]}.jsonl"))
+        return real_read(p_, start_)
+    os.environ[m.SEGMENT_ENV] = "100000"
+    emit(home, "gate.passed", verdict="live before the seal")
+    os.environ[m.SEGMENT_ENV] = "400"
+    full = m.read_events_from(ep, 0)
+    m._read_from = sealing
+    try:
+        r = m.read_events_from(ep, full[2], full[4], full[3])
+    finally:
+        m._read_from = real_read
+    assert hit and r[2] == full[2] and r[0] == [], r[:3]
+    m.rebuild(REPO, "t1", home)
+    # a write right after a rotation reads the window before the offset and the new bytes only
+    reads = []
+    orig = m._read_from
+
+    def spy(p, start):
+        data = orig(p, start)
+        reads.append((os.path.basename(p), start, len(data)))
+        return data
+    m._read_from = spy
+    os.environ[m.SEGMENT_ENV] = str(os.path.getsize(ep) + 1) if os.path.exists(ep) else "1"
+    nums = sealed()
+    emit(home, "gate.passed", verdict="rolls")   # past the limit now: sealed
+    assert not os.path.exists(ep) and len(sealed()) == len(nums) + 1
+    reads.clear()
+    emit(home, "gate.passed", verdict="after the roll")
+    assert reads and sum(n for _f, _s, n in reads) < 1024, reads
+    assert all(s > 0 or f == "events.jsonl" for f, s, _n in reads), reads   # no sealed file from its start
+    m._read_from = orig
+    os.environ[m.SEGMENT_ENV] = "400"
+    same(home)
+    # a key whose first copy is in a sealed segment is still taken: from the snapshot, and after a full replay
+    assert m.add(REPO, "t1", None, "One", home=home, key="add:one") == m.DUPLICATE
+    assert emit(home, "gate.passed", verdict="v0", key="gate:0") == m.DUPLICATE
+    os.remove(pp)
+    assert emit(home, "gate.passed", verdict="v1", key="gate:1") == m.DUPLICATE
+    assert m.set_status(REPO, "t1", "1", "working", home=home, key="add:one") == m.DUPLICATE
+    assert whole_log().count(b'"key":"gate:1"') == 1
+    same(home)
+    # snapshots whose segment fields do not describe the log are replayed in full
+    good = json.loads(open(pp, "rb").read())
+    del good["log"]["plan"]
+    for name, bad in (("no base past segment 0", {k: v for k, v in good["log"].items() if k != "base"}),
+                      ("a base on segment 0", dict(good["log"], segment=0)),
+                      ("a base that is not a count", dict(good["log"], base="1")),
+                      ("a wrong base", dict(good["log"], base=good["log"]["base"] + 1)),
+                      ("a segment the log does not have", dict(good["log"], segment=99)),
+                      ("a negative segment", dict(good["log"], segment=-1))):
+        open(pp, "w", encoding="utf-8", newline="\n").write(m.dump_plan(dict(good, log=bad)))
+        reads.clear()
+        m._read_from = spy
+        assert m.current_plan(REPO, "t1", home)[1] == "replayed", name
+        assert ("events.0.jsonl", 0, os.path.getsize(os.path.join(td, "events.0.jsonl"))) in reads, (name, reads)
+        m._read_from = orig
+        emit(home, "gate.passed", verdict=name)
+        same(home)
+
+    class Crash(Exception):
+        pass
+    # a crash after the snapshot and before the rename: the next writer seals it
+    os.environ[m.SEGMENT_ENV] = "1"
+    before = sealed()
+    real_rename = m.os.rename
+
+    def crash_rename(a, b):
+        raise Crash()
+    m.os.rename = crash_rename
+    try:
+        emit(home, "gate.passed", verdict="crash before the rename")
+        raise AssertionError("no crash")
+    except Crash:
+        pass
+    finally:
+        m.os.rename = real_rename
+    assert sealed() == before and b"crash before the rename" in open(ep, "rb").read()
+    same(home)
+    assert m.current_plan(REPO, "t1", home)[1] == "snapshot"
+    emit(home, "gate.passed", verdict="seals it")
+    assert len(sealed()) == len(before) + 1 and not os.path.exists(ep)
+    same(home)
+    # a crash after the rename and before the second snapshot: plan.json ends where the sealed segment ends
+    emit(home, "gate.passed", verdict="x")
+    before = sealed()
+    real_snapshot, calls = m._snapshot, []
+
+    def crash_snapshot(*a, **kw):
+        calls.append(1)
+        if len(calls) == 2:
+            raise Crash()
+        return real_snapshot(*a, **kw)
+    m._snapshot = crash_snapshot
+    try:
+        emit(home, "gate.passed", verdict="crash after the rename")
+        raise AssertionError("no crash")
+    except Crash:
+        pass
+    finally:
+        m._snapshot = real_snapshot
+    assert len(sealed()) == len(before) + 1 and not os.path.exists(ep)
+    stale = json.loads(open(pp, "rb").read())["log"]
+    assert stale["segment"] == sealed()[-1], stale   # the old position: the end of the segment now sealed
+    plan, how = m.current_plan(REPO, "t1", home)
+    assert how == "snapshot" and plan == m.replay_log(ep, "t1"), how
+    assert plan["log"]["segment"] == sealed()[-1] + 1 and plan["log"]["offset"] == 0
+    os.environ[m.SEGMENT_ENV] = "100000"
+    emit(home, "gate.passed", verdict="after the crash")
+    same(home)
+    # a crash between append and snapshot on a log of many segments
+    m.append_line(ep, json.dumps({"schema": 1, "ts": CLOCK, "event": "item.blocked", "task": "t1",
+                                  "session": None, "role": "user", "id": "1"}))
+    plan, how = m.current_plan(REPO, "t1", home)
+    assert how == "replayed" and plan == m.replay_log(ep, "t1") and items(plan)["1"]["status"] == "blocked"
+    emit(home, "item.answered", id="1")
+    same(home)
+    # a torn end is not sealed: a write that appends nothing (a duplicate) leaves it; the next glues and seals
+    os.environ[m.SEGMENT_ENV] = "1"
+    before = sealed()
+    with open(ep, "ab") as f:
+        f.write(b'{"schema":1,"ts":"2026-')
+    assert emit(home, "gate.passed", verdict="v2", key="gate:2") == m.DUPLICATE
+    assert sealed() == before and os.path.exists(ep)
+    emit(home, "gate.passed", verdict="glued")
+    assert len(sealed()) == len(before) + 1
+    last = open(os.path.join(td, f"events.{sealed()[-1]}.jsonl"), "rb").read()
+    assert last.endswith(b'"verdict":"glued"}\n') and m.read_events(ep)[1]["glued"] >= 1
+    same(home)
+    # Windows refuses to rename a file a reader holds open: the write lands, the rename waits for the next writer
+    emit(home, "gate.passed", verdict="live again")   # sealed at once (limit 1)
+    os.environ[m.SEGMENT_ENV] = "100000"
+    emit(home, "gate.passed", verdict="a live file")
+    os.environ[m.SEGMENT_ENV] = "1"
+    before = sealed()
+    reader = open(ep, "rb")
+    try:
+        emit(home, "gate.passed", verdict="held")
+        if sys.platform == "win32":
+            assert sealed() == before and os.path.exists(ep), "renamed under a reader"
+        else:
+            assert len(sealed()) == len(before) + 1
+        same(home)
+    finally:
+        reader.close()
+    emit(home, "gate.passed", verdict="released")
+    assert not os.path.exists(ep) and len(sealed()) >= len(before) + 1
+    same(home)
+    assert sealed() == list(range(len(sealed())))
+elif check == "late-append":   # <work dir>: a record appended to a file after it was sealed is not lost
+    home = os.path.join(args[0], "late")
+    H = home
+    td = fresh(home)
+    ep, pp = m.events_path(REPO, "t1", home), m.plan_path(REPO, "t1", home)
+    os.environ[m.SEGMENT_ENV] = "100000"
+    m.add(REPO, "t1", None, "One", home=home)
+
+    def opened(p):
+        """A descriptor on the live file opened as append_line opens it, kept for a later write."""
+        if sys.platform != "win32":
+            fd = os.open(p, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+            return lambda data: (os.write(fd, data), os.close(fd))
+        import ctypes
+        from ctypes import wintypes as wt
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateFileW.argtypes = [wt.LPCWSTR, wt.DWORD, wt.DWORD, ctypes.c_void_p, wt.DWORD, wt.DWORD, wt.HANDLE]
+        k32.CreateFileW.restype = wt.HANDLE
+        k32.WriteFile.argtypes = [wt.HANDLE, ctypes.c_char_p, wt.DWORD, ctypes.POINTER(wt.DWORD), ctypes.c_void_p]
+        k32.CloseHandle.argtypes = [wt.HANDLE]
+        h = k32.CreateFileW(str(p), 0x0004, 0x7, None, 4, 0x80, None)
+        assert h not in (None, ctypes.c_void_p(-1).value)
+
+        def write(data):
+            done = wt.DWORD(0)
+            assert k32.WriteFile(h, data, len(data), ctypes.byref(done), None) and done.value == len(data)
+            k32.CloseHandle(h)
+        return write
+
+    def late(tag):
+        return (json.dumps({"schema": 1, "ts": CLOCK, "event": "item.blocked", "task": "t1", "session": None,
+                            "role": "user", "id": "1", "key": f"late:{tag}"}) + "\n").encode()
+    reads = []
+    orig = m._read_from
+
+    def spy(p, start):
+        data = orig(p, start)
+        reads.append((os.path.basename(p), start, len(data)))
+        return data
+    for tag, writes_after in (("at-once", 0), ("after-more-writes", 6)):
+        write = opened(ep)   # a writer that opened the live file before the seal
+        os.environ[m.SEGMENT_ENV] = "1"
+        emit(home, "gate.passed", verdict=f"seal {tag}")   # sealed: the live file is renamed
+        n = max(int(x.split(".")[1]) for x in os.listdir(td) if m.SEGMENT_RE.fullmatch(x))
+        os.environ[m.SEGMENT_ENV] = "100000"
+        for k in range(writes_after):   # the snapshot moves on, more than its window past the seal
+            emit(home, "gate.passed", verdict=f"{tag} {k} " + "p" * 40)
+        if writes_after:
+            assert json.loads(open(pp, "rb").read())["log"]["offset"] > m.LOG_WINDOW
+        before = m.read_events_from(ep, 0)
+        write(late(tag))
+        after = m.read_events_from(ep, before[2], before[4], before[3])   # a cached reader going on
+        assert after[2] is None and after[0] == [], (tag, before[3], after[3])   # it reads it whole again
+        assert any(after[3][k] != v for k, v in before[3].items() if k > n), (before[3], after[3])
+        assert [r.get("key") for r in m.read_events(ep)[0]].count(f"late:{tag}") == 1
+        sealed_bytes = open(os.path.join(td, f"events.{n}.jsonl"), "rb").read()
+        assert sealed_bytes.endswith(late(tag)), tag   # it landed in the sealed segment, after its seal
+        assert not os.path.exists(ep) or late(tag) not in open(ep, "rb").read()
+        plan, how = m.current_plan(REPO, "t1", home)
+        assert how == "replayed" and f"late:{tag}" in plan["keys"] and items(plan)["1"]["status"] == "blocked", (tag, how)
+        assert plan == m.replay_log(ep, "t1")
+        m._read_from = spy
+        reads.clear()
+        assert emit(home, "item.answered", id="1", key=f"late:{tag}") == m.DUPLICATE   # seen, so taken
+        assert ("events.0.jsonl", 0, os.path.getsize(os.path.join(td, "events.0.jsonl"))) in reads, reads
+        m._read_from = orig
+        same(home)
+        emit(home, "item.answered", id="1")
+        same(home)
+elif check == "race-appender":   # <events file> <stop file> <count file>: lock-free appends until stopped
+    ep, stop, out = args
+    i = 0
+    while not os.path.exists(stop) or i < 50:
+        m.append_line(ep, json.dumps({"schema": 1, "ts": CLOCK, "event": "gate.passed", "task": "t1",
+                                      "session": None, "role": "user", "verdict": f"a{i}", "key": f"a:{i}"}))
+        i += 1
+        time.sleep(0.002)
+    open(out, "w").write(str(i))
+elif check == "race-writer":   # <home> <n>: n emits, each past the limit (a seal per write)
+    home, n = args[0], int(args[1])
+    for j in range(n):
+        m.emit(REPO, "t1", "gate.passed", verdict=f"w{j}", key=f"w:{j}", home=home)
+elif check == "segments-race":   # <work dir> <timing file>: lock-free appends racing the seals of two writers lose nothing
+    w = args[0]
+    home = os.path.join(w, "seg-race")
+    H = home
+    td = fresh(home)
+    ep = m.events_path(REPO, "t1", home)
+    m.add(REPO, "t1", None, "One", home=home)
+    stop, count = os.path.join(w, "seg-race.stop"), os.path.join(w, "seg-race.count")
+    for f in (stop, count):
+        if os.path.exists(f):
+            os.remove(f)
+    me = [sys.executable, "-I", os.path.abspath(__file__), path]
+    env = dict(os.environ, **{m.SEGMENT_ENV: "1500"})
+    appender = subprocess.Popen(me + ["race-appender", ep, stop, count], env=env)
+    writers = [subprocess.Popen(me + ["race-writer", home, "40"], env=env) for _ in range(2)]
+    assert [p.wait() for p in writers] == [0, 0]
+    open(stop, "w").write("stop")
+    assert appender.wait() == 0
+    na = int(open(count).read())
+    os.environ[m.SEGMENT_ENV] = "1500"
+    emit(home, "gate.passed", verdict="last")
+    plan = same(home)
+    assert m.current_plan(REPO, "t1", home)[1] == "snapshot"
+    recs, st = m.read_events(ep)
+    assert st["invalid"] == st["torn"] == st["blank"] == st["glued"] == 0, st
+    got = sorted(r["verdict"] for r in recs if r["event"] == "gate.passed")
+    want = sorted([f"a{i}" for i in range(na)] + [f"w{j}" for j in range(40)] + ["last"])
+    assert got == want, (len(got), len(want), na)
+    nseal = len([x for x in os.listdir(td) if m.SEGMENT_RE.fullmatch(x)])
+    assert nseal >= 5, nseal
+    assert plan["events"] == len(recs) and len(plan["keys"]) == na + 40
+    with open(args[1], "a") as f:
+        f.write(f"RACE {na} lock-free appends beside 80 writes (two writers), {nseal} segments sealed: none lost\n")
+elif check == "seg-cost":   # <work dir> <timing file>: emit on a log of many segments, and right after a seal
+    home = os.path.join(args[0], "seg-cost")
+    H = home
+    td = fresh(home)
+    ep = m.events_path(REPO, "t1", home)
+    m.add(REPO, "t1", None, "Zero", home=home)
+    os.rename(ep, os.path.join(td, "events.0.jsonl"))
+    bulk = b"".join(json.dumps({"schema": 1, "ts": CLOCK, "event": "gate.passed", "task": "t1", "session": "s",
+                                "role": "worker", "verdict": f"bulk{i}"}).encode() + b"\n" for i in range(1500))
+    for n in range(1, 60):   # 59 sealed segments of ~150 KiB, about 90 000 events in all
+        open(os.path.join(td, f"events.{n}.jsonl"), "wb").write(bulk)
+    os.environ[m.SEGMENT_ENV] = "100000"
+    t0 = time.perf_counter()
+    m.rebuild(REPO, "t1", home)
+    t_full = time.perf_counter() - t0
+    reads = []
+    orig = m._read_from
+
+    def spy(p, start):
+        data = orig(p, start)
+        reads.append((os.path.basename(p), start, len(data)))
+        return data
+    m._read_from = spy
+    times, worst = [], 0
+    for k in range(5):
+        reads.clear()
+        t0 = time.perf_counter()
+        emit(home, "gate.passed", verdict=f"m{k}")
+        times.append(time.perf_counter() - t0)
+        worst = max(worst, sum(n for _f, _s, n in reads))
+        assert all(s > 0 or f == "events.jsonl" for f, s, _n in reads), reads
+    os.environ[m.SEGMENT_ENV] = "1"
+    t0 = time.perf_counter()
+    emit(home, "gate.passed", verdict="seal")   # appends, snapshots, renames, snapshots again
+    t_seal = time.perf_counter() - t0
+    os.environ[m.SEGMENT_ENV] = "100000"
+    reads.clear()
+    t0 = time.perf_counter()
+    emit(home, "gate.passed", verdict="after the seal")
+    t_after = time.perf_counter() - t0
+    after_read = sum(n for _f, _s, n in reads)
+    m._read_from = orig
+    plan = same(home)
+    nseg = len(m.log_segments(ep))
+    with open(args[1], "a") as f:
+        f.write(f"TIMING emit on a {plan['events']}-event log of {nseg} segments: best {min(times) * 1000:.0f} ms, "
+                f"worst {max(times) * 1000:.0f} ms of 5, {worst} log bytes read; the write that seals "
+                f"{t_seal * 1000:.0f} ms; the next {t_after * 1000:.0f} ms, {after_read} log bytes read; "
+                f"a full replay (rebuild) {t_full * 1000:.0f} ms\n")
+    assert max(times) < 1.0 and t_seal < 1.0 and t_after < 1.0 and worst < 1024 and after_read < 1024
 else:
     print(f"unknown check {check}")
     sys.exit(1)
@@ -1538,6 +1995,10 @@ t keys 0 "OK keys" -- "${W[@]}" keys "$T/w"
 t keys-concurrent 0 "OK keys-concurrent" -- "${W[@]}" keys-concurrent "$T/w"
 t incremental 0 "OK incremental" -- "${W[@]}" incremental "$T/w"
 t write-cli 0 "OK cli" -- "${W[@]}" cli "$T/w" "$FX/checklists"
+t segments 0 "OK segments" -- "${W[@]}" segments "$T/w"
+t late-append 0 "OK late-append" -- "${W[@]}" late-append "$T/w"
+t segments-race 0 "OK segments-race" -- "${W[@]}" segments-race "$T/w" "$T/timing.txt"
+t seg-cost 0 "OK seg-cost" -- "${W[@]}" seg-cost "$T/w" "$T/timing.txt"
 t write-unknown 1 "unknown check nothing" -- "${W[@]}" nothing
 
 # The CLI, run on the module alone in a folder and on a copy in a folder whose name has a space:

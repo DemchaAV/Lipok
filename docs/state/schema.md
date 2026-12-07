@@ -18,6 +18,7 @@ set to an empty string it means the current folder, as in `lipok.py`), never in 
 ├── sessions/<session id>.json                       one file per Lipok session
 └── projects/<owner>-<repo>/tasks/<task>/
     ├── events.jsonl                                 the task's append-only log: the truth
+    ├── events.<n>.jsonl                             its sealed segments, once it grew (Segments)
     └── plan.json                                    the snapshot a replay of the log gives
 ```
 
@@ -369,15 +370,17 @@ avoid reading the whole log goes on from the snapshot instead (From the offset, 
   names (it is counted before any other check: it says what this reader cannot read). History
   events change no count beyond `events`.
 - `keys`: the idempotency keys taken in the log (Idempotency keys), sorted.
-- `log`: where in the log file the replay ended. `segment` is the log file (`0`: `events.jsonl`;
-  a later version may number more files, and a writer that does not know a segment replays in
-  full); `offset` the bytes applied, always up to and including a newline (a torn last line is
-  not applied, so `offset` stops before it); `rules` the version of the replay rules the plan
+- `log`: where in the log the replay ended. `segment` is the log file it ended in, by its
+  number (Segments: `0` is `events.jsonl` while the log has no sealed segment); `offset` the
+  bytes applied in that file, always up to and including a newline (a torn last line is not
+  applied, so `offset` stops before it); `base`, only when `segment` is past 0, the bytes of the
+  segments before it (so `base + offset` is the position in the whole log, and a snapshot of a
+  log of one file is what it was before segments); `rules` the version of the replay rules the plan
   was built with (`REPLAY_RULES`, raised with any change to the vocabulary replay applies, to
   how it applies or counts it, or to the reader rules, so a snapshot an older engine built is
   replayed in full); `tail` the
-  SHA-256, in lower-case hex, of the 64 bytes before `offset` (fewer when `offset` is under 64;
-  of no bytes when it is 0); `plan` the seal: the SHA-256 of the file's canonical text with
+  SHA-256, in lower-case hex, of the 64 bytes of the whole log before the position (fewer when
+  it is under 64; of no bytes when it is 0); `plan` the seal: the SHA-256 of the file's canonical text with
   `plan` set to 64 zeros (`dump_plan` computes it, so it is in the file only: a plan `replay`,
   `replay_log`, `current_plan`, `rebuild` or a writer returns has no `plan` key; `load_plan`
   returns the file as it is). The seal catches an edit that bypasses `dump_plan` (by hand, by a
@@ -392,7 +395,7 @@ avoid reading the whole log goes on from the snapshot instead (From the offset, 
   `plan.imported` that has one (null when none: `already imported`). Records of another task
   count in none of them.
 - **Still schema 1.** `keys`, `log` and `writer` were added after the first version of this
-  page; a reader that predates them ignores them, as it ignores any field it does not know. Like
+  page, and `log.base` with segments; a reader that predates them ignores them, as it ignores any field it does not know. Like
   everything in `plan.json` they are a pure function of the log file: the same log gives the same
   bytes, built in full or from an offset.
 
@@ -403,15 +406,19 @@ A writer (and `current_plan`) reads `plan.json`, and only the log's bytes after 
 - It goes on from the snapshot when `plan.json` is the canonical text its seal (`log.plan`)
   names — not edited since its writer wrote it —, a schema-1 plan of this task with `keys`,
   `log` and `writer` of the shapes above (every item with its twelve keys, a status of the
-  list, a parent that is its id's), the `rules` and a `segment` it knows, and the log still holds what the
-  snapshot was built from: the file is at least `offset` bytes long, the byte before `offset` is a
-  newline, and the 64 bytes before it hash to `tail`. It then applies the records after `offset`
+  list, a parent that is its id's), the `rules` it knows and a `base` exactly when `segment` is
+  past 0, and the log still holds what the snapshot was built from: `segment` is one of the
+  log's files, the segments before it still hold `base` bytes in all (a record appended to a
+  sealed segment after it was sealed changes that: Segments), the file is at least `offset` bytes
+  long, the byte before the position is a newline, and the 64 bytes of the whole log before it
+  hash to `tail`. It then applies the records after `offset`
   as replay would — `offset` is a line start, so they are read by the same rules (Reader rules):
   a fragment left torn at the offset and the record later glued onto it make one glued line
   there, read back as a full read reads it.
 - Otherwise it replays the whole log: no `plan.json`, one that is not JSON or of another shape
   (an older writer's, without `log`), one edited by hand (its seal fails), another task's, older
-  replay rules, a segment it does not know, or a log that
+  replay rules, a segment the log does not have or segments before it that no longer add up to
+  its `base`, or a log that
   is shorter than `offset`, or whose bytes before it changed (truncated, rewritten or replaced:
   **offset-mismatched**). The next snapshot is then written from the full replay.
 - A hand edit of the log that leaves the bytes before `offset` as they were is not seen this
@@ -426,6 +433,60 @@ events and the size of the plan, not with the number of records in the log (meas
 bytes read per `emit` on a 5 000- and on a 50 000-event log; tests/state.sh prints the times).
 The plan holds every key taken, and keys do not expire: a log whose events are all keyed (a
 migrated task) makes `plan.json`, and so each write, grow with the number of keyed events.
+Segments do not change this (the keys of a sealed segment stay taken, through the snapshot).
+On a log of segments a write also lists the task's folder and reads the size of each sealed
+segment (to check `base`): measured, on a log of 62 segments and about 88 000 events, 247 log
+bytes read per `emit`, and 259 for the write after a seal (tests/state.sh prints the times).
+
+### Segments
+
+The log does not grow as one file without end. A writer **seals** the live file once it holds
+`SEGMENT_LIMIT` bytes (8 MiB) or more, and the log goes on in a new one:
+
+- **Names.** The live file is always `events.jsonl`, the one every appender writes to. A sealed
+  segment is `events.<n>.jsonl`, `n` from 0 up, in the order they were sealed. The live file is
+  numbered one past the last sealed one (`0` while there is none: a log of one file, as before
+  segments, is segment 0 and reads and writes as it did). So `events_path` and every appender
+  keep their path, and a log no writer has sealed has no other file. Sealed segments are read
+  in their numbers' order, then the live file.
+- **One log.** A reader reads the segments as one file, their bytes in order (`read_events`,
+  `replay_log`, `rebuild` and a full replay): every count, record and plan is what that
+  concatenation would give, the Reader rules included. A reader that lists the segments
+  lists them again after it read them, and reads again when they changed (a seal in between).
+- **When.** Only a writer seals, under the plan's lock, after its snapshot: when the live file
+  is `SEGMENT_LIMIT` bytes or more, the snapshot ends in it, and it ends with a newline (a torn
+  end is not sealed; the next record, glued onto it, ends it whole). It renames `events.jsonl`
+  to `events.<n>.jsonl` and writes `plan.json` again: the snapshot, the checkpoint, then sits
+  at offset 0 of the next segment with `base` the bytes sealed, and covers the sealed segment
+  to its end. The next append creates the live file. A rename Windows refuses (a reader holds
+  the file open without sharing its deletion) is tried for a second and then left to the next
+  writer; the write itself has landed. `SEGMENT_LIMIT` is a module constant; the environment
+  variable `LIPOK_STATE_SEGMENT_BYTES`, a positive integer, replaces it, and exists for tests.
+- **A crash** at any step leaves a log every reader and writer reads right: before the rename
+  nothing has changed; after it, `plan.json` still ends at the end of the segment now sealed,
+  which is a position of the log as good as the next segment's start (a reader goes on from it,
+  and the next writer rewrites it).
+- **A late record.** `append_line` takes no lock, and an appender that opened `events.jsonl`
+  before the rename writes after it into the same file, now sealed (a descriptor follows the
+  file on Linux, and on Windows, whose appenders open it sharing its deletion). The record is
+  kept: it is the last record of that sealed segment, read there by every reader. A snapshot
+  made before it no longer describes the log, since the segments before its own no longer add
+  up to its `base`, so the next reader or writer replays in full, and the next snapshot holds
+  it. Its place is in file order, the end of its sealed segment: replay applies it before every
+  record of the later segments, also those written before it in time, so a plan event among
+  those can override it (an `item.answered` that lands late is applied before an
+  `item.blocked` the writer put in the new live file). (The commands of this engine append only under the plan's lock, so none of theirs is
+  late; tests/state.sh races lock-free appends against two sealing writers and loses none.)
+- **A reader that keeps what it read** (a served page) goes on with `read_events_from(path,
+  end, tail, starts)`, passing what its last call returned, across seals; it reads the whole
+  log again when `end` comes back `None` (the log is shorter, rewritten or replaced, or a late
+  record moved a segment). It does not open `events.jsonl` alone: after a seal that file is
+  the live segment only.
+- **Never deleted.** No writer deletes or rewrites a sealed segment; a sealed segment is part
+  of the log for its life, and a log's keys stay taken in them. Pruning old segments is not part
+  of this schema.
+- An engine that predates segments reads `events.jsonl` alone: on a sealed log it sees only the
+  live file. Every reader of a task's state uses one engine.
 
 ### Ids
 
@@ -553,6 +614,8 @@ not session files.
   writer never writes one). A record of another schema is skipped and counted. Blank lines are
   skipped.
 - A missing log is an empty log.
+- A log of segments is read as one file: its sealed segments and then `events.jsonl`, their
+  bytes in order (Segments).
 
 ## The read API (`lipok_state.py`)
 
@@ -562,12 +625,15 @@ Standard library only; it imports nothing from `lipok.py` and loads on its own.
 |---|---|
 | `lipok_home()` | `Path` of `LIPOK_HOME`, else `~/.lipok`, read at each call |
 | `task_dir(repo, task, home=None)` | `<home>/projects/<owner>-<repo>/tasks/<task>`; `ValueError` for a repo that is not `owner/name` or a task that is not `t<n>` |
-| `events_path(repo, task, home=None)`, `plan_path(…)` | that folder's `events.jsonl`, `plan.json` |
+| `events_path(repo, task, home=None)`, `plan_path(…)` | that folder's `events.jsonl` (the live file of its log), `plan.json` |
+| `read_events_from(path, start=0, tail=None, starts=None)` | `(records, stats, end, starts, tail)`: the log (every segment, as one file) read from byte `start` of the whole, 0 or an `end` an earlier call returned: its records and counts as `read_events` gives them for that part (a torn last line is counted in `lines` and `torn` of this call only, and read once whole); `end`, the byte just after the last newline, where the next call starts; `starts`, `{segment number: the byte of the whole where it starts}`; `tail`, the SHA-256 of the 64 bytes before `end`. Given the earlier call's `tail` and `starts`, it returns `end` `None` (no records) when the log no longer holds what that call read: shorter than `start`, no newline before it, other bytes before it (truncated, rewritten or replaced, by a longer file too), or a segment the earlier call listed starting elsewhere or gone (a late record); a seal changes none of these. The caller then reads the log whole again. `ValueError` for a `start` that is not a non-negative integer |
+| `log_segments(path)` | `[(number, path)]`: the files of the log whose live file is `path`, in the order they are read: its sealed segments `events.<n>.jsonl` by number, then `path`, numbered one past the last (0 when there is none); a file not named `events.jsonl` is a log of one file |
+| `segment_limit()` | the bytes past which a writer seals the live file: `LIPOK_STATE_SEGMENT_BYTES` when it is a positive integer (tests), else `SEGMENT_LIMIT` |
 | `sessions_dir(home=None)`, `session_path(id, home=None)` | `<home>/sessions`, `<home>/sessions/<id>.json`; `ValueError` for an id the Sessions rules refuse |
 | `append_line(path, line)` | `None`; one write of the line and its newline, nothing read first, no blank line of its own (an empty `line` is written as one; as above); `ValueError` for a newline, a carriage return or more than 4096 bytes; `OSError` for a failed or short write |
-| `read_events(path)` | `(records, stats)`: the schema-1 records in file order, those read back from glued lines included; `stats` = `{"lines", "records", "blank", "invalid", "other_schema", "torn", "glued"}`: counts of lines, except that an object read back from a glued line is counted again in `records`, `other_schema` or `invalid`. `OSError` other than a missing file propagates |
+| `read_events(path)` | `(records, stats)`: the schema-1 records in file order (every segment of the log, as one file), those read back from glued lines included; `stats` = `{"lines", "records", "blank", "invalid", "other_schema", "torn", "glued"}`: counts of lines, except that an object read back from a glued line is counted again in `records`, `other_schema` or `invalid`. `OSError` other than a missing file propagates |
 | `replay(records, task, log=None)` | the plan of `task` (required: the log's folder names it) as a dict, as above; `records` are dicts, as `read_events` returns them; its `log` is the `log` given (null by default: records have no position); `ValueError` for a `task` that is not `t<n>` |
-| `replay_log(path, task)` | the plan a full replay of the log file gives, with its `log` position: the bytes of a current `plan.json` (`dump_plan`); a missing file is an empty log; `OSError` for one that cannot be read |
+| `replay_log(path, task)` | the plan a full replay of the log (every segment) gives, with its `log` position: the bytes of a current `plan.json` (`dump_plan`); a missing file is an empty log; `OSError` for one that cannot be read |
 | `dump_plan(plan)` | its canonical text (a `str`, ASCII, ending in `\n`); a plan with a `log` object gets its seal, `log.plan` |
 | `load_plan(path)` | `(plan, None)` for a schema-1 `plan.json`; `(None, why)` when missing, unreadable, not JSON, another schema, or without an `items` list of objects or a non-negative integer `events` |
 | `read_session(path)` | `(record, None)`, or `(None, why)` as the rules above say (`"missing"` when there is no file) |
@@ -578,6 +644,7 @@ Standard library only; it imports nothing from `lipok.py` and loads on its own.
 | `parse_json(text)`, `is_schema1(rec)` | strict JSON, and the schema rule above |
 | `EVENTS`, `STATUSES`, `ITEM_KEYS`, `SESSION_KEYS`, `SCHEMA`, `MAX_LINE` | the vocabulary, the status set, the key lists, `1`, `4096` |
 | `KEY_MAX`, `LOG_WINDOW`, `REPLAY_RULES`, `DUPLICATE` | `200` (characters of a key), `64` (bytes hashed before the offset), `1` (the replay rules' version), `"duplicate"` |
+| `SEGMENT_LIMIT`, `SEGMENT_ENV`, `SEGMENT_RE` | `8388608` (8 MiB), `"LIPOK_STATE_SEGMENT_BYTES"`, the name of a sealed segment |
 
 `python -I lipok_state.py replay EVENTS [--task T] | events EVENTS | plan PLAN | sessions` reads
 the same files from a shell and writes nothing; `replay` prints `replay_log`'s plan. `replay` takes the task from `--task`, else from
@@ -606,7 +673,8 @@ The writer of the task log and its snapshot. Every write goes one way, under the
    with `append_line`;
 5. read the log after the offset again (what landed, a torn end glued onto included) and write
    `plan.json` atomically when its bytes differ — the snapshot is then byte for byte what a
-   fresh full replay gives (`replay_log`); release the lock.
+   fresh full replay gives (`replay_log`); seal the live file when it is past the limit
+   (Segments: a rename and `plan.json` written again); release the lock.
 
 A refusal at 2–4 appends nothing; step 5 runs all the same, so any writer, a refused one
 included, repairs a snapshot left stale by a writer that died between its append and its
