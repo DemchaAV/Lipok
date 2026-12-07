@@ -59,7 +59,7 @@ Fields every event has:
 | `schema` | int | `1` |
 | `ts` | string | when the writer appended the line |
 | `event` | string | one name of the vocabulary below |
-| `task` | string | `t<n>`, the task whose log this is |
+| `task` | string | `t<n>`, the task whose log this is; replay ignores an event without it or of another task |
 | `session` | string or null | the writing session's id; null when the writer has none (an executor, the user's shell) |
 | `role` | string | `manager`, `worker`, `executor` or `user` |
 
@@ -165,8 +165,8 @@ replays, and the last event wins.
   been handed out or started; its chunk and lane may still be unknown (an item started without
   a hand-out, a migrated one).
 - **`item.answered` sets `working`**, whatever the status was before. The writer writes it for a
-  `blocked` or `decision` item that is **started** — the log holds an `item.started` with its id
-  (migrated or not) after the item's last `item.handed_out`, or a migrated `item.ready`,
+  `blocked` or `decision` item that is **started** — after the item's last `item.handed_out`,
+  the log holds an `item.started` with its id (migrated or not) or a migrated `item.ready`,
   `item.blocked` or `item.decision` for it (the migration cannot tell whether such an item
   started) — and for one whose chunk or lane is unknown. Any other (handed out and not started
   since) is answered with `item.handed_out` to its current chunk and lane.
@@ -194,22 +194,26 @@ imports its plan this way (`items: 0` and `source: null` when the task has no pl
 import (a plan added to a task created without one, or a second checklist) does the same, and
 `imported_at` is the last `plan.imported`'s.
 
-**An unfinished import** is a run of `item.added` lines carrying a `source` after the log's last
+**An unfinished import** is the `item.added` lines carrying a `source` after the log's last
 `plan.imported` (or in a log without one); a log with no `plan.imported` at all — missing, or
-holding history events only, say the `session.*` lines of a session registered first — is not
-imported either. Every writer of a plan-changing event checks this under the plan's lock and
-finishes the import first: from the `source` its lines name, it appends the items replay does
-not have yet and then `plan.imported` (counting the whole import). Lines already in the log
-stay. When that source is gone or no longer holds the items already added (their ids and
-titles), the writer stops with an error and changes nothing, for a person to decide.
+holding history events only, say `task.created` or the `session.*` lines of a session registered
+first — is not imported either. Every writer of a plan-changing event checks this under the plan's
+lock and finishes the import first: from the `source` its lines name, it appends the items replay
+does not have yet and then `plan.imported` (counting the whole import). A log that names no source
+is imported from scratch: a task that ran before its log existed (it has the files of an older
+Lipok) is migrated; any other imports the plan its task names, or writes `plan.imported` with
+`items: 0` and a null `source` when it names none. Lines already in the log stay. When that source
+is gone or no longer holds the items already added (their ids and titles), the writer stops with an
+error and changes nothing, for a person to decide.
 
 **Migration** is that import for a task that ran before its log existed: for each item, in id
 order (a parent before its children), its `item.added` and, when it is past `pending`, **one**
 status event that takes it straight to the status it has (`item.handed_out`, `item.started`,
 `item.ready`, `item.merged`, `item.blocked`, `item.decision` or `item.dropped`), one
 `chunk.handed_out` or `chunk.done` for each chunk it knows of, then `plan.imported` — all with
-`migrated: true`. A migration that died is finished like any import:
-an item replay has is not added again, and one whose status event is missing gets it. These
+`migrated: true`; its `item.added` lines carry, as `source`, the base name of the file it
+read them from. A migration that died is finished like any import: an item replay has is not
+added again, and one whose status event is missing gets it. These
 events are exempt from every writer rule of this section (the table, the next-id rule, the
 refusals) and from the required fields: they carry what the migration read (`chunk`, `lane`,
 `owner`, `pr`, `sha`) and leave out what it cannot know, never an invented value (a migrated
@@ -219,13 +223,14 @@ mark migrated items, and a reader that needs to tell reads the log.
 
 ## The plan (`plan.json`)
 
-A snapshot: what replaying the task's log gives, written whole and atomically by the one writer
-that holds the lock on it (`plan.json.lock`, the lock `lipok.py`'s `file_lock` takes on
-`plan.json`). The log is the truth; a lost, stale or unreadable `plan.json` is rebuilt by
-replaying the log. The snapshot is current when its `events` equals the `records` count
-`read_events` gives for the log; a reader that finds any other count replays. (A rewrite of the
-log that keeps its record count is not detected this way; its writer replaces the snapshot in
-the same lock.)
+A snapshot: what replaying the task's log gives, written whole and atomically by the one writer that
+holds the lock on it (`plan.json.lock`, the lock `lipok.py`'s `file_lock` takes on `plan.json`). The
+log is the truth; a lost, stale or unreadable `plan.json` is rebuilt by replaying the log. Every
+writer of an event, a history event included, rewrites `plan.json` after its append, both under the
+plan's lock, so the snapshot keeps up with the log. It is current when its `events` equals the
+`records` count `read_events` gives for the log; a reader that finds any other count (a writer that
+died between the two) replays. (A rewrite of the log that keeps its record count is not detected
+this way; its writer replaces the snapshot in the same lock.)
 
 ```json
 {
@@ -267,8 +272,9 @@ the same lock.)
 - **The next id** under a parent `P` is `P.<n+1>`, where `n` is the highest last part among all
   of `P`'s children ever added, dropped ones included (`0` when it has none); at the top level it
   is `<n+1>` over all top-level items. So after `3.1`, `3.2` (dropped) and `3.3`, the next is
-  `3.4`, never `3.2` again. The writer allocates it under the plan's lock; replay only checks
-  that an added id is new and its parent exists.
+  `3.4`, never `3.2` again. The writer allocates it under the plan's lock; replay does not check
+  the allocation, only that an added id is new and well formed, its parent exists and the
+  event's other fields are valid (Replay, below).
 
 ### Replay
 

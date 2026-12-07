@@ -6,8 +6,9 @@
 # plan.json agree); every rule of replay that ignores an event; sessions; paths under
 # LIPOK_HOME; append_line's limits, its torn-end repair, and two processes appending 1000 lines
 # each to one file with no line lost or torn; the module loads alone under -I.
-# The fixture log also holds an event a writer refuses but replay applies (id `5` added after `3`,
-# not the next free id): replay checks no writer rule.
+# The fixture log also holds events a writer refuses but replay applies (id `5` added after `3`,
+# not the next free id; `item.blocked` on item 2 and `item.decision` on item 3.1 while they are
+# `pending`): replay checks no writer rule, and these are not examples of legal transitions.
 # Usage: bash tests/state.sh <path to lipok_state.py> <empty test dir>
 # (on Windows the test dir in drive-letter form, `cygpath -m`)
 set -u
