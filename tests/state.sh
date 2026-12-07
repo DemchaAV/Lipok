@@ -580,6 +580,9 @@ if check == "import-fixtures":   # <fixtures dir> <work dir>
             # the heading in any case finds the same items
             low = data.decode("utf-8").replace("## Progress", "## progress").replace("## Прогресс", "## ПРОГРЕСС")
             assert [(e["id"], e["title"]) for e in m.parse_checklist(low)] == [(i, t) for i, t, _ in rows]
+    # headings indented up to three spaces count (CommonMark); four is not a heading
+    text = "  ## Progress\n- [ ] A\n    ## Not a heading\n- [ ] B\n   ## Next\n- [ ] C\n"
+    assert [e["title"] for e in m.parse_checklist(text)] == ["A", "B"]
     # a fence closes only on the same character: a ``` inside ~~~ does not end it
     text = ("## Progress\n~~~\n- [ ] In\n```\n- [ ] Still in\n~~~ not a close\n~~~~\n- [ ] Out\n"
             "```text\n# not the end\n```\n- [ ] Out two\n")
@@ -715,6 +718,7 @@ elif check == "auto-import":   # <fixtures dir> <work dir>
     refused("bad task.json", m.add, REPO, "t1", None, "X", home=home)
     open(os.path.join(td, "task.json"), "w").write("[1]")
     refused("bad task.json", emit, home, "item.added", id="1", title="X")
+    refused("bad task.json", emit, home, "chunk.handed_out", chunk="K1", lane=1)   # the import reads it
 elif check == "add-rules":   # <work dir>
     home = os.path.join(args[0], "add")
     H = home
@@ -763,8 +767,10 @@ elif check == "add-rules":   # <work dir>
     refused("id taken", emit, home, "item.added", id="2", title="again")
     refused("bad field", emit, home, "item.added", id="5", title="t", parent="1")
     refused("bad field", emit, home, "item.added", id="5", title="t", source="PLAN.md")
-    emit(home, "item.added", id="5", title="Five", parent=None)   # emit leaves task.json alone
-    assert json.loads(open(tj, encoding="utf-8").read())["plan_version"] == before["plan_version"] + 10
+    emit(home, "item.added", id="5", title="Five", parent=None)   # an item.added raises it too
+    assert json.loads(open(tj, encoding="utf-8").read())["plan_version"] == before["plan_version"] + 11
+    emit(home, "item.edited", id="5", title="Five, renamed")   # other events leave task.json alone
+    assert json.loads(open(tj, encoding="utf-8").read())["plan_version"] == before["plan_version"] + 11
     same(home)
 elif check == "table":   # <work dir>: every item event from every status, against the schema's table
     home = os.path.join(args[0], "table")
@@ -818,6 +824,11 @@ elif check == "set-rules":   # <work dir>
     S = lambda i, s, **kw: m.set_status(REPO, "t1", i, s, home=home, **kw)
     refused("bad field", S, "1", "pending")
     refused("bad field", S, "1", "done")
+    # what only an import writes is refused here too: a migrated event skips every rule
+    refused("bad field", S, "1", "working", migrated=True)
+    refused("bad field", S, "1", "dropped", migrated=True)
+    refused("bad field", S, "1", "working", source="P.md", migrated=True)
+    refused("bad field", S, "1", "working", id="2")
     refused("no such item", S, "9", "working")
     refused("missing field", S, "1", "handed_out")   # no chunk or lane known yet
     assert S("1", "handed_out", chunk="K1", lane=1)["event"] == "item.handed_out"

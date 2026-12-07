@@ -234,7 +234,9 @@ under the item it is indented under, in file order: with no numbers `1`, `2`, `3
 `3.2` under `3`; after `5` the next is `6`. A duplicate id, a numbered sub-item whose parent is
 not above it, an empty title, a missing section, or a line too long for the log is refused
 (`bad checklist`, `too long`) and nothing is written; so is a title that only looks like a
-numbered id (`3.5 inch drive` with no item `3` above it): it is refused, never guessed. After
+numbered id (`3.5 inch drive` with no item `3` above it), and sub-items numbered again from 1
+under a numbered item (`1. Stage` with `1. step` under it: `id 1 twice`): they are refused,
+never guessed. A heading may be indented up to three spaces, as in CommonMark. After
 all the import's `item.added` lines (so a finished parent still takes its children), a mark
 other than `[ ]` gives its item **one** migrated status event, in file order, as a migration
 writes it (below):
@@ -520,12 +522,13 @@ refusal there (a `task.json` that is not a JSON object, its lock not free) appen
 a crash in between leaves at most a raised `plan_version` without its item. **Lock order**: a
 writer that holds both takes `plan.json.lock` first; none takes `task.json.lock` and then
 `plan.json.lock`. While `add` waits for `task.json.lock` (up to 30 s, if another writer holds
-it that long) it holds the plan's lock, and other writers of the task wait with it. `emit`
-leaves `task.json` alone.
+it that long) it holds the plan's lock, and other writers of the task wait with it. An
+`item.added` written through `emit` raises `plan_version` the same way; every other event leaves
+`task.json` alone.
 
 | Name | Does |
 |---|---|
-| `emit(repo, task, event, session=None, role="user", home=None, **fields)` | appends one event and rewrites `plan.json` (the steps above); returns the record. What only an import or a migration writes is refused: `plan.imported`, `item.added` with a `source`, any event with `migrated` (exempt from every writer rule, it could re-open a final item) |
+| `emit(repo, task, event, session=None, role="user", home=None, **fields)` | appends one event and rewrites `plan.json` (the steps above); returns the record. What only an import or a migration writes is refused: `plan.imported`, `item.added` with a `source`, any event with `migrated` (exempt from every writer rule, it could re-open a final item); `add` and `set_status` refuse them too. An `item.added` raises `plan_version` as `add` does |
 | `import_plan(repo, task, checklist_path, session=None, role="user", home=None)` | imports the checklist (What an import reads); finishes an unfinished import of the same file and refuses to start while one of another file is unfinished; returns the plan |
 | `add(repo, task, parent, title, deps=(), session=None, role="user", home=None)` | `item.added` with the next free id under `parent` (`None` or `""`: the top level) and `bump_plan_version` before the append; returns the new id |
 | `set_status(repo, task, id, status, session=None, role="user", home=None, **fields)` | the event that takes the item to `status`: `handed_out` `item.handed_out`, `working` `item.started` (from `blocked` or `decision`: `item.answered`), `ready` `item.ready`, `merged` `item.merged`, `blocked`, `decision`, `dropped` their events; `handed_out` takes `chunk` and `lane`, `ready` `pr` and `sha`, `merged` `pr` from the item when not given, `item.started` the next `attempt`; `pending` is refused (no return to pending); returns the record |
@@ -548,7 +551,7 @@ lock. Every refusal is a `Refused` with one of these reasons, and nothing is app
 | Reason | When |
 |---|---|
 | `unknown event`, `unknown field` | a name or a field the vocabulary does not have, or a field the event does not carry |
-| `bad field` | a field of the wrong type, a bad `role`, `session`, repo or task, `pending` or another unknown status for `set_status`, `plan.imported`, a `source` on `item.added` or `migrated` given to `emit`, a `plan.imported` whose `source` is not null exactly when `items` is 0 |
+| `bad field` | a field of the wrong type, a bad `role`, `session`, repo or task, `pending` or another unknown status for `set_status` (or an `id` among its fields), `plan.imported`, a `source` on `item.added` or `migrated` given to `emit`, `add` or `set_status`, a `plan.imported` whose `source` is not null exactly when `items` is 0 |
 | `missing field` | a required field (the vocabulary) left out of an event that is not migrated |
 | `no such task` | the task's folder does not exist (it is never created by a write) |
 | `bad task.json` | `task.json` is there but not a JSON object (the import reads its `plan`, `add` raises its `plan_version`) |

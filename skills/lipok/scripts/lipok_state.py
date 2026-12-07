@@ -960,6 +960,13 @@ class _Ctx:
         self.tdir, self.task, self.state, self.out = tdir, task, state, []
 
     def put(self, rec, imported=False):
+        """Check `rec` against the state, stamp it and queue it. `imported`: put by an import,
+        the only writer here of plan.imported, a sourced item.added and migrated records; any
+        other caller (emit, add, set_status) is refused them, as they skip the writer's rules."""
+        if not imported and (rec["event"] == "plan.imported" or "migrated" in rec
+                             or (rec["event"] == "item.added" and "source" in rec)):
+            raise Refused("bad field", f"{rec['event']}: plan.imported, a sourced item.added and "
+                                       f"migrated records are written only by an import")
         rec = dict(rec, ts=now())
         _check(self.state, rec, imported)
         self.state.add(rec)
@@ -1058,9 +1065,9 @@ class _Ctx:
             event = MARK_EVENT[e["mark"]]
             if event and items[e["id"]]["status"] == "pending":
                 self.put(make_record(self.task, event, session, role, id=e["id"],
-                                     migrated=True, source=source))
+                                     migrated=True, source=source), imported=True)
         self.put(make_record(self.task, "plan.imported", session, role, items=len(entries),
-                             source=source if entries else None))
+                             source=source if entries else None), imported=True)
 
 
 # ---------------------------------------------------------------- write: the API
@@ -1070,22 +1077,21 @@ def emit(repo, task, event, session=None, role="user", home=None, **fields):
     event is checked against the vocabulary (make_record) and, for an item or chunk event,
     against the transition table and the id rules on the state replayed under that same lock,
     so the order of the lines and the checks agree. A plan-changing event on a log not imported
-    yet finishes the import first. Refused("bad field") for what only an import or a
+    yet finishes the import first. An item.added raises task.json's plan_version, as add does
+    (inside the plan's lock, before the append). Refused("bad field") for what only an import or a
     migration writes: plan.imported, an item.added carrying a source, an event with `migrated`
-    (exempt from every writer rule). Returns the record appended; Refused for any rule it
-    breaks, nothing appended."""
+    (exempt from every writer rule; _Ctx.put refuses them). Returns the record appended;
+    Refused for any rule it breaks, nothing appended."""
     rec = make_record(task, event, session, role, **fields)
-    if event == "plan.imported":
-        raise Refused("bad field", "plan.imported: only an import writes it")
-    if event == "item.added" and "source" in rec:
-        raise Refused("bad field", "source: only an import writes item.added with a source")
-    if "migrated" in rec:
-        raise Refused("bad field", "migrated: only a migration or an import writes it")
 
     def decide(ctx):
         if _plan_changing(rec) and rec.get("migrated") is not True:
             ctx.ensure_imported(session, role)
         ctx.put(rec)
+        if event == "item.added":   # a new item is a plan change, whichever way it is added
+            for r in ctx.out:
+                _line(r)
+            bump_plan_version(repo, task, home)
     out, _ = _write(repo, task, home, decide)
     return out[-1]
 
@@ -1110,7 +1116,7 @@ def current_plan(repo, task, home=None):
 
 MARK_EVENT = {" ": None, "~": "item.handed_out", ">": "item.ready", "x": "item.merged",
               "X": "item.merged"}
-PROGRESS_RE = re.compile(r"(?i)##[ \t]+(?:Progress|Прогресс)\b.*")
+PROGRESS_RE = re.compile(r"(?i)[ ]{0,3}##[ \t]+(?:Progress|Прогресс)\b.*")
 FENCE_RE = re.compile(r"[ \t]*(`{3,}|~{3,})(.*)")
 
 
@@ -1132,7 +1138,7 @@ def _fences(lines):
             yield n, line, True
         else:
             yield n, line, False
-END_RE = re.compile(r"#{1,2}[ \t]")
+END_RE = re.compile(r"[ ]{0,3}#{1,2}[ \t]")
 ITEM_LINE_RE = re.compile(r"([ \t]*)[-*+][ \t]+\[([ ~>xX])\][ \t]+(.*?)[ \t]*")
 NUMBER_RE = re.compile(r"([1-9][0-9]*(?:\.[1-9][0-9]*)*)([.):])?[ \t]+(\S.*)")
 
@@ -1264,6 +1270,8 @@ def set_status(repo, task, item_id, status, session=None, role="user", home=None
     chunk and lane, ready pr and sha, merged pr from the item when not given; item.started gets
     the next attempt. Refused("bad field") for "pending" (no return to pending) or another name,
     and every refusal of emit. Returns the record appended."""
+    if "id" in fields:
+        raise Refused("bad field", "id: the item is the third argument")
     if status not in STATUS_EVENT:
         raise Refused("bad field", f"status {status!r}" + (": there is no return to pending"
                                                           if status == "pending" else ""))
@@ -1308,7 +1316,7 @@ def _pairs(args):
         k, eq, v = a.partition("=")
         if not eq or not k or k in ("home", "repo", "task"):
             return None   # positional, or not the CLI's to set
-        if k in _INT_FIELDS and v.isdigit():
+        if k in _INT_FIELDS and v.isascii() and v.isdigit():
             v = int(v)
         elif k == "deps":
             v = [d for d in v.split(",") if d]
