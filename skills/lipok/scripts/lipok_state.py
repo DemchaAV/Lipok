@@ -411,7 +411,8 @@ def load_plan(path):
 def read_session(path):
     """(record, None) for a schema-1 session file whose "id" is its file name and that has every
     key of SESSION_KEYS; (None, why) otherwise (missing, unreadable, not JSON, another schema, a
-    mismatched id, a missing field)."""
+    mismatched id, a missing field, a field that is not a non-empty string where the schema says
+    string)."""
     path = pathlib.Path(path)
     try:
         text = path.read_bytes().decode("utf-8")

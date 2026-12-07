@@ -204,10 +204,10 @@ elif check == "ignored":
         p = R(BASE + [b])
         assert p["ignored"] == 1 and p["applied"] == 3, (b, p)
         assert m.dump_plan(dict(p, ignored=0, events=3)) == base, b
-    # an event without a task before any event has one: ignored, never the plan's task
+    # an event with no task is ignored, wherever it stands
     p = R([ev("item.added", id="9", title="x", task=None)] + BASE)
     assert (p["ignored"], p["applied"], p["task"]) == (1, 3, "t1") and [i["id"] for i in p["items"]] == ["1", "2", "2.1"], p
-    # a stray event of another task first: with the task given, it is ignored and the plan stays
+    # stray events of another task, before or after the real ones: ignored, and the plan stays
     stray = [ev("item.started", id="9", task="t2"), ev("chunk.done", chunk="K1", task="junk")]
     p = R(stray + BASE)
     assert (p["task"], p["ignored"], p["applied"], p["chunks"]) == ("t1", 2, 3, {}), p

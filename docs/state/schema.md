@@ -190,9 +190,9 @@ One JSON object per file, written whole and atomically. The file name is the ses
 A reader lists every `*.json` in `sessions/`, uses the schema-1 records whose `id` is their file
 name and that have every field of the table with its type, ended ones included, and reports every
 other file (another schema, not JSON, a mismatched id, a missing field, or one that is not a
-non-empty string where the table says string). Values are not checked further. without stopping. Fields not in the
-table are ignored. Other names in the folder (a writer's `.tmp`, a `.lock`) are
-not session files.
+non-empty string where the table says string) without stopping. Values are not checked further;
+fields not in the table are ignored. Other names in the folder (a writer's `.tmp`, a `.lock`)
+are not session files.
 
 ## Reader rules for the log
 
@@ -229,5 +229,10 @@ Standard library only; it imports nothing from `lipok.py` and loads on its own.
 | `parse_json(text)`, `is_schema1(rec)` | strict JSON, and the schema rule above |
 | `EVENTS`, `STATUSES`, `ITEM_KEYS`, `SESSION_KEYS`, `SCHEMA`, `MAX_LINE` | the vocabulary, the status set, the key lists, `1`, `4096` |
 
-`python -I lipok_state.py replay EVENTS [--task T] | events EVENTS | plan PLAN | sessions` reads the same
-files from a shell and writes nothing.
+`python -I lipok_state.py replay EVENTS [--task T] | events EVENTS | plan PLAN | sessions` reads the
+same files from a shell and writes nothing. `replay` takes the task from `--task`, else from the
+log's folder; a folder that is not `t<n>` without `--task` is a usage error (exit 2).
+
+`load_plan` checks the shape the staleness rule needs (`schema`, an `items` list of objects, an
+`events` count), not every key: a reader of a `plan.json` it did not replay itself uses `.get()`
+for an item's keys and for `chunks`, `applied`, `ignored` and `unknown`.
