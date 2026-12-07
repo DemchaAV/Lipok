@@ -1,0 +1,1 @@
+{"schema": 1, "id": "local_wk1", "role": "worker", "project": "acme/widgets", "task": "t1", "lane": "1", "folder": "/work/widgets-lane-1", "registered": "2026-12-01T09:05:30Z", "last_seen": "2026-12-01T11:00:01Z", "ended": "2026-12-01T11:05:00Z", "note": "an unknown field a reader ignores"}

@@ -1,0 +1,92 @@
+{
+  "applied": 17,
+  "chunks": {
+    "K1": {
+      "lane": "1",
+      "status": "done"
+    }
+  },
+  "events": 29,
+  "ignored": 5,
+  "imported_at": "2026-12-01T09:00:02Z",
+  "items": [
+    {
+      "added_at": "2026-12-01T09:00:02Z",
+      "added_by": "local_mgr",
+      "chunk": "K1",
+      "deps": [],
+      "id": "1",
+      "lane": "1",
+      "owner": "local_wk1",
+      "parent": null,
+      "pr": 41,
+      "sha": "def5678",
+      "status": "merged",
+      "title": "Parser"
+    },
+    {
+      "added_at": "2026-12-01T09:00:02Z",
+      "added_by": "local_mgr",
+      "chunk": null,
+      "deps": [
+        "1"
+      ],
+      "id": "2",
+      "lane": null,
+      "owner": null,
+      "parent": null,
+      "pr": null,
+      "sha": null,
+      "status": "working",
+      "title": "Renderer"
+    },
+    {
+      "added_at": "2026-12-01T09:00:02Z",
+      "added_by": "local_mgr",
+      "chunk": "K2",
+      "deps": [
+        "1",
+        "2"
+      ],
+      "id": "3",
+      "lane": "2",
+      "owner": null,
+      "parent": null,
+      "pr": null,
+      "sha": null,
+      "status": "pending",
+      "title": "Docs \u2014 guide"
+    },
+    {
+      "added_at": "2026-12-01T09:00:02Z",
+      "added_by": "local_mgr",
+      "chunk": null,
+      "deps": [],
+      "id": "3.1",
+      "lane": null,
+      "owner": null,
+      "parent": "3",
+      "pr": null,
+      "sha": null,
+      "status": "decision",
+      "title": "API reference"
+    },
+    {
+      "added_at": "2026-12-01T12:00:00Z",
+      "added_by": "local_wk2",
+      "chunk": null,
+      "deps": [],
+      "id": "5",
+      "lane": null,
+      "owner": null,
+      "parent": null,
+      "pr": null,
+      "sha": null,
+      "status": "dropped",
+      "title": "Benchmarks"
+    }
+  ],
+  "schema": 1,
+  "task": "t1",
+  "unknown": 1
+}
