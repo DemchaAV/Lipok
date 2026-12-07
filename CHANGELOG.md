@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 1.1.0 — 2026-12-07
 
 A machine-wide resource hub, and the correctness fixes in Lipok it builds on. `hub run` is off for
 a repository until its `hub.json` turns it on (observation is machine-wide and report only); the lock, gate and instruction changes apply to

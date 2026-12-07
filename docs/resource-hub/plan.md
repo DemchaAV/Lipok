@@ -2,7 +2,7 @@
 
 Status: **approved with changes (2026-12-04). v1 built: P0.1–P0.5 and phases 1–3. Phases 4–6
 built (#20–#29), except 5.5 (a decision per repository; none made) and the optional `act`
-backend (5.6). Open: P0.6 (the user's), spikes 0.1b,
+backend (5.6). Open: spikes 0.1b,
 0.2's measurement and 0.6, and the exit checks that need weeks of real use.** Phase 2's to phase
 5's exit checks run on real data once a repository opts in.
 Architecture: [architecture.md](architecture.md). Spikes: [spikes.md](spikes.md).
@@ -21,13 +21,13 @@ built.
 ## Progress
 
 - [ ] Phase 0 — spikes (0.1, 0.3, 0.4, 0.5 answered; 0.2 method ready, not observed; 0.1b and 0.6 open)
-- [ ] P0 — correctness fixes in Lipok itself (P0.6 open)
+- [x] P0 — correctness fixes in Lipok itself
   - [x] P0.1 `lock run`: all-or-nothing, fair, guaranteed release (#3)
   - [x] P0.2 the job runner: suspended start, Job Object / process group, labelled cleanup (#2, #4)
   - [x] P0.3 `gate-run` and the result record (#7)
   - [x] P0.4 `verify-pr` checks the record: exact SHA, config, verdict (#9)
   - [x] P0.5 one lock policy for workers and executors (instructions) (#18)
-  - [ ] P0.6 gate scripts with honest exit codes (machine config; with the user's permission)
+  - [x] P0.6 gate scripts with honest exit codes (machine config, outside this repository; done with the user's permission 2026-12-06)
 - [x] Phase 1 — observation mode (#6, #8, #13)
 - [x] Phase 2 — resource accounting (#14, #15)
 - [x] Phase 3 — scheduling (end of v1) (#16, #17)
