@@ -67,7 +67,8 @@ absolute path. Always pass absolute paths: a worktree has none of the main check
   - `cut-check` — `CUT OK lanes=<n>` or `CUT FAIL <reasons>` (exit 4).
   - `usage` — who spent the tokens, read from the transcripts (no model call).
   - `hub …` — forwards to the resource hub (`lipok_hub.py`), off unless a repo's `hub.json`
-    turns it on.
+    turns it on; when it does, long builds go through `hub run` (`references/item.md`, "Long
+    builds through the hub").
 - `wait-pr.sh` — the worker's PR watch: `MERGED`, `CLOSED`, `CI-GREEN`, `CI-FAIL`, `CI-MISSING`,
   `OPEN after <H>h`, `ERROR …` (exit 1).
 - `watch-session.sh` — the Manager's watch on a worker's transcript: `SESSION …`, `ERROR …`

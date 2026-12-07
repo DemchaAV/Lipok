@@ -1060,6 +1060,35 @@ for f in gate_resources gate_timeout_min gate_probes gate_vars gate_cleanup gate
   ok "phrase-profile-$f" grep -qF "| \`$f\` |" "$RF/project-profile.md"
 done
 ok phrase-profile-resources has 'executors take them with `lipok.py lock run`' "$RF/project-profile.md"
+# with a hub.json, long builds go through hub run; the last line, not the code, says what happened
+ok phrase-hub-last-line has 'so the last line decides what happened' "$RF/item.md"
+ok phrase-hub-run-cmd has '$A hub run --repo <repo> --job <job> --out <work>/<slug>/hub [-- <cmd...>]' "$RF/item.md"
+ok phrase-hub-when has '`$A hub config-check --repo <repo>` exits 3, `NO HUB CONFIG`' "$RF/item.md"
+ok phrase-hub-refusal has 'A refusal (`CONFIG FAIL`, `REFUSED`, `NO JOB`) is not your change'"'"'s failure' "$RF/item.md"
+ok phrase-hub-no-nest has 'never call it inside a `lock run` or a `lock acquire` hold on any of the job'"'"'s `resources`' "$RF/item.md"
+ok phrase-hub-gate-worker has 'The full gate stays the worker'"'"'s (`gate-run`), never a `hub run` of yours' "$RF/item.md"
+# the gate is never wrapped in hub run; a gate that calls hub run must share no lock or folder with gate-run
+ok phrase-gate-not-hub has 'The gate is never wrapped in `hub run`' "$RF/worker.md"
+gate_hub_overlap() {
+  has 'that job'"'"'s `resources` must share no lock with `gate_resources`' "$RF/worker.md" &&
+  has 'its `--out` must not be `gate-run`'"'"'s `<out>`' "$RF/worker.md" &&
+  has 'a shared lock or a shared folder → `BLOCKED` upward' "$RF/worker.md"
+}
+ok phrase-gate-hub-overlap gate_hub_overlap
+ok phrase-skill-hub-run has 'long builds go through `hub run`' "$RF/../SKILL.md"
+# the exit codes, output path and holder the rule quotes are the ones lipok_hub.py documents and uses
+hub_exit_codes() {
+  local hub="$RF/../scripts/lipok_hub.py"
+  has 'exits 0 for `PASS`, 4 for `FAIL`, 5 for `TIMEOUT`, 6 for `KILLED`' "$RF/item.md" &&
+  has '4 is also `CONFIG FAIL`, `REFUSED` or `RESULT MISMATCH`, and 3 is `NO HUB CONFIG` or `NO JOB`' "$RF/item.md" &&
+  has '(holder `hub/<job id>`)' "$RF/item.md" && has 'writes the output to `<out>/<job>.txt`' "$RF/item.md" &&
+  has 'Exit code: 0 PASS, 4 FAIL or RESULT MISMATCH, 5 TIMEOUT, 6 KILLED' "$hub" &&
+  has 'RUN_EXIT = {"PASS": 0, "FAIL": 4, "RESULT MISMATCH": 4, "TIMEOUT": 5, "KILLED": 6}' "$hub" &&
+  has '`NO HUB CONFIG <path>` (exit 3); `NO JOB <job> ...` (exit 3); a hub.json that fails config-check is refused with its reasons, last line `CONFIG FAIL <reasons>` (exit 4); a job whose backend this machine does not run is REFUSED (exit 4)' "$hub" &&
+  has 'No hub.json: `NO HUB CONFIG <path>` (exit 3); one that exists but cannot be read' "$hub" &&
+  has '--holder hub/<job id>' "$hub" && has 'go to DIR/<job>.txt with --out' "$hub"
+}
+ok phrase-hub-exit-codes hub_exit_codes
 # end instruction phrases
 
 # lipok.py hub: the arguments go to lipok_hub.py beside lipok.py unchanged; its stdout, stderr,

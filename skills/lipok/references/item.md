@@ -181,3 +181,25 @@ Held → never poll it in a loop: put the commands in one script and give it to 
 waits its turn. Never break a lock. One build per tree at a time; do not edit sources while a build or a
 sabotage runs. Before you return, release every lock you hold and stop every background run you
 started (`TaskStop`), so the worker's tree is quiet.
+
+## Long builds through the hub
+
+When the repository has a hub.json (`$A hub config-check --repo <repo>` exits 3, `NO HUB CONFIG`,
+when it has none), a long build or test run — the owning modules' tests, an item-profile run,
+anything that takes minutes — goes through `hub run`, as the hub.json job that runs it:
+
+```bash
+$A hub run --repo <repo> --job <job> --out <work>/<slug>/hub [-- <cmd...>]
+```
+
+`-- <cmd...>` runs your own command under that job's class, locks and limits. `hub run` waits for
+the machine and for the job's `resources` by itself, writes the output to `<out>/<job>.txt`, and
+exits 0 for `PASS`, 4 for `FAIL`, 5 for `TIMEOUT`, 6 for `KILLED`. A code is not enough: 4 is
+also `CONFIG FAIL`, `REFUSED` or `RESULT MISMATCH`, and 3 is `NO HUB CONFIG` or `NO JOB`, so the
+last line decides what happened. Run it in the background when the wait may be long. A refusal
+(`CONFIG FAIL`, `REFUSED`, `NO JOB`) is not your change's failure: say it in the report and run
+the command as before. Its locks are its own (holder `hub/<job id>`): never call it inside a
+`lock run` or a `lock acquire` hold on any of the job's `resources` — it would wait on your lock
+for ever. Without a hub.json, or for a short command, run it as before (under `lock run` when it
+needs a shared resource). The full gate stays the worker's (`gate-run`), never a `hub run` of
+yours.
