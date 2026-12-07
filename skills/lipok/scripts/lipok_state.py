@@ -18,6 +18,7 @@ Usage (read-only, for tests and for a look at a task):
   python -I lipok_state.py sessions             the sessions under <LIPOK_HOME>/sessions
 Exit codes: 0 done, 1 a file cannot be read or is not schema 1, 2 usage.
 """
+import datetime
 import json
 import os
 import pathlib
@@ -56,6 +57,8 @@ ID_RE = re.compile(r"[1-9][0-9]*(?:\.[1-9][0-9]*)*")
 REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
 TASK_RE = re.compile(r"t[1-9][0-9]*")
 NAME_RE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*")   # a session id as a file name
+RESERVED_RE = re.compile(r"(?i)con|prn|aux|nul|com[0-9]|lpt[0-9]")   # Windows device names
+TS_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
 
 
 # ---------------------------------------------------------------- paths
@@ -89,9 +92,14 @@ def sessions_dir(home=None):
 
 
 def session_path(session_id, home=None):
-    """sessions/<id>.json. ValueError for an id that cannot be a file name."""
-    if not isinstance(session_id, str) or not NAME_RE.fullmatch(session_id) or len(session_id) > 200:
-        raise ValueError(f"session id must be [A-Za-z0-9_.-]+ not starting with '.', got {session_id!r}")
+    """sessions/<id>.json. ValueError for an id that cannot be a file name on every OS: outside
+    [A-Za-z0-9_.-], starting or ending with '.', longer than 200, or a Windows device name
+    (CON, NUL, COM1, ... in any case, alone or before a dot)."""
+    if (not isinstance(session_id, str) or not NAME_RE.fullmatch(session_id)
+            or len(session_id) > 200 or session_id.endswith(".")
+            or RESERVED_RE.fullmatch(session_id.split(".", 1)[0])):
+        raise ValueError(f"session id must be [A-Za-z0-9_.-]+, no '.' at either end and no "
+                         f"Windows device name, got {session_id!r}")
     return sessions_dir(home) / f"{session_id}.json"
 
 
@@ -104,10 +112,12 @@ def append_line(path, line):
     alone, and the kernel puts each WriteFile at the end of the file.
 
     ValueError for a line that holds a newline or a carriage return, or that is longer than
-    MAX_LINE bytes with its newline: one line is one record, and a write that small is
-    not split by a local file system. A file whose last byte is not a newline ends in a torn line (a writer killed mid-write):
-    the write then starts with a newline, so the new record stays a line of its own. Two writers
-    that both see the torn end add one blank line between them, which readers skip."""
+    MAX_LINE bytes with its newline: one line is one record, and a write that small is not split
+    by a local file system. A file whose last byte is not a newline ends in a torn line (a writer
+    killed mid-write): the write then starts with a newline, so the new record stays a line of
+    its own. Two writers that both see the torn end add one blank line between them, which
+    readers skip. OSError for a failed or short write (tests fake os.write on POSIX and
+    kernel32's WriteFile on Windows to reach it; a real short write is not provoked)."""
     if not isinstance(line, str) or "\n" in line or "\r" in line:
         raise ValueError("append_line: one line, no newline or carriage return")
     data = (line + "\n").encode("utf-8")
@@ -342,34 +352,25 @@ def _apply(plan, items, name, ev):
         parent = item_id.rpartition(".")[0] or None
         ok_deps, deps = _opt(ev, "deps", lambda v: isinstance(v, list) and all(_id(d) for d in v))
         if (item_id in items or not _str(title) or not ok_deps
-                or ev.get("parent", parent) != parent or (parent and parent not in items)):
+                or ev.get("parent") not in (None, parent) or (parent and parent not in items)):
             return False
         items[item_id] = {
             "id": item_id, "title": title, "parent": parent, "status": "pending",
-            "deps": sorted(set(deps or []), key=id_key), "chunk": chunk,
-            "lane": _lane(lane) if lane is not None else None, "owner": owner, "pr": None,
-            "sha": None, "added_by": ev.get("session") if _str(ev.get("session")) else None,
-            "added_at": ts,
+            "deps": sorted(set(deps or []), key=id_key), "chunk": None, "lane": None,
+            "owner": None, "pr": None, "sha": None,
+            "added_by": ev.get("session") if _str(ev.get("session")) else None, "added_at": ts,
         }
-        return True
-    item = items.get(item_id)
-    if item is None:
+    elif item_id not in items:
         return False
-    if chunk is not None:
-        item["chunk"] = chunk
-    if lane is not None:
-        item["lane"] = _lane(lane)
-    if name == "item.moved":
-        return True
-    if pr is not None:
-        item["pr"] = pr
-    if sha is not None:
-        item["sha"] = sha
-    if owner is not None:
-        item["owner"] = owner
-    elif name == "item.started" and _str(ev.get("session")):
+    item = items[item_id]
+    # One rule for every item event: each of these fields it carries (checked above) is set.
+    for key, value in (("chunk", chunk), ("lane", lane), ("owner", owner), ("pr", pr), ("sha", sha)):
+        if value is not None:
+            item[key] = _lane(value) if key == "lane" else value
+    if owner is None and name == "item.started" and _str(ev.get("session")):
         item["owner"] = ev["session"]
-    item["status"] = "merged" if name == "pr.merged" else ITEM_STATUS[name]
+    if name not in ("item.added", "item.moved"):
+        item["status"] = "merged" if name == "pr.merged" else ITEM_STATUS[name]
     return True
 
 
@@ -440,6 +441,30 @@ def read_session(path):
     return rec, None
 
 
+def parse_ts(value):
+    """Seconds since the epoch of a YYYY-MM-DDTHH:MM:SSZ stamp; None for anything else."""
+    if not isinstance(value, str) or not TS_RE.fullmatch(value):
+        return None
+    try:
+        when = datetime.datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return None
+    return when.replace(tzinfo=datetime.timezone.utc).timestamp()
+
+
+def session_state(rec, now, stale_after):
+    """"ended", "active" or "stale" for a session record (as read_session returns it), judged
+    from the file alone: "ended" when its "ended" is set; else "stale" when its "last_seen" is
+    more than `stale_after` seconds before `now` (seconds since the epoch) or is not a stamp;
+    else "active". The threshold is the caller's: the file holds no clock."""
+    if rec.get("ended") is not None:
+        return "ended"
+    seen = parse_ts(rec.get("last_seen"))
+    if seen is None or now - seen > stale_after:
+        return "stale"
+    return "active"
+
+
 def list_sessions(home=None):
     """(records, skipped): every readable schema-1 session under <home>/sessions, by id, ended
     ones included (their "ended" is not null); and [(file name, why)] for each *.json file that
@@ -506,7 +531,7 @@ def main(argv):
             print(f"ERROR cannot read {sessions_dir()}: {e}")
             return 1
         for r in records:
-            state = "ended" if r.get("ended") is not None else "active"
+            state = "ended" if r.get("ended") is not None else "open"   # liveness: session_state
             _out(f"{r['id']} {r.get('role')} {r.get('project')} {r.get('task')} {state}\n")
         for name, why in skipped:
             _out(f"SKIPPED {name}: {why}\n")

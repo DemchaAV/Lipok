@@ -90,8 +90,13 @@ jobs:
           echo "$out" | tail -1 | grep -q ' FAIL=0$'
       - name: Dashboard tests
         run: |
-          # the dashboard and its tests come later: until tests/dashboard.sh exists, nothing to run
-          if [ ! -f tests/dashboard.sh ]; then echo "no tests/dashboard.sh: skipped"; exit 0; fi
+          # the dashboard and its tests come later: with neither, nothing to run; one without
+          # the other fails
+          D=skills/lipok/scripts/lipok_dashboard.py
+          if [ ! -f tests/dashboard.sh ] && [ ! -f "$D" ]; then echo "no dashboard yet: skipped"; exit 0; fi
+          if [ ! -f tests/dashboard.sh ] || [ ! -f "$D" ]; then
+            echo "lipok_dashboard.py and tests/dashboard.sh come together; one is missing"; exit 1
+          fi
           if command -v cygpath >/dev/null 2>&1; then
             PY=$(cygpath -w "$PWD/skills/lipok/scripts/lipok_dashboard.py")
             T=$(cygpath -m "$RUNNER_TEMP/lipok-dashboard-tests")

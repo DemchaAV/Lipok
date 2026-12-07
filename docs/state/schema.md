@@ -1,9 +1,9 @@
 # Lipok execution state — file formats (schema 1)
 
-Status: **the contract.** This page fixes the three files of the Execution State Engine and the
-rules every reader follows. The read side and the safe append are built
-(`skills/lipok/scripts/lipok_state.py`); the commands that write events, the snapshot writer and
-the session registration come later and keep to this page unchanged. The fixtures in
+Status: **the contract.** This page fixes the three files of the Execution State Engine, the
+rules every reader follows and the rules every writer keeps. The read side and the safe append
+are built (`skills/lipok/scripts/lipok_state.py`); the commands that write events, the snapshot
+writer and the session registration come later and keep to this page unchanged. The fixtures in
 `tests/fixtures/state/` are this page in files, and `tests/state.sh` holds the code to both.
 
 ## Files
@@ -31,11 +31,15 @@ Each event names its session, so a per-session view is a filter.
   not read as 1 (unlike the hub's first samples, which were written before the field existed —
   these files are always written with it). Readers skip such a record and count it.
 - **Additive.** Fields and event names are added, never renamed, retyped or reused. A reader
-  ignores a field it does not know; replay passes over an event name it does not know. A
-  change that is not additive is schema 2, read by its own reader; a schema-1 reader skips it.
+  ignores a field it does not know; replay passes over an event name it does not know. A change
+  that is not additive is schema 2, read by its own reader; a schema-1 reader skips it.
 - **Strict JSON.** A duplicate key, `NaN` or `Infinity`, or a value nested too deep to parse
   makes the line (or the file) invalid, never a crash.
-- **Times** are UTC, `YYYY-MM-DDTHH:MM:SSZ`, as `lipok.py` stamps them.
+- **Times** are written in UTC, `YYYY-MM-DDTHH:MM:SSZ`, as `lipok.py` stamps them. Readers
+  require a string where a time stands and do not parse it to read or replay: replay copies it
+  as is (`imported_at`, `added_at`) and never orders by it. A reader that computes with a time
+  (`session_state`, a dashboard's "ago") parses it with `parse_ts`, and treats one that is not
+  in that form as unknown — never as now, never as a crash.
 - **No secrets and no file contents** in any record: ids, titles, numbers, short names.
 
 ## Events (`events.jsonl`)
@@ -50,55 +54,128 @@ Fields every event has:
 | Field | Type | Meaning |
 |---|---|---|
 | `schema` | int | `1` |
-| `ts` | string | when the writer appended it |
+| `ts` | string | when the writer appended the line |
 | `event` | string | one name of the vocabulary below |
 | `task` | string | `t<n>`, the task whose log this is |
 | `session` | string or null | the writing session's id; null when the writer has none (an executor, the user's shell) |
 | `role` | string | `manager`, `worker`, `executor` or `user` |
 
-Event fields, present where the event needs them: `id` (item id), `parent`, `title`, `deps`
-(list of item ids), `chunk` (a chunk name, `K<n>` by convention), `lane` (string or non-negative integer), `owner` (session
-id), `pr` (positive integer), `sha` (string), `verdict` (string), `attempt` (integer), `source`
-(a file's base name), `items` (a count), `sid` (the session a `session.*` event is about: `id`
-always means an item id, so a filter on `id` never meets a session).
+Any event may also carry `migrated: true`: it was written by the migration of a task that ran
+before this log existed. Replay ignores it.
+
+An event's own fields, with their types: `id` (item id), `parent` (item id), `title` (non-empty
+string), `deps` (list of item ids), `chunk` (non-empty string, `K<n>` by convention), `lane`
+(non-empty string or non-negative integer), `owner` (session id), `pr` (positive integer), `sha`
+(non-empty string), `verdict` (string), `attempt` (positive integer), `source` (a file's base
+name), `items` (a count), `sid` (the session a `session.*` event is about: `id` always means an
+item id, so a filter on `id` never meets a session).
+
+**`ts` of migrated events.** `ts` is always the time the line was appended, migrated events
+included: a migration does not invent the past times it cannot know. What it read is in the
+events themselves (status, `pr`, `sha`, `owner`), and `migrated: true` tells a reader that their
+`ts` is the migration's, not the moment the item got there.
 
 ### Vocabulary (closed, additive)
 
-| Event | Written when | Own fields | Replay |
-|---|---|---|---|
-| `task.created` | a task is created | `title` | history |
-| `task.closed` | a task is closed | — | history |
-| `plan.imported` | a plan's checklist is imported (its items follow as `item.added`) | `source`, `items` | sets `imported_at` |
-| `item.added` | an item gets its id | `id`, `title`, `parent`, `deps`, `chunk`, `lane` | adds the item, `pending` |
-| `item.moved` | an item changes chunk or lane | `id`, `chunk`, `lane` | sets them |
-| `item.handed_out` | an item is handed to a lane | `id`, `chunk`, `lane`, `owner` | `handed_out` |
-| `item.started` | an attempt starts | `id`, `attempt`, `owner` | `working` |
-| `item.ready` | its PR is verified ready | `id`, `pr`, `sha` | `ready` |
-| `item.merged` | its PR is booked as merged | `id`, `pr`, `sha` | `merged` |
-| `item.blocked` | it is blocked | `id` | `blocked` |
-| `item.decision` | it waits on a decision | `id` | `decision` |
-| `item.answered` | the decision or block is answered | `id` | `working` (whatever it was before) |
-| `item.dropped` | it is dropped (its id stays) | `id` | `dropped` |
-| `chunk.handed_out` | a chunk is handed to a lane | `chunk`, `lane` | chunk `handed_out` |
-| `chunk.done` | a chunk is done | `chunk`, `lane` | chunk `done` |
-| `gate.passed` / `gate.failed` | a gate run ends | `sha`, `verdict` | history |
-| `pr.opened` | a PR is opened | `pr`, `id` | history |
-| `pr.verified` | `verify-pr` passes | `pr`, `sha`, `verdict` | history |
-| `pr.merged` | a PR is merged | `pr`, `sha`, `id` | with a non-null `id`: as `item.merged`; else history |
-| `session.registered` / `seen` / `ended` | a session is registered, heard from, ended | `sid`, `lane` | history |
-| `lane.deployed` / `paused` / `resumed` | a lane changes | `lane` | history |
+**Required** fields are the writer's duty: a writer never writes the event without them, except
+a migration (below), which leaves out what it cannot know. Of those, the ones in **bold** are
+also replay's: an event without them (or with one of the wrong type) cannot apply and is counted
+in `ignored`. Any other field may be absent, and readers tolerate every non-bold field missing
+or null — an item can be `ready` or `merged` with a null `pr`, `sha` or `owner` (a log from an
+older writer, a migrated task), and a reader shows it as unknown; a null `parent` is a parent
+left out (the id names it). The Optional column lists what the event is usually written with;
+any of the five item fields of the rule below may ride on any item event.
 
-There is no generic event (such as a raw "line received"): the log records changes of the
-task's state, and a message's text (a worker's `PLAN`, a report) stays in the files that hold it
-today. The names above cover the transitions the existing commands make — `task-new`,
-`task-close`, `chunk`, `item`, `bump`, `verify-pr`, `book`, `gate-run`, the session keys of
-`task-set` and `set`, and the `DECISION`, `BLOCKED`, `ANSWERED`, `CHUNK_DONE`, `LANE` and `ALIVE`
-lines. Not covered yet, and added as names of their own when a writer needs them: the other keys
-`task-set` and `set` change (they stay in `task.json` and lane state as today), a change of an
-item's title or deps after `item.added`, and a return to `pending`. Because replay counts every
-name of the `plan.`, `item.` or `chunk.` family it does not know (`unknown`, below), such an
-addition there is visible to an older
-reader rather than silently lost.
+| Event | Written when | Required | Optional | Replay |
+|---|---|---|---|---|
+| `task.created` | a task is created | `title` | — | history |
+| `task.closed` | a task is closed | — | — | history |
+| `plan.imported` | a plan's checklist is imported (its items follow as `item.added`) | `source`, `items` | — | sets `imported_at` |
+| `item.added` | an item gets its id | **`id`**, **`title`** | `parent`, `deps`, `chunk`, `lane`, `owner` | adds the item, `pending` |
+| `item.moved` | an item changes chunk or lane | **`id`**, `chunk` or `lane` | the other, `owner` | status unchanged |
+| `item.handed_out` | an item is handed to a lane | **`id`**, `chunk`, `lane` | `owner` | `handed_out` |
+| `item.started` | an attempt starts | **`id`**, `attempt` | `owner` | `working` |
+| `item.ready` | its PR is verified ready | **`id`**, `pr`, `sha` | — | `ready` |
+| `item.merged` | its PR is booked as merged | **`id`**, `pr` | `sha` | `merged` |
+| `item.blocked` | it is blocked | **`id`** | — | `blocked` |
+| `item.decision` | it waits on a decision | **`id`** | — | `decision` |
+| `item.answered` | the decision or block is answered | **`id`** | — | `working` |
+| `item.dropped` | it is dropped (its id stays) | **`id`** | — | `dropped` |
+| `chunk.handed_out` | a chunk is handed to a lane | **`chunk`**, `lane` | — | chunk `handed_out` |
+| `chunk.done` | a chunk is done | **`chunk`** | `lane` | chunk `done` |
+| `gate.passed` / `gate.failed` | a gate run ends | `verdict` | `sha`, `id` | history |
+| `pr.opened` | a PR is opened | `pr` | `id` | history |
+| `pr.verified` | `verify-pr` passes | `pr`, `sha`, `verdict` | `id` | history |
+| `pr.merged` | a PR is merged | `pr` | `sha`, `id` | with a non-null `id`: as `item.merged`; else history |
+| `session.registered` | a session's file is created | `sid` | `lane` | history |
+| `session.seen` | a session is heard from after a silence (Sessions, below) | `sid` | — | history |
+| `session.ended` | a session's file gets its `ended` | `sid` | — | history |
+| `lane.deployed` / `paused` / `resumed` | a lane changes | `lane` | — | history |
+
+One rule sets an item's fields, for every item event (`item.*`, and `pr.merged` with an `id`):
+each of `chunk`, `lane`, `owner`, `pr` and `sha` the event carries with a value sets the item's;
+one it does not carry, or carries as null, leaves the item's as it was. `item.started` without
+an `owner` makes the event's `session` the owner. Every one of those five fields an event
+carries is type-checked first, and one of the wrong type rejects the whole event.
+
+There is no generic event (such as a raw "line received"): the log records changes of the task's
+state, and a message's text (a worker's `PLAN`, a report) stays in the files that hold it today.
+The names above cover the transitions the existing commands make — `task-new`, `task-close`,
+`chunk`, `item`, `bump`, `verify-pr`, `book`, `gate-run`, the session keys of `task-set` and
+`set`, and the `DECISION`, `BLOCKED`, `ANSWERED`, `CHUNK_DONE`, `LANE` and `ALIVE` lines. Not
+covered yet, and added as names of their own when a writer needs them: the other keys `task-set`
+and `set` change (they stay in `task.json` and lane state as today), and a change of an item's
+title or deps after `item.added`. Because replay counts every name of the `plan.`, `item.` or
+`chunk.` family it does not know (`unknown`, below), such an addition there is visible to an
+older reader rather than silently lost.
+
+### Transitions (the writer's rules)
+
+The writer of an item event reads the item's current status (from a replay under the plan's
+lock) and refuses an event this table does not allow; nothing is appended then. **Replay does
+not check any of this**: it applies every event as the vocabulary says, whatever the item's
+status, so a log that holds a transition the table forbids (an older writer, a hand edit) still
+replays, and the last event wins.
+
+| From | Allowed events (→ status) |
+|---|---|
+| `pending` | `item.handed_out` (→ `handed_out`), `item.started` (→ `working`), `item.dropped`, `item.moved` |
+| `handed_out` | `item.handed_out` again (another lane or owner), `item.started`, `item.blocked`, `item.decision`, `item.merged` / `pr.merged`, `item.dropped`, `item.moved` |
+| `working` | `item.started` (a new attempt), `item.handed_out` (to another lane, its lane gone), `item.ready`, `item.blocked`, `item.decision`, `item.merged` / `pr.merged`, `item.dropped`, `item.moved` |
+| `ready` | `item.merged` / `pr.merged` (→ `merged`), `item.ready` again (verified again after a push), `item.started` (a fix attempt → `working`), `item.blocked`, `item.decision`, `item.dropped` |
+| `blocked` | `item.answered` (→ `working`), `item.handed_out`, `item.decision`, `item.merged` / `pr.merged`, `item.dropped`, `item.moved` |
+| `decision` | `item.answered` (→ `working`), `item.handed_out`, `item.blocked`, `item.merged` / `pr.merged`, `item.dropped`, `item.moved` |
+| `merged` | none: final |
+| `dropped` | none: final |
+
+- **A merge is a fact**: `item.merged` (or `pr.merged` with the id) is allowed from every status
+  that is not final, since a PR can be merged before it was verified.
+- **A `pending` item is not blocked** or waiting on a decision: nobody works on it yet (an
+  unmerged dep is computed from `deps`, not a status). So every `blocked` or `decision` item has
+  been handed out and has its chunk and lane.
+- **`item.answered` sets `working`**, whatever the status was before; the writer writes it only
+  for a `blocked` or `decision` item that has been **started** — the log holds an `item.started`
+  with its id. One that has not is answered with `item.handed_out` to its current chunk and lane.
+- **No re-open.** `merged` and `dropped` are final. Work that has to happen again (a regression,
+  a follow-up, a dropped item brought back) is a new item: `item.added` with the next free id,
+  which may name the old one in `deps` when it is merged. There is no return to `pending`.
+- **`item.added` is refused** under a `merged` or `dropped` parent (a final item takes no new
+  children), when a `deps` id does not exist or is `dropped` (a merged dep is satisfied, a
+  dropped one never will be), or when its id is not the next free one (Ids, below).
+- **`item.dropped` is refused** while an item that is not final has the dropped one as its parent
+  or in its `deps`: those are dropped (or finished) first. Until an event that edits `deps`
+  exists, an item whose dep is dropped is dropped with it.
+
+**Migration.** A task that ran before its log existed is migrated once, before any other writer
+appends to its log: `plan.imported`, then for each item its `item.added` and, when it is past
+`pending`, **one** status event that takes it straight to the status it has (`item.handed_out`,
+`item.started`, `item.ready`, `item.merged`, `item.blocked`, `item.decision` or `item.dropped`),
+all with `migrated: true`. These events are exempt from every writer rule of this section (the
+table, the next-id rule, the refusals) and from the required fields: they carry what the
+migration read (`chunk`, `lane`, `owner`, `pr`, `sha`) and leave out what it cannot know, never
+an invented value. In the snapshot, `added_at` and `imported_at` of a migrated task are the
+migration's time, not the item's: `plan.json` does not mark migrated items, and a reader that
+needs to tell reads the log.
 
 ## The plan (`plan.json`)
 
@@ -125,14 +202,11 @@ the same lock.)
 ```
 
 - `task`: the task the replay was asked for — the `t<n>` of the log's folder, which writers and
-  readers always pass; `imported_at`: the `ts` of the last
-  `plan.imported` (null when none).
+  readers always pass; `imported_at`: the `ts` of the last `plan.imported` (null when none).
 - `items`: every item, in id order (`2` < `3` < `3.1` < `3.2` < `10`), each with all twelve keys,
   null where unset. `parent` is the id without its last part (`3.2` → `3`, `3` → null); `deps`
   sorted in id order without repeats; `lane` a string; `pr` an integer; `added_by` the adding
   event's `session`; `added_at` its `ts`.
-- **Ids** are `1`, `2`, … and `3.1`, `3.2`, …: permanent, never renumbered or reused. A dropped
-  item keeps its id with status `dropped`.
 - **Statuses**: `pending`, `handed_out`, `working`, `ready`, `merged`, `blocked`, `decision`,
   `dropped`.
 - `chunks`: each chunk a `chunk.*` event named, with its `lane` and `status` (`handed_out` or
@@ -142,23 +216,34 @@ the same lock.)
   family (`plan.`, `item.`, `chunk.`) whose name this reader does not know. History events
   change no count beyond `events`.
 
+### Ids
+
+- An id is one or more positive integers without leading zeros, joined by `.`: `1`, `3`, `3.2`,
+  `3.2.1`. This schema sets no limit on the depth.
+- Ids are **permanent**: never renumbered, never reused. A dropped item keeps its id with status
+  `dropped`, and its id stays taken.
+- **The next id** under a parent `P` is `P.<n+1>`, where `n` is the highest last part among all
+  of `P`'s children ever added, dropped ones included (`0` when it has none); at the top level it
+  is `<n+1>` over all top-level items. So after `3.1`, `3.2` (dropped) and `3.3`, the next is
+  `3.4`, never `3.2` again. The writer allocates it under the plan's lock; replay only checks
+  that an added id is new and its parent exists.
+
 ### Replay
 
 - **File order.** Events apply in the order of their lines, never re-sorted by `ts`.
 - **Plan-changing** events are `plan.*`, `item.*`, `chunk.*`, and `pr.merged` with an `id`.
-  Every other event is history: it is in the log and in a per-session view, and the plan does
-  not change.
-- **Status** is set by the event, as the table says; replay does not police the order of
-  transitions (the writer does). The last event wins.
-- **An event that cannot apply is skipped and counted in `ignored`, never fatal:** an item
-  event for an id no `item.added` has added; an `item.added` for an id already added, for a
-  sub-item whose parent is not there, or whose `parent` field contradicts its id; a field of the
-  wrong type (a `pr` that is not a positive integer, `deps` that is not a list of ids, …), which
-  rejects the whole event; an event without a string `task`, or of another task than the plan's.
+  Every other event is history: it is in the log and in a per-session view, and the plan does not
+  change.
+- **Status** is set by the event, as the vocabulary says; replay does not police the order of
+  transitions (the writer does, above). The last event wins.
+- **An event that cannot apply is skipped and counted in `ignored`, never fatal:** an item event
+  for an id no `item.added` has added; an `item.added` for an id already added, without a title,
+  for a sub-item whose parent is not there, or whose `parent` field contradicts its id; a field
+  of the wrong type (a `pr` that is not a positive integer, `deps` that is not a list of ids, …),
+  which rejects the whole event; an event without a string `task`, or of another task than the
+  plan's.
 - Replay does not check that `deps` name items that exist or form no cycle: the writer that adds
   an item checks that.
-- An `owner` field sets the owner; `item.started` without one makes its `session` the owner.
-  `chunk`, `lane`, `pr` and `sha`, where an item event carries them, set the item's.
 - **Deterministic.** The same log gives the same `plan.json`, byte for byte: nothing in it
   depends on the time, the machine or the replaying process.
 
@@ -166,13 +251,21 @@ the same lock.)
 
 `json.dumps(plan, sort_keys=True, indent=2, separators=(",", ": "), ensure_ascii=True,
 allow_nan=False)` plus one `\n`, written with LF line ends. `ensure_ascii=True`: the file is
-ASCII, every other character a `\uXXXX` escape, so its bytes are the same on every OS and a
-title holding an unpaired surrogate is still written.
+ASCII, every other character a `\uXXXX` escape, so its bytes are the same on every OS and a title
+holding an unpaired surrogate is still written.
 
 ## Sessions (`sessions/<session id>.json`)
 
 One JSON object per file, written whole and atomically. The file name is the session id plus
-`.json`; an id is `[A-Za-z0-9_.-]+`, not starting with `.`, at most 200 characters.
+`.json`.
+
+**Session ids** are `[A-Za-z0-9_.-]+`, at most 200 characters, with no `.` at either end, and
+not a Windows device name (`CON`, `PRN`, `AUX`, `NUL`, `COM0`–`COM9`, `LPT0`–`LPT9`, in any case,
+alone or before a `.`, as in `nul.x`): every such id is a valid file name on every OS (a
+long id under a deep `LIPOK_HOME` can still exceed Windows' 260-character path limit), and
+`session_path` refuses the rest. Ids are compared exactly, but on Windows and macOS two ids that
+differ only in case are one file: a writer never registers an id that differs from an existing
+one only in case (the ids Lipok sees, `local_<uuid>`, are lower case).
 
 | Field | Type | Meaning |
 |---|---|---|
@@ -191,8 +284,30 @@ A reader lists every `*.json` in `sessions/`, uses the schema-1 records whose `i
 name and that have every field of the table with its type, ended ones included, and reports every
 other file (another schema, not JSON, a mismatched id, a missing field, or one that is not a
 non-empty string where the table says string) without stopping. Values are not checked further;
-fields not in the table are ignored. Other names in the folder (a writer's `.tmp`, a `.lock`)
-are not session files.
+fields not in the table are ignored. Other names in the folder (a writer's `.tmp`, a `.lock`) are
+not session files.
+
+### Liveness
+
+- **The session file is the truth** for whether a session runs; the `session.*` events in a
+  task's log are history (when it registered, came back, ended) and never override the file. A
+  session id that appears in a log without a file is not a registered session: readers show the
+  id as it is.
+- A session is **ended** when its `ended` is set; else **stale** when its `last_seen` is older
+  than the reader's threshold (or is not a time); else **active**. The threshold is the
+  reader's, passed in (a dashboard, `hub sessions`): the file holds no clock, and a session
+  being stale does not end it. `session_state(rec, now, stale_after)` applies this rule.
+- **What updates what.** Every time a session is heard from (a `line` stamp, an `ALIVE`), its
+  writer rewrites `last_seen` in the file, and appends nothing to the log. It appends
+  `session.seen` only when the session comes back after a silence of an hour or more (the
+  previous `last_seen` an hour or more before now, or not a time): so the log gets at most one
+  `session.seen` per session per hour, and never one per `ALIVE`. `session.registered` is
+  appended when the file is created and `session.ended` when its `ended` is set, each once.
+- **Which log.** A `session.*` event goes to the log of the session's `task` at the time it is
+  written; a session whose `task` is null has no log to write to, and its file alone records it.
+- **One writer at a time.** A writer that reads a session file and writes it back (`last_seen`,
+  `ended`, `task`) holds `file_lock` on it (`<id>.json.lock`) across both, so a `last_seen`
+  update never loses an `ended` written in between.
 
 ## Reader rules for the log
 
@@ -217,7 +332,7 @@ Standard library only; it imports nothing from `lipok.py` and loads on its own.
 | `lipok_home()` | `Path` of `LIPOK_HOME`, else `~/.lipok`, read at each call |
 | `task_dir(repo, task, home=None)` | `<home>/projects/<owner>-<repo>/tasks/<task>`; `ValueError` for a repo that is not `owner/name` or a task that is not `t<n>` |
 | `events_path(repo, task, home=None)`, `plan_path(…)` | that folder's `events.jsonl`, `plan.json` |
-| `sessions_dir(home=None)`, `session_path(id, home=None)` | `<home>/sessions`, `<home>/sessions/<id>.json`; `ValueError` for an id that cannot be a file name |
+| `sessions_dir(home=None)`, `session_path(id, home=None)` | `<home>/sessions`, `<home>/sessions/<id>.json`; `ValueError` for an id the Sessions rules refuse |
 | `append_line(path, line)` | `None`; one write as above; `ValueError` for a newline, a carriage return or more than 4096 bytes; `OSError` for a failed or short write |
 | `read_events(path)` | `(records, stats)`: the schema-1 records in file order; `stats` = `{"lines", "records", "blank", "invalid", "other_schema", "torn"}`. `OSError` other than a missing file propagates |
 | `replay(records, task)` | the plan of `task` (required: the log's folder names it) as a dict, as above; `ValueError` for a `task` that is not `t<n>` |
@@ -225,13 +340,17 @@ Standard library only; it imports nothing from `lipok.py` and loads on its own.
 | `load_plan(path)` | `(plan, None)` for a schema-1 `plan.json`; `(None, why)` when missing, unreadable, not JSON, another schema, or without an `items` list of objects or a non-negative integer `events` |
 | `read_session(path)` | `(record, None)`, or `(None, why)` as the rules above say (`"missing"` when there is no file) |
 | `list_sessions(home=None)` | `(records, skipped)`: records sorted by id; `skipped` = `[(file name, why)]` |
+| `session_state(rec, now, stale_after)` | `"ended"`, `"stale"` or `"active"` (Liveness); `now` and `stale_after` in seconds |
+| `parse_ts(value)` | seconds since the epoch of a `YYYY-MM-DDTHH:MM:SSZ` string; `None` for anything else |
 | `id_key(id)` | the sort key of an item id |
 | `parse_json(text)`, `is_schema1(rec)` | strict JSON, and the schema rule above |
 | `EVENTS`, `STATUSES`, `ITEM_KEYS`, `SESSION_KEYS`, `SCHEMA`, `MAX_LINE` | the vocabulary, the status set, the key lists, `1`, `4096` |
 
-`python -I lipok_state.py replay EVENTS [--task T] | events EVENTS | plan PLAN | sessions` reads the
-same files from a shell and writes nothing. `replay` takes the task from `--task`, else from the
-log's folder; a folder that is not `t<n>` without `--task` is a usage error (exit 2).
+`python -I lipok_state.py replay EVENTS [--task T] | events EVENTS | plan PLAN | sessions` reads
+the same files from a shell and writes nothing. `replay` takes the task from `--task`, else from
+the log's folder; a folder that is not `t<n>` without `--task` is a usage error (exit 2).
+`sessions` marks each session `ended` or `open` (`ended` null); it judges no liveness, having no
+threshold.
 
 `load_plan` checks the shape the staleness rule needs (`schema`, an `items` list of objects, an
 `events` count), not every key: a reader of a `plan.json` it did not replay itself uses `.get()`

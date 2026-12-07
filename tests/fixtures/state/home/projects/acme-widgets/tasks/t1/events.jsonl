@@ -29,7 +29,7 @@
 {"schema":1,"ts":"2026-12-01T12:21:00Z","event":"item.archived","task":"t1","session":"local_mgr","role":"manager","id":"2"}
 {"schema":1,"ts":"2026-12-01T12:22:00Z","event":"item.dropped","task":"t2","session":"local_mgr","role":"manager","id":"3"}
 
-{"schema":1,"ts":"2026-12-01T12:30:00Z","event":"session.seen","task":"t1","session":"local_wk2","role":"worker"}
+{"schema":1,"ts":"2026-12-01T12:30:00Z","event":"session.seen","task":"t1","session":"local_wk2","role":"worker","sid":"local_wk2"}
 {"ts":"2026-12-01T12:31:00Z","event":"item.dropped","task":"t1","session":"local_mgr","role":"manager","id":"2"}
 {"schema":true,"ts":"2026-12-01T12:32:00Z","event":"item.dropped","task":"t1","session":"local_mgr","role":"manager","id":"2"}
 {"schema":1,"ts":"2026-12-01T13:00:00Z","event":"item.dro

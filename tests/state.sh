@@ -6,6 +6,8 @@
 # plan.json agree); every rule of replay that ignores an event; sessions; paths under
 # LIPOK_HOME; append_line's limits, its torn-end repair, and two processes appending 1000 lines
 # each to one file with no line lost or torn; the module loads alone under -I.
+# The fixture log also holds an event a writer refuses but replay applies (id `5` added after `3`,
+# not the next free id): replay checks no writer rule.
 # Usage: bash tests/state.sh <path to lipok_state.py> <empty test dir>
 # (on Windows the test dir in drive-letter form, `cygpath -m`)
 set -u
@@ -53,7 +55,7 @@ def write(p, lines):
 if check == "top-imports":
     # Windows-only modules and lipok.py only inside a function body: the module loads anywhere.
     import ast
-    allowed = {"json", "os", "pathlib", "re", "sys"}
+    allowed = {"datetime", "json", "os", "pathlib", "re", "sys"}
     tree = ast.parse(open(path, encoding="utf-8").read())
     for node in tree.body:
         if isinstance(node, ast.Import):
@@ -179,10 +181,26 @@ elif check == "mapping":
     assert p["items"][0]["owner"] == "w9"
     p = R(BASE + [ev("item.started", id="1", session="w9", owner="w1")])
     assert p["items"][0]["owner"] == "w1"
+    # one rule for every item event: chunk, lane, owner, pr and sha, where carried, are set
+    p = R(BASE + [ev("item.added", id="3", title="T", chunk="K2", lane=4, owner="w2", pr=5, sha="s5")])
+    three = p["items"][3]
+    assert (three["chunk"], three["lane"], three["owner"], three["pr"], three["sha"], three["status"]) == ("K2", "4", "w2", 5, "s5", "pending"), three
+    p = R(BASE + [ev("item.ready", id="1", pr=8, sha="s8"), ev("item.moved", id="1", lane="3", owner="w3", pr=9, sha="s9")])
+    one = p["items"][0]
+    assert (one["lane"], one["owner"], one["pr"], one["sha"], one["status"]) == ("3", "w3", 9, "s9", "ready"), one
+    # a field an event does not carry (or carries as null) leaves the item's as it was
+    p = R(BASE + [ev("item.ready", id="1", pr=8, sha="s8"), ev("item.merged", id="1", sha=None)])
+    assert (p["items"][0]["pr"], p["items"][0]["sha"], p["items"][0]["status"]) == (8, "s8", "merged"), p["items"][0]
+    # replay does not police transitions: an event after a final status still applies
+    p = R(BASE + [ev("item.merged", id="1", pr=8), ev("item.started", id="1")])
+    assert p["items"][0]["status"] == "working" and p["applied"] == 5, p
     p = R(BASE + [ev("chunk.handed_out", chunk="K3", lane=2), ev("chunk.done", chunk="K3")])
     assert p["chunks"] == {"K3": {"lane": "2", "status": "done"}}, p["chunks"]
     p = R([ev("plan.imported", ts="2026-12-03T00:00:00Z")] + BASE)
     assert p["imported_at"] == "2026-12-03T00:00:00Z" and p["items"][2]["parent"] == "2"
+    # a null parent is a parent left out: the id names it (tolerated like any non-bold field)
+    p = R(BASE + [ev("item.added", id="2.2", title="t", parent=None)])
+    assert p["applied"] == 4 and p["items"][3]["parent"] == "2", p
     p = R(BASE + [ev("item.added", id="10", title="Ten"), ev("item.added", id="2.10", title="x"),
                          ev("item.added", id="2.2", title="y")])
     assert [i["id"] for i in p["items"]] == ["1", "2", "2.1", "2.2", "2.10", "10"], p["items"]
@@ -191,7 +209,7 @@ elif check == "ignored":
     base = m.dump_plan(R(BASE))
     bad = [ev("item.started", id="7"), ev("item.added", id="1", title="again"),
            ev("item.added", id="5.1", title="no parent"), ev("item.added", id="3", title="t", parent="1"),
-           ev("item.added", id="2.2", title="t", parent=None), ev("item.added", id="3"),
+           ev("item.added", id="2.2", title="t", parent="1"), ev("item.added", id="3"),
            ev("item.added", id="3", title=""), ev("item.added", id="3", title="t", deps="1"),
            ev("item.added", id="3", title="t", deps=["x"]), ev("item.added", id="03", title="t"),
            ev("item.added", id="1.0", title="t"), ev("item.ready", id="1", pr="41"),
@@ -249,6 +267,16 @@ elif check == "sessions":
     assert why is None and rec["lane"] == "1" and set(m.SESSION_KEYS) <= set(rec), rec
     assert m.read_session(os.path.join(args[0], "sessions", "nobody.json")) == (None, "missing")
     assert m.list_sessions(os.path.join(args[0], "nowhere")) == ([], [])
+    # liveness is judged from the file alone, against the caller's clock and threshold
+    now = m.parse_ts("2026-12-01T12:40:00Z")
+    assert now == 1796128800.0, now
+    by_id = {r["id"]: r for r in recs}
+    assert [m.session_state(r, now, 600) for r in recs] == ["active", "ended", "active"]
+    assert m.session_state(by_id["local_wk2"], now, 599) == "stale"   # 600 s silent: over 599
+    assert m.session_state(by_id["local_wk1"], now, 10 ** 9) == "ended"
+    for bad in ("2026-12-01 12:30:00Z", "2026-13-01T00:00:00Z", "2026-1-01T12:30:00Z", "2026-12-01T12:30:00", "", None, 5):
+        assert m.parse_ts(bad) is None, bad
+        assert m.session_state(dict(by_id["local_wk2"], last_seen=bad), now, 10 ** 9) == "stale", bad
 elif check == "session-files":
     # names other than *.json are not session files; LIPOK_HOME decides the default folder
     home = m.lipok_home()
@@ -278,13 +306,16 @@ elif check == "paths":
             pass
         else:
             raise AssertionError((repo, task))
-    for sid in ("../x", ".hidden", "", "a/b", "a\\b", "x" * 201, 5):
+    for sid in ("../x", ".hidden", "", "a/b", "a\\b", "x" * 201, 5, "NUL", "con", "Com1", "lpt9",
+                "nul.txt", "aux.a.b", "abc.", "a.."):
         try:
             m.session_path(sid)
         except ValueError:
             pass
         else:
             raise AssertionError(sid)
+    for sid in ("console", "nul_1", "a.nul", "com10", "local_1f.x", "x" * 200):
+        assert m.session_path(sid).name == sid + ".json", sid
     os.environ["LIPOK_HOME"] = os.path.join(home, "other")
     assert m.sessions_dir() == m.pathlib.Path(home, "other", "sessions")   # read at each call
 elif check == "default-home":   # run without LIPOK_HOME
@@ -329,14 +360,24 @@ elif check == "append-concurrent":
         mine = [r["i"] for r in recs if r["w"] == w]
         assert mine == list(range(n)), w
 elif check == "short-write":
+    # each OS's own branch, with its write call faked to write 5 bytes: an OSError, never a pass
     if sys.platform != "win32":
         m.os.write = lambda fd, data: 5
-        try:
-            m.append_line(os.path.join(args[0], "short.jsonl"), "x" * 100)
-        except OSError as e:
-            assert "short write: 5 of 101" in str(e), e
-        else:
-            raise AssertionError("a short write passed")
+    else:
+        import ctypes, types
+        def fake_write(handle, data, n, done, overlapped):
+            done._obj.value = 5   # done is byref(DWORD)
+            return 1
+        fn = lambda f: (lambda *a: f(*a))   # a lambda takes the argtypes the module sets
+        k32 = types.SimpleNamespace(CreateFileW=fn(lambda *a: 1), WriteFile=fn(fake_write),
+                                    CloseHandle=fn(lambda h: 1))
+        ctypes.WinDLL = lambda *a, **kw: k32
+    try:
+        m.append_line(os.path.join(args[0], "short.jsonl"), "x" * 100)
+    except OSError as e:
+        assert "short write: 5 of 101" in str(e), e
+    else:
+        raise AssertionError("a short write passed")
 else:
     print(f"unknown check {check}")
     sys.exit(1)
