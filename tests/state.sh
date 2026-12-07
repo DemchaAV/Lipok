@@ -27,6 +27,13 @@
 # a reader; a record appended to a file after it was sealed, found by the next reader; lock-free
 # appends racing two sealing writers, none lost; read_events_from going on from its end across
 # seals, and its segment starts moved by a late record; emit on a log of 62 segments (TIMING).
+# Migration of the synthetic 1.1.0 task of tests/fixtures/state/migrate (a copy in the test
+# dir): its log and plan.json as committed, byte for byte (LF and CRLF files); marks, chunks,
+# lanes, sub-items, lane states, reports and booked PRs reproduced; the 1.1.0 files unchanged;
+# migrated again, nothing appended; every read (and the dashboard, when it is beside the module)
+# writes nothing to a task not migrated; how a brief names its items, which PRs and hashes a line
+# gives; the refusals; a migration killed after each of several lines, finished by the next; two
+# migrations beside a live writer, each key once; the KEYS line printed with the timings.
 # The fixture log also holds events a writer refuses but replay applies (id `5` added after `3`,
 # not the next free id; `item.blocked` on item 2 and `item.decision` on item 3.1 while they are
 # `pending`): replay checks no writer rule, and these are not examples of legal transitions.
@@ -547,6 +554,48 @@ def lipok(lk_path):
     s = importlib.util.spec_from_file_location("lipok", lp)
     lk = importlib.util.module_from_spec(s); s.loader.exec_module(lk)
     return lk
+
+
+# A synthetic 1.1.0 task (tests/fixtures/state/migrate) and its migration's checks.
+def task_copy(home, fx, crlf=False):
+    """The synthetic 1.1.0 task of `fx` (tests/fixtures/state/migrate) as t1 under `home`, its
+    task.json naming a copy of PLAN.md by its absolute path (CRLF line ends with `crlf`)."""
+    td = m.task_dir(REPO, "t1", home)
+    if os.path.exists(home):
+        shutil.rmtree(home)
+    shutil.copytree(os.path.join(fx, "t1"), td)
+    plan = os.path.join(home, "PLAN.md")
+    shutil.copy(os.path.join(fx, "PLAN.md"), plan)
+    if crlf:
+        for dp, _dn, fn in os.walk(home):
+            for f in fn:
+                p = os.path.join(dp, f)
+                b = open(p, "rb").read()
+                open(p, "wb").write(b.replace(b"\r\n", b"\n").replace(b"\n", b"\r\n"))
+    tj = os.path.join(td, "task.json")
+    data = json.loads(open(tj, encoding="utf-8").read())
+    data["plan"] = os.path.abspath(plan).replace("\\", "/")
+    open(tj, "w", encoding="utf-8", newline="\n").write(json.dumps(data, indent=2) + "\n")
+    return td
+
+def tree(td):
+    """{relative path: bytes} of every file under a task folder but the engine's two."""
+    out = {}
+    for dp, _dn, fn in os.walk(td):
+        for f in fn:
+            rel = os.path.relpath(os.path.join(dp, f), td).replace("\\", "/")
+            if rel not in ("events.jsonl", "plan.json"):
+                out[rel] = open(os.path.join(dp, f), "rb").read()
+    return out
+
+def listing(home):
+    return sorted(os.path.relpath(os.path.join(dp, f), home) for dp, _dn, fn in os.walk(home) for f in fn)
+
+def mig(home):
+    return m.migrate(REPO, "t1", home=home)
+
+if check.startswith("mig"):
+    m.now = lambda: CLOCK   # every migration here: its records stamped with the clock
 
 
 if check == "import-fixtures":   # <fixtures dir> <work dir>
@@ -1922,6 +1971,416 @@ elif check == "segments-race":   # <work dir> <timing file>: lock-free appends r
     assert plan["events"] == len(recs) and len(plan["keys"]) == na + 40
     with open(args[1], "a") as f:
         f.write(f"RACE {na} lock-free appends beside 80 writes (two writers), {nseal} segments sealed: none lost\n")
+elif check == "migrate":   # <fixture dir> <work dir> <keys file>: the fixture task migrated
+    fx, w = args[0], args[1]
+    home = os.path.join(w, "migrate")
+    H = home
+    td = task_copy(home, fx)
+    files = tree(td)
+    plan, n = mig(home)
+    got = same(home)
+    # the log and the snapshot, byte for byte as committed (the ts of every record is the clock)
+    assert log(home) == open(os.path.join(fx, "t1.events.jsonl"), "rb").read(), "the migrated log changed"
+    assert open(m.plan_path(REPO, "t1", home), "rb").read() == open(os.path.join(fx, "t1.plan.json"), "rb").read()
+    recs, st = m.read_events(m.events_path(REPO, "t1", home))
+    assert n == len(recs) == st["lines"] and st["invalid"] == st["torn"] == 0
+    assert all(r["migrated"] is True and r["ts"] == CLOCK and r["session"] is None and r["role"] == "user"
+               and r["key"].startswith(f"migrate:{r['event']}:") for r in recs), recs
+    assert len({r["key"] for r in recs}) == len(recs)
+    assert recs[0]["event"] == "task.created" and recs[-1]["event"] == "plan.imported"
+    assert (recs[-1]["items"], recs[-1]["source"]) == (20, "PLAN.md")
+    it = items(got)
+    # the checklist's marks: [x] merged, [~] handed out, [>] ready, [ ] pending; its own sub-item
+    want = {"1": "merged", "2": "handed_out", "2.1": "merged", "3": "handed_out", "4": "merged",
+            "5": "merged", "6": "pending", "7": "ready", "8": "handed_out"}
+    assert {k: it[k]["status"] for k in want} == want, {k: it[k]["status"] for k in want}
+    # chunk and lane from the briefs (a later chunk naming an item wins), the lane's worker as owner
+    # while the chunk is the lane's current one, PR and sha from a line naming one of each
+    def f(i, *keys):
+        return tuple(it[i][k] for k in keys)
+    K = ("chunk", "lane", "owner", "pr", "sha")
+    assert f("1", *K) == ("K1", "1", None, 11, "a1b2c3d")
+    assert f("2", *K) == ("K2", "1", "local_wk1", None, None)
+    assert f("2.1", *K) == (None, None, None, None, None)
+    assert f("3", *K) == ("K4", "2", "local_wk2", None, None)
+    assert f("4", *K) == ("K3", "2", None, None, None)      # merged with no PR on its line: unknown
+    assert f("5", *K) == ("K3", "2", None, 17, "f6a7b8c")
+    assert f("6", *K) == ("K3", "2", None, None, None)      # pending, named by a chunk: item.moved
+    assert f("7", *K) == (None, None, None, 19, None)       # ready, no chunk names it
+    assert f("8", *K) == ("K5", "3", "local_wk3", None, None)
+    # sub-items: a chunk's plan.md under the one item its brief names, after the item's own
+    # children (2.1 is the checklist's: K2's start at 2.2), with its marks, lane state and reports
+    sub = {"1.1": ("merged", "K1", "1", None, 11, "a1b2c3d"),
+           "2.2": ("merged", "K2", "1", None, 12, "b2c3d4e"),
+           "2.3": ("merged", "K2", "1", None, 13, "c3d4e5f"),
+           "2.4": ("ready", "K2", "1", "local_wk1", 14, "9f8e7d6"),   # [>]; its report's HEAD
+           "2.5": ("pending", "K2", "1", None, None, None),
+           "3.1": ("merged", "K4", "2", None, 15, "d4e5f6a"),
+           "3.2": ("decision", "K4", "2", "local_wk2", None, None),    # [~], its lane state DECISION
+           "3.3": ("pending", "K4", "2", None, None, None),
+           "3.3.1": ("pending", "K4", "2", None, None, None),
+           "8.1": ("working", "K5", "3", "local_wk3", None, None),     # [~], its lane state WORKING
+           "8.2": ("pending", "K5", "3", None, None, None)}
+    assert {i: f(i, "status", *K) for i in sub} == sub, {i: f(i, "status", *K) for i in sub}
+    assert sorted(it) == sorted(list(want) + list(sub)), sorted(it)   # K3 names three items: no sub-items
+    assert it["2.4"]["title"] == "fonts — font loading" and it["1"]["title"].startswith("1 Parser")
+    assert got["chunks"] == {"K1": {"lane": "1", "status": "done"}, "K2": {"lane": "1", "status": "handed_out"},
+                             "K3": {"lane": "2", "status": "done"}, "K4": {"lane": "2", "status": "handed_out"},
+                             "K5": {"lane": "3", "status": "handed_out"}}, got["chunks"]
+    # the booked PRs no item carries are history; the lanes too
+    assert [r["pr"] for r in recs if r["event"] == "pr.merged"] == [10, 16]
+    assert [(r["event"], r["lane"]) for r in recs if r["event"].startswith("lane.")] == [
+        ("lane.deployed", "1"), ("lane.deployed", "2"), ("lane.deployed", "3"), ("lane.paused", "3")]
+    # the writer's view: started (the item.answered rule), attempts counted from the log
+    assert got["writer"]["started"] == ["2.4", "3.2", "7", "8.1"] and got["writer"]["attempts"] == {"8.1": 1}
+    assert got["writer"]["imported_source"] == "PLAN.md" and got["imported_at"] == CLOCK
+    assert [r.get("attempt") for r in recs if r["event"] == "item.started"] == [3]
+    # the 1.1.0 files are read only: byte for byte as they were, and only the engine's two files added
+    assert tree(td) == files
+    assert sorted(set(os.listdir(td)) - {"events.jsonl", "plan.json"}) == sorted(
+        x for x in os.listdir(os.path.join(fx, "t1")))
+    # migrated again: nothing appended, the same bytes
+    before, snap = log(home), open(m.plan_path(REPO, "t1", home), "rb").read()
+    assert mig(home)[1] == 0 and log(home) == before
+    # once only: what the 1.1.0 files say after the migration is not migrated again
+    k2 = os.path.join(td, "chunks", "K2", "plan.md")
+    open(k2, "a", encoding="utf-8").write("- [x] late — #20 abc1234\n")
+    os.makedirs(os.path.join(td, "chunks", "K6"))
+    assert mig(home)[1] == 0 and log(home) == before
+    os.remove(k2)
+    shutil.copy(os.path.join(fx, "t1", "chunks", "K2", "plan.md"), k2)
+    os.rmdir(os.path.join(td, "chunks", "K6"))
+    assert open(m.plan_path(REPO, "t1", home), "rb").read() == snap
+    # the plan goes on: a live command after the migration is an ordinary write
+    assert m.add(REPO, "t1", "2", "Charts", home=home) == "2.6"
+    assert m.set_status(REPO, "t1", "3.2", "working", home=home)["event"] == "item.answered"
+    assert m.set_status(REPO, "t1", "2.4", "merged", home=home)["pr"] == 14
+    refused("already imported", m.import_plan, REPO, "t1", os.path.join(home, "PLAN.md"), home=home)
+    assert mig(home)[1] == 0
+    refused("bad field", emit, home, "gate.passed", verdict="x", key="migrate:gate.passed:1")
+    same(home)
+    # the CLI: migrate R T (under LIPOK_HOME), on another copy
+    home2 = os.path.join(w, "migrate-cli")
+    task_copy(home2, fx)
+    cli = [sys.executable, "-I", path, "migrate", REPO, "t1"]
+    env = dict(os.environ, LIPOK_HOME=home2)
+    for want_out in ("MIGRATED items=20 appended=55", "MIGRATED items=20 appended=0"):
+        r = subprocess.run(cli, env=env, capture_output=True, text=True)
+        assert (r.returncode, r.stdout.strip()) == (0, want_out), r
+    with open(args[2], "a") as fh:
+        fh.write(f"KEYS a migration of {len(it)} items, 5 chunks, 3 lanes and 2 booked PRs no item carries "
+                 f"adds {len(plan['keys'])} keys to plan.json ({len(recs)} records, every one keyed)\n")
+elif check == "migrate-crlf":   # <fixture dir> <work dir>: the same task with CRLF files
+    fx, w = args
+    home = os.path.join(w, "migrate-crlf")
+    H = home
+    task_copy(home, fx, crlf=True)
+    mig(home)
+    assert log(home) == open(os.path.join(fx, "t1.events.jsonl"), "rb").read()
+    assert open(m.plan_path(REPO, "t1", home), "rb").read() == open(os.path.join(fx, "t1.plan.json"), "rb").read()
+elif check == "migrate-untouched":   # <fixture dir> <work dir> <lipok_state.py source>: reads write nothing
+    fx, w, src = args
+    dash = os.path.join(os.path.dirname(os.path.abspath(src)), "lipok_dashboard.py")
+    dash = dash if os.path.isfile(dash) else "-"
+    home = os.path.join(w, "migrate-untouched")
+    H = home
+    td = task_copy(home, fx)
+    files, names = tree(td), listing(home)
+    ep, pp = m.events_path(REPO, "t1", home), m.plan_path(REPO, "t1", home)
+    assert m.read_events(ep) == ([], {"lines": 0, "records": 0, "blank": 0, "invalid": 0,
+                                      "other_schema": 0, "torn": 0, "glued": 0})
+    assert m.load_plan(pp) == (None, "missing")
+    plan, how = m.current_plan(REPO, "t1", home)
+    assert how == "replayed" and plan["items"] == [] and plan["imported_at"] is None
+    assert m.replay_log(ep, "t1")["events"] == 0
+    assert m.read_events_from(ep)[0] == [] and [n for n, _p in m.log_segments(ep)] == [0]
+    if dash != "-":   # the dashboard reads the task (its lanes and chunks) and writes nothing under it
+        out = os.path.join(w, "migrate-untouched.html")
+        r = subprocess.run([sys.executable, "-I", dash, "--html", "--out", out],
+                           env=dict(os.environ, LIPOK_HOME=home), capture_output=True)
+        assert r.returncode == 0, r
+        page = open(out, encoding="utf-8").read()
+        assert "K4" in page and "local_wk2" in page, "the dashboard did not read the task"
+    assert listing(home) == names and tree(td) == files
+    assert not os.path.exists(ep) and not os.path.exists(pp)
+    # a writer of the plan refuses the task until it is migrated; history needs no plan
+    refused("needs migration", m.add, REPO, "t1", "2", "X", home=home)
+    refused("needs migration", m.set_status, REPO, "t1", "1", "merged", home=home)
+    emit(home, "session.seen", sid="local_wk1")
+    plan, n = mig(home)   # a log of history only is migrated, its records kept in front
+    recs, _ = m.read_events(ep)
+    assert recs[0]["event"] == "session.seen" and n == len(recs) - 1 and len(plan["items"]) == 20
+    if dash != "-":   # and the dashboard shows the migrated plan, still writing nothing
+        before = (log(home), open(pp, "rb").read(), listing(home))
+        r = subprocess.run([sys.executable, "-I", dash, "--html", "--out", out],
+                           env=dict(os.environ, LIPOK_HOME=home), capture_output=True)
+        assert r.returncode == 0, r
+        assert "xml-schema" in open(out, encoding="utf-8").read()
+        assert (log(home), open(pp, "rb").read(), listing(home)) == before
+elif check == "migrate-rules":   # <fixture dir> <work dir>: refusals, matching and what is not taken
+    fx, w = args
+    home = os.path.join(w, "migrate-rules")
+    H = home
+
+    def small(plan_text, chunks=(), lanes=()):
+        """A 1.1.0 task t1 of a plan and chunks [(K, lane, [brief item lines], plan text or None)]."""
+        if os.path.exists(home):
+            shutil.rmtree(home)
+        td = fresh(home, plan=os.path.join(home, "P.md"))
+        open(os.path.join(home, "P.md"), "w", encoding="utf-8").write(plan_text)
+        for k, lane, brief, ptext in chunks:
+            kd = os.path.join(td, "chunks", k)
+            os.makedirs(kd)
+            open(os.path.join(kd, "brief.md"), "w", encoding="utf-8").write(
+                "CHUNK: x\nITEMS:\n" + "".join(b + "\n" for b in brief) + "AREA: x\n")
+            open(os.path.join(kd, "lane-state.md"), "w").write(f"lane: {lane}\nchunk: {k}\n")
+            if ptext is not None:
+                open(os.path.join(kd, "plan.md"), "w", encoding="utf-8").write(ptext)
+        for n, text in lanes:
+            os.makedirs(os.path.join(td, "lanes", n))
+            open(os.path.join(td, "lanes", n, "state.md"), "w").write(text)
+        return td
+
+    # a brief names an item by its title, by the number its title starts with (file-order ids:
+    # "3 C" is id 2), or by its id; a line naming no item, or two, is passed over
+    small("## Progress\n- [~] 1 A\n- [~] 3 C\n- [~] 4. D\n- [ ] E\n- [ ] E\n- [~] Docs guide\n"
+          "- [~] Packaging = #21 OPEN `abc1234`\n",
+          [("K1", "1", ["- [~] 3 C — as the plan says"], None), ("K2", "2", ["- [~] 4 D"], None),
+           ("K3", "1", ["- [~] 1 A", "- [ ] E", "- [~] 9 Nothing"], None), ("K4", "2", ["- [~] Docs guide"], None),
+           ("K5", "1", ["- [~] Packaging"], None)])
+    plan, _ = mig(home)
+    it = items(plan)
+    assert [(i, it[i]["chunk"], it[i]["lane"]) for i in sorted(it, key=m.id_key)] == [
+        ("1", "K3", "1"), ("2", "K1", "1"), ("4", "K2", "2"), ("5", None, None), ("6", None, None),
+        ("7", "K4", "2"), ("8", "K5", "1")], it
+    # a ready PR booked since (book ran, the marks not set yet) is merged; one not booked is ready
+    td = small("## Progress\n- [>] 1 A #5\n- [>] 2 B #6\n- [~] 3 C\n",
+               [("K1", "1", ["- [~] 3 C"], "## Progress\n- [>] fonts — #7\n- [~] json\n")],
+               [("1", "worker: local_w\nchunk: K1\npr: none\npr-status: none\nbooked: 5,7\n")])
+    plan, _ = mig(home)
+    it = items(plan)
+    assert [(i, it[i]["status"], it[i]["pr"]) for i in ("1", "2", "3.1", "3.2")] == [
+        ("1", "merged", 5), ("2", "ready", 6), ("3.1", "merged", 7), ("3.2", "handed_out", None)], it
+    assert [r for r in m.read_events(m.events_path(REPO, "t1", home))[0] if r["event"] == "pr.merged"] == []
+    # PR and sha only from a line naming one of each; numbers, words and two PRs are not taken
+    small("## Progress\n- [x] A #3 and #4 `abc1234`\n- [x] B 1234567 deadbee #5\n- [x] C (#6) facade1 abc1234 \n"
+          "- [>] D #7\n- [x] E #8 merge 0123abc (head 9fa0b1c)\n- [x] F x#9 &#10; a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0\n"
+          "- [x] G on 20261207 #11\n- [x] H issue x#9 only\n- [~] I #12 abc1234\n")
+    it = items(mig(home)[0])
+    assert [(it[i]["pr"], it[i]["sha"]) for i in "123456789"] == [
+        (None, "abc1234"), (5, None), (6, None), (7, None), (8, None),
+        (None, "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0"), (11, None), (None, None),
+        (None, None)], [(it[i]["pr"], it[i]["sha"]) for i in "123456789"]   # I: handed out, no PR yet
+    # the hash after MERGED when a merged line names the head too; a number two titles start
+    # with names neither (nor the item whose file-order id it is)
+    small("## Progress\n- [x] 1 A = #11 `aaa1111` MERGED 2026-12-01 `bbb2222`\n- [~] 3 C\n- [~] 3 D\n- [ ] x\n",
+          [("K1", "1", ["- [~] 3 Z"], None)])
+    it = items(mig(home)[0])
+    assert (it["1"]["pr"], it["1"]["sha"]) == (11, "bbb2222"), it["1"]
+    assert [it[i]["chunk"] for i in ("2", "3", "4")] == [None, None, None], it
+    # the lane's current item whose slug a later line's deps name: its own line, not that one
+    td = small("## Progress\n- [~] 1 A\n", [("K1", "1", ["- [~] 1 A"],
+               "## Progress\n- [x] parser — #3 abc1234 · deps: none\n- [ ] (#30) json — output · deps: parser\n"
+               "- [ ] csv — output · deps: json\n")],
+               [("1", "worker: local_w\nchunk: K1\npr: 30\npr-status: READY\nbooked: 3\n")])
+    open(os.path.join(td, "chunks", "K1", "lane-state.md"), "a").write("slug: json\nstatus: REVIEWED\npr: 30\n")
+    os.makedirs(os.path.join(td, "chunks", "K1", "reports"))
+    for slug, pr, head in (("parser", 3, "def5678"), ("json", 30, "abc9999")):
+        open(os.path.join(td, "chunks", "K1", "reports", f"{slug}.md"), "w").write(
+            f"STATUS: REVIEWED\nPR: #{pr} u\nBRANCH: b   HEAD: {head}\n---\n")
+    it = items(mig(home)[0])
+    assert [(i, it[i]["status"], it[i]["pr"], it[i]["sha"]) for i in ("1.1", "1.2", "1.3")] == [
+        ("1.1", "merged", 3, "abc1234"), ("1.2", "ready", 30, "abc9999"), ("1.3", "pending", None, None)], it
+    # task.json naming its plan by a relative path: refused, and migrated from the plan given
+    td = small("## Progress\n- [x] 1 A\n", [("K1", "1", ["- [x] 1 A"], None)])
+    data = json.loads(open(os.path.join(td, "task.json")).read())
+    data["plan"] = "P.md"
+    open(os.path.join(td, "task.json"), "w").write(json.dumps(data))
+    refused("no plan", mig, home)
+    try:
+        mig(home)
+    except m.Refused as e:
+        assert e.detail.endswith("pass the plan to migrate (migrate R T FILE)"), str(e)
+    plan, n = m.migrate(REPO, "t1", home=home, checklist=os.path.join(home, "P.md"))
+    assert [(i["id"], i["status"], i["chunk"]) for i in plan["items"]] == [("1", "merged", "K1")]
+    assert m.read_events(m.events_path(REPO, "t1", home))[0][-1]["source"] == "P.md"
+    td = small("## Progress\n- [x] 1 A\n", [("K1", "1", ["- [x] 1 A"], None)])
+    data["plan"] = "P.md"
+    open(os.path.join(td, "task.json"), "w").write(json.dumps(data))
+    r = subprocess.run([sys.executable, "-I", path, "migrate", REPO, "t1", os.path.join(home, "P.md")],
+                       capture_output=True, text=True, env=dict(os.environ, LIPOK_HOME=home))
+    assert (r.returncode, r.stdout.strip()) == (0, "MIGRATED items=1 appended=5"), r
+    # a file that is not UTF-8: refused, naming it, nothing written
+    td = small("## Progress\n- [x] 1 A\n", [("K1", "1", ["- [x] 1 A"], None)])
+    open(os.path.join(home, "P.md"), "wb").write(b"## Progress\n- [ ] caf\xe9\n")
+    refused("no plan", mig, home)
+    td = small("## Progress\n- [x] 1 A\n", [("K1", "1", ["- [x] 1 A"], None)])
+    open(os.path.join(td, "chunks", "K1", "brief.md"), "wb").write(b"ITEMS:\n- [~] 1 caf\xe9\n")
+    try:
+        mig(home)
+    except m.Refused as e:
+        assert e.reason == "bad checklist" and e.detail == "K1/brief.md: UnicodeDecodeError", str(e)
+    else:
+        raise AssertionError("a brief that is not UTF-8 was migrated")
+    assert not os.path.exists(os.path.join(td, "plan.json")) and log(home) == b""
+    # a lane state's item: matched to the one line naming its slug as a word; DROPPED and MERGED
+    # final; a line two slugs could name, or none, keeps its mark
+    td = small("## Progress\n- [~] 1 A\n", [("K1", "1", ["- [~] 1 A"],
+               "## Progress\n- [~] fonts — x\n- [ ] fonts-extra — y\n- [x] old — #4 cafe123\n")])
+    open(os.path.join(td, "chunks", "K1", "lane-state.md"), "a").write("slug: fonts-extra\nstatus: DROPPED\n")
+    it = items(mig(home)[0])
+    assert (it["1.1"]["status"], it["1.2"]["status"], it["1.3"]["status"]) == ("handed_out", "dropped", "merged")
+    assert it["1.2"]["owner"] is None and it["1.3"]["pr"] == 4
+    td = small("## Progress\n- [~] 1 A\n", [("K1", "1", ["- [~] 1 A"],
+                                            "## Progress\n- [~] fonts — x\n- [ ] json\n- [x] older — done\n")],
+               [("1", "worker: local_w\nchunk: K1\nchunk-status: WORKING\npr: 9\npr-status: READY\nbooked: 8\n")])
+    open(os.path.join(td, "chunks", "K1", "lane-state.md"), "a").write("slug: json\nstatus: MERGED\npr: 8\n")
+    os.makedirs(os.path.join(td, "chunks", "K1", "reports"))
+    open(os.path.join(td, "chunks", "K1", "reports", "fonts.md"), "w").write(
+        "STATUS: REVIEWED\nPR: #9 u\nBRANCH: b   HEAD: abc9def\n---\nPR: #77 not the header\n")
+    open(os.path.join(td, "chunks", "K1", "reports", "older.md"), "w").write(
+        "STATUS: MERGED\nPR: none\n---\nPR: #8 in the body, not the header\n")
+    plan, _ = mig(home)
+    it = items(plan)
+    assert (it["1.1"]["status"], it["1.1"]["pr"], it["1.1"]["sha"], it["1.1"]["owner"]) == ("ready", 9, "abc9def", "local_w")
+    assert (it["1.2"]["status"], it["1.2"]["pr"], it["1.2"]["owner"]) == ("merged", 8, None)
+    assert (it["1.3"]["status"], it["1.3"]["pr"]) == ("merged", None)
+    assert [r["pr"] for r in m.read_events(m.events_path(REPO, "t1", home))[0] if r["event"] == "pr.merged"] == []
+    # a chunk done by its lane's state (no done.md), a lane that is not deployed, a closed task
+    td = small("## Progress\n- [x] 1 A\n", [("K1", "1", ["- [x] 1 A"], None)],
+               [("1", "worker: none\nchunk: K1\nchunk-status: DONE\nbooked: none\npaused: no\n")])
+    data = json.loads(open(os.path.join(td, "task.json")).read())
+    data["status"] = "closed"
+    open(os.path.join(td, "task.json"), "w").write(json.dumps(data))
+    plan, _ = mig(home)
+    recs, _ = m.read_events(m.events_path(REPO, "t1", home))
+    assert plan["chunks"] == {"K1": {"lane": "1", "status": "done"}}
+    assert [r["event"] for r in recs] == ["task.created", "item.added", "item.merged", "chunk.handed_out",
+                                          "chunk.done", "task.closed", "plan.imported"], recs
+    # no plan named: no items; chunks and history only; a plan without a Progress section: the same
+    td = small("no checklist here\n", [("K1", "1", ["- [~] 1 A"], "## Progress\n- [ ] a\n")])
+    plan, _ = mig(home)
+    recs, _ = m.read_events(m.events_path(REPO, "t1", home))
+    assert plan["items"] == [] and recs[-1]["items"] == 0 and recs[-1]["source"] is None
+    assert plan["chunks"] == {"K1": {"lane": "1", "status": "handed_out"}}
+    # refusals: nothing written, not even an empty plan.json (the task stays a 1.1.0 one)
+    def nothing(td):
+        assert not os.path.exists(os.path.join(td, "events.jsonl")), "a refusal wrote a log"
+        assert not os.path.exists(os.path.join(td, "plan.json")), "a refusal wrote plan.json"
+    td = small("## Progress\n- [~] 1 A\n", [("K1", "1", ["- [~] 1 A"], "## Progress\n- [ ] 2.1 orphan\n")])
+    try:
+        mig(home)
+    except m.Refused as e:
+        assert e.reason == "bad checklist" and e.detail.startswith("K1/plan.md: line 2"), str(e)
+    else:
+        raise AssertionError("a chunk plan the import cannot read was migrated")
+    nothing(td)
+    td = small("## Progress\n- [ ] 2.1 orphan\n", [("K1", "1", [], None)])
+    refused("bad checklist", mig, home)
+    refused("needs migration", m.add, REPO, "t1", None, "X", home=home)
+    nothing(td)
+    os.remove(os.path.join(home, "P.md"))
+    refused("no plan", mig, home)   # task.json names a plan that is gone
+    nothing(td)
+    data = json.loads(open(os.path.join(td, "task.json")).read())
+    data["plan"] = "P.md"
+    open(os.path.join(td, "task.json"), "w").write(json.dumps(data))
+    refused("no plan", mig, home)   # by a relative path
+    open(os.path.join(td, "task.json"), "w").write("[]")
+    refused("bad task.json", mig, home)
+    open(os.path.join(td, "task.json"), "w").write("{")
+    refused("bad task.json", mig, home)
+    # a task with a log of its own is not migrated; history alone does not count
+    fresh(home, plan=os.path.join(fx, "PLAN.md").replace("\\", "/"))
+    m.add(REPO, "t1", None, "Native", home=home)
+    os.makedirs(os.path.join(m.task_dir(REPO, "t1", home), "chunks", "K1"))
+    refused("already imported", mig, home)
+    fresh(home)
+    m.emit(REPO, "t1", "chunk.handed_out", chunk="K1", lane=1, home=home)   # no import: items 0, then the chunk
+    refused("already imported", mig, home)
+    td = fresh(home)
+    m.append_line(m.events_path(REPO, "t1", home), json.dumps(
+        {"schema": 1, "ts": CLOCK, "event": "item.added", "task": "t1", "session": None, "role": "user",
+         "id": "1", "title": "half an import", "source": "P.md"}))   # an import a crash cut short
+    refused("already imported", mig, home)
+    r = subprocess.run([sys.executable, "-I", path, "migrate", REPO, "t1"], capture_output=True, text=True,
+                       env=dict(os.environ, LIPOK_HOME=home))
+    assert (r.returncode, r.stdout.strip()) == (4, "REFUSED already imported: t1 has a plan of its own in its log"), r
+elif check == "migrate-crash":   # <fixture dir> <work dir>: a migration that died is finished by the next
+    fx, w = args
+    home = os.path.join(w, "migrate-crash")
+    H = home
+    want_log = open(os.path.join(fx, "t1.events.jsonl"), "rb").read()
+    for cut in (1, 2, 7, 17, 30, 54):   # the process dies after `cut` of its 55 lines
+        task_copy(home, fx)
+        orig, count = m.append_line, [0]
+
+        def dying(p, line, orig=orig, count=count, cut=cut):
+            if count[0] == cut:
+                raise KeyboardInterrupt("killed")
+            count[0] += 1
+            orig(p, line)
+        m.append_line = dying
+        try:
+            mig(home)
+        except KeyboardInterrupt:
+            pass
+        else:
+            raise AssertionError("not killed")
+        finally:
+            m.append_line = orig
+        assert log(home) == b"".join(want_log.split(b"\n")[i] + b"\n" for i in range(cut)), cut
+        same(home)   # the writer that died still left plan.json at the log (its repair step)
+        refused("needs migration", m.add, REPO, "t1", "2", "X", home=home)   # the plan's writers wait
+        refused("needs migration", m.set_status, REPO, "t1", "1", "merged", home=home)
+        refused("needs migration", m.import_plan, REPO, "t1", os.path.join(home, "PLAN.md"), home=home)
+        if cut == 17:   # the files changed under it: a line before fonts moves every id after it
+            k2 = os.path.join(m.task_dir(REPO, "t1", home), "chunks", "K2", "plan.md")
+            text = open(k2, encoding="utf-8").read()
+            open(k2, "w", encoding="utf-8").write(text.replace("- [>] fonts", "- [ ] hotfix\n- [>] fonts"))
+            refused("source changed", mig, home)
+            open(k2, "w", encoding="utf-8").write(text)
+            other = os.path.join(home, "OTHER.md")   # the same plan under another name
+            shutil.copy(os.path.join(home, "PLAN.md"), other)
+            refused("source changed", m.migrate, REPO, "t1", home=home, checklist=other)
+        plan, n = mig(home)
+        assert n == 55 - cut and log(home) == want_log, cut
+        assert open(m.plan_path(REPO, "t1", home), "rb").read() == open(os.path.join(fx, "t1.plan.json"), "rb").read()
+elif check == "mig-worker":   # <home>: one migration (the clock fixed, as every migration here)
+    mig(args[0])
+elif check == "mig-live":   # <home> <n>: a live command's writes while the task is migrated
+    home, n = args[0], int(args[1])
+    for i in range(n):
+        m.emit(REPO, "t1", "gate.passed", verdict=f"live{i}", home=home)
+    while True:   # a plan change waits for the migration: refused until it is done
+        try:
+            assert m.add(REPO, "t1", "2", "Live item", key="live:add", home=home) in ("2.6", m.DUPLICATE)
+            break
+        except m.Refused as e:
+            assert e.reason == "needs migration", str(e)
+            time.sleep(0.01)
+elif check == "migrate-race":   # <fixture dir> <work dir>: two migrations and a live writer at once
+    fx, w = args
+    home = os.path.join(w, "migrate-race")
+    H = home
+    me = [sys.executable, "-I", os.path.abspath(__file__), path]
+    for rnd in range(3):
+        task_copy(home, fx)
+        procs = [subprocess.Popen(me + ["mig-live", home, "30"])]
+        procs += [subprocess.Popen(me + ["mig-worker", home]) for _ in range(2)]
+        assert [p.wait() for p in procs] == [0, 0, 0]
+        plan = same(home)
+        recs, st = m.read_events(m.events_path(REPO, "t1", home))
+        assert st["invalid"] == st["torn"] == st["glued"] == 0, st
+        keys = [r["key"] for r in recs if "key" in r]
+        assert len(keys) == len(set(keys)) == 55 + 1, len(keys)   # each key once, the live add's too
+        assert sorted(r["verdict"] for r in recs if r["event"] == "gate.passed") == sorted(f"live{i}" for i in range(30))
+        mine = [r for r in recs if r.get("migrated")]
+        want = [json.loads(l) for l in open(os.path.join(fx, "t1.events.jsonl"), "rb").read().splitlines()]
+        assert mine == want   # the migration's records, in its order, whatever ran between them
+        it = items(plan)
+        assert it["2.6"]["title"] == "Live item" and len(it) == 21
+        assert plan["events"] == len(recs) == 55 + 30 + 1
 elif check == "seg-cost":   # <work dir> <timing file>: emit on a log of many segments, and right after a seal
     home = os.path.join(args[0], "seg-cost")
     H = home
@@ -1999,6 +2458,12 @@ t segments 0 "OK segments" -- "${W[@]}" segments "$T/w"
 t late-append 0 "OK late-append" -- "${W[@]}" late-append "$T/w"
 t segments-race 0 "OK segments-race" -- "${W[@]}" segments-race "$T/w" "$T/timing.txt"
 t seg-cost 0 "OK seg-cost" -- "${W[@]}" seg-cost "$T/w" "$T/timing.txt"
+t migrate 0 "OK migrate" -- "${W[@]}" migrate "$FX/migrate" "$T/w" "$T/timing.txt"
+t migrate-crlf 0 "OK migrate-crlf" -- "${W[@]}" migrate-crlf "$FX/migrate" "$T/w"
+t migrate-untouched 0 "OK migrate-untouched" -- "${W[@]}" migrate-untouched "$FX/migrate" "$T/w" "$PY"
+t migrate-rules 0 "OK migrate-rules" -- "${W[@]}" migrate-rules "$FX/migrate" "$T/w"
+t migrate-crash 0 "OK migrate-crash" -- "${W[@]}" migrate-crash "$FX/migrate" "$T/w"
+t migrate-race 0 "OK migrate-race" -- "${W[@]}" migrate-race "$FX/migrate" "$T/w"
 t write-unknown 1 "unknown check nothing" -- "${W[@]}" nothing
 
 # The CLI, run on the module alone in a folder and on a copy in a folder whose name has a space:
@@ -2024,8 +2489,8 @@ t cli-plan-nonascii 1 "ERROR $T/\\xe9.json: missing" -- "${S[@]}" plan "$T/é.js
 t cli-sessions-empty 0 "SESSIONS 0 skipped=0" -- env LIPOK_HOME="$T/empty" "${S[@]}" sessions
 t cli-sessions 0 "SESSIONS 3 skipped=4" -- env LIPOK_HOME="$FX/home" "${S[@]}" sessions
 t cli-sessions-skipped 0 "SKIPPED local_future.json: schema 2, not 1" -- sh -c 'LIPOK_HOME="$1" python -I "$2" sessions | grep "^SKIPPED local_future"' _ "$FX/home" "$T/alone/lipok_state.py"
-t cli-usage 2 "USAGE lipok_state.py replay EVENTS [--task T] | events EVENTS | plan PLAN | sessions | import R T FILE | add R T PARENT TITLE [DEPS] [key=K] | set R T ID STATUS [k=v ...] | emit R T EVENT [k=v ...] | rebuild R T" -- "${S[@]}"
-t cli-usage-args 2 "USAGE lipok_state.py replay EVENTS [--task T] | events EVENTS | plan PLAN | sessions | import R T FILE | add R T PARENT TITLE [DEPS] [key=K] | set R T ID STATUS [k=v ...] | emit R T EVENT [k=v ...] | rebuild R T" -- "${S[@]}" replay
+t cli-usage 2 "USAGE lipok_state.py replay EVENTS [--task T] | events EVENTS | plan PLAN | sessions | import R T FILE | add R T PARENT TITLE [DEPS] [key=K] | set R T ID STATUS [k=v ...] | emit R T EVENT [k=v ...] | rebuild R T | migrate R T [FILE]" -- "${S[@]}"
+t cli-usage-args 2 "USAGE lipok_state.py replay EVENTS [--task T] | events EVENTS | plan PLAN | sessions | import R T FILE | add R T PARENT TITLE [DEPS] [key=K] | set R T ID STATUS [k=v ...] | emit R T EVENT [k=v ...] | rebuild R T | migrate R T [FILE]" -- "${S[@]}" replay
 t fixtures-untouched 0 "" -- test "$(sums)" = "$FXSUM"
 t home-untouched 0 "" -- test -z "$(ls -A "$LIPOK_HOME" 2>/dev/null | grep -v '^sessions$')"
 [ -f "$T/timing.txt" ] && cat "$T/timing.txt"

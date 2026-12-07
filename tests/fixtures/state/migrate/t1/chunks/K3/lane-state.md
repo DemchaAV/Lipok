@@ -1,0 +1,19 @@
+task: t1
+lane: 2
+repo: acme/widgets
+chunk: K3
+item: examples — the plan line
+slug: examples
+attempt: 1
+key: t1/L2/K3/examples#1
+status: MERGED
+report: none
+pr: 17
+watch: none
+gate-run: none
+rerun: none
+last-turn: none
+turn: 2026-12-01T08:00:00Z
+booked: none
+paused: no
+planned-attempts: 1

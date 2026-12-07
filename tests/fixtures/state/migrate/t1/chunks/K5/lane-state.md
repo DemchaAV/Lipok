@@ -1,0 +1,19 @@
+task: t1
+lane: 3
+repo: acme/widgets
+chunk: K5
+item: deb — the plan line
+slug: deb
+attempt: 3
+key: t1/L3/K5/deb#3
+status: WORKING
+report: none
+pr: none
+watch: none
+gate-run: none
+rerun: none
+last-turn: none
+turn: 2026-12-01T08:00:00Z
+booked: none
+paused: no
+planned-attempts: 1

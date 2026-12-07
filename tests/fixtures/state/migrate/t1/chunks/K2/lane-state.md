@@ -1,0 +1,19 @@
+task: t1
+lane: 1
+repo: acme/widgets
+chunk: K2
+item: fonts — the plan line
+slug: fonts
+attempt: 2
+key: t1/L1/K2/fonts#2
+status: REVIEWED
+report: none
+pr: 14
+watch: none
+gate-run: none
+rerun: none
+last-turn: none
+turn: 2026-12-01T08:00:00Z
+booked: none
+paused: no
+planned-attempts: 1
