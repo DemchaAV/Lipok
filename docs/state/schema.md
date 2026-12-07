@@ -95,7 +95,7 @@ any of the five item fields of the rule below may ride on any item event.
 | `task.created` | a task is created | `title` | — | history |
 | `task.closed` | a task is closed | — | — | history |
 | `plan.imported` | a plan's import is complete (after its items' `item.added` lines) | `items`, `source` (null when `items` is 0) | — | sets `imported_at` |
-| `item.added` | an item gets its id | **`id`**, **`title`** | `parent`, `deps`, `chunk`, `lane`, `owner` | adds the item, `pending` |
+| `item.added` | an item gets its id | **`id`**, **`title`**; `source` when an import writes it | `parent`, `deps`, `chunk`, `lane`, `owner` | adds the item, `pending` |
 | `item.moved` | an item changes chunk or lane | **`id`**, `chunk` or `lane` | the other, `owner` | status unchanged |
 | `item.handed_out` | an item is handed to a lane | **`id`**, `chunk`, `lane` | `owner` | `handed_out` |
 | `item.started` | an attempt starts | **`id`**, `attempt` | `owner` | `working` |
@@ -186,25 +186,29 @@ replays, and the last event wins.
   lane); `chunk.done` only for a chunk that is `handed_out`. `done` is final: a chunk worked
   again is a new chunk name.
 
-**An import ends with `plan.imported`.** The writer that creates a task imports its plan under
-the plan's lock: the items' `item.added` lines first, then `plan.imported` with their count
-(`items: 0` and `source: null` when the task has no plan yet), before any other plan-changing
-event. A later import (a plan added to a task created without one, or a second checklist) adds
-its items and another `plan.imported`; `imported_at` is the last one's. So a log
-holding a `plan.imported` holds its whole import. A log without one — missing, holding history
-events only (say the `session.*` lines of a session registered first), or holding the first
-`item.added` lines of an import whose writer died — is **not imported yet**: every writer of a
-plan-changing event checks this under the plan's lock and finishes the import first, appending
-the items replay does not have yet and then `plan.imported`. Lines already in the log stay. It
-finishes from the same source; when that source is gone or no longer holds the items already
-added (their ids and titles), the writer stops with an error and changes nothing, for a person
-to decide.
+**An import ends with `plan.imported`.** An import writes, under the plan's lock, its items'
+`item.added` lines, each carrying the import's `source` (an item added one at a time by a
+command carries none), and then `plan.imported` with the same `source` and the count of the
+whole import's items, before any other plan-changing event. The writer that creates a task
+imports its plan this way (`items: 0` and `source: null` when the task has no plan yet). A later
+import (a plan added to a task created without one, or a second checklist) does the same, and
+`imported_at` is the last `plan.imported`'s.
+
+**An unfinished import** is a run of `item.added` lines carrying a `source` after the log's last
+`plan.imported` (or in a log without one); a log with no `plan.imported` at all — missing, or
+holding history events only, say the `session.*` lines of a session registered first — is not
+imported either. Every writer of a plan-changing event checks this under the plan's lock and
+finishes the import first: from the `source` its lines name, it appends the items replay does
+not have yet and then `plan.imported` (counting the whole import). Lines already in the log
+stay. When that source is gone or no longer holds the items already added (their ids and
+titles), the writer stops with an error and changes nothing, for a person to decide.
 
 **Migration** is that import for a task that ran before its log existed: for each item, in id
 order (a parent before its children), its `item.added` and, when it is past `pending`, **one**
 status event that takes it straight to the status it has (`item.handed_out`, `item.started`,
-`item.ready`, `item.merged`, `item.blocked`, `item.decision` or `item.dropped`), then
-`plan.imported` — all with `migrated: true`. A migration that died is finished like any import:
+`item.ready`, `item.merged`, `item.blocked`, `item.decision` or `item.dropped`), one
+`chunk.handed_out` or `chunk.done` for each chunk it knows of, then `plan.imported` — all with
+`migrated: true`. A migration that died is finished like any import:
 an item replay has is not added again, and one whose status event is missing gets it. These
 events are exempt from every writer rule of this section (the table, the next-id rule, the
 refusals) and from the required fields: they carry what the migration read (`chunk`, `lane`,
@@ -342,7 +346,9 @@ not session files.
   `session.seen` only when the session comes back after a silence of an hour or more (the
   previous `last_seen` an hour or more before now, or not a time): so the log gets at most one
   `session.seen` per session per hour, and never one per `ALIVE`. `session.registered` is
-  appended when the file is created and `session.ended` when its `ended` is set, each once.
+  appended when the file is created and `session.ended` when its `ended` is set, each once; a
+  session registered with a null `task` gets its `session.registered` in the log of the first
+  task it is set to, when that is set.
 - **Which log.** A `session.*` event goes to the log of the session's `task` at the time it is
   written; a session whose `task` is null has no log to write to, and its file alone records it.
 - **One writer at a time.** A writer that reads a session file and writes it back (`last_seen`,
