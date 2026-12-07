@@ -19,6 +19,9 @@ Commands (a machine-readable result comes with --json; the last line is the one 
                                    daemons, emulators and containers that no running job
                                    owns, --unmanaged heavy processes that belong to no hub
                                    job (architecture sections 1 and 2)
+  sessions [--all] [--stale-min N] [--json]
+                                   the Lipok sessions under <LIPOK_HOME>/sessions and
+                                   their state (active, stale, ended)
   why      <job|reservation>       why a job waits, or who holds what it needs (and <lock>)
   sample   [--processes] [--gpu]   one machine sample
   report   --html --out FILE [--days N] [--json]
@@ -423,6 +426,26 @@ trees are managed`. Report only (it starts no process; process_start may start `
 is no /proc). Last line: `STATUS running=<n> reservations=<n> queued=<n>` without a flag; with
 flags `STATUS unmanaged=<n> processes=<n> containers=<n|?>` (the parts asked for), or with --json
 the record (t, ledger {running, reservations, queue}, note, unmanaged, orphans).
+Without a flag it also has one line before the last, `sessions: active=<a> stale=<s> ended=<e>
+stale_after=<m>m` (the counts of `hub sessions` at SESSION_STALE_MIN), and its --json record a
+"sessions" key {active, stale, ended, skipped, stale_after_min}. When lipok_state.py cannot be
+loaded, the sessions folder cannot be read or the read fails in any other way, that line is
+`sessions: unavailable (<why>)` and the key {"unavailable": <why>}: status still answers, exit 0.
+
+sessions: `sessions [--all] [--stale-min N] [--json]` lists the Lipok sessions, one file each
+under <LIPOK_HOME>/sessions, as lipok_state.py beside this file reads them (list_sessions; loaded
+by path when the command runs, never at import). A session is ended when its file says so, else
+stale when its last_seen is more than N minutes old or not a time (--stale-min, a whole number
+of at least 1, at most nine digits; default SESSION_STALE_MIN, 360), else active (session_state). Without --all the
+ended ones are counted but not listed. One line per session: state, id, role, project, task,
+lane, how long ago it was last seen (`?` when last_seen is not a time; and when it ended); then `SKIPPED <file>: <why>` for each
+file that is not a usable session (another schema, not JSON, an id that is not its file name, a
+missing field), which never stops the listing; any character that is not printable is escaped.
+Report only: it writes nothing. A missing folder is no sessions (exit 0); a folder that cannot
+be read, a lipok_state.py that cannot be loaded or a reader that fails is `ERROR ...` (exit 1). Last line:
+`SESSIONS shown=<n> active=<a> stale=<s> ended=<e> skipped=<k> stale_after=<m>m`, or with --json
+the record (t, all, stale_after_min, sessions [the file's fields and state, last_seen_age_s],
+skipped [{file, why}], counts {shown, active, stale, ended, skipped}).
 
 why: `why <lock> [--json]` explains a lock under <LIPOK_HOME>/locks/<lock>/, the folder lipok.py
 writes. Report only: it reads the lock and its queue and writes, reclaims or removes nothing.
@@ -688,6 +711,7 @@ COMMANDS = (
     "release",
     "heartbeat",
     "status",
+    "sessions",
     "why",
     "sample",
     "report",
@@ -2101,11 +2125,13 @@ def cmd_status(args):
     if not flags["--unmanaged"] and not flags["--orphans"]:
         rec = {"t": _iso(now), "ledger": view,
                "note": (f"ledger: {len(view['running'])} hub job(s) running" if view["running"]
-                        else "ledger: no hub job running")}
+                        else "ledger: no hub job running"),
+               "sessions": sessions_summary(home, now)}
         if flags["--json"]:
             print(json.dumps(rec))
         else:
             print("\n".join([rec["note"]] + _ledger_lines(view) + [
+                _sessions_line(rec["sessions"]),
                 f"STATUS running={len(view['running'])} reservations={len(view['reservations'])} "
                 f"queued={len(view['queue'])}"]))
         return 0
@@ -2115,6 +2141,134 @@ def cmd_status(args):
                         orphans=flags["--orphans"], ws_min=mb["--ws-mb"] << 20,
                         commit_min=mb["--commit-mb"] << 20, view=view)
     print(json.dumps(rec) if flags["--json"] else "\n".join(_status_lines(rec)))
+    return 0
+
+
+# --- hub sessions ------------------------------------------------------------------------------
+
+SESSION_STALE_MIN = 360   # minutes since last_seen after which a session not ended is stale
+
+
+def _state():
+    """(lipok_state module, None), or (None, why) when it cannot be loaded: lipok_state.py from
+    this file's folder, loaded by path on first use (`python -I` leaves the folder off sys.path)
+    and registered in sys.modules, as _runner loads lipok_runner; no bytecode is written beside
+    it. Importing this module never loads it."""
+    import importlib.util
+    if "lipok_state" in sys.modules:
+        return sys.modules["lipok_state"], None
+    path = pathlib.Path(__file__).resolve().parent / "lipok_state.py"
+    keep = sys.dont_write_bytecode
+    try:
+        sys.dont_write_bytecode = True
+        spec = importlib.util.spec_from_file_location("lipok_state", path)
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules["lipok_state"] = mod
+        spec.loader.exec_module(mod)
+        return mod, None
+    except (Exception, SystemExit) as e:   # missing, or any failure of its module code: not usable
+        sys.modules.pop("lipok_state", None)
+        return None, f"cannot load {path}: {type(e).__name__}: {e}"
+    finally:
+        sys.dont_write_bytecode = keep
+
+
+def sessions_view(home, now, stale_min=SESSION_STALE_MIN):
+    """The sessions under <home>/sessions, judged at `now` (seconds since the epoch) with a stale
+    threshold of `stale_min` minutes: {stale_after_min, sessions [each file's fields but schema,
+    its state and last_seen_age_s], skipped [{file, why}], counts {active, stale, ended,
+    skipped}}. Every session is listed, ended ones included. A missing folder is no sessions.
+    Broken (its message without "ERROR") when lipok_state.py cannot be loaded, the folder cannot
+    be read, or the reader fails in any other way. Report only."""
+    st, why = _state()
+    if st is None:
+        raise Broken(why)
+    try:
+        return _sessions_view(st, home, now, stale_min)
+    except Broken:
+        raise
+    except (Exception, SystemExit) as e:   # a lipok_state.py that loads but fails
+        raise Broken(f"{type(e).__name__}: {e}")
+
+
+def _sessions_view(st, home, now, stale_min):
+    try:
+        records, skipped = st.list_sessions(home)
+    except OSError as e:
+        raise Broken(f"cannot read {st.sessions_dir(home)}: {type(e).__name__}: {e}")
+    counts = {"active": 0, "stale": 0, "ended": 0}
+    rows = []
+    for rec in records:
+        state = st.session_state(rec, now, stale_min * 60)
+        counts[state] = counts.get(state, 0) + 1
+        seen = st.parse_ts(rec.get("last_seen"))
+        row = {k: rec.get(k) for k in st.SESSION_KEYS if k != "schema"}
+        row["state"] = state
+        row["last_seen_age_s"] = None if seen is None else max(0, int(now - seen))
+        rows.append(row)
+    counts["skipped"] = len(skipped)
+    return {"stale_after_min": stale_min, "sessions": rows,
+            "skipped": [{"file": name, "why": why} for name, why in skipped], "counts": counts}
+
+
+def sessions_summary(home, now):
+    """`hub status`'s sessions entry: {active, stale, ended, skipped, stale_after_min} at
+    SESSION_STALE_MIN, or {"unavailable": why}. Never raises: status answers without it."""
+    try:
+        v = sessions_view(home, now)
+    except Broken as e:
+        return {"unavailable": str(e)}
+    c = v["counts"]
+    return {"active": c["active"], "stale": c["stale"], "ended": c["ended"],
+            "skipped": c["skipped"], "stale_after_min": v["stale_after_min"]}
+
+
+def _sessions_line(s):
+    if "unavailable" in s:
+        return _printable([f"sessions: unavailable ({s['unavailable']})"])[0]
+    return (f"sessions: active={s['active']} stale={s['stale']} ended={s['ended']} "
+            f"stale_after={s['stale_after_min']}m")
+
+
+def _session_lines(view, shown):
+    lines = []
+    for r in shown:
+        ago = _ago(r["last_seen_age_s"]) + " ago" if r["last_seen_age_s"] is not None else "?"
+        lines.append(f"{r['state']:<6} {r['id']} {r['role']} {r['project']} task {r['task'] or '-'}"
+                     f" lane {r['lane'] or '-'} seen {ago} ({r['last_seen']})"
+                     + (f" ended {r['ended']}" if r["ended"] is not None else ""))
+    lines += [f"SKIPPED {s['file']}: {s['why']}" for s in view["skipped"]]
+    c = view["counts"]
+    return _printable(lines) + [
+        f"SESSIONS shown={len(shown)} active={c['active']} stale={c['stale']} ended={c['ended']} "
+        f"skipped={c['skipped']} stale_after={view['stale_after_min']}m"]
+
+
+def cmd_sessions(args):
+    if args in (["--help"], ["-h"]):
+        print(help_text("sessions"))
+        return 0
+    use = "hub sessions [--all] [--stale-min N] [--json]"
+    o = _options(args, use, ("--stale-min",), ("--all", "--json"))
+    stale_min = SESSION_STALE_MIN
+    if "--stale-min" in o:
+        v = o["--stale-min"]
+        if not re.fullmatch(r"[0-9]{1,9}", v) or int(v) < 1:
+            raise Usage(f"{use}: --stale-min needs a whole number of minutes, 1 to 999999999, not {v}")
+        stale_min = int(v)
+    now = time.time()
+    try:
+        view = sessions_view(lipok_home(), now, stale_min)
+    except Broken as e:
+        raise Broken(f"ERROR {e}")
+    every = bool(o.get("--all"))
+    shown = [r for r in view["sessions"] if every or r["state"] != "ended"]
+    if o.get("--json"):
+        print(json.dumps({"t": _iso(now), "all": every, "stale_after_min": stale_min,
+                          "sessions": shown, "skipped": view["skipped"],
+                          "counts": dict(view["counts"], shown=len(shown))}))
+    else:
+        print("\n".join(_session_lines(view, shown)))
     return 0
 
 
@@ -5921,7 +6075,8 @@ def cmd_report(args):
 IMPLEMENTED = {"ci": cmd_ci, "run": cmd_run, "sample": cmd_sample, "mcp": cmd_mcp, "status": cmd_status,
                "why": cmd_why, "config-check": cmd_config_check, "reserve": cmd_reserve,
                "release": cmd_release, "heartbeat": cmd_heartbeat, "reap": cmd_reap,
-               "publish-status": cmd_publish_status, "report": cmd_report}
+               "publish-status": cmd_publish_status, "report": cmd_report,
+               "sessions": cmd_sessions}
 
 
 def main(argv):
