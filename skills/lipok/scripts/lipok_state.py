@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
-"""lipok_state.py - the Execution State Engine's files, read side.
+"""lipok_state.py - the Execution State Engine's files.
 
 A task's state is one append-only log, <task>/events.jsonl; its plan, <task>/plan.json, is the
 snapshot that replaying the log gives; each Lipok session has one file, sessions/<id>.json.
-The formats and the rules a reader follows are docs/state/schema.md. This module reads them,
-replays a log into a plan and appends one line safely; it writes no snapshot and no session
-(the write side comes later, in this module, on top of these functions).
+The formats, the rules a reader follows and the rules a writer keeps are docs/state/schema.md.
+This module reads them, replays a log into a plan and appends one line safely (the read side),
+and writes events under the plan's lock with the snapshot rewritten after each (the write side:
+emit, import_plan, add, set_status, rebuild; the lock and atomic write lipok.py uses). Session
+files are not written yet.
 
 Standard library only; importable on its own (it imports nothing from lipok.py).
 
@@ -16,14 +18,28 @@ Usage (read-only, for tests and for a look at a task):
   python -I lipok_state.py events EVENTS        what reading EVENTS kept and skipped
   python -I lipok_state.py plan PLAN            check a plan.json; prints its item count
   python -I lipok_state.py sessions             the sessions under <LIPOK_HOME>/sessions
-Exit codes: 0 done, 1 a file cannot be read or is not schema 1, 2 usage.
+Usage (writes, for tests; the user's commands are lipok.py's):
+  python -I lipok_state.py import R T FILE      import FILE's "## Progress" checklist into task T
+  python -I lipok_state.py add R T PARENT TITLE [DEPS]
+                                                add an item under PARENT ("-": the top level);
+                                                DEPS comma-separated ids
+  python -I lipok_state.py set R T ID STATUS [k=v ...]
+  python -I lipok_state.py emit R T EVENT [k=v ...]
+                                                k=v: the event's fields; session= and role= too
+  python -I lipok_state.py rebuild R T          replay the log, rewrite plan.json if it differs
+  (R the repository owner/name, T the task t<n>, under LIPOK_HOME)
+Exit codes: 0 done, 1 a file cannot be read or is not schema 1, 2 usage, 4 refused
+(REFUSED <reason>: <detail>).
 """
+import contextlib
 import datetime
 import json
 import os
 import pathlib
 import re
 import sys
+import tempfile
+import time
 
 SCHEMA = 1
 MAX_LINE = 4096   # bytes of one log line, its newline included
@@ -33,7 +49,7 @@ MAX_LINE = 4096   # bytes of one log line, its newline included
 EVENTS = frozenset({
     "task.created", "task.closed",
     "plan.imported",
-    "item.added", "item.moved", "item.handed_out", "item.started", "item.ready", "item.merged",
+    "item.added", "item.moved", "item.edited", "item.handed_out", "item.started", "item.ready", "item.merged",
     "item.blocked", "item.decision", "item.answered", "item.dropped",
     "chunk.handed_out", "chunk.done",
     "gate.passed", "gate.failed",
@@ -328,22 +344,27 @@ def replay(events, task):
     plan = new_plan(task)
     items = plan["items"]
     for ev in events:
-        plan["events"] += 1
-        name = ev.get("event")
-        if not isinstance(name, str):
-            continue
-        family = name.split(".", 1)[0]
-        if family not in ("plan", "item", "chunk") and not (name == "pr.merged" and ev.get("id") is not None):
-            continue
-        if name not in EVENTS:
-            plan["unknown"] += 1   # a newer writer's plan event: passed over, and counted
-            continue
-        if ev.get("task") != task or not _apply(plan, items, name, ev):
-            plan["ignored"] += 1
-        else:
-            plan["applied"] += 1
+        _step(plan, items, ev, task)
     plan["items"] = [items[k] for k in sorted(items, key=id_key)]
     return plan
+
+
+def _step(plan, items, ev, task):
+    """Replay one record onto `plan`, whose "items" is still the dict `items` (id -> item)."""
+    plan["events"] += 1
+    name = ev.get("event")
+    if not isinstance(name, str):
+        return
+    family = name.split(".", 1)[0]
+    if family not in ("plan", "item", "chunk") and not (name == "pr.merged" and ev.get("id") is not None):
+        return
+    if name not in EVENTS:
+        plan["unknown"] += 1   # a newer writer's plan event: passed over, and counted
+        return
+    if ev.get("task") != task or not _apply(plan, items, name, ev):
+        plan["ignored"] += 1
+    else:
+        plan["applied"] += 1
 
 
 def _apply(plan, items, name, ev):
@@ -388,6 +409,15 @@ def _apply(plan, items, name, ev):
     elif item_id not in items:
         return False
     item = items[item_id]
+    if name == "item.edited":   # a new title, new deps, or both; neither is nothing to apply
+        ok_title, title = _opt(ev, "title", _str)
+        ok_deps, deps = _opt(ev, "deps", lambda v: isinstance(v, list) and all(_id(d) for d in v))
+        if not (ok_title and ok_deps) or (title is None and deps is None):
+            return False
+        if title is not None:
+            item["title"] = title
+        if deps is not None:
+            item["deps"] = sorted(set(deps), key=id_key)
     # One rule for every item event: each of these fields it carries (checked above) is set.
     for key, value in (("chunk", chunk), ("lane", lane), ("owner", owner), ("pr", pr), ("sha", sha)):
         if value is not None:
@@ -395,7 +425,7 @@ def _apply(plan, items, name, ev):
     if (owner is None and name == "item.started" and _str(ev.get("session"))
             and ev.get("migrated") is not True):   # a migration is not the owner
         item["owner"] = ev["session"]
-    if name not in ("item.added", "item.moved"):
+    if name not in ("item.added", "item.moved", "item.edited"):
         item["status"] = "merged" if name == "pr.merged" else ITEM_STATUS[name]
     return True
 
@@ -511,6 +541,763 @@ def list_sessions(home=None):
     return records, skipped
 
 
+# ---------------------------------------------------------------- write: lock and atomic write
+
+def now():
+    """The time a writer stamps, UTC, YYYY-MM-DDTHH:MM:SSZ (as lipok.py stamps it)."""
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+class Refused(Exception):
+    """A write this module will not make. `reason` is a short fixed name (the CLI prints
+    "REFUSED <reason>: <detail>" and exits 4); nothing was appended to the log."""
+
+    def __init__(self, reason, detail=""):
+        self.reason, self.detail = reason, detail
+        super().__init__(f"{reason}: {detail}" if detail else reason)
+
+
+def write_atomic(path, text):
+    """Replace `path` with `text` (UTF-8, LF) so a reader sees the old file or the new one, never
+    a part. lipok.py's write_atomic, the same algorithm: a temporary file "<name>.<random>.tmp"
+    in the target's folder, then os.replace, retried for 5 s while Windows refuses it because
+    another process has the target open."""
+    path = pathlib.Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+        for i in range(100):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                if i == 99:
+                    raise
+                time.sleep(0.05)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+@contextlib.contextmanager
+def file_lock(path, timeout=30):
+    """Hold the lock on `path` across processes: the file "<path>.lock", created with O_EXCL and
+    holding "<pid> <UTC time>\\n". The same lock as lipok.py's file_lock (same name, format and
+    rules), so this module and lipok.py exclude each other on one file: a lock older than 120 s
+    by its mtime is left by a killed process and taken over; the wait is 0.05 s between tries;
+    after `timeout` seconds it raises Refused("locked")."""
+    lock = pathlib.Path(str(path) + ".lock")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    end = time.time() + timeout
+    while True:
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, f"{os.getpid()} {now()}\n".encode())
+            os.close(fd)
+            break
+        except (FileExistsError, PermissionError):
+            # PermissionError: Windows, while another process is deleting the lock file.
+            try:
+                if time.time() - lock.stat().st_mtime > 120:   # left by a killed process
+                    lock.unlink()
+                    continue
+            except (FileNotFoundError, PermissionError):
+                continue
+            if time.time() > end:
+                raise Refused("locked", f"{pathlib.Path(path).as_posix()} is locked by another "
+                                        f"writer ({lock.as_posix()})")
+            time.sleep(0.05)
+    try:
+        yield
+    finally:
+        for i in range(100):
+            try:
+                lock.unlink()
+                break
+            except FileNotFoundError:
+                break
+            except PermissionError:
+                time.sleep(0.05)
+
+
+# ---------------------------------------------------------------- write: events
+
+ROLES = ("manager", "worker", "executor", "user")
+
+
+def _deps(v):
+    return isinstance(v, list) and all(_id(d) for d in v)
+
+
+def _title(v):
+    return _str(v) and "\n" not in v and "\r" not in v
+
+
+def _source(v):
+    return _str(v) and "/" not in v and "\\" not in v
+
+
+def _count(v):
+    return type(v) is int and v >= 0
+
+
+# Every field an event may carry besides the common ones, with its check (docs/state/schema.md,
+# "Events"). A field not named here is refused: a new one is added to the schema first.
+FIELDS = {
+    "id": _id, "parent": _id, "title": _title, "deps": _deps, "chunk": _str,
+    "lane": lambda v: _lane(v) is not None, "owner": _str, "pr": _pr, "sha": _str,
+    "verdict": _str, "attempt": _pr, "source": _source, "items": _count, "sid": _str,
+    "migrated": lambda v: v is True,
+}
+# The writer's required fields per event (the vocabulary's Required column); ONE_OF: at least one.
+REQUIRED = {
+    "task.created": ("title",), "task.closed": (), "plan.imported": ("items", "source"),
+    "item.added": ("id", "title"), "item.moved": ("id",), "item.edited": ("id",),
+    "item.handed_out": ("id", "chunk", "lane"), "item.started": ("id", "attempt"),
+    "item.ready": ("id", "pr", "sha"), "item.merged": ("id", "pr"), "item.blocked": ("id",),
+    "item.decision": ("id",), "item.answered": ("id",), "item.dropped": ("id",),
+    "chunk.handed_out": ("chunk", "lane"), "chunk.done": ("chunk",),
+    "gate.passed": ("verdict",), "gate.failed": ("verdict",), "pr.opened": ("pr",),
+    "pr.verified": ("pr", "sha", "verdict"), "pr.merged": ("pr",),
+    "session.registered": ("sid",), "session.seen": ("sid",), "session.ended": ("sid",),
+    "lane.deployed": ("lane",), "lane.paused": ("lane",), "lane.resumed": ("lane",),
+}
+ONE_OF = {"item.moved": ("chunk", "lane"), "item.edited": ("title", "deps")}
+# The fields each event may carry (its Required and Optional columns; any item event also the
+# five item fields of the field rule). `migrated` may ride on any event; `source` on item.added,
+# plan.imported and a migrated item event (an import's status event).
+_ITEM_FIELDS = ("id", "chunk", "lane", "owner", "pr", "sha")
+ALLOWED = {name: set(REQUIRED[name]) | {"migrated"} for name in REQUIRED}
+for _name in ALLOWED:
+    if _name.startswith("item.") or _name == "pr.merged":
+        ALLOWED[_name] |= set(_ITEM_FIELDS)
+ALLOWED["item.added"] |= {"parent", "deps", "source"}
+ALLOWED["item.edited"] |= {"title", "deps"}
+ALLOWED["plan.imported"] |= {"source"}
+ALLOWED["chunk.done"] |= {"lane"}
+ALLOWED["session.registered"] |= {"lane"}
+for _name in ("gate.passed", "gate.failed"):
+    ALLOWED[_name] |= {"sha", "id"}
+ALLOWED["pr.opened"] |= {"id"}
+ALLOWED["pr.verified"] |= {"id"}
+# The transition table (schema.md, "Transitions"): from each status, the item events allowed.
+_ANY_LIVE = ("item.merged", "pr.merged", "item.dropped", "item.moved", "item.edited")
+TRANSITIONS = {
+    "pending": ("item.handed_out", "item.started") + _ANY_LIVE,
+    "handed_out": ("item.handed_out", "item.started", "item.blocked", "item.decision") + _ANY_LIVE,
+    "working": ("item.started", "item.handed_out", "item.ready", "item.blocked",
+                "item.decision") + _ANY_LIVE,
+    "ready": ("item.ready", "item.started", "item.handed_out", "item.blocked",
+              "item.decision") + _ANY_LIVE,
+    "blocked": ("item.answered", "item.handed_out", "item.blocked", "item.decision") + _ANY_LIVE,
+    "decision": ("item.answered", "item.handed_out", "item.blocked", "item.decision") + _ANY_LIVE,
+    "merged": (), "dropped": (),
+}
+FINAL = ("merged", "dropped")
+# set_status: the event that takes an item to each status (working: item.answered from blocked
+# or decision, else item.started).
+STATUS_EVENT = {"handed_out": "item.handed_out", "working": "item.started", "ready": "item.ready",
+                "merged": "item.merged", "blocked": "item.blocked", "decision": "item.decision",
+                "dropped": "item.dropped"}
+
+
+def _plan_changing(rec):
+    name = rec["event"]
+    return (name.split(".", 1)[0] in ("plan", "item", "chunk")
+            or (name == "pr.merged" and rec.get("id") is not None))
+
+
+def make_record(task, event, session=None, role="user", **fields):
+    """The record `event` is appended as, checked against the vocabulary: a known name, a role,
+    only fields the schema names, each of its type, and the event's required fields (a migrated
+    event, `migrated=True`, may leave those out). A field given as None is left out, except
+    `source` on plan.imported (null when it imports no items). Refused("unknown event" |
+    "unknown field" (also a known field the event does not carry, ALLOWED) | "bad field" |
+    "missing field") otherwise. The state is not read here:
+    the transition and id rules are checked by the writers, under the plan's lock."""
+    if not isinstance(event, str) or event not in EVENTS:
+        raise Refused("unknown event", repr(event))
+    if not isinstance(task, str) or not TASK_RE.fullmatch(task):
+        raise Refused("bad field", f"task {task!r}")
+    if role not in ROLES:
+        raise Refused("bad field", f"role {role!r}")
+    if session is not None and not _str(session):
+        raise Refused("bad field", f"session {session!r}")
+    rec = {"schema": SCHEMA, "ts": now(), "event": event, "task": task, "session": session,
+           "role": role}
+    for key in sorted(fields):
+        value = fields[key]
+        if key not in FIELDS:
+            raise Refused("unknown field", key)
+        if value is None:
+            if key == "source" and event == "plan.imported":
+                rec[key] = None
+            continue
+        if not FIELDS[key](value):
+            raise Refused("bad field", f"{key} {value!r}")
+        rec[key] = value
+    for key in rec:
+        if key not in ("schema", "ts", "event", "task", "session", "role") \
+                and key not in ALLOWED[event] and not (key == "source" and rec.get("migrated") is True):
+            raise Refused("unknown field", f"{key} on {event}")
+    if rec.get("migrated") is not True:
+        missing = [k for k in REQUIRED[event] if k not in rec]
+        if missing:
+            raise Refused("missing field", f"{event} needs {missing[0]}")
+        one = ONE_OF.get(event)
+        if one and not any(k in rec for k in one):
+            raise Refused("missing field", f"{event} needs {' or '.join(one)}")
+    if event == "plan.imported" and "items" in rec:
+        if (rec["items"] == 0) != (rec.get("source") is None):
+            raise Refused("bad field", "plan.imported: source is null exactly when items is 0")
+    return rec
+
+
+def _line(rec):
+    """The log line of a record: compact JSON, ASCII (an unpaired surrogate is still written)."""
+    line = json.dumps(rec, ensure_ascii=True, separators=(",", ":"), allow_nan=False)
+    if len(line) + 1 > MAX_LINE:
+        raise Refused("too long", f"{rec['event']} is {len(line) + 1} bytes, more than {MAX_LINE}")
+    return line
+
+
+class _State:
+    """A task's log as read under the plan's lock and the plan it replays to, advanced record by
+    record as a write adds its own (so each is checked against the state the ones before leave)."""
+
+    def __init__(self, records, task):
+        self.task = task
+        self.records = list(records)
+        self.plan = new_plan(task)
+        self.items = self.plan["items"]   # a dict, id -> item, while the state lives
+        for r in self.records:
+            _step(self.plan, self.items, r, task)
+
+    def add(self, rec):
+        self.records.append(rec)
+        _step(self.plan, self.items, rec, self.task)
+
+    def mine(self, event):
+        """This task's records named `event`, with their positions."""
+        return [(n, r) for n, r in enumerate(self.records)
+                if r.get("event") == event and r.get("task") == self.task]
+
+    def next_id(self, parent):
+        """The next free id under `parent` (None: the top level): one past the highest last part
+        among every child ever added, dropped ones included."""
+        prefix = f"{parent}." if parent else ""
+        last = [int(i[len(prefix):]) for i in self.items
+                if i.startswith(prefix) and "." not in i[len(prefix):]]
+        return f"{prefix}{max(last, default=0) + 1}"
+
+    def started_since_handout(self, item_id):
+        """After the item's last item.handed_out, the log holds an item.started for it, or a
+        migrated item.ready / item.blocked / item.decision (schema.md, item.answered)."""
+        started = False
+        for r in self.records:
+            if r.get("task") != self.task or r.get("id") != item_id:
+                continue
+            name = r.get("event")
+            if name == "item.handed_out":
+                started = False
+            elif name == "item.started" or (r.get("migrated") is True and name in
+                                            ("item.ready", "item.blocked", "item.decision")):
+                started = True
+        return started
+
+    def reaches(self, start, goal, edges):
+        """True when `goal` is reachable from `start` along deps (`edges` overrides some)."""
+        seen, todo = set(), [start]
+        while todo:
+            cur = todo.pop()
+            if cur == goal:
+                return True
+            if cur in seen:
+                continue
+            seen.add(cur)
+            item = self.items.get(cur)
+            todo.extend(edges.get(cur, item["deps"] if item else []))
+        return False
+
+
+def _check(state, rec, imported=False):
+    """Refuse `rec` when the writer's rules (schema.md, "Transitions" and "Ids") do not allow it
+    in `state`. Migrated records are exempt. `imported`: an item.added of an import, whose id
+    comes from the checklist (new, under an existing parent, which may be final: a finished
+    stage of the checklist, or one an unfinished import already marked; not the next free id)."""
+    if rec.get("migrated") is True:
+        return
+    name, items = rec["event"], state.items
+    if name in ("chunk.handed_out", "chunk.done"):
+        cur = state.plan["chunks"].get(rec["chunk"], {}).get("status")
+        if name == "chunk.handed_out" and cur == "done":
+            raise Refused("transition", f"chunk {rec['chunk']} is done")
+        if name == "chunk.done" and cur != "handed_out":
+            raise Refused("transition", f"chunk {rec['chunk']} is not handed out")
+        return
+    if not (name.startswith("item.") or (name == "pr.merged" and "id" in rec)):
+        return
+    item_id = rec["id"]
+    if name == "item.added":
+        parent = item_id.rpartition(".")[0] or None
+        if rec.get("parent") not in (None, parent):
+            raise Refused("bad field", f"parent {rec['parent']} of {item_id}")
+        if item_id in items:
+            raise Refused("id taken", item_id)
+        if parent is not None:
+            if parent not in items:
+                raise Refused("no such item", f"parent {parent}")
+            if items[parent]["status"] in FINAL and not imported:   # a checklist's [x] parent
+                raise Refused("final parent", f"{parent} is {items[parent]['status']}")
+        if not imported and item_id != state.next_id(parent):
+            raise Refused("not next id", f"{item_id}; the next under "
+                                         f"{parent or 'the top level'} is {state.next_id(parent)}")
+        _check_deps(state, item_id, rec.get("deps") or [])
+        return
+    if item_id not in items:
+        raise Refused("no such item", item_id)
+    status = items[item_id]["status"]
+    if name not in TRANSITIONS[status]:
+        raise Refused("transition", f"{name} is not allowed from {status} ({item_id})")
+    if name == "item.answered":
+        item = items[item_id]
+        if (item["chunk"] is not None and item["lane"] is not None
+                and not state.started_since_handout(item_id)):
+            raise Refused("not started", f"{item_id} was not started since its hand-out: "
+                                         f"answer it with item.handed_out")
+    elif name == "item.dropped":
+        live = sorted((i["id"] for i in items.values() if i["status"] not in FINAL
+                       and i["id"] != item_id and (i["parent"] == item_id or item_id in i["deps"])),
+                      key=id_key)
+        if live:
+            raise Refused("has dependents", f"{item_id} is the parent or a dep of {live[0]}")
+    elif name == "item.edited" and "deps" in rec:
+        _check_deps(state, item_id, rec["deps"])
+
+
+def _check_deps(state, item_id, deps):
+    for d in deps:
+        if d == item_id:
+            raise Refused("cycle", f"{item_id} depends on itself")
+        if d not in state.items:
+            raise Refused("no such item", f"dep {d}")
+        if state.items[d]["status"] == "dropped":
+            raise Refused("dep dropped", d)
+    for d in deps:
+        if state.reaches(d, item_id, {item_id: deps}):
+            raise Refused("cycle", f"{item_id} -> {d} -> ... -> {item_id}")
+
+
+# ---------------------------------------------------------------- write: the one write path
+
+def _task_paths(repo, task, home):
+    try:
+        tdir = task_dir(repo, task, home)
+    except ValueError as e:
+        raise Refused("bad field", str(e))
+    if not tdir.is_dir():
+        raise Refused("no such task", tdir.as_posix())
+    return tdir, tdir / "events.jsonl", tdir / "plan.json"
+
+
+def _snapshot(events_file, plan_file, task):
+    """Replay the whole log and write plan.json when its bytes differ. The caller holds the lock."""
+    records, _ = read_events(events_file)
+    plan = replay(records, task)
+    text = dump_plan(plan)
+    try:
+        if pathlib.Path(plan_file).read_bytes() == text.encode("ascii"):
+            return plan
+    except OSError:
+        pass
+    write_atomic(plan_file, text)
+    return plan
+
+
+def _write(repo, task, home, decide):
+    """The one write path. Under the plan's lock: read the log and replay it; `decide(ctx)` puts
+    the records to append (each checked against the state the ones before it leave); all their
+    lines are built (and their length checked) before the first is appended; then the whole log
+    is replayed again and plan.json written. A refusal appends nothing; plan.json is brought up
+    to date either way, which repairs a writer that died between its append and its snapshot.
+    Returns (records appended, plan)."""
+    tdir, events_file, plan_file = _task_paths(repo, task, home)
+    with file_lock(plan_file):
+        try:
+            records, _ = read_events(events_file)
+            ctx = _Ctx(tdir, task, _State(records, task))
+            decide(ctx)
+            for line in [_line(r) for r in ctx.out]:
+                append_line(events_file, line)
+        except BaseException:
+            try:   # repair the snapshot all the same; the refusal (or error) in flight wins
+                _snapshot(events_file, plan_file, task)
+            except Exception:
+                pass
+            raise
+        # The log is read again rather than the state above reused: the snapshot is then what
+        # landed in the file (a torn end glued onto, say), byte for byte a fresh replay.
+        plan = _snapshot(events_file, plan_file, task)
+    return ctx.out, plan
+
+
+def _read_text(path):
+    # Windows refuses a read for an instant while another process replaces the file.
+    for i in range(100):
+        try:
+            return pathlib.Path(path).read_bytes().decode("utf-8-sig")
+        except PermissionError:
+            if i == 99:
+                raise
+            time.sleep(0.05)
+
+
+class _Ctx:
+    """What a write's `decide` works with: the task folder, the state, the records it puts."""
+
+    def __init__(self, tdir, task, state):
+        self.tdir, self.task, self.state, self.out = tdir, task, state, []
+
+    def put(self, rec, imported=False):
+        """Check `rec` against the state, stamp it and queue it. `imported`: put by an import,
+        the only writer here of plan.imported, a sourced item.added and migrated records; any
+        other caller (emit, add, set_status) is refused them, as they skip the writer's rules."""
+        if not imported and (rec["event"] == "plan.imported" or "migrated" in rec
+                             or (rec["event"] == "item.added" and "source" in rec)):
+            raise Refused("bad field", f"{rec['event']}: plan.imported, a sourced item.added and "
+                                       f"migrated records are written only by an import")
+        rec = dict(rec, ts=now())
+        _check(self.state, rec, imported)
+        self.state.add(rec)
+        self.out.append(rec)
+
+    def ensure_imported(self, session, role, checklist=None, later=False):
+        """The import rule (schema.md, "An unfinished import"): a log without a plan.imported,
+        or with item.added lines carrying a source after its last one, is imported first — from
+        `checklist`, else the plan task.json names, else with no items. A task that ran before
+        its log existed (it has chunk folders) is refused: it is migrated, not imported.
+        `later`: a log already imported imports `checklist` again after its last plan.imported."""
+        done = self.state.mine("plan.imported")
+        after = done[-1][0] + 1 if done else 0
+        pending = [r for r in self.state.records[after:] if r.get("event") == "item.added"
+                   and r.get("task") == self.task and r.get("source") is not None]
+        if done and not pending:
+            if later:
+                self.import_from(checklist, [], session, role)
+            return
+        if pending:
+            source = pending[0]["source"]
+            if checklist is not None and pathlib.Path(checklist).name != source:
+                raise Refused("unfinished import", f"of {source}, not {pathlib.Path(checklist).name}")
+            path = checklist if checklist is not None else self.named_plan(source)
+            if path is None:
+                raise Refused("unfinished import", f"of {source}, which is not found")
+        else:
+            chunks = self.tdir / "chunks"
+            if chunks.is_dir() and any(p.is_dir() for p in chunks.iterdir()):
+                raise Refused("needs migration", f"{self.task} ran before its log existed")
+            path = checklist if checklist is not None else self.named_plan(None)
+        self.import_from(path, pending, session, role, auto=checklist is None)
+
+    def named_plan(self, source):
+        """The plan task.json names (its "plan"); None when there is no task.json, it names none,
+        or (given a source) one of another base name. Refused("no plan") when the plan it names
+        is not an absolute path to a file: a relative one would depend on the writer's current
+        folder. Refused("bad task.json") when task.json is not a JSON object."""
+        tj = self.tdir / "task.json"
+        if not tj.is_file():
+            return None
+        try:
+            data = json.loads(_read_text(tj))
+        except (OSError, ValueError) as e:
+            raise Refused("bad task.json", f"{tj.as_posix()}: {type(e).__name__}")
+        if not isinstance(data, dict):
+            raise Refused("bad task.json", f"{tj.as_posix()} is not an object")
+        plan = data.get("plan")
+        if not isinstance(plan, str) or not plan:
+            return None
+        if source is not None and pathlib.Path(plan).name != source:
+            return None
+        if source is not None and not pathlib.Path(plan).is_file():
+            return None   # the caller names the unfinished import
+        if not pathlib.Path(plan).is_absolute() or not pathlib.Path(plan).is_file():
+            raise Refused("no plan", f"task.json names {plan!r}, not an absolute path to a file: "
+                                     f"import it with import_plan")
+        return plan
+
+    def import_from(self, path, pending, session, role, auto=False):
+        """Put an import of `path` (None: no items): the items replay does not have yet, then a
+        migrated status event for each marked one still pending, then plan.imported. `pending`:
+        the lines of an unfinished import, which the file must still hold. `auto` (the import a
+        first write makes, of the plan task.json names): a plan without a Progress section is an
+        import of no items, not a refusal."""
+        if path is None:
+            entries, source = [], None
+        else:
+            try:
+                text = _read_text(path)
+            except (OSError, UnicodeDecodeError) as e:
+                raise Refused("no plan", f"{pathlib.Path(path).as_posix()}: {type(e).__name__}")
+            if auto and _progress_start(text.split("\n")) is None:
+                entries, path, source = [], None, None
+            else:
+                entries = parse_checklist(text)
+        if path is not None:
+            source = pathlib.Path(path).name
+            if not _source(source):
+                raise Refused("bad field", f"source {source!r}")
+        by_id = {e["id"]: e for e in entries}
+        for r in pending:
+            e = by_id.get(r.get("id"))
+            if r.get("source") != source or e is None or e["title"] != r.get("title"):
+                raise Refused("source changed", f"{source} no longer holds {r.get('id')} "
+                                                f"{r.get('title')!r}")
+        items, mine = self.state.items, {r.get("id") for r in pending}
+        taken = [e["id"] for e in entries if e["id"] in items and e["id"] not in mine]
+        if taken:
+            raise Refused("id taken", f"{taken[0]} of {source} is already an item")
+        for e in entries:   # every item first: a finished parent still takes its children
+            if e["id"] not in items:
+                self.put(make_record(self.task, "item.added", session, role, id=e["id"],
+                                     title=e["title"], source=source), imported=True)
+        for e in entries:
+            event = MARK_EVENT[e["mark"]]
+            if event and items[e["id"]]["status"] == "pending":
+                self.put(make_record(self.task, event, session, role, id=e["id"],
+                                     migrated=True, source=source), imported=True)
+        self.put(make_record(self.task, "plan.imported", session, role, items=len(entries),
+                             source=source if entries else None), imported=True)
+
+
+# ---------------------------------------------------------------- write: the API
+
+def emit(repo, task, event, session=None, role="user", home=None, **fields):
+    """Append one event to the task's log and rewrite plan.json, under the plan's lock. The
+    event is checked against the vocabulary (make_record) and, for an item or chunk event,
+    against the transition table and the id rules on the state replayed under that same lock,
+    so the order of the lines and the checks agree. A plan-changing event on a log not imported
+    yet finishes the import first. An item.added raises task.json's plan_version, as add does
+    (inside the plan's lock, before the append). Refused("bad field") for what only an import or a
+    migration writes: plan.imported, an item.added carrying a source, an event with `migrated`
+    (exempt from every writer rule; _Ctx.put refuses them). Returns the record appended;
+    Refused for any rule it breaks, nothing appended."""
+    rec = make_record(task, event, session, role, **fields)
+
+    def decide(ctx):
+        if _plan_changing(rec) and rec.get("migrated") is not True:
+            ctx.ensure_imported(session, role)
+        ctx.put(rec)
+        if event == "item.added":   # a new item is a plan change, whichever way it is added
+            for r in ctx.out:
+                _line(r)
+            bump_plan_version(repo, task, home)
+    out, _ = _write(repo, task, home, decide)
+    return out[-1]
+
+
+def rebuild(repo, task, home=None):
+    """Replay the log under the plan's lock and write plan.json if it differs; returns the plan.
+    What every writer does after its append, without an append."""
+    return _write(repo, task, home, lambda ctx: None)[1]
+
+
+def current_plan(repo, task, home=None):
+    """(plan, "snapshot") when plan.json is current (its "events" equals the log's record count),
+    else (the log's replay, "replayed"). It writes nothing: the next writer (or rebuild) rewrites
+    a stale snapshot."""
+    tdir = task_dir(repo, task, home)
+    records, _ = read_events(tdir / "events.jsonl")
+    plan, _why = load_plan(tdir / "plan.json")
+    if plan is not None and plan["events"] == len(records):
+        return plan, "snapshot"
+    return replay(records, task), "replayed"
+
+
+MARK_EVENT = {" ": None, "~": "item.handed_out", ">": "item.ready", "x": "item.merged",
+              "X": "item.merged"}
+PROGRESS_RE = re.compile(r"(?i)[ ]{0,3}##[ \t]+(?:Progress|Прогресс)\b.*")
+FENCE_RE = re.compile(r"[ \t]*(`{3,}|~{3,})(.*)")
+
+
+def _fences(lines):
+    """(index, line without its CR, inside a fenced code block) for each line; a fence line
+    itself counts as inside. A fence opens with three or more backticks or tildes and closes
+    with a run of the same character at least as long and nothing after it (CommonMark)."""
+    fence = None
+    for n, line in enumerate(lines):
+        line = line.rstrip("\r")
+        m = FENCE_RE.match(line)
+        if fence is None and m:
+            fence = m.group(1)
+            yield n, line, True
+        elif fence is not None:
+            if (m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence)
+                    and not m.group(2).strip()):
+                fence = None
+            yield n, line, True
+        else:
+            yield n, line, False
+END_RE = re.compile(r"[ ]{0,3}#{1,2}(?:[ \t]|$)")
+ITEM_LINE_RE = re.compile(r"([ \t]*)[-*+][ \t]+\[([ ~>xX])\][ \t]+(.*?)[ \t]*")
+NUMBER_RE = re.compile(r"([1-9][0-9]*(?:\.[1-9][0-9]*)*)([.):])?[ \t]+(\S.*)")
+
+
+def _progress_start(lines):
+    """The index of the first Progress heading outside a fenced code block, or None."""
+    for n, line, fenced in _fences(lines):
+        if not fenced and PROGRESS_RE.fullmatch(line):
+            return n
+    return None
+
+
+def parse_checklist(text):
+    """The items of the first "## Progress" (or "## Прогресс") section of a Markdown plan:
+    [{"id", "title", "mark", "line"}] in file order ("line" counts from 1). The section ends at
+    the next heading of level 1 or 2; LF and CRLF alike. An item line is "- [m] text" ("*" and
+    "+" too) with m one of " ", "~", ">", "x" (or "X"); other lines are passed over. A text that
+    starts with a number followed by ".", ")" or ":", or with a dot inside ("1. A", "2) B",
+    "3.2 C"), keeps the number as its id and leaves it out of the title; its parent is the id
+    without its last part, which must be an item above it. Any other item gets the next free id
+    under the item it is indented under, so with no numbers: 1, 2, 3, then 3.1, 3.2 under 3.
+    The heading is matched in any case; lines inside a fenced code block (``` or ~~~, closed by
+    the same character) are neither items nor headings. A title that starts like a numbered id
+    ("3.5 inch drive" with no item 3 above it) is refused, not read as a title. Refused("bad checklist") for no section, a duplicate id, a
+    numbered sub-item whose parent is not above it, or an empty title."""
+    lines = text.split("\n")
+    start = _progress_start(lines)
+    if start is None:
+        raise Refused("bad checklist", "no '## Progress' section")
+    entries, stack, ids = [], [], set()
+    for n, line, fenced in _fences(lines):
+        if n <= start or fenced:
+            continue
+        if END_RE.match(line):
+            break
+        m = ITEM_LINE_RE.fullmatch(line)
+        if not m:
+            continue
+        indent = len(m.group(1).expandtabs(4))
+        while stack and stack[-1][0] >= indent:
+            stack.pop()
+        body = m.group(3)
+        num = NUMBER_RE.fullmatch(body)
+        if num and (num.group(2) or "." in num.group(1)):
+            item_id, title = num.group(1), num.group(3).strip()
+            parent = item_id.rpartition(".")[0] or None
+            if parent is not None and parent not in ids:
+                raise Refused("bad checklist", f"line {n + 1}: {item_id} has no item {parent} above it")
+        else:
+            parent = stack[-1][1] if stack else None
+            prefix = f"{parent}." if parent else ""
+            last = [int(i[len(prefix):]) for i in ids
+                    if i.startswith(prefix) and "." not in i[len(prefix):]]
+            item_id, title = f"{prefix}{max(last, default=0) + 1}", body
+        if not title:
+            raise Refused("bad checklist", f"line {n + 1}: an empty title")
+        if "\r" in title:
+            raise Refused("bad checklist", f"line {n + 1}: a carriage return inside the line")
+        if item_id in ids:
+            raise Refused("bad checklist", f"line {n + 1}: id {item_id} twice")
+        ids.add(item_id)
+        entries.append({"id": item_id, "title": title, "mark": m.group(2), "line": n + 1})
+        stack.append((indent, item_id))
+    return entries
+
+
+def import_plan(repo, task, checklist_path, session=None, role="user", home=None):
+    """Import the "## Progress" checklist of `checklist_path` (parse_checklist) under the plan's
+    lock: an item.added per item, carrying the file's base name as `source`; for an item whose
+    mark is not "[ ]", one migrated status event (handed_out, ready or merged); then
+    plan.imported. An unfinished import of the same file is finished (a crash mid-import).
+    Refused("already imported") once the log holds a plan.imported with a source: a task imports
+    one checklist (one whose only plan.imported has no items can still import). Returns the plan."""
+    def decide(ctx):
+        for _n, r in ctx.state.mine("plan.imported"):
+            if r.get("source") is not None:
+                raise Refused("already imported", f"{task} imported {r['source']}")
+        ctx.ensure_imported(session, role, checklist=checklist_path, later=True)
+    return _write(repo, task, home, decide)[1]
+
+
+def add(repo, task, parent, title, deps=(), session=None, role="user", home=None):
+    """Add an item under `parent` (None or "": the top level) with the next free id there, and
+    raise task.json's plan_version (bump_plan_version) inside the plan's lock, after every check
+    and before the append: a refusal (a bad task.json, its lock not free) appends nothing, and a
+    crash in between leaves at most a raised plan_version without its item. Refused when the
+    parent is missing or final, a dep is missing, dropped or would close a cycle, or the title is
+    empty, holds a line break or is too long. Returns the new id."""
+    parent = parent or None
+    if parent is not None and not _id(parent):
+        raise Refused("bad field", f"parent {parent!r}")
+    deps = list(deps or [])
+
+    def decide(ctx):
+        ctx.ensure_imported(session, role)
+        ctx.put(make_record(task, "item.added", session, role, id=ctx.state.next_id(parent),
+                            title=title, parent=parent, deps=deps or None))
+        for rec in ctx.out:
+            _line(rec)   # every refusal before the bump
+        bump_plan_version(repo, task, home)
+    out, _ = _write(repo, task, home, decide)
+    return out[-1]["id"]
+
+
+def bump_plan_version(repo, task, home=None):
+    """task.json's plan_version plus one, under task.json's lock (the lock lipok.py's task-set
+    takes, so neither loses the other's change), written atomically with every other key as it
+    was. Lock order: a writer that holds both takes plan.json.lock first (add does); none takes
+    task.json.lock and then plan.json.lock. Returns the new value; None when the task has no
+    task.json; Refused("bad task.json") when it is not a JSON object, Refused("locked")."""
+    tj = task_dir(repo, task, home) / "task.json"
+    if not tj.is_file():
+        return None
+    with file_lock(tj):
+        try:
+            data = json.loads(_read_text(tj))
+        except (OSError, ValueError) as e:
+            raise Refused("bad task.json", f"{tj.as_posix()}: {type(e).__name__}")
+        if not isinstance(data, dict):
+            raise Refused("bad task.json", f"{tj.as_posix()} is not an object")
+        cur = data.get("plan_version")
+        data["plan_version"] = (cur if type(cur) is int else 1) + 1
+        write_atomic(tj, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    return data["plan_version"]
+
+
+def set_status(repo, task, item_id, status, session=None, role="user", home=None, **fields):
+    """Take an item to `status` with the event the table allows: handed_out, working
+    (item.started; item.answered from blocked or decision), ready, merged, blocked, decision or
+    dropped. `fields` ride on the event (chunk, lane, owner, pr, sha, attempt); handed_out takes
+    chunk and lane, ready pr and sha, merged pr from the item when not given; item.started gets
+    the next attempt. Refused("bad field") for "pending" (no return to pending) or another name,
+    and every refusal of emit. Returns the record appended."""
+    if "id" in fields:
+        raise Refused("bad field", "id: the item is the third argument")
+    if status not in STATUS_EVENT:
+        raise Refused("bad field", f"status {status!r}" + (": there is no return to pending"
+                                                          if status == "pending" else ""))
+
+    def decide(ctx):
+        ctx.ensure_imported(session, role)
+        item = ctx.state.items.get(item_id)
+        if item is None:
+            raise Refused("no such item", str(item_id))
+        event, extra = STATUS_EVENT[status], dict(fields)
+        if status == "working" and item["status"] in ("blocked", "decision"):
+            event = "item.answered"
+        elif event == "item.started" and extra.get("attempt") is None:
+            extra["attempt"] = 1 + sum(1 for _n, r in ctx.state.mine("item.started")
+                                       if r.get("id") == item_id)
+        for key in {"item.handed_out": ("chunk", "lane"), "item.ready": ("pr", "sha"),
+                    "item.merged": ("pr",)}.get(event, ()):
+            if extra.get(key) is None and item[key] is not None:
+                extra[key] = item[key]
+        ctx.put(make_record(task, event, session, role, id=item_id, **extra))
+    return _write(repo, task, home, decide)[0][-1]
+
+
 # ---------------------------------------------------------------- CLI
 
 def _out(text):
@@ -518,8 +1305,74 @@ def _out(text):
     sys.stdout.buffer.flush()
 
 
+USAGE = ("USAGE lipok_state.py replay EVENTS [--task T] | events EVENTS | plan PLAN | sessions"
+         " | import R T FILE | add R T PARENT TITLE [DEPS] | set R T ID STATUS [k=v ...]"
+         " | emit R T EVENT [k=v ...] | rebuild R T")
+_INT_FIELDS = ("pr", "attempt", "items")
+
+
+def _pairs(args):
+    """k=v arguments as fields: pr, attempt and items as integers when they are digits, deps a
+    comma-separated list, migrated=true as true, the rest strings (None for a bad pair)."""
+    out = {}
+    for a in args:
+        k, eq, v = a.partition("=")
+        if not eq or not k or k in ("home", "repo", "task"):
+            return None   # positional, or not the CLI's to set
+        if k in _INT_FIELDS and v.isascii() and v.isdigit():
+            v = int(v)
+        elif k == "deps":
+            v = [d for d in v.split(",") if d]
+        elif k == "migrated" and v == "true":
+            v = True
+        out[k] = v
+    return out
+
+
+def _write_cmd(cmd, rest):
+    """The write commands. Returns the exit code."""
+    if len(rest) < 2:
+        print(USAGE)
+        return 2
+    repo, task, rest = rest[0], rest[1], rest[2:]
+    if cmd == "import" and len(rest) == 1:
+        plan = import_plan(repo, task, rest[0])
+        print(f"IMPORTED items={len(plan['items'])}")
+    elif cmd == "add" and len(rest) in (2, 3):
+        deps = [d for d in rest[2].split(",") if d] if len(rest) == 3 else []
+        print(f"ADDED {add(repo, task, None if rest[0] == '-' else rest[0], rest[1], deps)}")
+    elif cmd in ("set", "emit") and len(rest) >= (2 if cmd == "set" else 1):
+        head = 2 if cmd == "set" else 1
+        fields = _pairs(rest[head:])
+        if fields is None or (cmd == "set" and "id" in fields):
+            print(USAGE)
+            return 2
+        session, role = fields.pop("session", None), fields.pop("role", "user")
+        if cmd == "set":
+            rec = set_status(repo, task, rest[0], rest[1], session=session, role=role, **fields)
+            print(f"SET {rest[0]} {rest[1]} ({rec['event']})")
+        else:
+            rec = emit(repo, task, rest[0], session=session, role=role, **fields)
+            print(f"EMITTED {rec['event']}")
+    elif cmd == "rebuild" and not rest:
+        print(f"REBUILT events={rebuild(repo, task)['events']}")
+    else:
+        print(USAGE)
+        return 2
+    return 0
+
+
 def main(argv):
     task = None
+    if argv and argv[0] in ("import", "add", "set", "emit", "rebuild"):
+        try:
+            return _write_cmd(argv[0], argv[1:])
+        except Refused as e:
+            _out(f"REFUSED {e}\n")
+            return 4
+        except (OSError, ValueError, TypeError) as e:
+            _out(f"ERROR {e}\n")
+            return 1
     if len(argv) == 4 and argv[0] == "replay" and argv[2] == "--task":
         argv, task = argv[:2], argv[3]
         if not TASK_RE.fullmatch(task):
@@ -564,7 +1417,7 @@ def main(argv):
             _out(f"SKIPPED {name}: {why}\n")
         print(f"SESSIONS {len(records)} skipped={len(skipped)}")
         return 0
-    print("USAGE lipok_state.py replay EVENTS [--task T] | events EVENTS | plan PLAN | sessions")
+    print(USAGE)
     return 2
 
 

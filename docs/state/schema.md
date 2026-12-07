@@ -1,10 +1,12 @@
 # Lipok execution state — file formats (schema 1)
 
 Status: **the contract.** This page fixes the three files of the Execution State Engine, the
-rules every reader follows and the rules every writer keeps. The read side and the safe append
-are built (`skills/lipok/scripts/lipok_state.py`); the commands that write events, the snapshot
-writer and the session registration come later and keep to this page unchanged. The fixtures in
-`tests/fixtures/state/` are this page in files, and `tests/state.sh` holds the code to both.
+rules every reader follows and the rules every writer keeps. The read side, the safe append and
+the write side of the task log and its snapshot are built (`skills/lipok/scripts/lipok_state.py`:
+the read API and the write API, below); the commands that call the write side, the migration
+of running tasks and the session registration come later and keep to this page unchanged. The
+fixtures in `tests/fixtures/state/` are this page in files, and `tests/state.sh` holds the code
+to both.
 
 ## Files
 
@@ -113,6 +115,7 @@ any of the five item fields of the rule below may ride on any item event.
 | `plan.imported` | a plan's import is complete (after its items' `item.added` lines) | `items`, `source` (null when `items` is 0) | — | sets `imported_at` |
 | `item.added` | an item gets its id | **`id`**, **`title`**; `source` when an import writes it | `parent`, `deps`, `chunk`, `lane`, `owner` | adds the item, `pending` |
 | `item.moved` | an item changes chunk or lane | **`id`**, `chunk` or `lane` | the other, `owner` | status unchanged |
+| `item.edited` | an item's title or deps change after `item.added` | **`id`**, **`title` or `deps`** | the other | sets the `title` and the `deps` it carries (deps sorted, no repeats); status unchanged |
 | `item.handed_out` | an item is handed to a lane | **`id`**, `chunk`, `lane` | `owner` | `handed_out` |
 | `item.started` | an attempt starts | **`id`**, `attempt` | `owner` | `working` |
 | `item.ready` | its PR is verified ready | **`id`**, `pr`, `sha` | — | `ready` |
@@ -146,8 +149,9 @@ The names above cover the transitions the existing commands make — `task-new`,
 `chunk`, `item`, `bump`, `verify-pr`, `book`, `gate-run`, the session keys of `task-set` and
 `set`, and the `DECISION`, `BLOCKED`, `ANSWERED`, `CHUNK_DONE`, `LANE` and `ALIVE` lines. Not
 covered yet, and added as names of their own when a writer needs them: the other keys `task-set`
-and `set` change (they stay in `task.json` and lane state as today), and a change of an item's
-title or deps after `item.added`. Because replay counts every name of the `plan.`, `item.` or
+and `set` change (they stay in `task.json` and lane state as today). A change of an item's title
+or deps after `item.added` is `item.edited` (added after the first version of this page: a
+reader that predates it counts it in `unknown`). Because replay counts every name of the `plan.`, `item.` or
 `chunk.` family it does not know (`unknown`, below), such an addition there is visible to an
 older reader rather than silently lost.
 
@@ -161,12 +165,12 @@ replays, and the last event wins.
 
 | From | Allowed events (→ status) |
 |---|---|
-| `pending` | `item.handed_out` (→ `handed_out`), `item.started` (→ `working`), `item.merged` / `pr.merged` (→ `merged`), `item.dropped`, `item.moved` |
-| `handed_out` | `item.handed_out` again (another lane or owner), `item.started`, `item.blocked`, `item.decision`, `item.merged` / `pr.merged`, `item.dropped`, `item.moved` |
-| `working` | `item.started` (a new attempt), `item.handed_out` (to another lane, its lane gone), `item.ready`, `item.blocked`, `item.decision`, `item.merged` / `pr.merged`, `item.dropped`, `item.moved` |
-| `ready` | `item.merged` / `pr.merged` (→ `merged`), `item.ready` again (verified again after a push), `item.started` (a fix attempt → `working`), `item.handed_out` (to another lane, its lane gone), `item.blocked`, `item.decision`, `item.dropped`, `item.moved` |
-| `blocked` | `item.answered` (→ `working`), `item.handed_out`, `item.blocked` again (another block), `item.decision`, `item.merged` / `pr.merged`, `item.dropped`, `item.moved` |
-| `decision` | `item.answered` (→ `working`), `item.handed_out`, `item.blocked`, `item.decision` again (another question), `item.merged` / `pr.merged`, `item.dropped`, `item.moved` |
+| `pending` | `item.handed_out` (→ `handed_out`), `item.started` (→ `working`), `item.merged` / `pr.merged` (→ `merged`), `item.dropped`, `item.moved`, `item.edited` |
+| `handed_out` | `item.handed_out` again (another lane or owner), `item.started`, `item.blocked`, `item.decision`, `item.merged` / `pr.merged`, `item.dropped`, `item.moved`, `item.edited` |
+| `working` | `item.started` (a new attempt), `item.handed_out` (to another lane, its lane gone), `item.ready`, `item.blocked`, `item.decision`, `item.merged` / `pr.merged`, `item.dropped`, `item.moved`, `item.edited` |
+| `ready` | `item.merged` / `pr.merged` (→ `merged`), `item.ready` again (verified again after a push), `item.started` (a fix attempt → `working`), `item.handed_out` (to another lane, its lane gone), `item.blocked`, `item.decision`, `item.dropped`, `item.moved`, `item.edited` |
+| `blocked` | `item.answered` (→ `working`), `item.handed_out`, `item.blocked` again (another block), `item.decision`, `item.merged` / `pr.merged`, `item.dropped`, `item.moved`, `item.edited` |
+| `decision` | `item.answered` (→ `working`), `item.handed_out`, `item.blocked`, `item.decision` again (another question), `item.merged` / `pr.merged`, `item.dropped`, `item.moved`, `item.edited` |
 | `merged` | none: final |
 | `dropped` | none: final |
 
@@ -175,7 +179,8 @@ replays, and the last event wins.
   was still `pending`). A PR merged for a `dropped` item is booked as `pr.merged` without an
   `id`: the item stays `dropped`, and the merge is history.
 - The table governs status only. Any of the five item fields may ride on any allowed item event
-  (the field rule above); `item.moved` is the event for a change of chunk or lane alone.
+  (the field rule above); `item.moved` is the event for a change of chunk or lane alone, and
+  `item.edited` for a change of title or deps (it leaves the status as it is).
 - **A `pending` item is not blocked** or waiting on a decision: nobody works on it yet (an
   unmerged dep is computed from `deps`, not a status). So every `blocked` or `decision` item has
   been handed out or started; its chunk and lane may still be unknown (an item started without
@@ -193,11 +198,17 @@ replays, and the last event wins.
   no event that undoes it. The repair is by hand — remove the line from the log and replay — and
   is not supported by any command.
 - **`item.added` is refused** under a `merged` or `dropped` parent (a final item takes no new
-  children), when a `deps` id does not exist or is `dropped` (a merged dep is satisfied, a
-  dropped one never will be), or when its id is not the next free one (Ids, below).
+  children; an import's own lines are exempt, so a finished stage of a checklist keeps its
+  sub-items), when a `deps` id does not exist or is `dropped` (a merged dep is satisfied, a
+  dropped one never will be), or when its id is not the next free one (Ids, below) or is taken.
+  A new item names no dep that could lead back to it (none depends on it yet); a dep on its own
+  id is refused as a cycle.
+- **`item.edited` is refused** on a final item, and when its `deps` name the item itself, an id
+  that does not exist or is `dropped`, or close a cycle (an item reachable from one of the new
+  deps along `deps` depends on the edited one).
 - **`item.dropped` is refused** while an item that is not final has the dropped one as its parent
-  or in its `deps`: those are dropped (or finished) first. Until an event that edits `deps`
-  exists, an item whose dep is dropped is dropped with it.
+  or in its `deps`: those are dropped (or finished) first, or lose that dep through
+  `item.edited`.
 - **Chunks**: `chunk.handed_out` for a chunk that is not `done` (first, or again to another
   lane); `chunk.done` only for a chunk that is `handed_out`. `done` is final: a chunk worked
   again is a new chunk name.
@@ -207,20 +218,59 @@ replays, and the last event wins.
 command carries none), and then `plan.imported` with the same `source` and the count of the
 whole import's items, before any other plan-changing event. The writer that creates a task
 imports its plan this way (`items: 0` and `source: null` when the task has no plan yet). A later
-import (a plan added to a task created without one, or a second checklist) does the same, and
-`imported_at` is the last `plan.imported`'s.
+import (a plan added to a task created without one) does the same, and `imported_at` is the last
+`plan.imported`'s. A second checklist is refused (`already imported`) once the log holds a
+`plan.imported` with a `source`: a task imports one checklist.
+
+**What an import reads** (`parse_checklist`): the first section headed `## Progress` (any text
+may follow, as in `## Progress Tracker`; `## Прогресс` too; in any case) of a Markdown plan, up
+to the next heading of level 1 or 2, LF or CRLF. Lines inside a fenced code block (```` ``` ````
+or `~~~`, closed only by a run of the same character at least as long) are neither items nor
+headings. An item is a line `- [m] text` (`*` and `+` too, indented
+for a sub-item) with `m` one of ` `, `~`, `>`, `x` (or `X`); any other line is passed over. A
+text that starts with a number followed by `.`, `)` or `:`, or with a dot inside (`1. A`,
+`2) B`, `3.2 C`), keeps that number as its id and leaves it out of the title; its parent is the
+id without its last part, which must be an item above it. Every other item gets the next free id
+under the item it is indented under, in file order: with no numbers `1`, `2`, `3`, and `3.1`,
+`3.2` under `3`; after `5` the next is `6`. A duplicate id, a numbered sub-item whose parent is
+not above it, an empty title, a missing section, or a line too long for the log is refused
+(`bad checklist`, `too long`) and nothing is written; so is a title that only looks like a
+numbered id (`3.5 inch drive` with no item `3` above it), and sub-items numbered again from 1
+under a numbered item (`1. Stage` with `1. step` under it: `id 1 twice`): they are refused,
+never guessed. A heading may be indented up to three spaces, as in CommonMark. After
+all the import's `item.added` lines (so a finished parent still takes its children), a mark
+other than `[ ]` gives its item **one** migrated status event, in file order, as a migration
+writes it (below):
+`[~]` `item.handed_out`, `[>]` `item.ready`, `[x]` `item.merged`, each carrying the `source` and
+nothing it cannot know (no chunk, lane, PR or sha).
+
+**Rendering marks back** (the checklist as a projection of `plan.json`) needs no more than this:
+the import's `item.added` lines record each id with its title and `source`, and `parse_checklist`
+gives every line of an unchanged checklist the id it gave it at import, so a renderer re-parses
+the file, matches each line to its item by id, and sets the line's mark from the item's
+`status` in `plan.json` (the mark for each status is the renderer's choice). A line whose title
+differs from its item's (the file or the item was edited since the import) is the renderer's to
+settle. Items added later (`item.added` without a `source`) are not lines of the checklist.
 
 **An unfinished import** is the `item.added` lines carrying a `source` after the log's last
 `plan.imported` (or in a log without one); a log with no `plan.imported` at all — missing, or
 holding history events only, say `task.created` or the `session.*` lines of a session registered
 first — is not imported either. Every writer of a plan-changing event checks this under the plan's
 lock and finishes the import first: from the `source` its lines name, it appends the items replay
-does not have yet and then `plan.imported` (counting the whole import). A log that names no source
-is imported from scratch: a task that ran before its log existed (it has the files of an older
-Lipok) is migrated; any other imports the plan its task names, or writes `plan.imported` with
-`items: 0` and a null `source` when it names none. Lines already in the log stay. When that source
-is gone or no longer holds the items already added (their ids and titles), the writer stops with an
-error and changes nothing, for a person to decide.
+does not have yet (and the status event of a marked one still `pending`) and then
+`plan.imported` (counting the whole import). It finds the source as the plan `task.json` names
+when that file has the source's name (or as the checklist an import is given). A log that names
+no source is imported from scratch: a task that ran before its log existed (it has the files of
+an older Lipok: a folder under its `chunks/`) is migrated — a writer that cannot migrate refuses
+it (`needs migration`) and writes nothing; any other imports the plan its `task.json` names, or
+writes `plan.imported` with `items: 0` and a null `source` when it names none (no `task.json`,
+or an empty `plan`) or the plan it names has no Progress section. A `plan` that is not an
+absolute path to a file (a relative one would depend on the folder the writer runs in, so two
+writers could disagree) is refused (`no plan`) and nothing is written: a person imports it with
+`import_plan`. Lines already in
+the log stay. When that source is gone or no longer holds the items already added (their ids and
+titles), the writer stops with an error (`unfinished import`, `source changed`) and changes
+nothing, for a person to decide. History events need no import and do not trigger one.
 
 **Migration** is that import for a task that ran before its log existed: for each item, in id
 order (a parent before its children), its `item.added` and, when it is past `pending`, **one**
@@ -304,7 +354,8 @@ this way; its writer replaces the snapshot in the same lock.)
   (`pr.merged` with an `id` included) whose `id` is not an item id, or names one no `item.added`
   has added; an `item.added` for an id already added, without a title, for a sub-item whose
   parent is not there, whose `parent` field contradicts its id, or whose `deps` is not a list of
-  ids; a field of the five-field rule of the wrong type (a `pr` that is not a positive integer,
+  ids; an `item.edited` that carries neither a non-empty `title` nor a `deps` list of ids, or
+  either of the wrong type; a field of the five-field rule of the wrong type (a `pr` that is not a positive integer,
   a `lane` that is a negative number, …) on any item event, which rejects the whole event (a
   field outside those five is checked on no other event: `deps` on `item.ready` is passed
   over); an event without a string `task`, or of another task than the plan's.
@@ -436,3 +487,93 @@ threshold.
 `load_plan` checks the shape the staleness rule needs (`schema`, an `items` list of objects, an
 `events` count), not every key: a reader of a `plan.json` it did not replay itself uses `.get()`
 for an item's keys and for `chunks`, `applied`, `ignored` and `unknown`.
+
+## The write API (`lipok_state.py`)
+
+The writer of the task log and its snapshot. Every write goes one way, under the plan's lock
+(`plan.json.lock`):
+
+1. take the lock; read the whole log and replay it;
+2. a plan-changing event (not migrated) on a log not imported yet finishes or makes the import
+   first (An import ends with `plan.imported`, above);
+3. check each record against the state the records before it leave (vocabulary, fields, the
+   transition table, the id rules), so the checks and the order of the lines agree: two writers
+   cannot both pass a check that their lines, in the order they land, break;
+4. build every line (each at most 4096 bytes) before the first is appended, then append them
+   with `append_line`;
+5. read and replay the whole log again and write `plan.json` atomically when its bytes differ —
+   the snapshot is then byte for byte what a fresh replay gives; release the lock.
+
+A refusal at 2–4 appends nothing; step 5 runs all the same, so any writer, a refused one
+included, repairs a snapshot left stale by a writer that died between its append and its
+snapshot. A reader that finds a stale snapshot (Files, above: its `events` is not the log's
+record count) replays (`current_plan`); it writes nothing.
+
+**One lock, one implementation.** `file_lock` and `write_atomic` are `lipok.py`'s, the same
+algorithm in this module (which imports nothing from `lipok.py`): the lock file `<path>.lock`
+is created with `O_CREAT | O_EXCL` and holds `<pid> <UTC time>` and a line end (`\r\n` on
+Windows, where the descriptor is opened in text mode, as `lipok.py`'s is); it is taken over when
+its mtime is older than 120 s; the wait is 0.05 s between tries; after 30 s the writer gives up
+(`locked`). `write_atomic` writes `<name>.<random>.tmp` beside the target (UTF-8, LF) and
+`os.replace`s it, retried for 5 s while Windows refuses. So `lipok.py` and this module exclude
+each other on one file; when `lipok.py` writes the state files it calls these functions instead
+of its own copies. `add` raises `plan_version` in `task.json` under `task.json.lock`, the lock
+`lipok.py task-set` takes, inside the plan's lock, after every check and before its append: a
+refusal there (a `task.json` that is not a JSON object, its lock not free) appends nothing, and
+a crash in between leaves at most a raised `plan_version` without its item. **Lock order**: a
+writer that holds both takes `plan.json.lock` first; none takes `task.json.lock` and then
+`plan.json.lock`. While `add` waits for `task.json.lock` (up to 30 s, if another writer holds
+it that long) it holds the plan's lock, and other writers of the task wait with it. An
+`item.added` written through `emit` raises `plan_version` the same way; every other event leaves
+`task.json` alone (`item.edited` and `item.dropped` included). `plan_version` is a counter
+these writers raise; a writer that sets it to a number it read earlier (`task-set
+plan_version=N`) can overwrite a raise made in between, so it is raised, not set, once the
+state is wired in.
+
+| Name | Does |
+|---|---|
+| `emit(repo, task, event, session=None, role="user", home=None, **fields)` | appends one event and rewrites `plan.json` (the steps above); returns the record. What only an import or a migration writes is refused: `plan.imported`, `item.added` with a `source`, any event with `migrated` (exempt from every writer rule, it could re-open a final item); `add` and `set_status` refuse them too. An `item.added` raises `plan_version` as `add` does |
+| `import_plan(repo, task, checklist_path, session=None, role="user", home=None)` | imports the checklist (What an import reads); finishes an unfinished import of the same file and refuses to start while one of another file is unfinished; returns the plan |
+| `add(repo, task, parent, title, deps=(), session=None, role="user", home=None)` | `item.added` with the next free id under `parent` (`None` or `""`: the top level) and `bump_plan_version` before the append; returns the new id |
+| `set_status(repo, task, id, status, session=None, role="user", home=None, **fields)` | the event that takes the item to `status`: `handed_out` `item.handed_out`, `working` `item.started` (from `blocked` or `decision`: `item.answered`), `ready` `item.ready`, `merged` `item.merged`, `blocked`, `decision`, `dropped` their events; `handed_out` takes `chunk` and `lane`, `ready` `pr` and `sha`, `merged` `pr` from the item when not given, `item.started` the next `attempt`; `pending` is refused (no return to pending); returns the record |
+| `rebuild(repo, task, home=None)` | step 5 alone; returns the plan |
+| `current_plan(repo, task, home=None)` | `(plan, "snapshot")` when `plan.json` is current, else `(replay, "replayed")`; writes nothing |
+| `bump_plan_version(repo, task, home=None)` | `task.json`'s `plan_version` + 1 under its lock, every other key and their order kept; `None` when there is no `task.json`; `bad task.json` when it is not a JSON object |
+| `make_record(task, event, session=None, role="user", **fields)` | the record, checked against the vocabulary only (no state) |
+| `parse_checklist(text)` | `[{"id", "title", "mark", "line"}]`, as an import reads it |
+| `file_lock(path, timeout=30)`, `write_atomic(path, text)`, `now()` | as `lipok.py`'s |
+| `Refused` | the exception of every refusal: `.reason`, `.detail` |
+
+`session` is the writing session's id or `None`; `role` is `manager`, `worker`, `executor` or
+`user`; `fields` are the event's own fields of the vocabulary, each of its type (a field given
+as `None` is left out), and only those the event carries: its Required and Optional columns,
+the five item fields on any item event (and `pr.merged`), `migrated` on any event, and `source`
+on `item.added`, `plan.imported` and a migrated item event. A record's keys are the common fields and then its own, so every key
+starts with a letter (the glued-line rule). `ts` is stamped when the record is checked, under the
+lock. Every refusal is a `Refused` with one of these reasons, and nothing is appended:
+
+| Reason | When |
+|---|---|
+| `unknown event`, `unknown field` | a name or a field the vocabulary does not have, or a field the event does not carry |
+| `bad field` | a field of the wrong type, a bad `role`, `session`, repo or task, `pending` or another unknown status for `set_status` (or an `id` among its fields), a `plan.imported` (with its required fields; without them `missing field` comes first), a `source` on `item.added` or `migrated` given to `emit`, `add` or `set_status`, a `plan.imported` whose `source` is not null exactly when `items` is 0 |
+| `missing field` | a required field (the vocabulary) left out of an event that is not migrated |
+| `no such task` | the task's folder does not exist (it is never created by a write) |
+| `bad task.json` | `task.json` is there but not a JSON object (the import reads its `plan`, `add` raises its `plan_version`) |
+| `no such item` | an item event, a parent or a dep naming an id the plan does not have |
+| `transition` | the table does not allow the event from the item's status; a chunk rule |
+| `not started` | `item.answered` for an item handed out and not started since (answer it with `item.handed_out`) |
+| `has dependents` | `item.dropped` while a live item has it as parent or dep |
+| `not next id`, `id taken` | `item.added` with an id that is not the next free one, or one already added (a dropped one included) |
+| `final parent`, `dep dropped`, `cycle` | the `item.added` and `item.edited` rules |
+| `bad checklist`, `no plan`, `too long` | a checklist an import cannot read, or one `task.json` names by a relative path or that is gone; a record over 4096 bytes |
+| `already imported`, `unfinished import`, `source changed`, `needs migration` | the import rules |
+| `locked` | the lock was not free within 30 s |
+
+`python -I lipok_state.py import R T FILE | add R T PARENT TITLE [DEPS] | set R T ID STATUS
+[k=v ...] | emit R T EVENT [k=v ...] | rebuild R T` runs these from a shell, under `LIPOK_HOME`,
+for tests (the commands people and agents use are `lipok.py`'s): it prints `IMPORTED items=<n>`,
+`ADDED <id>`, `SET <id> <status> (<event>)`, `EMITTED <event>` or `REBUILT events=<n>`; for a
+refusal `REFUSED <reason>: <detail>` with exit 4, and `ERROR …` with exit 1 for a file it cannot
+read or write. `k=v` fields: `pr`, `attempt` and `items`
+are numbers, `deps` a comma-separated list, `session=` and `role=` the writer's; the rest
+strings. `home=`, `repo=`, `task=` (and `id=` for `set`) are a usage error (exit 2).
