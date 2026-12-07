@@ -1,0 +1,393 @@
+#!/usr/bin/env bash
+# Tests for lipok_dashboard.py, the dashboard page (`hub dashboard --html`): usage and --serve
+# refused; a fresh empty home; the state fixtures (tests/fixtures/state, copied, never read in
+# place) with plan.json current, stale and missing (replayed in memory, plan.json never written);
+# chunk report headers as the first source of executor attempts, item.started events after them;
+# a task from before the state engine (task.json, lanes, chunks with plan marks, no log); hostile
+# titles, ids, folder names and file values escaped; a 20000-event log within a time bound with
+# its history capped; torn and glued lines counted, not fatal; the page written atomically and
+# nowhere under LIPOK_HOME; the machine panel from the hub's ledger and newest sample, and "no
+# hub data" without them; --repo and --task; `lipok_hub.py dashboard` and `lipok.py hub
+# dashboard` forward to it; without lipok_state.py or lipok_hub.py the page still renders.
+# Usage: bash tests/dashboard.sh <path to lipok_dashboard.py> <empty test dir>
+# (on Windows the test dir in drive-letter form, `cygpath -m`: paths the scripts print compare to it)
+set -u
+PY="$1"; T="$2"
+export LIPOK_HOME="$T/home"; mkdir -p "$T"   # never the real ~/.lipok
+PASS=0; FAIL=0
+t() { # t <name> <expected exit> <expected last line> -- cmd...
+  local name="$1" ex="$2" last="$3"; shift 4
+  out=$("$@" 2>&1); rc=$?
+  if [ "$rc" = "$ex" ] && [ "$(printf '%s\n' "$out" | tail -1 | tr -d '\r')" = "$last" ]; then PASS=$((PASS+1)); else FAIL=$((FAIL+1)); echo "FAIL $name: rc=$rc out=$out"; fi
+}
+# dp <name> <expected exit> <expected last line, or a glob when it holds *> <home> -- cmd...: as t,
+# with LIPOK_HOME set to <home>; \ in the last line reads as / (a Windows path)
+dp() {
+  local name="$1" ex="$2" want="$3" home="$4" o c l ok=; shift 5
+  o=$(LIPOK_HOME="$home" "$@" 2>&1); c=$?
+  l=$(printf '%s\n' "$o" | tail -1 | tr -d '\r' | tr '\\' '/')
+  case "$want" in *'*'*) [[ "$l" == $want ]] && ok=1;; *) [ "$l" = "$want" ] && ok=1;; esac
+  if [ "$c" = "$ex" ] && [ -n "$ok" ]; then PASS=$((PASS+1)); else FAIL=$((FAIL+1)); echo "FAIL $name: rc=$c out=$o"; fi
+}
+SRC="$(dirname "$PY")"
+FX="$(cd "$(dirname "$0")/fixtures/state/home" && pwd)"
+if command -v cygpath >/dev/null 2>&1; then FX=$(cygpath -m "$FX"); fi
+# The commands run on copies in a folder whose name has a space; "alone" holds the dashboard only.
+mkdir -p "$T/a b" "$T/alone" "$T/out" "$T/nohub"
+for f in lipok_dashboard.py lipok_state.py lipok_hub.py lipok.py; do cp "$SRC/$f" "$T/a b/$f"; done
+cp "$PY" "$T/alone/lipok_dashboard.py"
+cp "$SRC/lipok_hub.py" "$T/nohub/lipok_hub.py"   # the hub without the dashboard beside it
+D=(python -I "$T/a b/lipok_dashboard.py")
+HD=(python -I "$T/a b/lipok_hub.py" dashboard)
+LD=(python -I "$T/a b/lipok.py" hub dashboard)
+USE="USAGE lipok_dashboard.py --html --out FILE [--repo OWNER/NAME] [--task t<n>]"
+
+# chk.py <check> <page> [args]: prints "OK" or fails with the reason.
+#   has <page> <text>...     every text is in the page
+#   lacks <page> <text>...   none is
+#   before <page> <a> <b>    a is first found before b
+#   anchors <page>           every href="#x" has an element with id="x", and ids are unique
+#   noscript <page>          no "<script" in any case, and no attribute holds a raw quote break
+cat > "$T/chk.py" <<'PYEOF'
+import re, sys
+check, path, args = sys.argv[1], sys.argv[2], sys.argv[3:]
+page = open(path, encoding="utf-8").read()
+if check == "has":
+    for a in args:
+        assert a in page, "missing: " + a
+elif check == "lacks":
+    for a in args:
+        assert a not in page, "present: " + a
+elif check == "before":
+    i, j = page.find(args[0]), page.find(args[1])
+    assert 0 <= i < j, (i, j)
+elif check == "anchors":
+    ids = re.findall(r' id="([^"]*)"', page)
+    assert len(ids) == len(set(ids)), "duplicate ids"
+    hrefs = re.findall(r' href="#([^"]*)"', page)
+    assert hrefs, "no link"
+    missing = sorted(set(hrefs) - set(ids))
+    assert not missing, missing[:5]
+elif check == "noscript":
+    assert "<script" not in page.lower(), "a raw <script"
+    tags = re.findall(r"<[a-z][^>]*>", page)
+    for tag in tags:   # each attribute value is one quoted run of escaped text
+        rest = re.sub(r'\s[a-z-]+="[^"<>]*"', "", tag[1:-1])
+        assert re.fullmatch(r"[a-z0-9]+\s*/?", rest), "odd tag: " + tag
+else:
+    raise SystemExit("unknown check " + check)
+print("OK")
+PYEOF
+C=(python -I "$T/chk.py")
+# snap <dir>: every file and folder under it with its size and mtime, one line each
+cat > "$T/snap.py" <<'PYEOF'
+import os, sys
+root = sys.argv[1]
+for d, dirs, files in sorted(os.walk(root)):
+    dirs.sort()
+    for n in sorted(dirs + files):
+        p = os.path.join(d, n)
+        s = os.stat(p)
+        print(os.path.relpath(p, root), s.st_size, s.st_mtime_ns)
+PYEOF
+snap() { python -I "$T/snap.py" "$1"; }
+
+# --- usage -----------------------------------------------------------------------------------
+t usage-none 2 "$USE" -- "${D[@]}"
+t usage-serve 2 "$USE" -- "${D[@]}" --serve
+t usage-serve-said 0 "USAGE --serve is not built yet" -- sh -c '"$@" | head -1' _ "${D[@]}" --serve --html --out "$T/out/x.html"
+t usage-serve-eq 2 "$USE" -- "${D[@]}" --serve=1
+t usage-html-only 2 "$USE" -- "${D[@]}" --html
+t usage-out-only 2 "$USE" -- "${D[@]}" --out "$T/out/x.html"
+t usage-out-empty 2 "$USE" -- "${D[@]}" --html --out=
+t usage-twice 2 "$USE" -- "${D[@]}" --html --html --out "$T/out/x.html"
+t usage-task 2 "$USE" -- "${D[@]}" --html --out "$T/out/x.html" --task 3
+t usage-task-zero 2 "$USE" -- "${D[@]}" --html --out "$T/out/x.html" --task t0
+t usage-repo 2 "$USE" -- "${D[@]}" --html --out "$T/out/x.html" --repo noslash
+t usage-unknown 2 "$USE" -- "${D[@]}" --html --out "$T/out/x.html" --json
+t usage-no-page 1 "" -- test -e "$T/out/x.html"
+t help 0 "" -- sh -c '"$@" --help | head -1 | grep -q "^lipok_dashboard.py - "' _ "${D[@]}"
+
+# --- a fresh home: nothing there, nothing created ----------------------------------------------
+E="$T/empty-home"
+dp empty 0 "DASHBOARD $T/out/empty.html tasks=0 sessions=0" "$E" -- "${D[@]}" --html --out "$T/out/empty.html"
+t empty-not-created 1 "" -- test -e "$E"
+t empty-page 0 "OK" -- "${C[@]}" has "$T/out/empty.html" "<!doctype html>" "no hub data: no hub folder" "no session" "no project with a task" "Content-Security-Policy"
+t empty-noscript 0 "OK" -- "${C[@]}" noscript "$T/out/empty.html"
+t empty-no-tmp 0 "" -- sh -c "! ls -A '$T/out' | grep -q '\.tmp$'"
+
+# --- the state fixtures, plan.json current ----------------------------------------------------
+K="$T/k1"; mkdir -p "$K"; cp -R "$FX" "$K/home"
+KT="$K/home/projects/acme-widgets/tasks/t1"
+mkdir -p "$KT/chunks/K1/reports"
+printf 'STATUS: REVIEWED\nKEY: t1/L1/K1/parser#2\nTURN: 2026-12-01T10:30:00Z\nITEM: parser\nPR: #41 https://example.invalid/pull/41\nBRANCH: feat/parser   HEAD: abc1234\nSTATUS: ignored, the first wins\n---\nPR: #99 after the header\n' > "$KT/chunks/K1/reports/parser.md"
+before=$(snap "$K/home")
+dp k1 0 "DASHBOARD $T/out/k1.html tasks=1 sessions=3" "$K/home" -- "${D[@]}" --html --out "$T/out/k1.html"
+t k1-home-unchanged 0 "" -- test "$before" = "$(snap "$K/home")"
+t k1-plan 0 "OK" -- "${C[@]}" has "$T/out/k1.html" "plan: plan.json</p>" "<h3>t1 — Widgets 2.0</h3>" "<td>Parser</td>" "merged <b>1</b> of 4 (dropped 1)" "torn 1, glued 0, invalid 1, other_schema 3, blank 1" "<td>#41</td><td>def5678</td><td>K1</td>"
+t k1-tree 0 "OK" -- "${C[@]}" has "$T/out/k1.html" '<td class="d1">  3.1</td><td>API reference</td><td class="warn">decision</td>'
+t k1-active 0 "OK" -- "${C[@]}" has "$T/out/k1.html" "<td>2</td><td>Renderer</td><td class=\"c1\">working</td>"
+t k1-attempts 0 "OK" -- "${C[@]}" has "$T/out/k1.html" "<td>report</td><td>K1</td><td>parser</td><td>2</td><td>REVIEWED</td><td>#41</td><td>feat/parser</td><td>abc1234</td><td>2026-12-01T10:30:00Z</td>" "<td>event</td><td>-</td><td>1</td><td>1</td><td>started</td>"
+t k1-attempts-order 0 "OK" -- "${C[@]}" before "$T/out/k1.html" "<td>report</td>" "<td>event</td>"
+t k1-header-only 0 "OK" -- "${C[@]}" lacks "$T/out/k1.html" "#99" "ignored, the first wins"
+t k1-sessions 0 "OK" -- "${C[@]}" has "$T/out/k1.html" '<a href="#s-acme.2d.widgets-t1-local_mgr">local_mgr</a>' '<li class="session" id="s-acme.2d.widgets-t1-local_mgr">' "li.session:target" "stale after 360 minutes" "skipped local_torn.json"
+t k1-session-history 0 "OK" -- "${C[@]}" has "$T/out/k1.html" "seen 6d" "— 20 events" "— 5 events" "<td>item.started</td><td>id 1, attempt 1</td>"
+t k1-history 0 "OK" -- "${C[@]}" has "$T/out/k1.html" "<td>session.seen</td><td>local_wk2</td><td>worker</td><td>sid local_wk2</td>"
+t k1-history-order 0 "OK" -- "${C[@]}" before "$T/out/k1.html" "<td>2026-12-01T12:30:00Z</td><td>session.seen</td><td>local_wk2" "<td>2026-12-01T09:00:00Z</td><td>task.created</td><td>local_mgr"
+t k1-anchors 0 "OK" -- "${C[@]}" anchors "$T/out/k1.html"
+t k1-noscript 0 "OK" -- "${C[@]}" noscript "$T/out/k1.html"
+
+# --- plan.json stale, missing, broken: replayed in memory, never written ----------------------
+for case in stale missing broken; do
+  H="$T/$case"; mkdir -p "$H"; cp -R "$FX" "$H/home"
+  P="$H/home/projects/acme-widgets/tasks/t1/plan.json"
+  case $case in
+    stale) python -I -c "import sys; p=sys.argv[1]; s=open(p,encoding='utf-8').read(); assert '\"events\": 29,' in s; open(p,'w',encoding='utf-8',newline='\n').write(s.replace('\"events\": 29,','\"events\": 28,'))" "$P"
+           why="plan.json is stale: it has 28 events, the log 29";;
+    missing) rm "$P"; why="plan.json missing";;
+    broken) printf '{"schema": 1, "items": [' > "$P"; why="plan.json not JSON: ";;
+  esac
+  before=$(snap "$H/home")
+  dp "$case" 0 "DASHBOARD $T/out/$case.html tasks=1 sessions=3" "$H/home" -- "${D[@]}" --html --out "$T/out/$case.html"
+  t "$case-unchanged" 0 "" -- test "$before" = "$(snap "$H/home")"
+  t "$case-replayed" 0 "OK" -- "${C[@]}" has "$T/out/$case.html" "plan: replayed from events.jsonl in memory ($why" "<td>#41</td><td>def5678</td><td>K1</td>" "merged <b>1</b> of 4 (dropped 1)"
+done
+t missing-not-written 1 "" -- test -e "$T/missing/home/projects/acme-widgets/tasks/t1/plan.json"
+
+# --- a task from before the state engine (1.1.0): task.json, lanes, chunks; no log --------------
+O="$T/old/home"; OT="$O/projects/o-r/tasks/t2"
+mkdir -p "$OT/lanes/1" "$OT/lanes/2" "$OT/chunks/K1/reports" "$OT/chunks/K2"
+printf '{"id": "t2", "title": "Old task", "repo": "o/r", "status": "active", "created": "2026-11-01T00:00:00Z", "lanes": 2}\n' > "$OT/task.json"
+printf 'task: t2\nlane: 1\nchunk: K1\nchunk-status: WORKING\npr: 12\npr-status: none\nworker: local_w1\npaused: no\nlast-line: 2026-11-02T00:00:00Z\n' > "$OT/lanes/1/state.md"
+printf 'task: t2\nlane: 2\nchunk: none\nchunk-status: none\n' > "$OT/lanes/2/state.md"
+printf '# K1\n\n## Progress\n\n- [x] alpha — one\n- [x] beta — two\n- [~] gamma — three\n- [ ] delta — four\n  - [>] eps — five\n* [X] zeta — six\nnot a mark: - [x] eta\n' > "$OT/chunks/K1/plan.md"
+printf 'task: t2\nkey: t2/L1/K1/gamma#3\nstatus: WORKING\nattempt: 3\npr: none\n' > "$OT/chunks/K1/lane-state.md"
+printf 'STATUS: WORKING\nKEY: t2/L1/K1/gamma#3\nPR: none\nBRANCH: feat/gamma   HEAD: none\n---\nTURN: 2099-01-01T00:00:00Z (after the header: not read)\n' > "$OT/chunks/K1/reports/gamma.md"
+before=$(snap "$O")
+dp old 0 "DASHBOARD $T/out/old.html tasks=1 sessions=0" "$O" -- "${D[@]}" --html --out "$T/out/old.html"
+t old-unchanged 0 "" -- test "$before" = "$(snap "$O")"
+t old-page 0 "OK" -- "${C[@]}" has "$T/out/old.html" "t2 — Old task" "status active, created 2026-11-01T00:00:00Z, repo o/r" "a task from before the state engine" "<td>1</td><td>K1</td><td>WORKING</td><td>12</td><td>none</td><td>local_w1</td><td>no</td>" "<td>2</td><td>none</td><td>none</td><td>-</td>"
+t old-marks 0 "OK" -- "${C[@]}" has "$T/out/old.html" "<td>K1</td><td>1</td><td>1</td><td>1</td><td>3</td><td>WORKING</td><td>t2/L1/K1/gamma#3</td><td>3</td><td>none</td>" "<td>K2</td><td>-</td><td>-</td><td>-</td><td>-</td>"
+t old-attempts 0 "OK" -- "${C[@]}" has "$T/out/old.html" "<td>report</td><td>K1</td><td>gamma</td><td>3</td><td>WORKING</td><td>-</td><td>feat/gamma</td><td>none</td><td>-</td>"
+t old-header-only 0 "OK" -- "${C[@]}" lacks "$T/out/old.html" "2099-01-01"
+t old-no-plan 0 "OK" -- "${C[@]}" lacks "$T/out/old.html" "<h4>Plan</h4>" "plan: "
+t old-no-state-files 0 "" -- sh -c "! ls '$OT' | grep -q -e plan.json -e events.jsonl"
+
+# --- hostile values: titles, ids, folder names, file values, the ledger -------------------------
+X="$T/hostile/home"; XP="o&x-r'y"; XT="$X/projects/$XP/tasks/t1"
+mkdir -p "$XT/lanes/1" "$XT/chunks/K1/reports" "$X/sessions" "$X/hub/ledger"
+cat > "$T/hostile.py" <<'PYEOF'
+import json, sys
+home, folder = sys.argv[1], sys.argv[2]
+t = home + "/projects/" + folder + "/tasks/t1"
+bad = "<script>alert(1)</script> \"q\" & 'a'"
+json.dump({"title": bad, "status": "<b>x</b>", "repo": "<i>r</i>"}, open(t + "/task.json", "w"))
+ev = [{"event": "item.added", "id": "1", "title": "<script>item</script>"},
+      {"event": "item.handed_out", "id": "1", "chunk": "K<b>\"", "lane": "1\"><script>", "owner": "<script>o"},
+      {"event": "item.started", "id": "1", "attempt": 1},
+      {"event": "gate.failed", "verdict": "</td><script>v</script>"}]
+with open(t + "/events.jsonl", "w", newline="\n") as f:
+    for e in ev:
+        f.write(json.dumps(dict({"schema": 1, "ts": "2026-12-01T00:00:00Z", "task": "t1",
+                                 "session": "<script>s</script>\"'&", "role": "worker"}, **e)) + "\n")
+json.dump({"schema": 1, "id": "local_h", "role": "<script>r", "project": folder.replace("-", "/", 1),
+           "task": "t1", "lane": "<script>l", "folder": "<script>f", "registered": "x",
+           "last_seen": "<script>", "ended": None}, open(home + "/sessions/local_h.json", "w"))
+open(t + "/lanes/1/state.md", "w").write("chunk: <script>c</script>\nworker: \"><script>\n")
+open(t + "/chunks/K1/plan.md", "w").write("- [x] <script>\n")
+open(t + "/chunks/K1/reports/<b>.md" if sys.platform != "win32" else t + "/chunks/K1/reports/a&b'.md", "w").write(
+    "STATUS: <script>st\nKEY: t1/L1/K1/x#2\nPR: <script>\nBRANCH: <script>b   HEAD: <script>h\n---\n")
+json.dump({"schema": 1, "job": "h-<script>", "repo": "<script>/r", "job_name": "<script>", "class": "<i>",
+           "started": "<script>", "heartbeat": "<script>", "owner": {"pid": None}},
+          open(home + "/hub/ledger/h-x.json", "w"))
+PYEOF
+python -I "$T/hostile.py" "$X" "$XP"
+before=$(snap "$X")
+dp hostile 0 "DASHBOARD $T/out/hostile.html tasks=1 sessions=1" "$X" -- "${D[@]}" --html --out "$T/out/hostile.html"
+t hostile-unchanged 0 "" -- test "$before" = "$(snap "$X")"
+t hostile-noscript 0 "OK" -- "${C[@]}" noscript "$T/out/hostile.html"
+t hostile-escaped 0 "OK" -- "${C[@]}" has "$T/out/hostile.html" "t1 — &lt;script&gt;alert(1)&lt;/script&gt; &quot;q&quot; &amp; &#x27;a&#x27;" "o&amp;x-r&#x27;y" "&lt;script&gt;item&lt;/script&gt;" "&lt;script&gt;s&lt;/script&gt;&quot;&#x27;&amp;" "&lt;/td&gt;&lt;script&gt;v&lt;/script&gt;" "h-&lt;script&gt;"
+t hostile-anchors 0 "OK" -- "${C[@]}" anchors "$T/out/hostile.html"
+t hostile-session-link 0 "OK" -- "${C[@]}" has "$T/out/hostile.html" '<a href="#s-o.26.x.2d.r.27.y-t1-local_h">local_h</a>'
+
+# --- a large log: within a time bound, the history capped ----------------------------------------
+B="$T/big/home"; BT="$B/projects/o-r/tasks/t1"; mkdir -p "$BT"
+python -I -c "
+import json, sys
+with open(sys.argv[1], 'w', newline='\n') as f:
+    w = lambda e: f.write(json.dumps(dict({'schema': 1, 'ts': '2026-12-01T00:00:00Z', 'task': 't1', 'role': 'worker'}, **e)) + '\n')
+    for i in range(1, 51):
+        w({'event': 'item.added', 'id': str(i), 'title': 'item %d' % i, 'session': 'local_m'})
+    for n in range(19950):
+        w({'event': 'item.started', 'id': str(n % 50 + 1), 'attempt': n // 50 + 1, 'session': 'local_s%d' % (n % 5)})
+" "$BT/events.jsonl"
+t big-lines 0 "20000" -- sh -c "wc -l < '$BT/events.jsonl' | tr -d ' '"
+start=$(date +%s)
+dp big 0 "DASHBOARD $T/out/big.html tasks=1 sessions=0" "$B" -- "${D[@]}" --html --out "$T/out/big.html"
+took=$(( $(date +%s) - start ))
+t big-time 0 "" -- test "$took" -le 30
+echo "big log: ${took}s"
+t big-capped 0 "OK" -- "${C[@]}" has "$T/out/big.html" "200 of 20000 events shown, 19800 more not shown" "50 of 3990 events shown, 3940 more not shown" "100 of 19950 attempts shown, 19850 more not shown" "<td>399 started, last attempt 399</td>" "working <b>50</b>"
+t big-rows 0 "OK" -- python -I -c "import sys; p=open(sys.argv[1],encoding='utf-8').read(); n=p.count('<td>item.started</td>'); assert n == 200 + 5 * 50, n; print('OK')" "$T/out/big.html"
+t big-no-plan 1 "" -- test -e "$BT/plan.json"
+
+# --- torn and glued lines: counted, never fatal ---------------------------------------------------
+G="$T/glued/home"; GT="$G/projects/o-r/tasks/t1"; mkdir -p "$GT"
+printf '%s\n%s%s\n%s' \
+  '{"schema":1,"ts":"2026-12-01T00:00:00Z","event":"item.added","task":"t1","session":null,"role":"user","id":"1","title":"First"}' \
+  '{"schema":1,"ts":"2026-12-01T00:00:01Z","event":"item.add' \
+  '{"schema":1,"ts":"2026-12-01T00:00:02Z","event":"item.added","task":"t1","session":null,"role":"user","id":"2","title":"Glued back"}' \
+  '{"schema":1,"ts":"2026-12-01T00:00:03Z","event":"item.added","task":"t1","id":"3","ti' > "$GT/events.jsonl"
+dp glued 0 "DASHBOARD $T/out/glued.html tasks=1 sessions=0" "$G" -- "${D[@]}" --html --out "$T/out/glued.html"
+t glued-counted 0 "OK" -- "${C[@]}" has "$T/out/glued.html" "log: lines 3, records 2, torn 1, glued 1, invalid 0" "<td>Glued back</td>" "plan: replayed from events.jsonl in memory (plan.json missing)"
+t glued-no-third 0 "OK" -- "${C[@]}" lacks "$T/out/glued.html" "<td>3</td>"
+
+# --- the page is written atomically, and never under LIPOK_HOME ---------------------------------
+cat > "$T/atomic.py" <<'PYEOF'
+import importlib.util, os, pathlib, sys
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("lipok_dashboard", sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+out = pathlib.Path(sys.argv[2])
+out.write_text("old page", encoding="utf-8")
+real = os.replace
+def broken(a, b):
+    raise OSError("replace refused")
+os.replace = broken
+try:
+    m.write_page(out, "new page")
+except OSError as e:
+    assert str(e) == "replace refused", e
+else:
+    raise AssertionError("write_page did not fail")
+finally:
+    os.replace = real
+assert out.read_text(encoding="utf-8") == "old page", "the old page was changed"
+left = [n for n in os.listdir(out.parent) if n.endswith(".tmp")]
+assert not left, left
+m.write_page(out, "new page")
+assert out.read_text(encoding="utf-8") == "new page"
+assert not [n for n in os.listdir(out.parent) if n.endswith(".tmp")]
+print("OK")
+PYEOF
+mkdir -p "$T/atomic"
+t atomic 0 "OK" -- python -I "$T/atomic.py" "$T/a b/lipok_dashboard.py" "$T/atomic/page.html"
+dp out-missing-dir 1 "ERROR cannot write $T/out/nodir/p.html: *" "$K/home" -- "${D[@]}" --html --out "$T/out/nodir/p.html"
+t out-missing-dir-none 1 "" -- test -e "$T/out/nodir"
+before=$(snap "$K/home")
+dp in-home 4 "REFUSED --out $K/home/page.html is inside $K/home: the dashboard writes nothing there" "$K/home" -- "${D[@]}" --html --out "$K/home/page.html"
+dp in-home-deep 4 "REFUSED --out *" "$K/home" -- "${D[@]}" --html --out "$K/home/projects/p.html"
+dp out-folder 4 "REFUSED --out $T/out is a folder" "$K/home" -- "${D[@]}" --html --out "$T/out"
+t in-home-unchanged 0 "" -- test "$before" = "$(snap "$K/home")"
+# (lipok.py's own loader of lipok_hub.py writes bytecode: only the dashboard's loads are checked)
+t no-bytecode 0 "" -- sh -c "! ls -A '$T/a b/__pycache__' 2>/dev/null | grep -q -e '^lipok_dashboard' -e '^lipok_state'"
+
+# --- the machine panel: ledger and newest sample; "no hub data" without them --------------------
+M="$T/machine/home"; mkdir -p "$M/hub/ledger" "$M/hub/queue" "$M/hub/samples"
+printf '{"schema":1,"t":"2026-12-01T00:00:00Z","memory":{"available":true,"physical_total":1,"physical_available":1}}\n' > "$M/hub/samples/2026-12-01.jsonl"
+printf '%s\n%s\n%s\n' \
+  '{"schema":1,"t":"2026-12-02T00:00:00Z","memory":{"available":true,"physical_total":17179869184,"physical_available":8589934592},"commit":{"available":true,"total":4294967296,"limit":17179869184},"cpu":{"available":true,"percent":12.5,"count":8}}' \
+  '{"schema":2,"t":"2026-12-02T00:01:00Z","memory":{"available":true,"physical_total":5}}' \
+  'not json' > "$M/hub/samples/2026-12-02.jsonl"
+printf '{"schema":1,"job":"h-20261202-000000-abcdef","repo":"o/r","job_name":"gate","class":"build-gate","started":"2026-12-02T00:00:00Z","heartbeat":"2026-12-02T00:00:00Z","owner":{"pid":1,"pid_start":1},"admitted":true}\n' > "$M/hub/ledger/h-20261202-000000-abcdef.json"
+printf '{"schema":1,"job":"r-20261202-000000-abcdef","reservation":true,"admitted":true,"repo":"o/r","holder":"me","class":"build-gate","started":"2026-12-02T00:00:00Z","heartbeat":"2000-01-01T00:00:00Z"}\n' > "$M/hub/ledger/r-20261202-000000-abcdef.json"
+printf '{"schema":1,"job":"h-20261202-000001-abcdef","repo":"o/r","job_name":"tests","class":"build-gate","priority":"high","enqueued":"2026-12-02T00:00:00Z","reason":"waits for memory"}\n' > "$M/hub/queue/h-20261202-000001-abcdef.json"
+printf 'not json' > "$M/hub/ledger/h-broken.json"
+before=$(snap "$M")
+dp machine 0 "DASHBOARD $T/out/machine.html tasks=0 sessions=0" "$M" -- "${D[@]}" --html --out "$T/out/machine.html"
+t machine-unchanged 0 "" -- test "$before" = "$(snap "$M")"
+t machine-page 0 "OK" -- "${C[@]}" has "$T/out/machine.html" "sample <b>2026-12-02T00:00:00Z</b>" "RAM available <b>8.00</b> of 16.00 GB" "commit <b>4.00</b> of 16.00 GB (25%)" "CPU <b>12.5%</b>" "<td>gate</td><td>build-gate</td><td>admitted</td>" "<td>me</td><td>build-gate</td><td class=\"warn\">reservation, stale</td>" "<td>h-broken</td>" "<td>1</td><td>h-20261202-000001-abcdef</td><td>o/r</td><td>tests</td><td>build-gate</td><td>high</td>" "waits for memory"
+dp machine-via-hub 0 "DASHBOARD $T/out/machine2.html tasks=0 sessions=0" "$M" -- "${HD[@]}" --html --out "$T/out/machine2.html"
+t machine-via-hub-page 0 "OK" -- "${C[@]}" has "$T/out/machine2.html" "RAM available <b>8.00</b>" "<td>h-broken</td>"
+MS="$T/machine-sample/home"; mkdir -p "$MS/hub"
+dp machine-empty-hub 0 "DASHBOARD $T/out/mempty.html tasks=0 sessions=0" "$MS" -- "${D[@]}" --html --out "$T/out/mempty.html"
+t machine-empty-hub-page 0 "OK" -- "${C[@]}" has "$T/out/mempty.html" "no hub data: no ledger entry, queue entry or sample"
+
+# --- odd shapes: plan items of the wrong types, a session now on another task ------------------
+W="$T/odd/home"; mkdir -p "$T/odd"; cp -R "$FX" "$W"
+python -I -c "
+import json, sys
+p = sys.argv[1] + '/projects/acme-widgets/tasks/t1/plan.json'
+plan = json.load(open(p, encoding='utf-8'))
+plan['items'][0]['status'] = ['merged']; plan['items'][1]['deps'] = 5; plan['items'][2]['id'] = {'x': 1}
+plan['items'][3]['pr'] = 'x'; plan['chunks'] = 7
+open(p, 'w', encoding='utf-8', newline='\n').write(json.dumps(plan))
+s = sys.argv[1] + '/sessions/local_wk2.json'
+r = json.load(open(s, encoding='utf-8')); r['task'] = 't9'
+open(s, 'w', encoding='utf-8', newline='\n').write(json.dumps(r))
+" "$W"
+dp odd 0 "DASHBOARD $T/out/odd.html tasks=1 sessions=3" "$W" -- "${D[@]}" --html --out "$T/out/odd.html"
+t odd-page 0 "OK" -- "${C[@]}" has "$T/out/odd.html" "plan: plan.json</p>" "<td>Renderer</td>" "<b>local_wk2</b> <span class=\"\">stale, its file names acme/widgets t9</span>"
+t odd-no-fake-missing 0 "OK" -- "${C[@]}" lacks "$T/out/odd.html" "local_wk2</b> <span class=\"\">no session file"
+t odd-anchors 0 "OK" -- "${C[@]}" anchors "$T/out/odd.html"
+# a sample value of the wrong type, an empty task.json title, a log naming 300 sessions
+OS="$T/odd2/home"; OST="$OS/projects/o-r/tasks/t1"; mkdir -p "$OST" "$OS/hub/samples"
+printf '{"schema":1,"t":"2026-12-07T00:00:00Z","cpu":{"available":true,"percent":{"x":1}},"memory":{"available":true,"physical_total":"x"}}\n' > "$OS/hub/samples/2026-12-07.jsonl"
+printf '{"title": ""}' > "$OST/task.json"
+python -I -c "
+import json, sys
+with open(sys.argv[1], 'w', newline='\\n') as f:
+    f.write(json.dumps({'schema': 1, 'ts': '2026-12-01T00:00:00Z', 'event': 'task.created', 'task': 't1', 'session': 'local_0', 'role': 'manager', 'title': 'From the log'}) + '\\n')
+    for n in range(1, 300):
+        f.write(json.dumps({'schema': 1, 'ts': '2026-12-01T00:00:01Z', 'event': 'gate.passed', 'task': 't1', 'session': 'local_%d' % n, 'role': 'worker', 'verdict': 'PASS'}) + '\\n')
+" "$OST/events.jsonl"
+dp odd2 0 "DASHBOARD $T/out/odd2.html tasks=1 sessions=0" "$OS" -- "${D[@]}" --html --out "$T/out/odd2.html"
+t odd2-page 0 "OK" -- "${C[@]}" has "$T/out/odd2.html" "t1 — From the log" "CPU <b>-</b>" "RAM available <b>-</b> of - GB" "200 of 300 sessions shown, 100 more not shown"
+t odd2-capped 0 "OK" -- python -I -c "import sys; p=open(sys.argv[1],encoding='utf-8').read(); n=p.count('<li class=\"session\"'); assert n == 200, n; print('OK')" "$T/out/odd2.html"
+t odd2-anchors 0 "OK" -- "${C[@]}" anchors "$T/out/odd2.html"
+
+# --- --repo and --task ---------------------------------------------------------------------------
+R="$T/two/home"; mkdir -p "$T/two"; cp -R "$FX" "$R"; mkdir -p "$R/projects/o-r/tasks/t2" "$R/projects/o-r/tasks/t3" "$R/projects/o-r/tasks/x9" "$R/projects/empty"
+printf '{"title": "Second"}' > "$R/projects/o-r/tasks/t2/task.json"
+printf '{"title": "Third"}' > "$R/projects/o-r/tasks/t3/task.json"
+dp all 0 "DASHBOARD $T/out/all.html tasks=3 sessions=3" "$R" -- "${D[@]}" --html --out "$T/out/all.html"
+t all-page 0 "OK" -- "${C[@]}" has "$T/out/all.html" "Widgets 2.0" "t2 — Second" "t3 — Third"
+t all-no-junk 0 "OK" -- "${C[@]}" lacks "$T/out/all.html" "x9" '<h3 class="project" id="p-empty">'
+dp repo 0 "DASHBOARD $T/out/repo.html tasks=2 sessions=0" "$R" -- "${D[@]}" --html --out "$T/out/repo.html" --repo o/r
+t repo-page 0 "OK" -- "${C[@]}" lacks "$T/out/repo.html" "Widgets 2.0" "local_mgr"
+dp task 0 "DASHBOARD $T/out/task.html tasks=1 sessions=0" "$R" -- "${D[@]}" --html --out "$T/out/task.html" --task=t2
+dp task-only 0 "DASHBOARD $T/out/task1.html tasks=1 sessions=3" "$R" -- "${D[@]}" --html --out "$T/out/task1.html" --task t1 --repo acme/widgets
+dp repo-none 0 "DASHBOARD $T/out/none.html tasks=0 sessions=0" "$R" -- "${D[@]}" --html --out "$T/out/none.html" --repo no/such
+t repo-none-page 0 "OK" -- "${C[@]}" has "$T/out/none.html" "no project with a task"
+dp task-repo 0 "DASHBOARD $T/out/t3.html tasks=1 sessions=0" "$R" -- "${D[@]}" --html --out "$T/out/t3.html" --repo o/r --task t3
+t task-repo-page 0 "OK" -- "${C[@]}" lacks "$T/out/t3.html" "Second" "Widgets 2.0"
+
+# --- through the hub and lipok.py ---------------------------------------------------------------
+before=$(snap "$K/home")
+dp hub 0 "DASHBOARD $T/out/hub.html tasks=1 sessions=3" "$K/home" -- "${HD[@]}" --html --out "$T/out/hub.html"
+t hub-same 0 "OK" -- "${C[@]}" has "$T/out/hub.html" "plan: plan.json</p>" "<td>report</td><td>K1</td><td>parser</td>"
+dp lipok 0 "DASHBOARD $T/out/lipok.html tasks=1 sessions=3" "$K/home" -- "${LD[@]}" --html --out "$T/out/lipok.html"
+t forwards-unchanged 0 "" -- test "$before" = "$(snap "$K/home")"
+dp hub-serve 2 "$USE" "$K/home" -- "${HD[@]}" --serve
+dp hub-usage 2 "$USE" "$K/home" -- "${HD[@]}"
+t hub-help 0 "" -- sh -c '"$@" --help | head -1 | grep -q "^lipok_dashboard.py - "' _ "${HD[@]}"
+dp hub-missing 1 "ERROR cannot load *lipok_dashboard.py: FileNotFoundError: *" "$K/home" -- python -I "$T/nohub/lipok_hub.py" dashboard --html --out "$T/out/nohub.html"
+t hub-missing-no-page 1 "" -- test -e "$T/out/nohub.html"
+t hub-no-bytecode 0 "" -- sh -c "! ls -A '$T/a b/__pycache__' 2>/dev/null | grep -q -e '^lipok_dashboard' -e '^lipok_state'"
+
+# --- alone: no lipok_state.py, no lipok_hub.py beside it; the page still renders ----------------
+dp alone 0 "DASHBOARD $T/out/alone.html tasks=1 sessions=0" "$K/home" -- python -I "$T/alone/lipok_dashboard.py" --html --out "$T/out/alone.html"
+t alone-page 0 "OK" -- "${C[@]}" has "$T/out/alone.html" "the state files cannot be read: cannot load " "lipok_state.py: FileNotFoundError" "no hub data: lipok_hub.py: cannot load " "stale after 360 minutes" "no plan: lipok_state.py cannot be loaded" "<td>report</td><td>K1</td><td>parser</td>"
+t alone-noscript 0 "OK" -- "${C[@]}" noscript "$T/out/alone.html"
+
+# --- the module: no lipok module imported at import time; render() is the page ------------------
+cat > "$T/mod.py" <<'PYEOF'
+import ast, importlib.util, sys, time
+sys.dont_write_bytecode = True
+path, home = sys.argv[1], sys.argv[2]
+for node in ast.parse(open(path, encoding="utf-8").read()).body:
+    names = [a.name for a in node.names] if isinstance(node, ast.Import) else \
+        [node.module or ""] if isinstance(node, ast.ImportFrom) else []
+    assert not any(n.startswith("lipok") for n in names), names
+spec = importlib.util.spec_from_file_location("lipok_dashboard", path)
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+assert not any(k.startswith("lipok_") for k in sys.modules if k != "lipok_dashboard"), sorted(sys.modules)
+page = m.render(home, time.time())
+assert page.startswith("<!doctype html>") and "Widgets 2.0" in page and page.endswith("</html>\n")
+assert "lipok_state" in sys.modules and "lipok_hub" in sys.modules   # loaded by path when rendering
+print("OK")
+PYEOF
+t module 0 "OK" -- python -I "$T/mod.py" "$T/a b/lipok_dashboard.py" "$K/home"
+
+echo "dashboard tests: PASS=$PASS FAIL=$FAIL"
+[ "$FAIL" = 0 ]

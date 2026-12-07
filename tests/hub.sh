@@ -9,7 +9,8 @@
 # routing (ci_role, hub ci plan, hub run --preflight, the cloud note); hub publish-status on
 # gate-run records with a fake gh; the retry rule of a hub.json with ci (infra_failures, one re-run);
 # queue-aware deferral (ci.defer_after_min: the wait estimate and the cloud offer); hub sessions
-# and the sessions line of hub status, read through lipok_state.py beside lipok_hub.py.
+# and the sessions line of hub status, read through lipok_state.py beside lipok_hub.py; `hub
+# dashboard` is in the command table (its page is tests/dashboard.sh's).
 # Usage: bash tests/hub.sh <path to lipok_hub.py> <empty test dir>
 # (on Windows the test dir in drive-letter form, `cygpath -m`: paths the scripts print compare to it)
 set -u
@@ -32,7 +33,7 @@ cp "$(dirname "$PY")/lipok_state.py" "$T/a b/lipok_state.py"   # hub sessions an
 H=(python -I "$T/a b/lipok_hub.py")
 
 # The table of docs/resource-hub/architecture.md, "CLI".
-CMDS="run reserve release heartbeat status sessions why sample report mcp reap config-check ci publish-status"
+CMDS="run reserve release heartbeat status sessions why sample report dashboard mcp reap config-check ci publish-status"
 # hub report is lipok_hub_report.py beside it: the arguments unchanged, the report's output, last
 # line and exit code (its content is tests/hub_report.sh's). Each case has a LIPOK_HOME of its own;
 # rp reads \ in the last line as / (a Windows path), so REPORT's path compares as written.
