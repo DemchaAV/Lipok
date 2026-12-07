@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Tests for lipok_dashboard.py, the dashboard page (`hub dashboard --html`): usage and --serve
-# refused; a fresh empty home; the state fixtures (tests/fixtures/state, copied, never read in
+# Tests for lipok_dashboard.py, the dashboard page (`hub dashboard --html`, `--serve`): usage; a
+# fresh empty home; the state fixtures (tests/fixtures/state, copied, never read in
 # place) with plan.json current, stale and missing (replayed in memory, plan.json never written);
 # chunk report headers as the first source of executor attempts, item.started events after them;
 # a task from before the state engine (task.json, lanes, chunks with plan marks, no log); hostile
@@ -9,6 +9,12 @@
 # nowhere under LIPOK_HOME; the machine panel from the hub's ledger and newest sample, and "no
 # hub data" without them; --repo and --task; `lipok_hub.py dashboard` and `lipok.py hub
 # dashboard` forward to it; without lipok_state.py or lipok_hub.py the page still renders.
+# --serve (serve.py below drives each server as its own child and kills it by its own handle on
+# every path): bound to 127.0.0.1; the token on every path (403), the Host header (400), GET and
+# HEAD only (405), the headers and the script's hash; the event stream's `changed` after a watched
+# file changes and none for an unwatched one; the idle stop, held off by an open stream; Ctrl-C;
+# and tasks unaffected - the same state commands give byte-identical files and outputs with no
+# server, with one running, one killed hard and one stopped, and the server leaves nothing behind.
 # Usage: bash tests/dashboard.sh <path to lipok_dashboard.py> <empty test dir>
 # (on Windows the test dir in drive-letter form, `cygpath -m`: paths the scripts print compare to it)
 set -u
@@ -40,7 +46,7 @@ cp "$SRC/lipok_hub.py" "$T/nohub/lipok_hub.py"   # the hub without the dashboard
 D=(python -I "$T/a b/lipok_dashboard.py")
 HD=(python -I "$T/a b/lipok_hub.py" dashboard)
 LD=(python -I "$T/a b/lipok.py" hub dashboard)
-USE="USAGE lipok_dashboard.py --html --out FILE [--repo OWNER/NAME] [--task t<n>]"
+USE="USAGE lipok_dashboard.py --html --out FILE [--repo OWNER/NAME] [--task t<n>] | --serve [--idle-min N] [--port-file FILE] [--repo OWNER/NAME] [--task t<n>]"
 
 # chk.py <check> <page> [args]: prints "OK" or fails with the reason.
 #   has <page> <text>...     every text is in the page
@@ -94,9 +100,18 @@ snap() { python -I "$T/snap.py" "$1"; }
 
 # --- usage -----------------------------------------------------------------------------------
 t usage-none 2 "$USE" -- "${D[@]}"
-t usage-serve 2 "$USE" -- "${D[@]}" --serve
-t usage-serve-said 0 "USAGE --serve is not built yet" -- sh -c '"$@" | head -1' _ "${D[@]}" --serve --html --out "$T/out/x.html"
+t usage-both 2 "$USE" -- "${D[@]}" --serve --html --out "$T/out/x.html"
+t usage-both-said 0 "USAGE --html and --serve exclude each other" -- sh -c '"$@" | head -1' _ "${D[@]}" --serve --html --out "$T/out/x.html"
 t usage-serve-eq 2 "$USE" -- "${D[@]}" --serve=1
+t usage-serve-twice 2 "$USE" -- "${D[@]}" --serve --serve
+t usage-serve-out 2 "$USE" -- "${D[@]}" --serve --out "$T/out/x.html"
+t usage-html-idle 2 "$USE" -- "${D[@]}" --html --out "$T/out/x.html" --idle-min 5
+t usage-html-port 2 "$USE" -- "${D[@]}" --html --out "$T/out/x.html" --port-file "$T/out/p"
+t usage-idle-zero 2 "$USE" -- "${D[@]}" --serve --idle-min 0
+t usage-idle-word 2 "$USE" -- "${D[@]}" --serve --idle-min=x
+t usage-idle-neg 2 "$USE" -- "${D[@]}" --serve --idle-sec -1
+t usage-idle-both 2 "$USE" -- "${D[@]}" --serve --idle-min 1 --idle-sec 1
+t usage-port-empty 2 "$USE" -- "${D[@]}" --serve --port-file=
 t usage-html-only 2 "$USE" -- "${D[@]}" --html
 t usage-out-only 2 "$USE" -- "${D[@]}" --out "$T/out/x.html"
 t usage-out-empty 2 "$USE" -- "${D[@]}" --html --out=
@@ -358,7 +373,7 @@ dp hub 0 "DASHBOARD $T/out/hub.html tasks=1 sessions=3" "$K/home" -- "${HD[@]}" 
 t hub-same 0 "OK" -- "${C[@]}" has "$T/out/hub.html" "plan: plan.json</p>" "<td>report</td><td>K1</td><td>parser</td>"
 dp lipok 0 "DASHBOARD $T/out/lipok.html tasks=1 sessions=3" "$K/home" -- "${LD[@]}" --html --out "$T/out/lipok.html"
 t forwards-unchanged 0 "" -- test "$before" = "$(snap "$K/home")"
-dp hub-serve 2 "$USE" "$K/home" -- "${HD[@]}" --serve
+dp hub-serve 2 "$USE" "$K/home" -- "${HD[@]}" --serve --html
 dp hub-usage 2 "$USE" "$K/home" -- "${HD[@]}"
 t hub-help 0 "" -- sh -c '"$@" --help | head -1 | grep -q "^lipok_dashboard.py - "' _ "${HD[@]}"
 dp hub-missing 1 "ERROR cannot load *lipok_dashboard.py: FileNotFoundError: *" "$K/home" -- python -I "$T/nohub/lipok_hub.py" dashboard --html --out "$T/out/nohub.html"
@@ -369,6 +384,592 @@ t hub-no-bytecode 0 "" -- sh -c "! ls -A '$T/a b/__pycache__' 2>/dev/null | grep
 dp alone 0 "DASHBOARD $T/out/alone.html tasks=1 sessions=0" "$K/home" -- python -I "$T/alone/lipok_dashboard.py" --html --out "$T/out/alone.html"
 t alone-page 0 "OK" -- "${C[@]}" has "$T/out/alone.html" "the state files cannot be read: cannot load " "lipok_state.py: FileNotFoundError" "no hub data: lipok_hub.py: cannot load " "stale after 360 minutes" "no plan: lipok_state.py cannot be loaded" "<td>report</td><td>K1</td><td>parser</td>"
 t alone-noscript 0 "OK" -- "${C[@]}" noscript "$T/out/alone.html"
+
+# --- --serve: the server, checked from outside (serve.py drives each one as its own child) ---------
+# serve.py <check> <lipok_dashboard.py> <home> <work dir>: prints "OK" or fails with the reason.
+# Every server is started by Popen, found by its --port-file (a bounded wait, no fixed port) and
+# killed by its own handle on every path; every read has a timeout.
+cat > "$T/serve.py" <<'PYEOF'
+import base64, contextlib, hashlib, http.client, importlib.util, io, json, os, pathlib, re, select
+import shutil, signal, socket, subprocess, sys, threading, time, urllib.parse
+sys.dont_write_bytecode = True
+check, DASH, HOME, WORK = sys.argv[1:5]
+SRC = os.path.dirname(DASH)
+PY = sys.executable
+WAIT = 20   # seconds any one step may take
+procs = []
+nums = iter(range(1, 1000))
+
+
+def start(home, *args, via=None):
+    """(process, url, port, token) of a server on `home`, once its port file is written."""
+    global last_pf
+    pf = last_pf = os.path.join(WORK, "port-%s-%d.txt" % (check, next(nums)))
+    cmd = via or [PY, "-I", DASH]
+    p = subprocess.Popen([*cmd, "--serve", "--port-file", pf, *args], env=dict(os.environ, LIPOK_HOME=home),
+                         stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+    procs.append(p)
+    end = time.monotonic() + WAIT
+    while True:
+        if os.path.exists(pf):   # written atomically: there means whole
+            url = open(pf, encoding="utf-8").read()
+            break
+        assert p.poll() is None, "the server ended: %r" % p.communicate()[0]
+        assert time.monotonic() < end, "no port file in %ds" % WAIT
+        time.sleep(0.05)
+    assert url.endswith("\n"), url
+    url = url.strip()
+    u = urllib.parse.urlsplit(url)
+    return p, url, u.port, urllib.parse.parse_qs(u.query)["t"][0]
+
+
+def finish(p, kill=True):
+    """The process's whole output, after killing it (its own handle) or waiting for its end."""
+    if kill and p.poll() is None:
+        p.kill()
+    out = p.communicate(timeout=WAIT)[0].decode("utf-8", "replace").replace("\r\n", "\n")
+    return out
+
+
+def req(port, method, path, host=None, extra=()):
+    """(status, headers, body); host False sends no Host header."""
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    try:
+        c.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
+        if host is not False:
+            c.putheader("Host", "127.0.0.1:%d" % port if host is None else host)
+        for k, v in extra:
+            c.putheader(k, v)
+        c.endheaders()
+        r = c.getresponse()
+        return r.status, {k.lower(): v for k, v in r.getheaders()}, r.read()
+    finally:
+        c.close()
+
+
+class Stream:
+    """A raw event-stream connection; `wait(pred, secs)` reads until pred(buffer) or the time is up."""
+    def __init__(self, port, tok, g=None):
+        self.s = socket.create_connection(("127.0.0.1", port), timeout=10)
+        q = tok if g is None else "%s&g=%s" % (tok, g)
+        self.s.sendall(("GET /events?t=%s HTTP/1.0\r\nHost: 127.0.0.1:%d\r\n\r\n" % (q, port)).encode())
+        self.buf = b""
+        assert self.wait(lambda b: b": ready\n\n" in b, WAIT), self.buf
+        head = self.buf.split(b"\r\n\r\n", 1)[0].decode().lower()
+        assert head.startswith("http/1.0 200") and "content-type: text/event-stream" in head, head
+        assert "cache-control: no-store" in head, head
+        self.buf = self.buf.split(b": ready\n\n", 1)[1]   # what came with it stays
+
+    def wait(self, pred, secs):
+        end = time.monotonic() + secs
+        while not pred(self.buf):
+            left = end - time.monotonic()
+            if left <= 0:
+                return False
+            if select.select([self.s], [], [], min(left, 0.5))[0]:
+                data = self.s.recv(65536)
+                if not data:
+                    return pred(self.buf)
+                self.buf += data
+        return True
+
+    def close(self):
+        self.s.close()
+
+
+CHANGED = b"event: changed\ndata: changed\n\n"
+
+
+def refused(port):
+    s = socket.socket()
+    s.settimeout(3)
+    try:
+        s.connect(("127.0.0.1", port))
+    except OSError:
+        return True
+    finally:
+        s.close()
+    return False
+
+
+def files(home):
+    """relative path -> sha256 of every file under home (folders by name), sorted."""
+    out = []
+    for d, dirs, names in os.walk(home):
+        dirs.sort()
+        for n in sorted(dirs):
+            out.append("dir " + pathlib.Path(os.path.relpath(os.path.join(d, n), home)).as_posix())
+        for n in sorted(names):
+            p = os.path.join(d, n)
+            out.append("file %s %s" % (pathlib.Path(os.path.relpath(p, home)).as_posix(),
+                                       hashlib.sha256(open(p, "rb").read()).hexdigest()))
+    return out
+
+
+def load():
+    spec = importlib.util.spec_from_file_location("lipok_dashboard", DASH)
+    m = importlib.util.module_from_spec(spec)
+    sys.modules["lipok_dashboard"] = m
+    spec.loader.exec_module(m)
+    return m
+
+
+def ops(home):
+    """The state commands a task runs, on `home`: appends, reads, replay, the sessions list, the
+    dashboard page; their results with the home's path and the clock taken out, then every file."""
+    r = subprocess.run([PY, "-I", os.path.abspath(__file__), "ops", DASH, home, WORK],
+                       env=dict(os.environ, LIPOK_HOME=home), stdout=subprocess.PIPE,
+                       stderr=subprocess.STDOUT, timeout=120)
+    out = r.stdout.decode("utf-8", "replace").replace("\r\n", "\n")
+    assert r.returncode == 0, out
+    return out
+
+
+try:
+    if check == "ops":   # (run by ops() in its own process)
+        spec = importlib.util.spec_from_file_location("lipok_state", os.path.join(SRC, "lipok_state.py"))
+        st = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(st)
+        ev = os.path.join(HOME, "projects", "acme-widgets", "tasks", "t1", "events.jsonl")
+        for i in range(40):
+            st.append_line(ev, json.dumps({"schema": 1, "ts": "2026-12-02T00:00:%02dZ" % i, "event": "item.added",
+                                           "task": "t1", "session": "local_wk2", "role": "worker",
+                                           "id": str(100 + i), "title": "added %d" % i}, sort_keys=True))
+        records, stats = st.read_events(ev)
+        print("stats", sorted(stats.items()))
+        print("plan", hashlib.sha256(st.dump_plan(st.replay(records, "t1")).encode()).hexdigest())
+        homes = (HOME, str(pathlib.Path(HOME)), str(pathlib.Path(HOME)).replace("\\", "/"))
+        def clean(s):
+            for h in homes:
+                s = s.replace(h, "<HOME>")
+            return re.sub(r"seen \S+ ago", "seen ? ago", s.replace("\r\n", "\n"))
+        for cmd in ([PY, "-I", os.path.join(SRC, "lipok_state.py"), "events", ev],
+                    [PY, "-I", os.path.join(SRC, "lipok_state.py"), "sessions"],
+                    [PY, "-I", os.path.join(SRC, "lipok_hub.py"), "sessions", "--all"],
+                    [PY, "-I", os.path.join(SRC, "lipok_hub.py"), "dashboard", "--html", "--out",
+                     os.path.join(WORK, "ops.html")]):
+            r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+            print("rc", r.returncode, clean(r.stdout.decode("utf-8", "replace")).replace(WORK, "<WORK>")
+                  .replace(str(pathlib.Path(WORK)), "<WORK>"))
+        m = load()
+        print("page", hashlib.sha256(clean(m.render(HOME, 1796000000)).encode()).hexdigest())
+        print("\n".join(files(HOME)))
+
+    elif check == "bind":
+        p, url, port, tok = start(HOME)
+        assert re.fullmatch(r"http://127\.0\.0\.1:[0-9]+/\?t=[A-Za-z0-9_-]{40,}", url), url
+        assert req(port, "GET", "/?t=" + tok)[0] == 200
+        if os.name != "nt":   # the port file holds the token: owner-only
+            assert os.stat(last_pf).st_mode & 0o777 == 0o600, oct(os.stat(last_pf).st_mode)
+        others = set()
+        def resolve():   # in a thread: the resolver has no timeout of its own
+            try:
+                for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+                    others.add(info[4][0])
+            except OSError:
+                pass
+        th = threading.Thread(target=resolve, daemon=True)
+        th.start()
+        th.join(5)
+        others = set(others) if not th.is_alive() else set()
+        for a in sorted(x for x in others if not x.startswith("127.")):   # this machine's other addresses
+            s = socket.socket()
+            s.settimeout(3)
+            try:
+                s.connect((a, port))
+                raise AssertionError("reached on " + a)
+            except OSError:
+                pass
+            finally:
+                s.close()
+        out = finish(p)
+        assert out.split("\n")[0] == "DASHBOARD SERVE " + url, out
+        assert out.count(tok) == 1, "the token is printed once only: " + out
+        m = load()   # the socket itself
+        srv = m.Server(m.Handler, "x", HOME, None, None, None)
+        try:
+            assert srv.socket.getsockname()[0] == "127.0.0.1", srv.socket.getsockname()
+            assert srv.server_address[1] > 0
+        finally:
+            srv.server_close()
+
+    elif check == "token":
+        p, url, port, tok = start(HOME)
+        for path in ("/", "/?t=", "/?t=wrong", "/?t=" + tok + "x", "/?t=" + tok[:-1], "/?T=" + tok,
+                     "/?t=%s&t=%s" % (tok, tok), "/events", "/events?t=bad", "/nope", "/nope?t=bad",
+                     "/favicon.ico", "/?x=" + tok):
+            st_, h, b = req(port, "GET", path)
+            assert st_ == 403, (path, st_)
+            assert tok.encode() not in b and h.get("cache-control") == "no-store", (path, h)
+        st_, h, b = req(port, "GET", "/?t=" + tok)
+        assert st_ == 200, st_
+        page = b.decode("utf-8")
+        assert h["content-type"] == "text/html; charset=utf-8", h
+        assert h["cache-control"] == "no-store" and h["referrer-policy"] == "no-referrer", h
+        assert h["x-content-type-options"] == "nosniff" and h["server"] == "lipok-dashboard", h
+        assert "Widgets 2.0" in page and tok not in page, "the page, without the token"
+        scripts = re.findall(r"<script>(.*?)</script>", page, re.S)
+        assert len(scripts) == 1 and page.lower().count("<script") == 1, scripts
+        assert 'EventSource("events"+location.search+"&g="+document.documentElement.dataset.g)' in scripts[0]
+        assert "location.reload()" in scripts[0] and re.search(r'<html lang="en" data-g="[0-9]+">', page)
+        digest = base64.b64encode(hashlib.sha256(scripts[0].encode()).digest()).decode()
+        policy = h["content-security-policy"]
+        assert re.search(r"script-src 'sha256-%s'(;|$)" % re.escape(digest), policy), (digest, policy)
+        assert "default-src 'none'" in policy and "connect-src 'self'" in policy, policy
+        assert "unsafe-inline" not in policy.split("script-src", 1)[1].split(";")[0], policy
+        assert policy.endswith("; frame-ancestors 'none'"), policy
+        meta = policy[:-len("; frame-ancestors 'none'")]
+        assert '<meta http-equiv="Content-Security-Policy" content="%s">' % meta in page, "meta = header"
+        st_, h, b = req(port, "HEAD", "/?t=" + tok)
+        assert st_ == 200 and b == b"" and int(h["content-length"]) > 1000, (st_, h)
+        st_, h, b = req(port, "HEAD", "/events?t=" + tok)
+        assert st_ == 200 and b == b"" and h["content-type"] == "text/event-stream", (st_, h)
+        assert req(port, "GET", "/nope?t=" + tok)[0] == 404
+        assert req(port, "GET", "/?t=" + urllib.parse.quote(tok) + "&other=1")[0] == 200
+        out = finish(p)
+        assert out.count(tok) == 1, "nothing logs a request: " + out
+
+    elif check == "host":
+        p, url, port, tok = start(HOME)
+        q = "/?t=" + tok
+        other = port + 1 if port < 65535 else port - 1
+        for host in ("evil.example:%d" % port, "evil.example", "127.0.0.1:%d" % other, "127.0.0.1",
+                     "localhost", "LOCALHOST:%d" % port, "127.0.0.1.nip.io:%d" % port, "[::1]:%d" % port, ""):
+            st_ = req(port, "GET", q, host=host)[0]
+            assert st_ == 400, (host, st_)
+        assert req(port, "GET", q, host=False)[0] == 400, "no Host"
+        assert req(port, "GET", q, extra=[("Host", "127.0.0.1:%d" % port)])[0] == 400, "two Host headers"
+        assert req(port, "GET", "/events" + q[1:], host="evil.example:%d" % port)[0] == 400
+        assert req(port, "POST", q, host="evil.example:%d" % port)[0] == 400
+        assert req(port, "GET", q, host="localhost:%d" % port)[0] == 200
+        assert req(port, "GET", q, host="127.0.0.1:%d" % port)[0] == 200
+        finish(p)
+
+    elif check == "method":
+        p, url, port, tok = start(HOME)
+        for m_ in ("POST", "PUT", "DELETE", "PATCH", "OPTIONS", "TRACE", "PROPFIND", "CONNECT"):
+            st_, h, b = req(port, m_, "/?t=" + tok)
+            assert st_ == 405 and h.get("allow") == "GET, HEAD", (m_, st_, h)
+            assert req(port, m_, "/")[0] == 403, m_
+        assert req(port, "POST", "/events?t=" + tok)[0] == 405
+        finish(p)
+
+    elif check == "sse":   # HOME is this check's own copy
+        t1 = os.path.join(HOME, "projects", "acme-widgets", "tasks", "t1")
+        for d in ("chunks/K1/notes", "chunks/K1/work/x", "chunks/K1/reports"):
+            os.makedirs(os.path.join(t1, d))
+        before = set(files(HOME))
+        p, url, port, tok = start(HOME)
+        # a change between building a page and opening its stream is still sent
+        page = req(port, "GET", "/?t=" + tok)[2].decode()
+        g = re.search(r'data-g="([0-9]+)"', page).group(1)
+        time.sleep(2.5)   # the watch thread runs meanwhile with no stream open: it keeps its last look
+        open(os.path.join(t1, "events.jsonl"), "a").write("\n")
+        late = Stream(port, tok, g)
+        assert late.wait(lambda b: CHANGED in b, 10), "a change before the stream was lost: %r" % late.buf
+        late.close()
+        g = re.search(r'data-g="([0-9]+)"', req(port, "GET", "/?t=" + tok)[2].decode()).group(1)
+        quiet_ = Stream(port, tok, g)   # nothing since that page: no changed
+        assert not quiet_.wait(lambda b: CHANGED in b, 2), "changed without a change: %r" % quiet_.buf
+        quiet_.close()
+        s = Stream(port, tok)
+        # unwatched: a chunk's notes and work, a file beside the projects
+        open(os.path.join(t1, "chunks/K1/notes/n.md"), "w").write("note\n")
+        open(os.path.join(t1, "chunks/K1/work/x/run.txt"), "w").write("run\n")
+        open(os.path.join(WORK, "outside.txt"), "w").write("x\n")
+        assert not s.wait(lambda b: CHANGED in b, 3), "changed after an unwatched write: %r" % s.buf
+        made = {"file projects/acme-widgets/tasks/t1/chunks/K1/notes/n.md",
+                "file projects/acme-widgets/tasks/t1/chunks/K1/work/x/run.txt"}
+        took = []
+        for what, act in (
+                ("events.jsonl", lambda: open(os.path.join(t1, "events.jsonl"), "a").write("\n")),
+                ("a session file", lambda: open(os.path.join(HOME, "sessions", "local_new.json"), "w").write("{}")),
+                ("a report", lambda: open(os.path.join(t1, "chunks/K1/reports/r.md"), "w").write("STATUS: WORKING\n")),
+                ("plan.json removed", lambda: os.remove(os.path.join(t1, "plan.json")))):
+            s.buf = b""
+            t0 = time.monotonic()
+            act()
+            assert s.wait(lambda b: CHANGED in b, 10), "no changed after %s: %r" % (what, s.buf)
+            took.append(time.monotonic() - t0)
+        made |= {"file sessions/local_new.json", "file projects/acme-widgets/tasks/t1/chunks/K1/reports/r.md"}
+        assert req(port, "GET", "/?t=" + tok)[0] == 200
+        snap = files(HOME)
+        time.sleep(1.5)   # the server keeps looking; it writes nothing
+        assert files(HOME) == snap, "the home changed while the server ran"
+        s.close()
+        finish(p)
+        after = set(files(HOME))
+        new = {x.rsplit(" ", 1)[0] if x.startswith("file") else x for x in after - before}
+        assert {x for x in new if not x.startswith("file projects/acme-widgets/tasks/t1/events.jsonl")} == made, sorted(new)
+        print("sse: changed after %s s" % ", ".join("%.1f" % x for x in took), file=sys.stderr)
+
+    elif check == "idle":
+        p, url, port, tok = start(HOME, "--idle-sec", "2")
+        s = Stream(port, tok)
+        time.sleep(4.5)
+        assert p.poll() is None, "stopped with a stream open: " + finish(p, kill=False)
+        s.close()
+        t0 = time.monotonic()
+        try:
+            p.wait(WAIT)
+        except subprocess.TimeoutExpired:
+            raise AssertionError("not stopped %ds after the last client" % WAIT)
+        out = finish(p, kill=False)
+        lines = out.strip().split("\n")
+        assert p.returncode == 0 and lines == ["DASHBOARD SERVE " + url, "DASHBOARD STOPPED idle"], (p.returncode, out)
+        assert refused(port), "still answers after the stop"
+        assert not os.path.exists(last_pf), "the port file stays after the stop"
+        p2, url2, port2, tok2 = start(HOME, "--idle-sec", "1")   # no client at all
+        t1_ = time.monotonic()
+        p2.wait(WAIT)
+        out2 = finish(p2, kill=False)
+        assert p2.returncode == 0 and out2.strip().split("\n")[-1] == "DASHBOARD STOPPED idle", out2
+        assert time.monotonic() - t1_ < 10 and tok2 != tok
+        print("idle: stopped %.1fs after its last client" % (time.monotonic() - t0), file=sys.stderr)
+
+    elif check == "interrupt":
+        m = load()
+        assert m.IDLE_MIN == 30 and m.parse(["--serve"])["--idle-min"] is None
+        assert m.parse(["--serve", "--idle-min", "1"])["--idle-min"] == 1
+        class Clock:   # the main loop's third look at the idle clock is a Ctrl-C
+            n = 0
+            def __getattr__(self, k):
+                return getattr(time, k)
+            def sleep(self, secs):
+                Clock.n += 1
+                if Clock.n == 3:
+                    raise KeyboardInterrupt
+                time.sleep(secs)
+        m.time = Clock()
+        os.environ["LIPOK_HOME"] = HOME
+        pf = os.path.join(WORK, "port-interrupt.txt")
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = m.main(["lipok_dashboard.py", "--serve", "--port-file", pf])
+        lines = buf.getvalue().strip().split("\n")
+        url = lines[0][len("DASHBOARD SERVE "):]
+        assert not os.path.exists(pf), "the port file stays after Ctrl-C"
+        assert rc == 0 and lines == ["DASHBOARD SERVE " + url, "DASHBOARD STOPPED interrupt"], (rc, lines)
+        assert refused(urllib.parse.urlsplit(url).port), "still answers after Ctrl-C"
+        if os.name != "nt":   # a real SIGINT (Windows has no console signal to send a child here)
+            p, url, port, tok = start(HOME)
+            p.send_signal(signal.SIGINT)
+            p.wait(WAIT)
+            out = finish(p, kill=False)
+            assert p.returncode == 0 and out.strip().split("\n")[-1] == "DASHBOARD STOPPED interrupt", out
+
+    elif check == "cache":   # HOME is this check's own copy
+        m = load()
+        spec = importlib.util.spec_from_file_location("lipok_state_t", os.path.join(SRC, "lipok_state.py"))
+        st = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(st)
+        cache = m.Cache(st)
+        t1 = os.path.join(HOME, "projects", "acme-widgets", "tasks", "t1")
+        ev = os.path.join(t1, "events.jsonl")
+        root = os.path.normcase(os.path.abspath(HOME))
+        opened = []
+        def audit(event, args):   # every file opened under the home
+            if event == "open" and isinstance(args[0], (str, os.PathLike)):
+                q = os.path.normcase(os.path.abspath(os.fspath(args[0])))
+                if q.startswith(root):
+                    opened.append(q)
+        sys.addaudithook(audit)
+        def same(what):
+            got, want = cache.read_events(ev), st.read_events(ev)
+            assert got == want, "%s: %r != %r" % (what, got[1], want[1])
+            return got
+        def rec(i, title=None):
+            return json.dumps({"schema": 1, "ts": "2026-12-03T00:00:00Z", "event": "item.added", "task": "t1",
+                               "session": "local_wk2", "role": "worker", "id": str(1000 + i),
+                               "title": title or "big %d" % i}, sort_keys=True)
+        same("fixtures")   # torn, invalid, other schema, blank: as read_events counts them
+        with open(ev, "ab") as f:   # a large log
+            f.write("".join(rec(i) + "\n" for i in range(20000)).encode())
+        same("large log")
+        # unchanged: no file opened by the cache, nor by the watcher's polls
+        w = m.Watcher(HOME, cache=cache)
+        assert w.poll() is False   # the first look
+        del opened[:]
+        b0 = cache.bytes_read
+        for _ in range(3):
+            assert w.poll() is False, "a change without one"
+        cache.read_events(ev)
+        assert opened == [], "an unchanged poll or read opened %r" % opened
+        assert cache.bytes_read == b0, "an unchanged read read bytes"
+        # an append: only its bytes are read, the watcher sees it, the page shows it
+        line = rec(20001, "fresh-append-7f3") + "\n"
+        st.append_line(ev, line[:-1])
+        assert w.poll() is True, "the watcher did not see the append"
+        b0 = cache.bytes_read
+        del opened[:]
+        cache.read_events(ev)
+        assert cache.bytes_read - b0 == len(line.encode()) + m.GUARD, (cache.bytes_read - b0, len(line))
+        assert opened == [os.path.normcase(os.path.abspath(ev))], opened
+        same("one append")
+        page = m.render(HOME, time.time(), cache=cache)
+        assert "title fresh-append-7f3" in page, "the page lacks the appended event"
+        del opened[:]
+        m.render(HOME, time.time(), cache=cache)
+        again = [q for q in opened if q.endswith(("events.jsonl", "plan.json")) or os.sep + "sessions" + os.sep in q]
+        assert again == [], "a second render read %r" % again
+        records = cache.read_events(ev)[0]
+        assert cache.replay(records, "t1") is cache.replay(records, "t1"), "replay not kept"
+        # torn, then completed; a fragment with a record glued onto it; blank and invalid lines
+        frag = rec(20002)[:40]
+        with open(ev, "ab") as f:
+            f.write(frag.encode())
+        assert same("torn")[1]["torn"] == 1
+        with open(ev, "ab") as f:
+            f.write(rec(20002)[40:].encode() + b"\n")
+        assert same("completed")[1]["torn"] == 0
+        with open(ev, "ab") as f:
+            f.write(frag.encode())
+        with open(ev, "ab") as f:
+            f.write(rec(20003).encode() + b"\n\n" + b"not json\n" + b'{"schema": 2, "x": 1}\n')
+        assert same("glued")[1]["glued"] >= 1
+        # changed inside the guard (the last line rewritten in place, then an append): read whole
+        size = os.path.getsize(ev)
+        with open(ev, "r+b") as f:
+            f.seek(size - 10)
+            f.write(b"X")
+        with open(ev, "ab") as f:
+            f.write(rec(20004).encode() + b"\n")
+        b0 = cache.bytes_read
+        same("rewritten tail")
+        assert cache.bytes_read - b0 > os.path.getsize(ev), "not read whole"
+        # shrunk: read whole once
+        data = open(ev, "rb").read()
+        with open(ev, "wb") as f:
+            f.write(data[:data.index(b"\n", 1000) + 1])
+        b0 = cache.bytes_read
+        same("shrunk")
+        assert cache.bytes_read - b0 == os.path.getsize(ev)
+        # replaced by a longer file (another inode): read whole
+        tmp = ev + ".new"
+        with open(tmp, "wb") as f:
+            f.write(data + rec(20005).encode() + b"\n")
+        os.replace(tmp, ev)
+        b0 = cache.bytes_read
+        same("replaced")
+        assert cache.bytes_read - b0 == os.path.getsize(ev)
+        # the bounded watched set: a quiet task (old files, no open session) is looked at on every
+        # COLD_EVERY-th poll only; a busy one (t1, just written) on every poll, as above
+        t2 = os.path.join(HOME, "projects", "o-r", "tasks", "t2")
+        os.makedirs(t2)
+        e2 = os.path.join(t2, "events.jsonl")
+        old = time.time() - 3 * 86400
+        def quiet_append():   # an append that leaves the file's time old
+            with open(e2, "a") as f:
+                f.write("{}\n")
+            os.utime(e2, (old, old))
+        quiet_append()
+        m.COLD_EVERY = 5
+        w = m.Watcher(HOME, cache=cache)
+        w.poll()   # tick 1 looks at every task
+        seen = []
+        for tick in range(2, 11):
+            if tick == 3:
+                quiet_append()
+            s0 = w.stats
+            seen.append((tick, w.poll(), w.stats - s0))
+        assert [t for t, c, _ in seen if c] == [5], seen   # the change waits for the 5th poll
+        cost = {t: n for t, _, n in seen}
+        assert cost[4] < cost[5] and cost[9] < cost[10], seen   # a skipped task is not stat'ed
+        # an open session names it: then it is looked at on every poll
+        open(os.path.join(HOME, "sessions", "local_t2.json"), "w").write(json.dumps({
+            "schema": 1, "id": "local_t2", "role": "worker", "project": "o/r", "task": "t2",
+            "lane": None, "folder": "/x", "registered": "2026-12-01T00:00:00Z",
+            "last_seen": "2026-12-01T00:00:00Z", "ended": None}))
+        assert w.poll() is True   # the new session file
+        quiet_append()
+        assert w.poll() is True, "a task an open session names is looked at every poll"
+        print("cache: stats per poll %s" % [n for _, _, n in seen], file=sys.stderr)
+
+    elif check == "via-hub":
+        hub = os.path.join(SRC, "lipok_hub.py")
+        p, url, port, tok = start(HOME, via=[PY, "-I", hub, "dashboard"])
+        st_, h, b = req(port, "GET", "/?t=" + tok)
+        assert st_ == 200 and b"Widgets 2.0" in b, st_
+        assert req(port, "GET", "/")[0] == 403
+        finish(p)
+        p, url, port, tok = start(HOME, "--task", "t9", via=[PY, "-I", os.path.join(SRC, "lipok.py"), "hub", "dashboard"])
+        st_, h, b = req(port, "GET", "/?t=" + tok)
+        assert st_ == 200 and b"Widgets 2.0" not in b and b"no project with a task" in b, st_
+        finish(p)
+
+    elif check == "unaffected":   # HOME is a base home, copied per mode
+        def fresh(mode):
+            h = os.path.join(WORK, "home-" + mode)
+            shutil.copytree(HOME, h)
+            return h
+        h = fresh("none")
+        want = ops(h)
+        results = {}
+        # running: a page open on it (its stream watching) while the commands run
+        h = fresh("running")
+        before = files(h)
+        p, url, port, tok = start(h)
+        s = Stream(port, tok)
+        assert req(port, "GET", "/?t=" + tok)[0] == 200
+        results["running"] = ops(h)
+        assert s.wait(lambda b: CHANGED in b, 10), "the server did not see the commands"
+        assert req(port, "GET", "/?t=" + tok)[0] == 200
+        s.close()
+        finish(p)
+        assert [x for x in results["running"].split("\n") if x.startswith(("file ", "dir "))] == files(h), "the home changed after the commands"
+        # killed hard (its own handle) while a stream is open, then the commands
+        h = fresh("killed")
+        p, url, port, tok = start(h)
+        s = Stream(port, tok)
+        p.kill()
+        finish(p, kill=False)
+        s.close()
+        assert files(h) == before, "a killed server left something"
+        results["killed"] = ops(h)
+        # stopped by itself (idle), then the commands
+        h = fresh("stopped")
+        p, url, port, tok = start(h, "--idle-sec", "1")
+        assert req(port, "GET", "/?t=" + tok)[0] == 200
+        p.wait(WAIT)
+        assert finish(p, kill=False).strip().endswith("DASHBOARD STOPPED idle")
+        assert files(h) == before, "a stopped server left something"
+        results["stopped"] = ops(h)
+        for mode, got in results.items():
+            if got != want:
+                a, b = want.split("\n"), got.split("\n")
+                i = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
+                raise AssertionError("%s differs at line %d: %r != %r" % (mode, i, a[i:i + 1], b[i:i + 1]))
+        assert "file projects/acme-widgets/tasks/t1/events.jsonl" in want and "rc 0 EVENTS" in want, want
+    else:
+        raise SystemExit("unknown check " + check)
+finally:
+    for p in procs:   # every server this check started, by its own handle, whatever happened
+        if p.poll() is None:
+            p.kill()
+            p.wait(WAIT)
+if check != "ops":
+    print("OK")
+PYEOF
+SV=(python -I "$T/serve.py")
+SD="$T/a b/lipok_dashboard.py"
+SH="$T/serve"; mkdir -p "$SH/work" "$SH/sse" "$SH/unaffected"; cp -R "$FX" "$SH/home"; cp -R "$FX" "$SH/sse/home"
+before=$(snap "$SH/home")
+t serve-bind 0 "OK" -- "${SV[@]}" bind "$SD" "$SH/home" "$SH/work"
+t serve-token 0 "OK" -- "${SV[@]}" token "$SD" "$SH/home" "$SH/work"
+t serve-host 0 "OK" -- "${SV[@]}" host "$SD" "$SH/home" "$SH/work"
+t serve-method 0 "OK" -- "${SV[@]}" method "$SD" "$SH/home" "$SH/work"
+t serve-idle 0 "OK" -- "${SV[@]}" idle "$SD" "$SH/home" "$SH/work"
+t serve-interrupt 0 "OK" -- "${SV[@]}" interrupt "$SD" "$SH/home" "$SH/work"
+t serve-via-hub 0 "OK" -- "${SV[@]}" via-hub "$SD" "$SH/home" "$SH/work"
+t serve-home-unchanged 0 "" -- test "$before" = "$(snap "$SH/home")"
+t serve-sse 0 "OK" -- "${SV[@]}" sse "$SD" "$SH/sse/home" "$SH/work"
+mkdir -p "$SH/cache"; cp -R "$FX" "$SH/cache/home"
+t serve-cache 0 "OK" -- "${SV[@]}" cache "$SD" "$SH/cache/home" "$SH/work"
+t serve-unaffected 0 "OK" -- "${SV[@]}" unaffected "$SD" "$SH/home" "$SH/unaffected"
+dp serve-port-in-home 4 "REFUSED --port-file $SH/home/p.txt is inside $SH/home: the dashboard writes nothing there" "$SH/home" -- "${D[@]}" --serve --port-file "$SH/home/p.txt"
+dp serve-port-folder 4 "REFUSED --port-file $SH/work is a folder" "$SH/home" -- "${D[@]}" --serve --port-file "$SH/work"
+dp serve-port-nodir 1 "ERROR cannot write $SH/work/nodir/p.txt: *" "$SH/home" -- "${D[@]}" --serve --port-file "$SH/work/nodir/p.txt"
+t serve-home-unchanged-2 0 "" -- test "$before" = "$(snap "$SH/home")"
 
 # --- the module: no lipok module imported at import time; render() is the page ------------------
 cat > "$T/mod.py" <<'PYEOF'

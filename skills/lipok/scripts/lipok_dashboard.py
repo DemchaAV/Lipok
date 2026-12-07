@@ -1,9 +1,12 @@
 """lipok_dashboard.py - Lipok's dashboard page. Run with
-`python -I lipok_dashboard.py --html --out FILE [--repo OWNER/NAME] [--task t<n>]`, or as
-`lipok_hub.py dashboard ...` (lipok.py hub dashboard ...) with the same arguments.
+`python -I lipok_dashboard.py --html --out FILE [--repo OWNER/NAME] [--task t<n>]`, or
+`python -I lipok_dashboard.py --serve [--idle-min N] [--port-file FILE] [--repo OWNER/NAME]
+[--task t<n>]`, or as `lipok_hub.py dashboard ...` (lipok.py hub dashboard ...) with the same
+arguments.
 
-It reads <LIPOK_HOME> (the environment variable, else ~/.lipok) and writes one static HTML page;
-it writes nothing else, starts no process and never changes a file under <LIPOK_HOME>.
+It reads <LIPOK_HOME> (the environment variable, else ~/.lipok) and writes one static HTML page
+(--html), or serves it (--serve, below); it starts no process and never changes or creates a
+file under <LIPOK_HOME>.
   projects  projects/<owner>-<repo>/, each with its tasks
   tasks     projects/<owner>-<repo>/tasks/t<n>/: task.json (title, status, created, read with
             .get; without a title, the title of the log's first task.created), and its state files read through lipok_state.py beside this file (loaded by
@@ -31,29 +34,63 @@ it writes nothing else, starts no process and never changes a file under <LIPOK_
             files, or without lipok_hub.py, the panel says "no hub data"
 A log's torn, glued, invalid and other-schema lines are counted on the page and never stop it;
 a file that cannot be read is named in the page's notes. Every value taken from a file is
-HTML-escaped; the page is self-contained (inline CSS, no script, font or network request: its
-Content-Security-Policy forbids them) and readable in light and dark.
+HTML-escaped; the page is self-contained (inline CSS; with --html no script, font or network
+request: its Content-Security-Policy forbids them; the served page adds one script, below) and
+readable in light and dark.
 
-render(home, now, repo=None, task=None, hub=None) returns the page as a string (build, then
-page); `--serve` is not built yet and is a usage error.
+render(home, now, repo=None, task=None, hub=None, live=False) returns the page as a string
+(build, then page); live is the served page.
 
-Options: --html and --out FILE go together and are required; --repo OWNER/NAME limits the page to
-one project (its folder name, matched exactly, case included); --task t<n> to that task (in every
-project, or in --repo's).
+Options: one of --html and --serve. --html and --out FILE go together; --repo OWNER/NAME limits
+the page to one project (its folder name, matched exactly, case included); --task t<n> to that
+task (in every project, or in --repo's).
 
-Exit codes (Lipok's): 0 done, 1 the page could not be written, 2 usage, 4 refused (--out is a
-folder, or inside <LIPOK_HOME>). The page is written to a temporary file beside FILE and moved
-over it, so FILE is never left half written. Last line: `DASHBOARD <FILE> tasks=<n> sessions=<m>`
-(the tasks and the session files on the page).
+--serve: an HTTP server on 127.0.0.1 only, on a port the system picks, read-only, until Ctrl-C or
+--idle-min N minutes (default 30) with no request open (an open page keeps its event stream open).
+It prints `DASHBOARD SERVE http://127.0.0.1:<port>/?t=<token>` once it listens, and writes the
+same line's URL to --port-file FILE when given (atomically, as --out). The token is random
+(secrets.token_urlsafe) and is the session's secret: every request needs it as t=<token> (else
+403), and nothing logs a request. The Host header must be 127.0.0.1:<port> or localhost:<port>
+(else 400: a DNS-rebinding guard); only GET and HEAD are answered (else 405). `/` is the page,
+built fresh on each request, with one inline script (allowed by its hash in the
+Content-Security-Policy, the only script it allows) that opens `/events` and reloads the page on
+`changed`. `/events` is a server-sent event stream: while one is open, one watcher (Watcher)
+compares the sizes and modification times of the files the page reads about every POLL_SEC - every
+poll for the tasks with recent changes or an open session, once a minute for the rest - and each
+stream sends `changed` when they differ, and a keep-alive comment every KEEPALIVE_SEC. The page is
+rebuilt from a cache (Cache) that reads a file again only when it changed, and of a task log only
+the bytes appended since the last read. The page reloads on file changes only: ages on it ("seen
+... ago", a session turning stale) move on the next change or a manual reload. Responses carry
+Cache-Control: no-store and Referrer-Policy: no-referrer. The port file is created owner-only
+(0600 on POSIX) and removed on stop. Agents never talk to the server, and tasks run the same with
+it running, stopped or killed. --idle-sec N (for tests) is the idle limit in seconds instead of
+--idle-min.
+
+Exit codes (Lipok's): 0 done, 1 the page could not be written (--serve: cannot listen, or the port
+file cannot be written), 2 usage, 4 refused (--out or --port-file is a folder, or inside
+<LIPOK_HOME>). The page is written to a temporary file beside FILE and moved over it, so FILE is
+never left half written. Last line: `DASHBOARD <FILE> tasks=<n> sessions=<m>` (the tasks and the
+session files on the page); --serve's `DASHBOARD STOPPED interrupt` (Ctrl-C) or
+`DASHBOARD STOPPED idle`.
 """
+import base64
+import hashlib
 import html
+import http.server
 import importlib.util
 import json
 import os
 import pathlib
 import re
+import secrets
+import select
+import socket
+import socketserver
+import stat
 import sys
+import threading
 import time
+import urllib.parse
 from datetime import datetime, timezone
 
 HISTORY_ROWS = 200      # events of a task's history shown, newest first
@@ -422,14 +459,17 @@ def machine_model(home, now, hub, hub_why, notes):
     return {"empty": False, "view": view, "sample": sample}
 
 
-def build(home, now, repo=None, task=None, hub=None):
+def build(home, now, repo=None, task=None, hub=None, cache=None):
     """The page's record: {t, home, filters, notes, sessions, skipped, stale_min, machine,
-    projects [{folder, tasks}]}. Reads only."""
+    projects [{folder, tasks}]}. Reads only; with `cache` (the server's Cache) the task logs,
+    plans, replays and session files come from it."""
     home = pathlib.Path(home)
     notes = []
     st, st_why = load_module("lipok_state")
     if st is None:
         notes.append(f"the state files cannot be read: {st_why}")
+    elif cache is not None:
+        st = cache
     hub_why = None
     if hub is None:
         hub, hub_why = load_module("lipok_hub")
@@ -732,8 +772,29 @@ nav ul{margin:4px 0;padding-left:20px}
 """
 
 
-def page(rec):
-    """The HTML page of a build() record."""
+# The served page's one script. It opens the event stream at the page's own address (the token
+# taken from it, so the script's text, and its hash in the policy, never change) with the
+# watcher's generation the page was built at (the <html> element's data-g), and reloads the page
+# when the server says a watched file changed.
+LIVE_JS = ('new EventSource("events"+location.search+"&g="+document.documentElement.dataset.g)'
+           '.addEventListener("changed",function(){location.reload()});')
+LIVE_HASH = base64.b64encode(hashlib.sha256(LIVE_JS.encode("ascii")).digest()).decode("ascii")
+
+
+def csp(live=False):
+    """The page's Content-Security-Policy: inline style only; the served page adds its one
+    script, by hash, and connections to its own origin (the event stream). No quote in it: it
+    goes into an attribute as it is."""
+    if not live:
+        return "default-src 'none'; style-src 'unsafe-inline'"
+    return (f"default-src 'none'; style-src 'unsafe-inline'; script-src 'sha256-{LIVE_HASH}';"
+            " connect-src 'self'; base-uri 'none'; form-action 'none'")
+
+
+def page(rec, live=False, gen=0):
+    """The HTML page of a build() record; `live` (the served page) adds the script that reloads it
+    when a watched file changes, its policy, and `gen` (the watcher's generation it was built
+    at) as the <html> element's data-g."""
     filt = ", ".join(x for x in (rec["repo"] and f"repo {rec['repo']}",
                                  rec["task"] and f"task {rec['task']}") if x)
     ntasks = sum(len(p["tasks"]) for p in rec["projects"])
@@ -771,37 +832,596 @@ def page(rec):
             except Exception as e:   # a file of a shape no check foresaw: this task only
                 out.append(f'<section class="task" id="{esc(t["anchor"])}"><h3>{esc(t["id"])}</h3>'
                            + nodata(f"cannot be shown: {type(e).__name__}: {e}") + "</section>")
-    return ("<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\">"
-            "<meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; "
-            "style-src 'unsafe-inline'\">"
+    return ("<!doctype html>\n<html lang=\"en\""
+            + (f' data-g="{int(gen)}"' if live else "") + "><head><meta charset=\"utf-8\">"
+            f"<meta http-equiv=\"Content-Security-Policy\" content=\"{csp(live)}\">"
             "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
             f"<title>Lipok dashboard</title><style>{CSS}</style></head><body><main>"
-            + "\n".join(out) + "</main></body></html>\n")
+            + "\n".join(out) + "</main>" + (f"<script>{LIVE_JS}</script>" if live else "")
+            + "</body></html>\n")
 
 
-def render(home, now, repo=None, task=None, hub=None):
-    """The page for `home` at `now` (seconds since the epoch), as a string."""
-    return page(build(home, now, repo, task, hub))
+def render(home, now, repo=None, task=None, hub=None, live=False, cache=None, gen=0):
+    """The page for `home` at `now` (seconds since the epoch), as a string; `live` and `gen` are
+    the served page's (page), `cache` the server's Cache (build)."""
+    return page(build(home, now, repo, task, hub, cache), live, gen)
+
+
+# --- serving ---------------------------------------------------------------------------------
+
+POLL_SEC = 1.0          # how often the watcher looks at the watched files, while a page is open
+KEEPALIVE_SEC = 15.0    # a comment line on a quiet event stream, so proxies and the browser keep it
+WAKE_SEC = 0.25         # how often the main thread looks at the idle clock
+IDLE_MIN = 30           # --idle-min's default
+REQUEST_TIMEOUT = 30    # seconds a connection may take to send its request, or to take a write
+HOT_SEC = 3600          # a task with a file changed this recently is looked at on every poll
+COLD_EVERY = 60         # every other task on every COLD_EVERY-th poll (about once a minute)
+
+# --- the server's cache: files read again only when they change -------------------------------
+
+GUARD = 64           # bytes before a log's read offset checked again on an append
+GLUE_START = re.compile(rb'\{[ \t]*"')   # where a glued record can start (docs/state/schema.md)
+MAX_GLUED = 8192     # a glued line is tried only up to two records long (schema.md, MAX_LINE 4096)
+
+
+def stat_key(path):
+    """(size, mtime_ns, inode) of a file, or None when it is missing or unreadable."""
+    try:
+        s = os.stat(path)
+    except OSError:
+        return None
+    return (s.st_size, s.st_mtime_ns, s.st_ino)
+
+
+class Cache:
+    """What the served page reads from the state files, kept between requests: a task log's
+    records and counts with the offset read up to, each plan.json and session file parsed, and
+    each replay. It stands in for lipok_state in build(): read_events, load_plan, replay and
+    list_sessions keep lipok_state's signatures and results; every other name is lipok_state's
+    own (__getattr__). A file is read again only when its (size, mtime, inode) changes; a log
+    that only grew is read from its offset (with GUARD bytes before it, which must be unchanged),
+    and only its whole new lines are parsed, each by lipok_state.parse_json and is_schema1 under
+    the reader rules of docs/state/schema.md (blank, invalid, other schema, glued; a last line
+    without its newline is torn and is read again with the next append). A log that shrank, was
+    replaced, or changed within GUARD bytes before its offset, is read whole again (the log is
+    append-only: an edit further back is not looked for). `bytes_read` counts the log bytes
+    read (for tests). One lock: requests read it one at a time."""
+
+    def __init__(self, st):
+        self.st = st
+        self.lock = threading.RLock()
+        self.logs = {}       # path -> {key, offset, guard, records, stats}
+        self.parsed = {}     # (kind, path) -> (key, value)
+        self.replays = {}    # (task, id of a records list) -> (records list, plan)
+        self.bytes_read = 0
+
+    def __getattr__(self, name):
+        return getattr(self.st, name)
+
+    def lines(self, data, records, stats):
+        """Parse the whole lines in `data` (it ends with a newline, or is empty) into `records`
+        and `stats`, as read_events does for each line."""
+        st = self.st
+
+        def keep(rec):
+            if not isinstance(rec, dict):
+                stats["invalid"] += 1
+            elif not st.is_schema1(rec):
+                stats["other_schema"] += 1
+            elif not isinstance(rec.get("event"), str) or not isinstance(rec.get("ts"), str):
+                stats["invalid"] += 1
+            else:
+                records.append(rec)
+
+        for raw in data.split(b"\n")[:-1]:
+            stats["lines"] += 1
+            if not raw.strip():
+                stats["blank"] += 1
+                continue
+            try:
+                rec = st.parse_json(raw.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                split = self.unglue(raw)
+                if split is None:
+                    stats["invalid"] += 1
+                else:
+                    stats["glued"] += 1
+                    for rec in split:
+                        keep(rec)
+                continue
+            keep(rec)
+
+    def unglue(self, raw):
+        """schema.md's glued line: from the first '{"' after the start whose rest parses, that
+        object, and the fragment before it when it is a whole object too; None when none. (The
+        same rule as lipok_state's private _unglue, which its public API does not offer for a
+        byte range; the tests compare the results with read_events.)"""
+        if len(raw) > 2 * getattr(self.st, "MAX_LINE", MAX_GLUED // 2):
+            return None
+        for m in getattr(self.st, "GLUE_RE", GLUE_START).finditer(raw, 1):
+            try:
+                last = self.st.parse_json(raw[m.start():].decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                continue
+            try:
+                first = self.st.parse_json(raw[:m.start()].decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                return [last]
+            return [first, last] if isinstance(first, dict) else [last]
+        return None
+
+    def read_events(self, path):
+        with self.lock:
+            path = str(path)
+            key = stat_key(path)
+            c = self.logs.get(path)
+            if key is None:
+                self.logs.pop(path, None)
+                return self.st.read_events(path)   # missing: no records; unreadable: its OSError
+            if c is not None and c["key"] == key:
+                return c["records"], self.counted(c)
+            grown = (c is not None and key[2] == c["key"][2] and key[0] >= c["offset"])
+            start = c["offset"] - len(c["guard"]) if grown else 0
+            with open(path, "rb") as f:
+                f.seek(start)
+                data = f.read()
+            self.bytes_read += len(data)
+            if grown and data[:len(c["guard"])] != c["guard"]:   # changed before the offset
+                return self.reread(path)
+            if grown:
+                data = data[len(c["guard"]):]
+                records, stats = list(c["records"]), {k: v for k, v in c["stats"].items()}
+                offset = c["offset"]
+            else:
+                records, offset = [], 0
+                stats = {"lines": 0, "records": 0, "blank": 0, "invalid": 0, "other_schema": 0,
+                         "torn": 0, "glued": 0}
+            whole = data[:data.rfind(b"\n") + 1]
+            self.lines(whole, records, stats)
+            offset += len(whole)
+            stats["records"] = len(records)
+            prior = (c["guard"] if grown else b"") + whole
+            c = {"key": (offset + len(data) - len(whole), key[1], key[2]), "offset": offset,
+                 "guard": prior[-GUARD:], "records": records, "stats": stats,
+                 "torn": len(data) > len(whole)}
+            self.logs[path] = c
+            return records, self.counted(c)
+
+    @staticmethod
+    def counted(c):
+        """A log's counts, with its last line counted torn while it has no newline yet."""
+        out = dict(c["stats"])
+        if c["torn"]:
+            out["lines"] += 1
+            out["torn"] += 1
+        return out
+
+    def reread(self, path):
+        self.logs.pop(path, None)
+        return self.read_events(path)
+
+    def memo(self, kind, path, read):
+        with self.lock:
+            key = stat_key(path)
+            hit = self.parsed.get((kind, str(path)))
+            if key is not None and hit is not None and hit[0] == key:
+                return hit[1]
+            value = read(path)
+            self.parsed[(kind, str(path))] = (key, value)
+            return value
+
+    def load_plan(self, path):
+        return self.memo("plan", path, self.st.load_plan)
+
+    def replay(self, records, task):
+        with self.lock:
+            hit = self.replays.get((task, id(records)))
+            if hit is not None and hit[0] is records:
+                return hit[1]
+            plan = self.st.replay(records, task)
+            if len(self.replays) >= 256:   # lists no log holds any more
+                live = {id(c["records"]) for c in self.logs.values()}
+                self.replays = {k: v for k, v in self.replays.items() if k[1] in live}
+            self.replays[(task, id(records))] = (records, plan)
+            return plan
+
+    def list_sessions(self, home=None):
+        """lipok_state.list_sessions, each file through read_session only when it changed."""
+        folder = pathlib.Path(home) / "sessions"
+        try:
+            names = sorted(p.name for p in folder.iterdir() if p.name.endswith(".json"))
+        except FileNotFoundError:
+            return [], []
+        records, skipped = [], []
+        for name in names:
+            rec, why = self.memo("session", folder / name, self.st.read_session)
+            if rec is None:
+                skipped.append((name, why))
+            else:
+                records.append(rec)
+        records.sort(key=lambda r: r["id"])
+        return records, skipped
+
+class Watcher:
+    """The watched files, one stat pass per poll: every entry of sessions/, hub/ledger and
+    hub/queue, the newest two day files of hub/samples (the ones the page reads), projects/ and each project's tasks/ (--repo's only) on every
+    poll; and of each task folder (t<n>, --task's only) with its lanes/<N>/, chunks/<K>/ and
+    chunks/<K>/reports/ - on every poll for a hot task (a file of it changed within HOT_SEC, or
+    an open session file names it), on every COLD_EVERY-th poll for the others. A folder counts
+    by its name only: a write inside one the page does not read (a chunk's work/ or notes/)
+    changes nothing. A file counts by (size, mtime_ns), stat'ed by path (a directory listing's
+    cached size can lag behind a write on Windows). Reads no file but the session files that
+    changed (through the cache, to know the open sessions). `stats` counts the stat calls (for
+    tests)."""
+
+    def __init__(self, home, repo=None, task=None, cache=None):
+        self.home, self.repo, self.task, self.cache = pathlib.Path(home), repo, task, cache
+        self.parts = None      # the last look: {"": top entries, <task folder>: its entries}
+        self.newest = {}       # task folder -> newest mtime of its files (seconds)
+        self.open_tasks = set()
+        self.tick = 0
+        self.stats = 0
+
+    def entries(self, folder, out):
+        """Add the entries of `folder` to `out`; the names of its sub-folders."""
+        try:
+            names = sorted(os.listdir(folder))
+        except OSError:
+            return []
+        found = []
+        for n in names:
+            p = os.path.join(folder, n)
+            self.stats += 1
+            try:
+                s = os.stat(p)
+            except OSError:   # gone in between
+                continue
+            if stat.S_ISDIR(s.st_mode):
+                out.append((p, -1, 0))
+                found.append(n)
+            else:
+                out.append((p, s.st_size, s.st_mtime_ns))
+        return found
+
+    def task_entries(self, d):
+        out = []
+        self.entries(d, out)
+        for n in self.entries(d / "lanes", []):
+            self.entries(d / "lanes" / n, out)
+        for k in self.entries(d / "chunks", []):
+            self.entries(d / "chunks" / k, out)
+            self.entries(d / "chunks" / k / "reports", out)
+        self.newest[str(d)] = max((e[2] for e in out if e[1] >= 0), default=0) / 1e9
+        return tuple(sorted(out))
+
+    def find_open(self):
+        if self.cache is None:
+            return set()
+        try:
+            records, _ = self.cache.list_sessions(self.home)
+        except Exception:   # an unreadable folder: no task is hot by its sessions
+            return set()
+        return {str(self.home / "projects" / r["project"].replace("/", "-") / "tasks" / r["task"])
+                for r in records if r.get("ended") is None and isinstance(r.get("task"), str)}
+
+    def poll(self, now=None):
+        """True when a watched entry changed since the last poll (the first poll only looks)."""
+        now = time.time() if now is None else now
+        self.tick += 1
+        old = self.parts or {}
+        top, parts = [], {}
+        self.entries(self.home / "sessions", top)
+        for sub in ("ledger", "queue"):
+            self.entries(self.home / "hub" / sub, top)
+        try:   # samples: only the newest two day files, the ones the page reads
+            days = sorted(n for n in os.listdir(self.home / "hub" / "samples") if SAMPLES_NAME.fullmatch(n))
+        except OSError:
+            days = []
+        for n in days[-2:]:
+            p = os.path.join(self.home / "hub" / "samples", n)
+            self.stats += 1
+            try:
+                s = os.stat(p)
+            except OSError:
+                continue
+            top.append((p, s.st_size, s.st_mtime_ns))
+        want = self.repo.replace("/", "-") if self.repo is not None else None
+        for folder in self.entries(self.home / "projects", top):
+            if want is not None and folder != want:
+                continue
+            tdir = self.home / "projects" / folder / "tasks"
+            for tid in self.entries(tdir, top):
+                if not TASK_RE.fullmatch(tid) or (self.task is not None and tid != self.task):
+                    continue
+                k = str(tdir / tid)
+                hot = (k not in old or k in self.open_tasks or self.tick % COLD_EVERY == 0
+                       or now - self.newest.get(k, 0) < HOT_SEC)
+                parts[k] = self.task_entries(tdir / tid) if hot else old[k]
+        parts[""] = tuple(sorted(top))
+        if old.get("") != parts[""]:
+            self.open_tasks = self.find_open()
+        changed = self.parts is not None and parts != self.parts
+        self.parts = parts
+        return changed
+
+
+class Server(http.server.ThreadingHTTPServer):
+    """127.0.0.1 only, one thread per connection (daemon threads: an open event stream never
+    keeps the process alive). enter() and leave() bracket every accepted request (one past the
+    Host and token checks); idle_for() is how long none has been open (0 while one is). One
+    watcher thread polls while an event stream is open and raises `gen` on a change; every
+    stream waits on `cond` for it."""
+    daemon_threads = True
+    allow_reuse_address = False   # port 0 is a fresh port; SO_REUSEADDR on Windows lets others share it
+
+    def __init__(self, handler, token, home, repo, task, hub, cache=None):
+        self.token = token.encode("ascii")
+        self.home, self.repo, self.task, self.hub, self.cache = home, repo, task, hub, cache
+        self.watcher = Watcher(home, repo, task, cache)
+        self.wlock = threading.Lock()   # the watcher's: the watch thread and a new stream
+        self.cond = threading.Condition()
+        self.gen = 0
+        self.streams = 0
+        self.stopping = threading.Event()
+        self.lock = threading.Lock()
+        self.active = 0
+        self.last = time.monotonic()
+        super().__init__(("127.0.0.1", 0), handler)
+
+    def server_bind(self):
+        # HTTPServer.server_bind asks the resolver for the host's name (socket.getfqdn), which
+        # can take seconds on Windows; the name is not used
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
+
+    def handle_error(self, request, client_address):
+        # a client that goes mid-response (a page reloaded before it loaded) is not an error
+        if not isinstance(sys.exc_info()[1], OSError):
+            super().handle_error(request, client_address)
+
+    def enter(self):
+        with self.lock:
+            self.active += 1
+
+    def leave(self):
+        with self.lock:
+            self.active -= 1
+            self.last = time.monotonic()
+
+    def idle_for(self):
+        with self.lock:
+            return 0.0 if self.active else time.monotonic() - self.last
+
+    def look(self):
+        """One watcher poll now (the first one only looks); a change raises `gen`. The
+        generation after it: what the page about to be built, or a stream about to start,
+        has seen."""
+        with self.wlock:
+            changed = self.watcher.poll()
+            with self.cond:
+                if changed:
+                    self.gen += 1
+                    self.cond.notify_all()
+                return self.gen
+
+    def watch(self):
+        """The watch thread: a poll every POLL_SEC while a stream is open; none while none is
+        (the last look is kept: every page request and every new stream looks first, so a change
+        made between building a page and opening its stream is still sent)."""
+        while not self.stopping.wait(POLL_SEC):
+            with self.cond:
+                listening = self.streams > 0
+            if listening:
+                self.look()
+
+    def stop(self):
+        self.stopping.set()
+        with self.cond:
+            self.cond.notify_all()
+
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    """Every request this handler answers is checked in this order: the Host header is exactly
+    127.0.0.1:<port> or localhost:<port> (a page of another site that a DNS name rebound to
+    127.0.0.1 sends its own name; else 400), the query holds t=<the token> once (compared in
+    constant time; else 403), the method is GET or HEAD (else 405), the path is / or /events
+    (else 404). Every response it sends carries no-store, no-referrer, nosniff and a
+    Content-Security-Policy. (A request http.server refuses before that - a malformed or
+    over-long request line - gets http.server's own error.)"""
+    server_version = "lipok-dashboard"
+    sys_version = ""
+    timeout = REQUEST_TIMEOUT
+
+    def version_string(self):
+        return self.server_version
+
+    def log_message(self, *args):   # the request line holds the token: nothing is logged
+        pass
+
+    def __getattr__(self, name):   # every other method (POST, PUT, DELETE, PROPFIND ...)
+        if name.startswith("do_"):
+            return self.other
+        raise AttributeError(name)
+
+    def respond(self, code, body=b"", ctype="text/plain; charset=utf-8", policy=None, extra=()):
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        # frame-ancestors works only as a header (a <meta> policy ignores it)
+        self.send_header("Content-Security-Policy",
+                         (policy or "default-src 'none'") + "; frame-ancestors 'none'")
+        for k, v in extra:
+            self.send_header(k, v)
+        if ctype != "text/event-stream":
+            self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        if body and self.command != "HEAD":
+            self.wfile.write(body)
+
+    def gate(self):
+        """The request's path when Host and token pass; else the error is sent and None comes
+        back."""
+        port = self.server.server_address[1]
+        hosts = self.headers.get_all("Host") or []
+        if len(hosts) != 1 or hosts[0] not in (f"127.0.0.1:{port}", f"localhost:{port}"):
+            self.respond(400, b"bad host\n")
+            return None
+        u = urllib.parse.urlsplit(self.path)
+        given = urllib.parse.parse_qs(u.query, keep_blank_values=True).get("t", [])
+        if len(given) != 1 or not secrets.compare_digest(given[0].encode("utf-8"), self.server.token):
+            self.respond(403, b"forbidden\n")
+            return None
+        return u.path
+
+    def other(self):
+        if self.gate() is not None:
+            self.respond(405, b"method not allowed\n", extra=[("Allow", "GET, HEAD")])
+
+    def do_HEAD(self):
+        self.do_GET()
+
+    def do_GET(self):
+        path = self.gate()
+        if path is None:
+            return
+        srv = self.server
+        srv.enter()
+        try:
+            if path == "/":
+                try:
+                    gen = srv.look()   # before reading: what changes after it, the stream sends
+                    body = render(srv.home, time.time(), srv.repo, srv.task, srv.hub,
+                                  live=True, cache=srv.cache, gen=gen).encode("utf-8")
+                except Exception as e:   # a reader that fails: say so, the server goes on
+                    self.respond(500, f"cannot render: {type(e).__name__}\n".encode("utf-8"))
+                    return
+                self.respond(200, body, "text/html; charset=utf-8", csp(live=True))
+            elif path == "/events":
+                self.respond(200, ctype="text/event-stream")
+                if self.command == "GET":
+                    self.stream()
+            else:
+                self.respond(404, b"not found\n")
+        finally:
+            srv.leave()
+
+    def stream(self):
+        """The event stream: `changed` each time the watcher sees a change, a keep-alive comment
+        on a quiet stream; it ends when the client goes or the server stops."""
+        srv = self.server
+        with srv.cond:
+            srv.streams += 1
+        try:
+            gen = srv.look()
+            given = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("g", [])
+            seen = int(given[0]) if len(given) == 1 and given[0].isdigit() else gen
+            quiet = time.monotonic()
+            self.wfile.write(b"retry: 3000\n: ready\n\n"
+                             + (b"event: changed\ndata: changed\n\n" if seen != gen else b""))
+            self.wfile.flush()
+            while True:
+                with srv.cond:
+                    srv.cond.wait_for(lambda: srv.gen != gen or srv.stopping.is_set(), POLL_SEC)
+                if srv.stopping.is_set() or self.gone():
+                    return
+                if srv.gen != gen:
+                    gen = srv.gen
+                    self.wfile.write(b"event: changed\ndata: changed\n\n")
+                elif time.monotonic() - quiet >= KEEPALIVE_SEC:
+                    self.wfile.write(b": keep-alive\n\n")
+                else:
+                    continue
+                self.wfile.flush()
+                quiet = time.monotonic()
+        except OSError:   # the client went away (reset, aborted, broken pipe, a write timeout)
+            pass
+        finally:
+            with srv.cond:
+                srv.streams -= 1
+
+    def gone(self):
+        """True when the client has closed its end: the socket reads as end of file (a client
+        sends nothing after its request on a stream). Without this, a closed page would be found
+        only by a failing write, one or two keep-alives later, and would hold off the idle stop."""
+        try:
+            ready, _, _ = select.select([self.connection], [], [], 0)
+            return bool(ready) and self.connection.recv(1, socket.MSG_PEEK) == b""
+        except (OSError, ValueError):   # reset, or a socket already closed
+            return True
+
+
+def serve(home, repo, task, hub, idle_sec, port_file):
+    """Serve the live page until Ctrl-C or `idle_sec` seconds with no accepted request open; the
+    last line is `DASHBOARD STOPPED interrupt|idle`, and the port file, when it still holds this
+    server's URL, is removed. 0; 1 when it cannot listen or cannot write the port file (then the
+    last line is the ERROR, and nothing was served). lipok_state and lipok_hub are loaded here,
+    before any request (without lipok_state there is no cache, and each page reads as --html)."""
+    st, _ = load_module("lipok_state")
+    if hub is None:
+        hub, _ = load_module("lipok_hub")
+    token = secrets.token_urlsafe(32)
+    try:
+        srv = Server(Handler, token, home, repo, task, hub, Cache(st) if st is not None else None)
+    except OSError as e:
+        print(f"ERROR cannot listen on 127.0.0.1: {type(e).__name__}: {e}")
+        return 1
+    url = f"http://127.0.0.1:{srv.server_address[1]}/?t={token}"
+    threads = [threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": WAKE_SEC},
+                                daemon=True),
+               threading.Thread(target=srv.watch, daemon=True)]
+    started, written, reason = False, False, "interrupt"
+    try:
+        if port_file is not None:
+            try:
+                write_page(port_file, url + "\n", private=True)
+                written = True
+            except OSError as e:
+                print(f"ERROR cannot write {port_file}: {type(e).__name__}: {e}")
+                return 1
+        threads[0].start()
+        started = True
+        threads[1].start()
+        print(f"DASHBOARD SERVE {url}", flush=True)
+        while srv.idle_for() < idle_sec:
+            time.sleep(WAKE_SEC)
+        reason = "idle"
+    except KeyboardInterrupt:
+        reason = "interrupt"
+    finally:
+        srv.stop()
+        if started:
+            srv.shutdown()
+        srv.server_close()
+        if written:
+            try:
+                if port_file.read_text(encoding="utf-8") == url + "\n":
+                    port_file.unlink()
+            except OSError:   # gone already, or replaced: not ours to remove
+                pass
+    print(f"DASHBOARD STOPPED {reason}", flush=True)
+    return 0
 
 
 # --- command line ----------------------------------------------------------------------------
 
-USE = "lipok_dashboard.py --html --out FILE [--repo OWNER/NAME] [--task t<n>]"
+USE = ("lipok_dashboard.py --html --out FILE [--repo OWNER/NAME] [--task t<n>]"
+       " | --serve [--idle-min N] [--port-file FILE] [--repo OWNER/NAME] [--task t<n>]")
+VALUED = ("--out", "--repo", "--task", "--idle-min", "--idle-sec", "--port-file")
 
 
 def parse(argv):
-    o = {"--html": False, "--out": None, "--repo": None, "--task": None}
+    o = {"--html": False, "--serve": False, **{k: None for k in VALUED}}
     i = 0
     while i < len(argv):
         a = argv[i]
         name, eq, val = a.partition("=")
-        if a == "--serve" or name == "--serve":
-            raise Usage("--serve is not built yet")
-        if a == "--html":
+        if a in ("--html", "--serve"):
             if o[a]:
-                raise Usage("--html given twice")
+                raise Usage(f"{a} given twice")
             o[a] = True
-        elif name in ("--out", "--repo", "--task"):
+        elif name in VALUED:
             if o[name] is not None:
                 raise Usage(f"{name} given twice")
             if not eq:
@@ -815,8 +1435,26 @@ def parse(argv):
         else:
             raise Usage(f"unknown argument {a!r}")
         i += 1
-    if not o["--html"] or o["--out"] is None:
-        raise Usage("--html and --out FILE go together, and are required")
+    if o["--html"] and o["--serve"]:
+        raise Usage("--html and --serve exclude each other")
+    if not o["--html"] and not o["--serve"]:
+        raise Usage("one of --html (with --out FILE) and --serve is required")
+    if o["--html"]:
+        if o["--out"] is None:
+            raise Usage("--html and --out FILE go together, and are required")
+        for k in ("--idle-min", "--idle-sec", "--port-file"):
+            if o[k] is not None:
+                raise Usage(f"{k} goes with --serve")
+    else:
+        if o["--out"] is not None:
+            raise Usage("--out goes with --html")
+        if o["--idle-min"] is not None and o["--idle-sec"] is not None:
+            raise Usage("--idle-min and --idle-sec exclude each other")
+        for k in ("--idle-min", "--idle-sec"):
+            if o[k] is not None:
+                if not re.fullmatch(r"[1-9][0-9]{0,5}", o[k]):
+                    raise Usage(f"{k} must be a whole number from 1, not {o[k]!r}")
+                o[k] = int(o[k])
     if o["--repo"] is not None and not REPO_RE.fullmatch(o["--repo"]):
         raise Usage(f"--repo must be OWNER/NAME, not {o['--repo']!r}")
     if o["--task"] is not None and not TASK_RE.fullmatch(o["--task"]):
@@ -830,16 +1468,26 @@ def inside(path, folder):
     return a == b or a.startswith(b.rstrip(os.sep) + os.sep)
 
 
-def write_page(out, text_):
+def write_page(out, text_, private=False):
     """Write `text_` to a temporary file beside `out` and move it over `out` (os.replace), so a
-    reader never sees half a page; the temporary file is removed whatever happens."""
+    reader never sees half a page; the temporary file is removed whatever happens. It is created
+    new (O_EXCL: a file or link already at its name is refused, never followed); `private` (the
+    port file, which holds the token) makes it readable by its owner only (0600, on POSIX)."""
     tmp = out.with_name(f".{out.name}.{os.getpid()}.tmp")
+    made = False
     try:
-        with open(tmp, "w", encoding="utf-8", newline="\n") as f:
-            f.write(text_)
+        flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_BINARY", 0)
+        try:
+            fd = os.open(tmp, flags, 0o600 if private else 0o666)
+        except FileExistsError:   # left by a killed run with this pid: removed (a link itself,
+            os.unlink(tmp)        # never what it points to), then created new
+            fd = os.open(tmp, flags, 0o600 if private else 0o666)
+        made = True
+        with os.fdopen(fd, "wb") as f:
+            f.write(text_.encode("utf-8"))
         os.replace(tmp, out)
     finally:
-        if tmp.exists():
+        if made and tmp.exists():
             tmp.unlink()
 
 
@@ -859,13 +1507,19 @@ def main(argv, hub=None):
         print(f"USAGE {e}\nUSAGE {USE}")
         return 2
     home = lipok_home()
-    out = pathlib.Path(os.path.abspath(o["--out"]))
-    if inside(out, home):
-        print(f"REFUSED --out {out} is inside {home}: the dashboard writes nothing there")
-        return 4
-    if out.is_dir():
-        print(f"REFUSED --out {out} is a folder")
-        return 4
+    out = pathlib.Path(os.path.abspath(o["--out"] or o["--port-file"] or "."))
+    flag = "--out" if o["--html"] else "--port-file"
+    if o["--out"] or o["--port-file"]:
+        if inside(out, home):
+            print(f"REFUSED {flag} {out} is inside {home}: the dashboard writes nothing there")
+            return 4
+        if out.is_dir():
+            print(f"REFUSED {flag} {out} is a folder")
+            return 4
+    if o["--serve"]:
+        idle = o["--idle-sec"] if o["--idle-sec"] is not None else 60 * (o["--idle-min"] or IDLE_MIN)
+        return serve(home, o["--repo"], o["--task"], hub, idle,
+                     out if o["--port-file"] else None)
     rec = build(home, time.time(), o["--repo"], o["--task"], hub)
     ntasks = sum(len(p["tasks"]) for p in rec["projects"])
     for n in rec["notes"]:
