@@ -118,7 +118,23 @@
       "title": "After the sub-heading"
     }
   ],
+  "keys": [],
+  "log": {
+    "offset": 2105,
+    "plan": "c0b921b84ce12fcc6931d7bb728fe985cb42abee027873e43a81f931a7bc27a8",
+    "rules": 1,
+    "segment": 0,
+    "tail": "c2ba0caf026666d6e0490c1681eaf64eabcccd2b32751cd4fa853744dfe9f271"
+  },
   "schema": 1,
   "task": "t1",
-  "unknown": 0
+  "unknown": 0,
+  "writer": {
+    "attempts": {},
+    "imported_source": "flat.md",
+    "started": [
+      "3"
+    ],
+    "unfinished_import": []
+  }
 }

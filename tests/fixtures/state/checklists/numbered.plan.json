@@ -132,7 +132,21 @@
       "title": "After ten"
     }
   ],
+  "keys": [],
+  "log": {
+    "offset": 1843,
+    "plan": "a44a10742435f82e4e48f69da942a2feb2320780b3a8c169cf9f6f9537a9c209",
+    "rules": 1,
+    "segment": 0,
+    "tail": "110233bce2e9fcfa35ca31ecd02007a28b5f5e7efb7e2d3a5953ab8b00c896b1"
+  },
   "schema": 1,
   "task": "t1",
-  "unknown": 0
+  "unknown": 0,
+  "writer": {
+    "attempts": {},
+    "imported_source": "numbered.md",
+    "started": [],
+    "unfinished_import": []
+  }
 }

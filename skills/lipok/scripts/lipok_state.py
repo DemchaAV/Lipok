@@ -6,7 +6,10 @@ snapshot that replaying the log gives; each Lipok session has one file, sessions
 The formats, the rules a reader follows and the rules a writer keeps are docs/state/schema.md.
 This module reads them, replays a log into a plan and appends one line safely (the read side),
 and writes events under the plan's lock with the snapshot rewritten after each (the write side:
-emit, import_plan, add, set_status, rebuild; the lock and atomic write lipok.py uses). Session
+emit, import_plan, add, set_status, rebuild; the lock and atomic write lipok.py uses). A writer
+goes on from plan.json, which records the log offset it was replayed to, and reads only the log's
+bytes after it (a full replay when the snapshot no longer describes the log); an event may carry
+an idempotency key, and one whose key the log already holds is not written again. Session
 files are not written yet.
 
 Standard library only; importable on its own (it imports nothing from lipok.py).
@@ -20,7 +23,7 @@ Usage (read-only, for tests and for a look at a task):
   python -I lipok_state.py sessions             the sessions under <LIPOK_HOME>/sessions
 Usage (writes, for tests; the user's commands are lipok.py's):
   python -I lipok_state.py import R T FILE      import FILE's "## Progress" checklist into task T
-  python -I lipok_state.py add R T PARENT TITLE [DEPS]
+  python -I lipok_state.py add R T PARENT TITLE [DEPS] [key=K]
                                                 add an item under PARENT ("-": the top level);
                                                 DEPS comma-separated ids
   python -I lipok_state.py set R T ID STATUS [k=v ...]
@@ -33,6 +36,7 @@ Exit codes: 0 done, 1 a file cannot be read or is not schema 1, 2 usage, 4 refus
 """
 import contextlib
 import datetime
+import hashlib
 import json
 import os
 import pathlib
@@ -43,6 +47,14 @@ import time
 
 SCHEMA = 1
 MAX_LINE = 4096   # bytes of one log line, its newline included
+KEY_MAX = 200     # characters of an idempotency key (docs/state/schema.md, "Idempotency keys")
+LOG_WINDOW = 64   # bytes before a snapshot's offset whose hash it records ("The plan")
+DUPLICATE = "duplicate"   # what emit, add and set_status return for a key already in the log
+# The version of the replay rules a snapshot was built with (EVENTS, _step, _apply, _State.add,
+# and the reader rules: _parse_lines, _unglue, GLUE_RE): raised with any change to them, so a
+# snapshot an older engine built is replayed in full, not gone on from.
+REPLAY_RULES = 1
+_HOLE = '"plan": "' + "0" * 64 + '"'   # log.plan while the canonical text is hashed (dump_plan)
 
 # The closed event vocabulary (docs/state/schema.md, "Events"). New names are added, never
 # renamed or reused; a reader meets a name it does not know and goes on.
@@ -76,6 +88,8 @@ NAME_RE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*")   # a session id as a file
 RESERVED_RE = re.compile(r"(?i)con|prn|aux|nul|com[0-9]|lpt[0-9]")   # Windows device names
 GLUE_RE = re.compile(rb'\{[ \t]*"')   # where a glued record can start (read_events)
 TS_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")
+KEY_RE = re.compile(r"[\x21-\x7e]{1,%d}" % KEY_MAX)
+HEX64_RE = re.compile(r"[0-9a-f]{64}")
 
 
 # ---------------------------------------------------------------- paths
@@ -219,12 +233,21 @@ def read_events(path):
     A line that is not UTF-8 JSON of an object with a string "event" and a string "ts" is
     "invalid"; an object whose schema is not 1 is "other_schema". None of these stops the read.
     A missing file is no records. Other OSError (unreadable) propagates."""
-    stats = {"lines": 0, "records": 0, "blank": 0, "invalid": 0, "other_schema": 0, "torn": 0,
-             "glued": 0}
     try:
         data = pathlib.Path(path).read_bytes()
     except FileNotFoundError:
-        return [], stats
+        data = b""
+    records, stats, _end = _parse_lines(data)
+    return records, stats
+
+
+def _parse_lines(data):
+    """read_events on bytes that start at a line start: (records, stats, end), `end` the length
+    of `data` up to and including its last newline (what is after it is the torn line). The
+    same rules apply to a whole log and to the part of it after a snapshot's offset, which is a
+    line start: the two give the same records."""
+    stats = {"lines": 0, "records": 0, "blank": 0, "invalid": 0, "other_schema": 0, "torn": 0,
+             "glued": 0}
     parts = data.split(b"\n")
     tail = parts.pop()   # after the last newline: b"" when the file ends whole
     records = []
@@ -260,7 +283,7 @@ def read_events(path):
         stats["lines"] += 1
         stats["torn"] += 1
     stats["records"] = len(records)
-    return records, stats
+    return records, stats, len(data) - len(tail)
 
 
 def _unglue(raw):
@@ -325,7 +348,7 @@ def new_plan(task=None):
             "events": 0, "applied": 0, "ignored": 0, "unknown": 0}
 
 
-def replay(events, task):
+def replay(events, task, log=None):
     """The plan that `events` (records in file order, as read_events returns them) give.
 
     Plan-changing events (plan.*, item.*, chunk.*, pr.merged with an "id") are applied in file
@@ -338,15 +361,185 @@ def replay(events, task):
     `task` (t<n>) is the task whose plan this is, the one the log's folder names: events of any
     other task, or of none, are ignored, so a stray event cannot take the plan over.
     The result is the plan.json object, with "items" a list in id order. Each record is a dict,
-    as read_events returns them."""
+    as read_events returns them. Besides the plan it holds what the writer's rules read from the
+    log ("keys", "writer"); "log", the position in the log file the plan was replayed to, is
+    `log` (None: records alone have no position; replay_log gives it)."""
     if not isinstance(task, str) or not TASK_RE.fullmatch(task):
         raise ValueError(f"task must be t<n>, got {task!r}")
-    plan = new_plan(task)
-    items = plan["items"]
+    state = _State(task)
     for ev in events:
-        _step(plan, items, ev, task)
-    plan["items"] = [items[k] for k in sorted(items, key=id_key)]
-    return plan
+        state.add(ev)
+    state.log = log
+    return state.to_plan()
+
+
+def replay_log(path, task):
+    """The plan a full replay of the log file `path` gives, with its "log" position: what
+    plan.json holds when it is current, byte for byte (dump_plan). A missing file is an empty
+    log; OSError for one that cannot be read."""
+    if not isinstance(task, str) or not TASK_RE.fullmatch(task):
+        raise ValueError(f"task must be t<n>, got {task!r}")
+    data = _read_from(path, 0)
+    records, _stats, end = _parse_lines(data)
+    state = _State(task)
+    for ev in records:
+        state.add(ev)
+    state.log = _position(data, 0, end)
+    return state.to_plan()
+
+
+def _read_from(path, start):
+    """The bytes of the log file `path` from byte `start` to its end; b"" for a missing file."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(start)
+            return f.read()
+    except FileNotFoundError:
+        return b""
+
+
+def _position(data, start, end):
+    """The "log" object of a plan replayed up to byte `end` of `data`, which holds the log file
+    from byte `start`: the segment (0: events.jsonl), the offset (the bytes applied, always up to
+    and including a newline: a torn line is not applied) and the SHA-256 of the LOG_WINDOW bytes
+    before it (fewer at the start of the file)."""
+    return {"segment": 0, "offset": start + end, "rules": REPLAY_RULES,
+            "tail": hashlib.sha256(data[max(0, end - LOG_WINDOW):end]).hexdigest()}
+
+
+def _key(v):
+    """An idempotency key: 1 to KEY_MAX printable ASCII characters, no space."""
+    return isinstance(v, str) and KEY_RE.fullmatch(v) is not None
+
+
+class _State:
+    """A task's plan as replay builds it (its "items" a dict, id -> item, while it lives), and
+    what the writer's rules read from the log besides the plan, kept record by record so it is
+    a pure function of the log like the plan itself:
+      keys        the idempotency keys of this task's records (emit skips a key already here);
+      attempts    id -> the number of this task's item.started records for it (set_status);
+      started     the ids with an item.started (or a migrated item.ready / item.blocked /
+                  item.decision) after their last item.handed_out (item.answered);
+      unfinished  {id, title, source} of each item.added with a source after the last
+                  plan.imported (an import a crash cut short);
+      imported_source  the source of the first plan.imported with one (import_plan refuses then).
+    `log` is the position in the log file the state was read to (None for records alone)."""
+
+    def __init__(self, task):
+        self.task = task
+        self.plan = new_plan(task)
+        self.items = self.plan["items"]
+        self.keys, self.attempts, self.started = set(), {}, set()
+        self.unfinished, self.imported_source = [], None
+        self.log = None
+        self.from_snapshot, self.tail_records, self.snapshot_offset = False, 0, None
+
+    def add(self, rec):
+        """Replay one record and track what the writer reads."""
+        _step(self.plan, self.items, rec, self.task)
+        if rec.get("task") != self.task:
+            return
+        name, item_id = rec.get("event"), rec.get("id")
+        if _key(rec.get("key")):
+            self.keys.add(rec["key"])
+        if name == "plan.imported":
+            self.unfinished = []
+            if self.imported_source is None and rec.get("source") is not None:
+                self.imported_source = rec["source"]
+        elif name == "item.added" and rec.get("source") is not None:
+            self.unfinished.append({"id": item_id, "title": rec.get("title"),
+                                    "source": rec.get("source")})
+        if not _id(item_id):
+            return
+        if name == "item.handed_out":
+            self.started.discard(item_id)
+        elif name == "item.started":
+            self.started.add(item_id)
+            self.attempts[item_id] = self.attempts.get(item_id, 0) + 1
+        elif rec.get("migrated") is True and name in ("item.ready", "item.blocked", "item.decision"):
+            self.started.add(item_id)
+
+    def next_id(self, parent):
+        """The next free id under `parent` (None: the top level): one past the highest last part
+        among every child ever added, dropped ones included."""
+        prefix = f"{parent}." if parent else ""
+        last = [int(i[len(prefix):]) for i in self.items
+                if i.startswith(prefix) and "." not in i[len(prefix):]]
+        return f"{prefix}{max(last, default=0) + 1}"
+
+    def reaches(self, start, goal, edges):
+        """True when `goal` is reachable from `start` along deps (`edges` overrides some)."""
+        seen, todo = set(), [start]
+        while todo:
+            cur = todo.pop()
+            if cur == goal:
+                return True
+            if cur in seen:
+                continue
+            seen.add(cur)
+            item = self.items.get(cur)
+            todo.extend(edges.get(cur, item["deps"] if item else []))
+        return False
+
+    def to_plan(self):
+        """The plan.json object of this state (sharing its item objects)."""
+        plan = dict(self.plan)
+        plan["items"] = [self.items[k] for k in sorted(self.items, key=id_key)]
+        plan["keys"] = sorted(self.keys)
+        plan["log"] = dict(self.log) if self.log is not None else None
+        plan["writer"] = {"attempts": dict(self.attempts),
+                          "started": sorted(self.started, key=id_key),
+                          "unfinished_import": [dict(u) for u in self.unfinished],
+                          "imported_source": self.imported_source}
+        return plan
+
+    @classmethod
+    def from_plan(cls, plan, task):
+        """The state a plan.json object (parsed) holds, to go on from; None when it is not a
+        snapshot of `task` this writer can go on from (a field missing or of the wrong shape, a
+        segment it does not know): the caller then replays the log in full."""
+        try:
+            log, w = plan["log"], plan["writer"]
+            if (plan.get("task") != task or type(log.get("segment")) is not int
+                    or log["segment"] != 0 or not _count(log.get("offset"))
+                    or type(log.get("rules")) is not int or log["rules"] != REPLAY_RULES
+                    or not isinstance(log.get("tail"), str) or not HEX64_RE.fullmatch(log["tail"])):
+                return None
+            st = cls(task)
+            for k in ("events", "applied", "ignored", "unknown"):
+                if not _count(plan.get(k)):
+                    return None
+                st.plan[k] = plan[k]
+            if plan.get("imported_at") is not None and not isinstance(plan["imported_at"], str):
+                return None
+            chunks = plan.get("chunks")
+            if not isinstance(chunks, dict) or not all(
+                    isinstance(c, dict) and set(c) == {"lane", "status"} for c in chunks.values()):
+                return None
+            st.plan["imported_at"] = plan.get("imported_at")
+            st.plan["chunks"] = chunks
+            for it in plan["items"]:
+                if (not isinstance(it, dict) or set(it) != set(ITEM_KEYS) or not _id(it["id"])
+                        or it["id"] in st.items or it["status"] not in STATUSES
+                        or not _str(it["title"]) or not _deps(it["deps"])
+                        or it["parent"] != (it["id"].rpartition(".")[0] or None)):
+                    return None
+                st.items[it["id"]] = it
+            if not isinstance(plan.get("keys"), list) or not all(_key(k) for k in plan["keys"]):
+                return None
+            st.keys = set(plan["keys"])
+            att, started, unf = w["attempts"], w["started"], w["unfinished_import"]
+            if (not isinstance(att, dict) or not all(_id(k) and _pr(v) for k, v in att.items())
+                    or not isinstance(started, list) or not all(_id(i) for i in started)
+                    or not isinstance(unf, list) or not all(
+                        isinstance(u, dict) and set(u) == {"id", "title", "source"} for u in unf)):
+                return None
+            st.attempts, st.started, st.unfinished = dict(att), set(started), list(unf)
+            st.imported_source = w["imported_source"]
+            st.log = dict(log)
+            return st
+        except (KeyError, TypeError, AttributeError):
+            return None
 
 
 def _step(plan, items, ev, task):
@@ -432,9 +625,27 @@ def _apply(plan, items, name, ev):
 
 def dump_plan(plan):
     """The canonical text of a plan: sorted keys, two-space indent, fixed separators, ASCII
-    escapes for anything else, one trailing newline. Write it as is, LF only (it is ASCII)."""
-    return json.dumps(plan, sort_keys=True, indent=2, separators=(",", ": "), ensure_ascii=True,
+    escapes for anything else, one trailing newline. Write it as is, LF only (it is ASCII).
+    A plan with a "log" object is sealed: its log.plan is the SHA-256 of the text with log.plan
+    set to 64 zeros, whatever it held (a writer goes on only from a snapshot whose seal holds)."""
+    log = plan.get("log") if isinstance(plan, dict) else None
+    if isinstance(log, dict):
+        plan = dict(plan, log=dict(log, plan="0" * 64))
+    text = json.dumps(plan, sort_keys=True, indent=2, separators=(",", ": "), ensure_ascii=True,
                       allow_nan=False) + "\n"
+    if isinstance(log, dict):
+        # The first '"plan": "' of the text is log's: every key sorted before "log" holds no
+        # such pair (a title's quotes are escaped; a chunk named "plan" holds an object).
+        text = text.replace(_HOLE, f'"plan": "{hashlib.sha256(text.encode("ascii")).hexdigest()}"', 1)
+    return text
+
+
+def _sealed(raw, seal):
+    """True when plan.json's bytes `raw` are the canonical text dump_plan sealed with `seal`."""
+    if not isinstance(seal, str) or not HEX64_RE.fullmatch(seal):
+        return False
+    text = raw.replace(f'"plan": "{seal}"'.encode("ascii"), _HOLE.encode("ascii"), 1)
+    return hashlib.sha256(text).hexdigest() == seal
 
 
 def load_plan(path):
@@ -649,7 +860,7 @@ FIELDS = {
     "id": _id, "parent": _id, "title": _title, "deps": _deps, "chunk": _str,
     "lane": lambda v: _lane(v) is not None, "owner": _str, "pr": _pr, "sha": _str,
     "verdict": _str, "attempt": _pr, "source": _source, "items": _count, "sid": _str,
-    "migrated": lambda v: v is True,
+    "migrated": lambda v: v is True, "key": _key,
 }
 # The writer's required fields per event (the vocabulary's Required column); ONE_OF: at least one.
 REQUIRED = {
@@ -666,10 +877,10 @@ REQUIRED = {
 }
 ONE_OF = {"item.moved": ("chunk", "lane"), "item.edited": ("title", "deps")}
 # The fields each event may carry (its Required and Optional columns; any item event also the
-# five item fields of the field rule). `migrated` may ride on any event; `source` on item.added,
-# plan.imported and a migrated item event (an import's status event).
+# five item fields of the field rule). `migrated` and `key` may ride on any event; `source` on
+# item.added, plan.imported and a migrated item event (an import's status event).
 _ITEM_FIELDS = ("id", "chunk", "lane", "owner", "pr", "sha")
-ALLOWED = {name: set(REQUIRED[name]) | {"migrated"} for name in REQUIRED}
+ALLOWED = {name: set(REQUIRED[name]) | {"migrated", "key"} for name in REQUIRED}
 for _name in ALLOWED:
     if _name.startswith("item.") or _name == "pr.merged":
         ALLOWED[_name] |= set(_ITEM_FIELDS)
@@ -763,65 +974,6 @@ def _line(rec):
     return line
 
 
-class _State:
-    """A task's log as read under the plan's lock and the plan it replays to, advanced record by
-    record as a write adds its own (so each is checked against the state the ones before leave)."""
-
-    def __init__(self, records, task):
-        self.task = task
-        self.records = list(records)
-        self.plan = new_plan(task)
-        self.items = self.plan["items"]   # a dict, id -> item, while the state lives
-        for r in self.records:
-            _step(self.plan, self.items, r, task)
-
-    def add(self, rec):
-        self.records.append(rec)
-        _step(self.plan, self.items, rec, self.task)
-
-    def mine(self, event):
-        """This task's records named `event`, with their positions."""
-        return [(n, r) for n, r in enumerate(self.records)
-                if r.get("event") == event and r.get("task") == self.task]
-
-    def next_id(self, parent):
-        """The next free id under `parent` (None: the top level): one past the highest last part
-        among every child ever added, dropped ones included."""
-        prefix = f"{parent}." if parent else ""
-        last = [int(i[len(prefix):]) for i in self.items
-                if i.startswith(prefix) and "." not in i[len(prefix):]]
-        return f"{prefix}{max(last, default=0) + 1}"
-
-    def started_since_handout(self, item_id):
-        """After the item's last item.handed_out, the log holds an item.started for it, or a
-        migrated item.ready / item.blocked / item.decision (schema.md, item.answered)."""
-        started = False
-        for r in self.records:
-            if r.get("task") != self.task or r.get("id") != item_id:
-                continue
-            name = r.get("event")
-            if name == "item.handed_out":
-                started = False
-            elif name == "item.started" or (r.get("migrated") is True and name in
-                                            ("item.ready", "item.blocked", "item.decision")):
-                started = True
-        return started
-
-    def reaches(self, start, goal, edges):
-        """True when `goal` is reachable from `start` along deps (`edges` overrides some)."""
-        seen, todo = set(), [start]
-        while todo:
-            cur = todo.pop()
-            if cur == goal:
-                return True
-            if cur in seen:
-                continue
-            seen.add(cur)
-            item = self.items.get(cur)
-            todo.extend(edges.get(cur, item["deps"] if item else []))
-        return False
-
-
 def _check(state, rec, imported=False):
     """Refuse `rec` when the writer's rules (schema.md, "Transitions" and "Ids") do not allow it
     in `state`. Migrated records are exempt. `imported`: an item.added of an import, whose id
@@ -864,7 +1016,7 @@ def _check(state, rec, imported=False):
     if name == "item.answered":
         item = items[item_id]
         if (item["chunk"] is not None and item["lane"] is not None
-                and not state.started_since_handout(item_id)):
+                and item_id not in state.started):
             raise Refused("not started", f"{item_id} was not started since its hand-out: "
                                          f"answer it with item.handed_out")
     elif name == "item.dropped":
@@ -902,34 +1054,84 @@ def _task_paths(repo, task, home):
     return tdir, tdir / "events.jsonl", tdir / "plan.json"
 
 
-def _snapshot(events_file, plan_file, task):
-    """Replay the whole log and write plan.json when its bytes differ. The caller holds the lock."""
-    records, _ = read_events(events_file)
-    plan = replay(records, task)
-    text = dump_plan(plan)
+def _load_state(events_file, plan_file, task, full=False):
+    """(state, plan.json's bytes as read or None): the state of the log, read from plan.json and
+    the log's bytes after the offset it records, or by a full replay when plan.json cannot be
+    gone on from (missing, unreadable, of another shape, another task, a segment this writer
+    does not know: _State.from_plan) or no longer describes the log (offset-mismatched: the
+    file is shorter than the offset, the byte before the offset is not a newline, or the
+    LOG_WINDOW bytes before it hash to another value — a log truncated, rewritten or replaced).
+    `full`: replay in full whatever plan.json holds (rebuild). The state's `log` is where the
+    read ended; `from_snapshot` and `tail_records` say how it was read. Writes nothing."""
     try:
-        if pathlib.Path(plan_file).read_bytes() == text.encode("ascii"):
-            return plan
+        raw = pathlib.Path(plan_file).read_bytes()
     except OSError:
-        pass
-    write_atomic(plan_file, text)
+        raw = None
+    st = None
+    if raw is not None and not full:
+        try:
+            plan = parse_json(raw.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
+            plan = None
+        if (isinstance(plan, dict) and is_schema1(plan) and isinstance(plan.get("log"), dict)
+                and _sealed(raw, plan["log"].get("plan"))):   # not edited since dump_plan wrote it
+            st = _State.from_plan(plan, task)
+    start = 0
+    if st is not None:
+        off = st.log["offset"]
+        start = max(0, off - LOG_WINDOW)
+        data = _read_from(events_file, start)
+        head = data[:off - start]
+        if (len(head) != off - start or (off and not head.endswith(b"\n"))
+                or hashlib.sha256(head).hexdigest() != st.log["tail"]):
+            st = None   # offset-mismatched: replay in full
+    if st is None:
+        start, data, p = 0, _read_from(events_file, 0), 0
+        st = _State(task)
+    else:
+        p = off - start
+        st.from_snapshot, st.snapshot_offset = True, off
+    records, _stats, end = _parse_lines(data[p:] if p else data)
+    for r in records:
+        st.add(r)
+    st.tail_records = len(records)
+    st.log = _position(data, start, p + end)
+    return st, raw
+
+
+def _snapshot(events_file, plan_file, task, full=False):
+    """Bring plan.json up to the log (incrementally, unless `full`) and write it when its bytes
+    differ. The caller holds the lock. Returns the plan."""
+    st, raw = _load_state(events_file, plan_file, task, full)
+    plan = st.to_plan()
+    text = dump_plan(plan)
+    if raw != text.encode("ascii"):
+        write_atomic(plan_file, text)
     return plan
 
 
+class _Duplicate(Exception):
+    """A record whose idempotency key the log already holds: the write appends nothing."""
+
+
 def _write(repo, task, home, decide):
-    """The one write path. Under the plan's lock: read the log and replay it; `decide(ctx)` puts
-    the records to append (each checked against the state the ones before it leave); all their
-    lines are built (and their length checked) before the first is appended; then the whole log
-    is replayed again and plan.json written. A refusal appends nothing; plan.json is brought up
-    to date either way, which repairs a writer that died between its append and its snapshot.
-    Returns (records appended, plan)."""
+    """The one write path. Under the plan's lock: the state of the log (plan.json and the log's
+    bytes after its offset, or a full replay: _load_state); `decide(ctx)` puts the records to
+    append (each checked against the state the ones before it leave); all their lines are built
+    (and their length checked) before the first is appended; then the log after the offset is
+    read again and plan.json written. A refusal appends nothing; plan.json is brought up to date
+    either way, which repairs a writer that died between its append and its snapshot. A record
+    whose key the log holds (_Duplicate) appends nothing either. Returns (records appended, or
+    None for a duplicate; plan)."""
     tdir, events_file, plan_file = _task_paths(repo, task, home)
     with file_lock(plan_file):
         try:
-            records, _ = read_events(events_file)
-            ctx = _Ctx(tdir, task, _State(records, task))
-            decide(ctx)
-            for line in [_line(r) for r in ctx.out]:
+            ctx = _Ctx(tdir, task, _load_state(events_file, plan_file, task)[0])
+            try:
+                decide(ctx)
+            except _Duplicate:
+                ctx.out = None
+            for line in [_line(r) for r in ctx.out or ()]:
                 append_line(events_file, line)
         except BaseException:
             try:   # repair the snapshot all the same; the refusal (or error) in flight wins
@@ -960,18 +1162,30 @@ class _Ctx:
     def __init__(self, tdir, task, state):
         self.tdir, self.task, self.state, self.out = tdir, task, state, []
 
-    def put(self, rec, imported=False):
-        """Check `rec` against the state, stamp it and queue it. `imported`: put by an import,
-        the only writer here of plan.imported, a sourced item.added and migrated records; any
-        other caller (emit, add, set_status) is refused them, as they skip the writer's rules."""
+    def check_key(self, key):
+        """Raise _Duplicate when `key` (None: no key) is already in the log or in this write."""
+        if key is not None and key in self.state.keys:
+            raise _Duplicate(key)
+
+    def put(self, rec, imported=False, skip_duplicate=False):
+        """Check `rec` against the state, stamp it and queue it; True when queued. `imported`:
+        put by an import, the only writer here of plan.imported, a sourced item.added and
+        migrated records; any other caller (emit, add, set_status) is refused them, as they skip
+        the writer's rules. A record whose `key` the log (or this write) already holds is not
+        queued: it raises _Duplicate (the whole write appends nothing), or with `skip_duplicate`
+        (a migration's records, each keyed) it is passed over and put returns False."""
         if not imported and (rec["event"] == "plan.imported" or "migrated" in rec
                              or (rec["event"] == "item.added" and "source" in rec)):
             raise Refused("bad field", f"{rec['event']}: plan.imported, a sourced item.added and "
                                        f"migrated records are written only by an import")
+        if skip_duplicate and rec.get("key") in self.state.keys:
+            return False
+        self.check_key(rec.get("key"))
         rec = dict(rec, ts=now())
         _check(self.state, rec, imported)
         self.state.add(rec)
         self.out.append(rec)
+        return True
 
     def ensure_imported(self, session, role, checklist=None, later=False):
         """The import rule (schema.md, "An unfinished import"): a log without a plan.imported,
@@ -979,10 +1193,8 @@ class _Ctx:
         `checklist`, else the plan task.json names, else with no items. A task that ran before
         its log existed (it has chunk folders) is refused: it is migrated, not imported.
         `later`: a log already imported imports `checklist` again after its last plan.imported."""
-        done = self.state.mine("plan.imported")
-        after = done[-1][0] + 1 if done else 0
-        pending = [r for r in self.state.records[after:] if r.get("event") == "item.added"
-                   and r.get("task") == self.task and r.get("source") is not None]
+        done = self.state.plan["imported_at"] is not None   # a plan.imported of this task
+        pending = list(self.state.unfinished)
         if done and not pending:
             if later:
                 self.import_from(checklist, [], session, role)
@@ -1076,16 +1288,19 @@ class _Ctx:
 def emit(repo, task, event, session=None, role="user", home=None, **fields):
     """Append one event to the task's log and rewrite plan.json, under the plan's lock. The
     event is checked against the vocabulary (make_record) and, for an item or chunk event,
-    against the transition table and the id rules on the state replayed under that same lock,
-    so the order of the lines and the checks agree. A plan-changing event on a log not imported
+    against the transition table and the id rules on the state read under that same lock, so
+    the order of the lines and the checks agree. A plan-changing event on a log not imported
     yet finishes the import first. An item.added raises task.json's plan_version, as add does
     (inside the plan's lock, before the append). Refused("bad field") for what only an import or a
     migration writes: plan.imported, an item.added carrying a source, an event with `migrated`
     (exempt from every writer rule; _Ctx.put refuses them). Returns the record appended;
-    Refused for any rule it breaks, nothing appended."""
+    Refused for any rule it breaks, nothing appended. With `key` (an idempotency key) that a
+    record of the log already carries, it appends nothing, checks nothing else and returns
+    DUPLICATE: the same command run twice leaves one event."""
     rec = make_record(task, event, session, role, **fields)
 
     def decide(ctx):
+        ctx.check_key(rec.get("key"))   # before any rule: a command done once is not refused
         if _plan_changing(rec) and rec.get("migrated") is not True:
             ctx.ensure_imported(session, role)
         ctx.put(rec)
@@ -1094,25 +1309,29 @@ def emit(repo, task, event, session=None, role="user", home=None, **fields):
                 _line(r)
             bump_plan_version(repo, task, home)
     out, _ = _write(repo, task, home, decide)
-    return out[-1]
+    return DUPLICATE if out is None else out[-1]
 
 
 def rebuild(repo, task, home=None):
-    """Replay the log under the plan's lock and write plan.json if it differs; returns the plan.
-    What every writer does after its append, without an append."""
-    return _write(repo, task, home, lambda ctx: None)[1]
+    """Replay the whole log under the plan's lock, whatever plan.json holds, and write plan.json
+    if it differs; returns the plan. The repair after a hand edit of the log (one that keeps its
+    end, which the offset check cannot see)."""
+    _tdir, events_file, plan_file = _task_paths(repo, task, home)
+    with file_lock(plan_file):
+        return _snapshot(events_file, plan_file, task, full=True)
 
 
 def current_plan(repo, task, home=None):
-    """(plan, "snapshot") when plan.json is current (its "events" equals the log's record count),
-    else (the log's replay, "replayed"). It writes nothing: the next writer (or rebuild) rewrites
-    a stale snapshot."""
+    """(plan, "snapshot") when plan.json is current (the log holds no record after the offset
+    it records), else (plan, "replayed"): plan.json with the log's records after its offset
+    applied in memory, or the whole log replayed when plan.json cannot be gone on from or no
+    longer describes the log (_load_state). Either way the plan is what plan.json holds after
+    the next write's snapshot. It takes no lock and writes nothing: the next writer (or
+    rebuild) rewrites a stale snapshot."""
     tdir = task_dir(repo, task, home)
-    records, _ = read_events(tdir / "events.jsonl")
-    plan, _why = load_plan(tdir / "plan.json")
-    if plan is not None and plan["events"] == len(records):
-        return plan, "snapshot"
-    return replay(records, task), "replayed"
+    st, _raw = _load_state(tdir / "events.jsonl", tdir / "plan.json", task)
+    current = st.from_snapshot and st.log["offset"] == st.snapshot_offset   # nothing after it
+    return st.to_plan(), "snapshot" if current else "replayed"
 
 
 MARK_EVENT = {" ": None, "~": "item.handed_out", ">": "item.ready", "x": "item.merged",
@@ -1214,34 +1433,38 @@ def import_plan(repo, task, checklist_path, session=None, role="user", home=None
     Refused("already imported") once the log holds a plan.imported with a source: a task imports
     one checklist (one whose only plan.imported has no items can still import). Returns the plan."""
     def decide(ctx):
-        for _n, r in ctx.state.mine("plan.imported"):
-            if r.get("source") is not None:
-                raise Refused("already imported", f"{task} imported {r['source']}")
+        if ctx.state.imported_source is not None:
+            raise Refused("already imported", f"{task} imported {ctx.state.imported_source}")
         ctx.ensure_imported(session, role, checklist=checklist_path, later=True)
     return _write(repo, task, home, decide)[1]
 
 
-def add(repo, task, parent, title, deps=(), session=None, role="user", home=None):
+def add(repo, task, parent, title, deps=(), session=None, role="user", home=None, key=None):
     """Add an item under `parent` (None or "": the top level) with the next free id there, and
     raise task.json's plan_version (bump_plan_version) inside the plan's lock, after every check
     and before the append: a refusal (a bad task.json, its lock not free) appends nothing, and a
     crash in between leaves at most a raised plan_version without its item. Refused when the
     parent is missing or final, a dep is missing, dropped or would close a cycle, or the title is
-    empty, holds a line break or is too long. Returns the new id."""
+    empty, holds a line break or is too long. Returns the new id. With `key` (an idempotency
+    key) that a record of the log already carries, it adds nothing, raises nothing and returns
+    DUPLICATE."""
     parent = parent or None
     if parent is not None and not _id(parent):
         raise Refused("bad field", f"parent {parent!r}")
+    if key is not None and not _key(key):
+        raise Refused("bad field", f"key {key!r}")
     deps = list(deps or [])
 
     def decide(ctx):
+        ctx.check_key(key)
         ctx.ensure_imported(session, role)
         ctx.put(make_record(task, "item.added", session, role, id=ctx.state.next_id(parent),
-                            title=title, parent=parent, deps=deps or None))
+                            title=title, parent=parent, deps=deps or None, key=key))
         for rec in ctx.out:
             _line(rec)   # every refusal before the bump
         bump_plan_version(repo, task, home)
     out, _ = _write(repo, task, home, decide)
-    return out[-1]["id"]
+    return DUPLICATE if out is None else out[-1]["id"]
 
 
 def bump_plan_version(repo, task, home=None):
@@ -1272,14 +1495,18 @@ def set_status(repo, task, item_id, status, session=None, role="user", home=None
     dropped. `fields` ride on the event (chunk, lane, owner, pr, sha, attempt); handed_out takes
     chunk and lane, ready pr and sha, merged pr from the item when not given; item.started gets
     the next attempt. Refused("bad field") for "pending" (no return to pending) or another name,
-    and every refusal of emit. Returns the record appended."""
+    and every refusal of emit. Returns the record appended; DUPLICATE, with nothing appended and
+    nothing else checked, when `key` (in `fields`) is a key a record of the log carries."""
     if "id" in fields:
         raise Refused("bad field", "id: the item is the third argument")
     if status not in STATUS_EVENT:
         raise Refused("bad field", f"status {status!r}" + (": there is no return to pending"
                                                           if status == "pending" else ""))
+    if fields.get("key") is not None and not _key(fields["key"]):
+        raise Refused("bad field", f"key {fields['key']!r}")
 
     def decide(ctx):
+        ctx.check_key(fields.get("key"))
         ctx.ensure_imported(session, role)
         item = ctx.state.items.get(item_id)
         if item is None:
@@ -1288,14 +1515,14 @@ def set_status(repo, task, item_id, status, session=None, role="user", home=None
         if status == "working" and item["status"] in ("blocked", "decision"):
             event = "item.answered"
         elif event == "item.started" and extra.get("attempt") is None:
-            extra["attempt"] = 1 + sum(1 for _n, r in ctx.state.mine("item.started")
-                                       if r.get("id") == item_id)
+            extra["attempt"] = 1 + ctx.state.attempts.get(item_id, 0)
         for key in {"item.handed_out": ("chunk", "lane"), "item.ready": ("pr", "sha"),
                     "item.merged": ("pr",)}.get(event, ()):
             if extra.get(key) is None and item[key] is not None:
                 extra[key] = item[key]
         ctx.put(make_record(task, event, session, role, id=item_id, **extra))
-    return _write(repo, task, home, decide)[0][-1]
+    out, _ = _write(repo, task, home, decide)
+    return DUPLICATE if out is None else out[-1]
 
 
 # ---------------------------------------------------------------- CLI
@@ -1306,7 +1533,7 @@ def _out(text):
 
 
 USAGE = ("USAGE lipok_state.py replay EVENTS [--task T] | events EVENTS | plan PLAN | sessions"
-         " | import R T FILE | add R T PARENT TITLE [DEPS] | set R T ID STATUS [k=v ...]"
+         " | import R T FILE | add R T PARENT TITLE [DEPS] [key=K] | set R T ID STATUS [k=v ...]"
          " | emit R T EVENT [k=v ...] | rebuild R T")
 _INT_FIELDS = ("pr", "attempt", "items")
 
@@ -1338,9 +1565,11 @@ def _write_cmd(cmd, rest):
     if cmd == "import" and len(rest) == 1:
         plan = import_plan(repo, task, rest[0])
         print(f"IMPORTED items={len(plan['items'])}")
-    elif cmd == "add" and len(rest) in (2, 3):
+    elif cmd == "add" and len(rest) in (2, 3, 4) and (len(rest) < 4 or rest[3].startswith("key=")):
+        key = rest.pop()[4:] if len(rest) > 2 and rest[-1].startswith("key=") else None
         deps = [d for d in rest[2].split(",") if d] if len(rest) == 3 else []
-        print(f"ADDED {add(repo, task, None if rest[0] == '-' else rest[0], rest[1], deps)}")
+        new = add(repo, task, None if rest[0] == '-' else rest[0], rest[1], deps, key=key)
+        print(f"DUPLICATE key={key}" if new == DUPLICATE else f"ADDED {new}")
     elif cmd in ("set", "emit") and len(rest) >= (2 if cmd == "set" else 1):
         head = 2 if cmd == "set" else 1
         fields = _pairs(rest[head:])
@@ -1350,10 +1579,12 @@ def _write_cmd(cmd, rest):
         session, role = fields.pop("session", None), fields.pop("role", "user")
         if cmd == "set":
             rec = set_status(repo, task, rest[0], rest[1], session=session, role=role, **fields)
-            print(f"SET {rest[0]} {rest[1]} ({rec['event']})")
+            print(f"DUPLICATE key={fields['key']}" if rec == DUPLICATE
+                  else f"SET {rest[0]} {rest[1]} ({rec['event']})")
         else:
             rec = emit(repo, task, rest[0], session=session, role=role, **fields)
-            print(f"EMITTED {rec['event']}")
+            print(f"DUPLICATE key={fields['key']}" if rec == DUPLICATE
+                  else f"EMITTED {rec['event']}")
     elif cmd == "rebuild" and not rest:
         print(f"REBUILT events={rebuild(repo, task)['events']}")
     else:
@@ -1388,21 +1619,21 @@ def main(argv):
                     return 1
                 print(f"PLAN items={len(plan['items'])}")
                 return 0
+            if cmd == "replay":
+                if task is None:   # the log's own folder names its task, as task_dir lays it out
+                    task = pathlib.Path(path).resolve().parent.name
+                    if not TASK_RE.fullmatch(task):
+                        print("USAGE replay: the log's folder is not t<n>; name the task with --task T")
+                        return 2
+                _out(dump_plan(replay_log(path, task)))   # with its position: plan.json's bytes
+                return 0
             records, stats = read_events(path)
         except OSError as e:
             _out(f"ERROR cannot read {path}: {e}\n")
             return 1
-        if cmd == "replay":
-            if task is None:   # the log's own folder names its task, as task_dir lays it out
-                task = pathlib.Path(path).resolve().parent.name
-                if not TASK_RE.fullmatch(task):
-                    print("USAGE replay: the log's folder is not t<n>; name the task with --task T")
-                    return 2
-            _out(dump_plan(replay(records, task)))
-        else:
-            print("EVENTS " + " ".join(f"{k}={stats[k]}" for k in
-                                       ("lines", "records", "blank", "invalid", "other_schema", "torn",
-                                        "glued")))
+        print("EVENTS " + " ".join(f"{k}={stats[k]}" for k in
+                                   ("lines", "records", "blank", "invalid", "other_schema", "torn",
+                                    "glued")))
         return 0
     if argv == ["sessions"]:
         try:

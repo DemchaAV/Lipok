@@ -86,7 +86,27 @@
       "title": "Benchmarks"
     }
   ],
+  "keys": [],
+  "log": {
+    "offset": 4421,
+    "plan": "041449faeee96c4436a4de5e4a9fe52d2e681a22217e7464250e3fac358668ee",
+    "rules": 1,
+    "segment": 0,
+    "tail": "282add732cdf5ca1a7b827e97107d98b07f7cfaff6a3f336fda96ccffbbe37ac"
+  },
   "schema": 1,
   "task": "t1",
-  "unknown": 1
+  "unknown": 1,
+  "writer": {
+    "attempts": {
+      "1": 1,
+      "99": 1
+    },
+    "imported_source": "PLAN.md",
+    "started": [
+      "1",
+      "99"
+    ],
+    "unfinished_import": []
+  }
 }

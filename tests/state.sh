@@ -13,8 +13,13 @@
 # event from every status against the transition table written out; set_status; the vocabulary
 # and field checks; item.edited and cycles; chunks; the snapshot repaired after a writer died
 # between append and snapshot; one lock with lipok.py's file_lock, both ways; two processes
-# writing one task at once beside lipok.py task-set; emit's time on a 5000-event log (printed
-# as a TIMING line before the result); the write CLI.
+# writing one task at once beside lipok.py task-set; emit's cost on a 5000- and a 50000-event
+# log: the log bytes it reads (the new ones only) and its time beside a full replay's (printed
+# as TIMING lines before the result); idempotency keys (the same command twice leaves one event,
+# two processes running the same keyed commands, a migration's keyed records run twice);
+# plan.json built from its offset against a full replay, byte for byte, after a torn tail and a
+# crash between append and snapshot, and a full replay whenever the snapshot is missing, of
+# another shape or no longer describes the log (offset-mismatched); the write CLI.
 # The fixture log also holds events a writer refuses but replay applies (id `5` added after `3`,
 # not the next free id; `item.blocked` on item 2 and `item.decision` on item 3.1 while they are
 # `pending`): replay checks no writer rule, and these are not examples of legal transitions.
@@ -65,7 +70,7 @@ def write(p, lines):
 if check == "top-imports":
     # Windows-only modules and lipok.py only inside a function body: the module loads anywhere.
     import ast
-    allowed = {"contextlib", "datetime", "json", "os", "pathlib", "re", "sys", "tempfile", "time"}
+    allowed = {"contextlib", "datetime", "hashlib", "json", "os", "pathlib", "re", "sys", "tempfile", "time"}
     tree = ast.parse(open(path, encoding="utf-8").read())
     for node in tree.body:
         if isinstance(node, ast.Import):
@@ -97,6 +102,12 @@ elif check == "fixture-plan":
     assert (plan["events"], plan["applied"], plan["ignored"], plan["unknown"], plan["task"]) == (29, 17, 5, 1, "t1"), plan
     # the committed file is the canonical text of what it holds
     assert m.dump_plan(plan).encode("ascii") == open(args[0], "rb").read()
+    # the log position: up to the last newline (the torn last line is not applied), segment 0
+    data = open(os.path.join(os.path.dirname(args[0]), "events.jsonl"), "rb").read()
+    end = data.rfind(b"\n") + 1
+    assert end < len(data) and plan["log"]["offset"] == end and plan["log"]["segment"] == 0, plan["log"]
+    assert plan["log"]["tail"] == __import__("hashlib").sha256(data[end - m.LOG_WINDOW:end]).hexdigest()
+    assert plan["keys"] == [] and plan["writer"]["imported_source"] == "PLAN.md", plan["writer"]
 elif check == "unknown-fields":
     plain = BASE + [ev("item.started", id="1"), ev("item.ready", id="1", pr=3, sha="a1")]
     extra = [dict(r, zzz={"deep": [1, None]}, mood="x") for r in plain]
@@ -264,7 +275,9 @@ elif check == "ignored":
     for b in bad:
         p = R(BASE + [b])
         assert p["ignored"] == 1 and p["applied"] == 3, (b, p)
-        assert m.dump_plan(dict(p, ignored=0, events=3)) == base, b
+        # "writer" counts what the writer's rules read, applied or not (an item.started is an
+        # attempt whatever replay made of it), so it is left out of this comparison
+        assert m.dump_plan(dict(p, ignored=0, events=3, writer=R(BASE)["writer"])) == base, b
     # an event with no task is ignored, wherever it stands
     p = R([ev("item.added", id="9", title="x", task=None)] + BASE)
     assert (p["ignored"], p["applied"], p["task"]) == (1, 3, "t1") and [i["id"] for i in p["items"]] == ["1", "2", "2.1"], p
@@ -292,7 +305,11 @@ elif check == "deterministic":
     first = m.dump_plan(R(m.read_events(args[1])[0]))
     shutil.copyfile(args[1], os.path.join(d, "copy.jsonl"))
     again = m.dump_plan(R(m.read_events(os.path.join(d, "copy.jsonl"))[0]))
-    assert first == again == open(args[2], "rb").read().decode("ascii")
+    assert first == again and json.loads(first)["log"] is None   # records alone have no position
+    # the log file replayed with its position is the committed plan.json, from a copy too
+    full = m.dump_plan(m.replay_log(args[1], "t1"))
+    assert full == m.dump_plan(m.replay_log(os.path.join(d, "copy.jsonl"), "t1")) ==         open(args[2], "rb").read().decode("ascii")
+    assert json.loads(full) == dict(json.loads(first), log=json.loads(full)["log"])
     assert first.endswith("}\n") and "\r" not in first and first.isascii()
     # the order of keys inside a record and of deps does not matter
     a = BASE + [ev("item.added", id="3", title="Zé\ud800", deps=["2", "1", "2"])]
@@ -483,12 +500,14 @@ def log(home, task="t1"):
 
 
 def same(home, task="t1"):
-    """plan.json is byte for byte the replay of the whole log."""
-    recs, _ = m.read_events(m.events_path(REPO, task, home))
-    want = m.dump_plan(m.replay(recs, task)).encode("ascii")
+    """plan.json is byte for byte the full replay of the whole log, its position included
+    (replay_log), whichever way the writer built it (incrementally, as a rule)."""
+    want = m.dump_plan(m.replay_log(m.events_path(REPO, task, home), task)).encode("ascii")
     got = open(m.plan_path(REPO, task, home), "rb").read()
     assert got == want, "plan.json is not the replay of the log"
-    return json.loads(got)
+    plan = json.loads(got)
+    del plan["log"]["plan"]   # the seal is the file's (dump_plan); a plan the API returns has none
+    return plan
 
 
 H = None   # the home of the check running: refused() reads its t1 log
@@ -1146,7 +1165,253 @@ elif check == "concurrent":   # <work dir> <lipok_state.py source>
     data = json.loads(open(os.path.join(td, "task.json"), encoding="utf-8").read())
     assert (data["plan_version"], data["item_profile"]) == (1 + 2 * n, f"v{n - 1}"), data
     assert sorted(os.listdir(td)) == ["events.jsonl", "plan.json", "task.json"], os.listdir(td)
-elif check == "cost":   # <work dir> <timing file>: emit on a 5000-event log
+elif check == "keys":   # <work dir>: idempotency keys
+    home = os.path.join(args[0], "keys")
+    H = home
+    fresh(home)
+    m.add(REPO, "t1", None, "One", home=home)
+    # the same command twice leaves one event: emit, set_status and add
+    first = emit(home, "gate.passed", verdict="PASS", key="gate:1")
+    assert first["key"] == "gate:1"
+    before = log(home)
+    assert emit(home, "gate.passed", verdict="PASS", key="gate:1") == m.DUPLICATE
+    assert log(home) == before
+    assert m.set_status(REPO, "t1", "1", "merged", pr=32, key="book:32", home=home)["event"] == "item.merged"
+    before = log(home)
+    # a duplicate is not checked against the rules: merged -> merged would be a transition refusal
+    assert m.set_status(REPO, "t1", "1", "merged", pr=32, key="book:32", home=home) == m.DUPLICATE
+    # ... nor checked against anything else: a taken key on an id the plan does not have
+    assert m.set_status(REPO, "t1", "77", "dropped", key="book:32", home=home) == m.DUPLICATE
+    assert emit(home, "item.dropped", id="77", key="book:32") == m.DUPLICATE
+    assert log(home) == before
+    assert m.add(REPO, "t1", None, "Two", key="add:two", home=home) == "2"
+    assert m.add(REPO, "t1", None, "Two", key="add:two", home=home) == m.DUPLICATE
+    assert [i["id"] for i in same(home)["items"]] == ["1", "2"]
+    # a key names one command, whatever event carries it
+    assert emit(home, "item.blocked", id="2", key="gate:1") == m.DUPLICATE
+    # a refused event takes no key: the command can run again once it is allowed
+    refused("transition", emit, home, "item.blocked", id="2", key="block:2")
+    emit(home, "item.handed_out", id="2", chunk="K1", lane=1)
+    assert emit(home, "item.blocked", id="2", key="block:2")["event"] == "item.blocked"
+    # a key a writer appended before it died (no snapshot) is found in the log after the offset
+    ev = {"schema": 1, "ts": CLOCK, "event": "gate.failed", "task": "t1", "session": None, "role": "user",
+          "verdict": "FAIL", "key": "gate:crashed"}
+    m.append_line(m.events_path(REPO, "t1", home), json.dumps(ev))
+    before = log(home)
+    assert emit(home, "gate.failed", verdict="FAIL", key="gate:crashed") == m.DUPLICATE
+    assert log(home) == before
+    # ... and a key of another task's record (a stray line) is not this task's
+    m.append_line(m.events_path(REPO, "t1", home), json.dumps(dict(ev, task="t2", key="gate:t2")))
+    assert emit(home, "gate.failed", verdict="FAIL", key="gate:t2")["key"] == "gate:t2"
+    plan = same(home)
+    assert plan["keys"] == sorted(["gate:1", "book:32", "add:two", "block:2", "gate:crashed", "gate:t2"]), plan["keys"]
+    recs, _ = m.read_events(m.events_path(REPO, "t1", home))
+    mine = [r["key"] for r in recs if r.get("task") == "t1" and "key" in r]
+    assert sorted(mine) == plan["keys"], mine   # each key once in the log
+    # keys: 1 to 200 printable ASCII characters, no space; refused before anything is read
+    for bad in ("", "a b", "x" * 201, "\u00e9", "tab\tkey", 5, True, ["k"]):
+        refused("bad field", emit, home, "gate.passed", verdict="x", key=bad)
+        refused("bad field", m.add, REPO, "t1", None, "X", key=bad, home=home)
+        refused("bad field", m.set_status, REPO, "t1", "2", "dropped", key=bad, home=home)
+    long_key = "k:" + "x" * 198
+    assert emit(home, "gate.passed", verdict="x", key=long_key)["key"] == long_key
+    assert emit(home, "gate.passed", verdict="x", key=long_key) == m.DUPLICATE
+    # a record line with a key stays within the line limit: refused as too long, never cut
+    refused("too long", m.add, REPO, "t1", None, "t" * 3800, key="k" * 200, home=home)
+    # a record whose key is not a key (a hand edit) is no key: replay passes over it
+    m.append_line(m.events_path(REPO, "t1", home), json.dumps(dict(ev, key="has space")))
+    assert "has space" not in m.rebuild(REPO, "t1", home)["keys"]
+    # migrate's case: keyed records of any type, run twice (a re-run, or racing a live command):
+    # each record whose key is in the log is passed over, the others written once
+    def migrate(ctx):
+        for n in ("1", "2"):
+            ctx.put(m.make_record("t1", "item.dropped", id=n, migrated=True, key=f"migrate:item.dropped:{n}"),
+                    imported=True, skip_duplicate=True)
+        ctx.put(m.make_record("t1", "chunk.done", chunk="K9", migrated=True, key="migrate:chunk.done:K9"),
+                imported=True, skip_duplicate=True)
+        ctx.put(m.make_record("t1", "gate.passed", verdict="x", migrated=True, key="gate:1"),
+                imported=True, skip_duplicate=True)   # a live command's key: passed over
+    out, _ = m._write(REPO, "t1", home, migrate)
+    assert [r["event"] for r in out] == ["item.dropped", "item.dropped", "chunk.done"], out
+    before = log(home)
+    out, _ = m._write(REPO, "t1", home, migrate)
+    assert out == [] and log(home) == before
+    it = items(same(home))
+    assert (it["1"]["status"], it["2"]["status"]) == ("dropped", "dropped")
+elif check == "key-worker":   # <home> <n>: add and emit n keyed commands, the same keys as the other
+    home, n = args[0], int(args[1])
+    for i in range(n):
+        m.add(REPO, "t1", None, f"item {i}", key=f"add:{i}", home=home)
+        m.emit(REPO, "t1", "gate.passed", verdict=f"v{i}", key=f"gate:{i}", home=home)
+elif check == "keys-concurrent":   # <work dir>: two processes run the same keyed commands
+    home = os.path.join(args[0], "keys-concurrent")
+    H = home
+    fresh(home)
+    n = 30
+    me = [sys.executable, "-I", os.path.abspath(__file__), path]
+    procs = [subprocess.Popen(me + ["key-worker", home, str(n)]) for _ in range(2)]
+    assert [p.wait() for p in procs] == [0, 0]
+    plan = same(home)
+    recs, st = m.read_events(m.events_path(REPO, "t1", home))
+    keys = [r["key"] for r in recs if "key" in r]
+    assert len(keys) == len(set(keys)) == 2 * n, len(keys)   # each key appended once
+    assert st["records"] == st["lines"] == 1 + 2 * n and st["glued"] == st["torn"] == 0, st
+    assert sorted(i["title"] for i in plan["items"]) == sorted(f"item {i}" for i in range(n))
+    assert len(plan["keys"]) == 2 * n
+elif check == "incremental":   # <work dir>: plan.json from its offset == a full replay, and when not
+    home = os.path.join(args[0], "incremental")
+    H = home
+    fresh(home)
+    reads = []
+    orig = m._read_from
+
+    def spy(p, start):
+        data = orig(p, start)
+        reads.append((start, len(data)))
+        return data
+    m._read_from = spy
+    m.add(REPO, "t1", None, "One", home=home)
+    lines = [json.dumps({"schema": 1, "ts": CLOCK, "event": "gate.passed", "task": "t1", "session": None,
+                         "role": "user", "verdict": f"v{i}"}) for i in range(300)]
+    with open(m.events_path(REPO, "t1", home), "ab") as f:
+        f.write(("\n".join(lines) + "\n").encode())
+    m.rebuild(REPO, "t1", home)
+    size = os.path.getsize(m.events_path(REPO, "t1", home))
+    pp = m.plan_path(REPO, "t1", home)
+
+    def incremental(fn, *a, **kw):
+        """fn reads only the log after plan.json's offset (and the window before it), never from 0."""
+        reads.clear()
+        out = fn(*a, **kw)
+        assert reads and all(s > 0 for s, _n in reads), reads
+        return out
+
+    def full(fn, *a, **kw):
+        """fn replays the log from its first byte."""
+        reads.clear()
+        out = fn(*a, **kw)
+        assert any(s == 0 and n >= size for s, n in reads), reads
+        return out
+
+    def plan_text():
+        return open(pp, "rb").read()
+    # a plain write: only the bytes after the offset are read, and the snapshot is the full replay
+    incremental(emit, home, "item.started", id="1", attempt=1)
+    assert all(n < 1024 for _s, n in reads), reads
+    same(home)
+    for k in range(5):
+        incremental(emit, home, "gate.passed", verdict=f"w{k}")
+        same(home)
+    assert incremental(m.current_plan, REPO, "t1", home)[1] == "snapshot"
+    # a crash between append and snapshot: the reader applies the tail in memory, the writer too
+    m.append_line(m.events_path(REPO, "t1", home), json.dumps(
+        {"schema": 1, "ts": CLOCK, "event": "item.blocked", "task": "t1", "session": None, "role": "user", "id": "1"}))
+    plan, how = incremental(m.current_plan, REPO, "t1", home)
+    assert how == "replayed" and plan == m.replay_log(m.events_path(REPO, "t1", home), "t1")
+    assert plan["items"][0]["status"] == "blocked"
+    incremental(emit, home, "item.answered", id="1")
+    same(home)
+    # a torn tail: not applied (the offset stops before it); the next record is glued onto it
+    with open(m.events_path(REPO, "t1", home), "ab") as f:
+        f.write(b'{"schema":1,"ts":"2026-12-01T09:00:00Z","event":"gate.pa')
+    assert incremental(m.current_plan, REPO, "t1", home)[1] == "snapshot"
+    incremental(emit, home, "gate.passed", verdict="after torn")
+    recs, st = m.read_events(m.events_path(REPO, "t1", home))
+    assert st["glued"] == 1 and recs[-1]["verdict"] == "after torn"
+    same(home)
+    # a torn tail and then a writer that died after its append: glued, applied from the offset
+    with open(m.events_path(REPO, "t1", home), "ab") as f:
+        f.write(b'{"schema":1,"ts":"2026-')
+    m.append_line(m.events_path(REPO, "t1", home), json.dumps(
+        {"schema": 1, "ts": CLOCK, "event": "item.blocked", "task": "t1", "session": None, "role": "user", "id": "1"}))
+    incremental(emit, home, "item.answered", id="1")
+    same(home)
+    # a fragment that is a whole object without its newline: torn now, read back once glued
+    with open(m.events_path(REPO, "t1", home), "ab") as f:
+        f.write(json.dumps({"schema": 1, "ts": CLOCK, "event": "gate.failed", "task": "t1", "session": None,
+                            "role": "user", "verdict": "whole", "key": "whole:1"}).encode())
+    incremental(emit, home, "gate.passed", verdict="glued to a whole one")
+    assert "whole:1" in same(home)["keys"]
+    assert emit(home, "gate.failed", verdict="whole", key="whole:1") == m.DUPLICATE
+    # offset-mismatched: the snapshot no longer describes the log, so a full replay
+    data = open(m.events_path(REPO, "t1", home), "rb").read()
+    cut = data[:data.rstrip(b"\n").rfind(b"\n") + 1]   # the last line removed: shorter than the offset
+    open(m.events_path(REPO, "t1", home), "wb").write(cut)
+    assert full(m.current_plan, REPO, "t1", home)[1] == "replayed"
+    full(emit, home, "gate.passed", verdict="after a cut")
+    same(home)
+    data = open(m.events_path(REPO, "t1", home), "rb").read()   # the same length, its end rewritten
+    open(m.events_path(REPO, "t1", home), "wb").write(data[:-4] + b'Z"}\n' if data.endswith(b'"}\n') else data)
+    assert data != open(m.events_path(REPO, "t1", home), "rb").read()
+    full(emit, home, "gate.passed", verdict="after a rewrite")
+    same(home)
+    good = json.loads(plan_text())
+    for name, bad in (
+            ("an older writer's (no log)", {k: v for k, v in good.items() if k != "log"}),
+            ("no writer", {k: v for k, v in good.items() if k != "writer"}),
+            ("a writer without imported_source", dict(good, writer={k: v for k, v in good["writer"].items()
+                                                                     if k != "imported_source"})),
+            ("another segment", dict(good, log=dict(good["log"], segment=1))),
+            ("a segment that is not a number", dict(good, log=dict(good["log"], segment="0"))),
+            ("an offset past the end", dict(good, log=dict(good["log"], offset=good["log"]["offset"] + 10))),
+            ("an offset inside a line", dict(good, log=dict(good["log"], offset=good["log"]["offset"] - 3, tail=
+                __import__("hashlib").sha256(open(m.events_path(REPO, "t1", home), "rb").read()[
+                    good["log"]["offset"] - 67:good["log"]["offset"] - 3]).hexdigest()))),
+            ("a bad tail", dict(good, log=dict(good["log"], tail="0" * 64))),
+            ("another task", dict(good, task="t2")),
+            ("bad keys", dict(good, keys=["a b"])),
+            ("an item without its keys", dict(good, items=[{"id": "1"}])),
+            ("a bad attempts", dict(good, writer=dict(good["writer"], attempts={"1": 0}))),
+            ("older replay rules", dict(good, log=dict(good["log"], rules=0))),
+            ("a status replay never gives", dict(good, items=[dict(good["items"][0], status="bogus")])),
+            ("a parent that is not the id's", dict(good, items=[dict(good["items"][0], parent="9")]))):
+        open(pp, "w", encoding="utf-8", newline="\n").write(m.dump_plan(bad))   # sealed: the check named fails
+        full(emit, home, "gate.passed", verdict=name)
+        same(home)
+        incremental(emit, home, "gate.passed", verdict=name + ", then")   # rewritten: back to the offset
+        same(home)
+    # a hand edit of plan.json (its seal no longer holds): replayed in full, the edit undone
+    raw = plan_text()
+    open(pp, "wb").write(raw.replace(b'"title": "One"', b'"title": "HAND"', 1))
+    assert plan_text() != raw
+    full(m.current_plan, REPO, "t1", home)
+    full(emit, home, "gate.passed", verdict="after a hand edit")
+    assert items(same(home))["1"]["title"] == "One"
+    os.remove(pp)
+    full(m.current_plan, REPO, "t1", home)
+    full(emit, home, "gate.passed", verdict="no plan.json")
+    same(home)
+    # a hand edit that keeps the log's end is not seen by the offset check; rebuild replays in full
+    data = open(m.events_path(REPO, "t1", home), "rb").read()
+    assert data.count(b'"title":"One"') == 1
+    open(m.events_path(REPO, "t1", home), "wb").write(data.replace(b'"title":"One"', b'"title":"Uno"', 1))
+    assert items(json.loads(plan_text()))["1"]["title"] == "One"
+    full(m.rebuild, REPO, "t1", home)
+    assert items(same(home))["1"]["title"] == "Uno"
+    # the same writes into a home whose plan.json is removed before each: byte for byte the same
+    a, b = os.path.join(args[0], "inc-a"), os.path.join(args[0], "inc-b")
+    for h in (a, b):
+        fresh(h)
+    m.now = lambda: CLOCK
+    steps = [("add", None, "P"), ("add", "1", "C"), ("set", "1.1", "handed_out", {"chunk": "K1", "lane": 1}),
+             ("set", "1.1", "working", {}), ("emit", "gate.passed", {"verdict": "x", "key": "g:1"}),
+             ("set", "1.1", "blocked", {}), ("set", "1.1", "working", {}), ("set", "1.1", "ready", {"pr": 3, "sha": "abc"}),
+             ("emit", "chunk.handed_out", {"chunk": "K1", "lane": 1}), ("set", "1.1", "merged", {"key": "book:3"}),
+             ("emit", "chunk.done", {"chunk": "K1"}), ("add", None, "Q")]
+    for step in steps:
+        for h in (a, b):
+            if h == b and os.path.exists(m.plan_path(REPO, "t1", h)):
+                os.remove(m.plan_path(REPO, "t1", h))
+            if step[0] == "add":
+                m.add(REPO, "t1", step[1], step[2], home=h)
+            elif step[0] == "set":
+                m.set_status(REPO, "t1", step[1], step[2], home=h, **step[3])
+            else:
+                m.emit(REPO, "t1", step[1], home=h, **step[2])
+        assert log(a) == log(b) and open(m.plan_path(REPO, "t1", a), "rb").read() == \
+            open(m.plan_path(REPO, "t1", b), "rb").read(), step
+        same(a)
+elif check == "cost":   # <work dir> <timing file>: emit reads the new bytes only, on 5k and 50k logs
     home = os.path.join(args[0], "cost")
     H = home
     fresh(home)
@@ -1160,24 +1425,58 @@ elif check == "cost":   # <work dir> <timing file>: emit on a 5000-event log
                      ("item.ready", {"pr": i, "sha": f"{i:07x}"}), ("item.merged", {"pr": i})):
             lines.append(dict({"schema": 1, "ts": CLOCK, "event": e, "task": "t1", "session": "s",
                                "role": "worker", "id": str(i)}, **f))
-    with open(m.events_path(REPO, "t1", home), "ab") as fh:
+    ep = m.events_path(REPO, "t1", home)
+    with open(ep, "ab") as fh:
         fh.write(b"".join(json.dumps(r).encode() + b"\n" for r in lines))
     m.add(REPO, "t1", None, "Last", home=home)
-    m.rebuild(REPO, "t1", home)
-    assert same(home)["events"] >= 5000
-    times = []
-    for k in range(5):
+    reads = []
+    orig = m._read_from
+
+    def spy(p, start):
+        data = orig(p, start)
+        reads.append((start, len(data)))
+        return data
+    m._read_from = spy
+
+    def measure(tag):
+        """Five emits and one add on the log as it is: their times, and the log bytes each read."""
         t0 = time.perf_counter()
-        emit(home, "gate.passed", verdict=f"run{k}")
-        times.append(time.perf_counter() - t0)
-    t0 = time.perf_counter()
-    m.add(REPO, "t1", "1001", "Sub", home=home)
-    t_add = time.perf_counter() - t0
-    events = same(home)["events"]
-    best, worst = min(times), max(times)
-    open(args[1], "w").write(f"TIMING emit on a {events}-event log: best {best * 1000:.0f} ms, "
-                             f"worst {worst * 1000:.0f} ms of 5; add {t_add * 1000:.0f} ms\n")
-    assert worst < 1.0 and t_add < 1.0, (times, t_add)
+        m.rebuild(REPO, "t1", home)   # the full replay every emit made before the offset
+        t_full = time.perf_counter() - t0
+        events = same(home)["events"]
+        times, worst_read = [], 0
+        for k in range(5):
+            reads.clear()
+            size = os.path.getsize(ep)
+            t0 = time.perf_counter()
+            emit(home, "gate.passed", verdict=f"{tag}{k}")
+            times.append(time.perf_counter() - t0)
+            new = os.path.getsize(ep) - size
+            # two reads (before and after the append), each the window before the offset and
+            # what follows it: the event's own line, never the log
+            assert len(reads) == 2 and all(s > 0 for s, _n in reads), reads
+            assert reads[0][1] == m.LOG_WINDOW and reads[1][1] == m.LOG_WINDOW + new, (reads, new)
+            worst_read = max(worst_read, sum(n for _s, n in reads))
+        reads.clear()
+        t0 = time.perf_counter()
+        m.add(REPO, "t1", "1001", f"Sub {tag}", home=home)
+        t_add = time.perf_counter() - t0
+        assert all(s > 0 for s, _n in reads), reads
+        same(home)
+        return events, os.path.getsize(ep), t_full, times, t_add, worst_read
+    small = measure("a")
+    with open(ep, "ab") as fh:   # 45000 more history lines: the log grows, the plan does not
+        fh.write(b"".join(json.dumps({"schema": 1, "ts": CLOCK, "event": "gate.passed", "task": "t1",
+                                      "session": "s", "role": "worker", "verdict": f"bulk{i}"}).encode() + b"\n"
+                          for i in range(45000)))
+    big = measure("b")
+    assert big[0] >= 50000 and small[0] >= 5000
+    with open(args[1], "w") as f:
+        for events, size, t_full, times, t_add, worst_read in (small, big):
+            f.write(f"TIMING emit on a {events}-event log ({size // 1024} KiB): best {min(times) * 1000:.0f} ms, "
+                    f"worst {max(times) * 1000:.0f} ms of 5, {worst_read} log bytes read; add {t_add * 1000:.0f} ms; "
+                    f"a full replay (rebuild) {t_full * 1000:.0f} ms\n")
+    assert max(small[3]) < 1.0 and max(big[3]) < 1.0 and small[4] < 1.0 and big[4] < 1.0, (small, big)
 elif check == "cli":   # <work dir> <fixtures dir>: the write commands from a shell
     w, fx = args
     home = os.path.join(w, "cli")
@@ -1191,10 +1490,15 @@ elif check == "cli":   # <work dir> <fixtures dir>: the write commands from a sh
         return r.returncode, r.stdout.strip().splitlines()[-1] if r.stdout.strip() else ""
     assert run("import", REPO, "t1", os.path.join(fx, "nested.md")) == (0, "IMPORTED items=9")
     assert run("add", REPO, "t1", "1.2", "Detail B3", "1.1") == (0, "ADDED 1.2.3")
-    assert run("add", REPO, "t1", "-", "Four") == (0, "ADDED 4")
+    assert run("add", REPO, "t1", "-", "Four", "key=add:four") == (0, "ADDED 4")
+    assert run("add", REPO, "t1", "-", "Four", "key=add:four") == (0, "DUPLICATE key=add:four")
+    assert run("add", REPO, "t1", "-", "Four", "", "x") [0] == 2
     assert run("set", REPO, "t1", "4", "handed_out", "chunk=K2", "lane=1") == (0, "SET 4 handed_out (item.handed_out)")
     assert run("set", REPO, "t1", "4", "working", "session=local_w1", "role=worker") == (0, "SET 4 working (item.started)")
-    assert run("emit", REPO, "t1", "item.ready", "id=4", "pr=12", "sha=abc") == (0, "EMITTED item.ready")
+    assert run("emit", REPO, "t1", "item.ready", "id=4", "pr=12", "sha=abc", "key=ready:4") == (0, "EMITTED item.ready")
+    assert run("emit", REPO, "t1", "item.ready", "id=4", "pr=12", "sha=abc", "key=ready:4") == (0, "DUPLICATE key=ready:4")
+    assert run("set", REPO, "t1", "4", "ready", "pr=12", "sha=abc", "key=ready:4") == (0, "DUPLICATE key=ready:4")
+    assert run("emit", REPO, "t1", "gate.passed", "verdict=x", "key=a b")[0] == 4
     assert run("emit", REPO, "t1", "item.edited", "id=4", "deps=1,2") == (0, "EMITTED item.edited")
     assert run("emit", REPO, "t1", "item.edited", "id=1", "deps=4") == (4, "REFUSED cycle: 1 -> 4 -> ... -> 1")
     assert run("set", REPO, "t1", "4", "pending") == (4, "REFUSED bad field: status 'pending': there is no return to pending")
@@ -1230,6 +1534,9 @@ t repair 0 "OK repair" -- "${W[@]}" repair "$T/w"
 t locks 0 "OK locks" -- "${W[@]}" locks "$T/w" "$PY"
 t concurrent 0 "OK concurrent" -- "${W[@]}" concurrent "$T/w" "$PY"
 t cost 0 "OK cost" -- "${W[@]}" cost "$T/w" "$T/timing.txt"
+t keys 0 "OK keys" -- "${W[@]}" keys "$T/w"
+t keys-concurrent 0 "OK keys-concurrent" -- "${W[@]}" keys-concurrent "$T/w"
+t incremental 0 "OK incremental" -- "${W[@]}" incremental "$T/w"
 t write-cli 0 "OK cli" -- "${W[@]}" cli "$T/w" "$FX/checklists"
 t write-unknown 1 "unknown check nothing" -- "${W[@]}" nothing
 
@@ -1256,8 +1563,8 @@ t cli-plan-nonascii 1 "ERROR $T/\\xe9.json: missing" -- "${S[@]}" plan "$T/é.js
 t cli-sessions-empty 0 "SESSIONS 0 skipped=0" -- env LIPOK_HOME="$T/empty" "${S[@]}" sessions
 t cli-sessions 0 "SESSIONS 3 skipped=4" -- env LIPOK_HOME="$FX/home" "${S[@]}" sessions
 t cli-sessions-skipped 0 "SKIPPED local_future.json: schema 2, not 1" -- sh -c 'LIPOK_HOME="$1" python -I "$2" sessions | grep "^SKIPPED local_future"' _ "$FX/home" "$T/alone/lipok_state.py"
-t cli-usage 2 "USAGE lipok_state.py replay EVENTS [--task T] | events EVENTS | plan PLAN | sessions | import R T FILE | add R T PARENT TITLE [DEPS] | set R T ID STATUS [k=v ...] | emit R T EVENT [k=v ...] | rebuild R T" -- "${S[@]}"
-t cli-usage-args 2 "USAGE lipok_state.py replay EVENTS [--task T] | events EVENTS | plan PLAN | sessions | import R T FILE | add R T PARENT TITLE [DEPS] | set R T ID STATUS [k=v ...] | emit R T EVENT [k=v ...] | rebuild R T" -- "${S[@]}" replay
+t cli-usage 2 "USAGE lipok_state.py replay EVENTS [--task T] | events EVENTS | plan PLAN | sessions | import R T FILE | add R T PARENT TITLE [DEPS] [key=K] | set R T ID STATUS [k=v ...] | emit R T EVENT [k=v ...] | rebuild R T" -- "${S[@]}"
+t cli-usage-args 2 "USAGE lipok_state.py replay EVENTS [--task T] | events EVENTS | plan PLAN | sessions | import R T FILE | add R T PARENT TITLE [DEPS] [key=K] | set R T ID STATUS [k=v ...] | emit R T EVENT [k=v ...] | rebuild R T" -- "${S[@]}" replay
 t fixtures-untouched 0 "" -- test "$(sums)" = "$FXSUM"
 t home-untouched 0 "" -- test -z "$(ls -A "$LIPOK_HOME" 2>/dev/null | grep -v '^sessions$')"
 [ -f "$T/timing.txt" ] && cat "$T/timing.txt"

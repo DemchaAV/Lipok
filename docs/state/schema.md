@@ -85,6 +85,10 @@ Any event may also carry `migrated: true`: it was written by the migration of a 
 before this log existed. Replay reads it in one place only: a migrated `item.started` without an
 `owner` does not make its session the owner (below).
 
+Any event may also carry `key`, an idempotency key (Idempotency keys, below): the command that
+wrote it, so that the same command run again writes nothing. Replay does not read it for the
+plan; the snapshot lists the keys of the log (`keys`).
+
 An event's own fields, with their types: `id` (item id), `parent` (item id), `title` (non-empty
 string), `deps` (list of item ids), `chunk` (non-empty string, `K<n>` by convention), `lane`
 (non-empty string or non-negative integer), `owner` (session id), `pr` (positive integer), `sha`
@@ -287,6 +291,37 @@ refusals) and from the required fields: they carry what the migration read (`chu
 `imported_at` of a migrated task are the migration's time, not the item's: `plan.json` does not
 mark migrated items, and a reader that needs to tell reads the log.
 
+### Idempotency keys
+
+A writer that may run the same command twice — a retry after a timeout, a line handled twice, a
+migration run again or racing a live command — gives its event a `key` naming that command
+(`book:32`, `chunk:t1/L1/K1`, `migrate:item.added:3.1`). A key is 1 to 200 printable ASCII
+characters without a space (`!` to `~`); it is chosen by the writer, stable across re-runs of
+the same command, and means the same command whatever event carries it.
+
+- **A key is taken** when a record of this task (its `task` is the log's) carries it as a
+  valid key, whatever its event and whether replay applied it. A record of another task, or one
+  whose `key` is not a valid key (a hand edit), takes none.
+- **The writer checks it under the plan's lock**, against the log as read under that lock (the
+  snapshot and every record after its offset, so a key a writer appended before it died without
+  a snapshot is seen), **before any rule that reads the state** (transitions, ids, the import):
+  an event whose key is taken is not appended at all, and the writer returns `duplicate`. (What
+  needs no state is checked first: the vocabulary and the fields, `set_status`'s status, the
+  task's folder.) A retried `add` gets `duplicate`, not the id its first run gave: a caller
+  that needs the id finds the item through the record carrying its key in the log. So the same command run
+  twice leaves one event, even when the second run would now be refused (`set merged` twice: the
+  item is final the second time). An event that is refused appends nothing and takes no key: the
+  command can run again once it is allowed.
+- **Several records in one write** (a migration): each record whose key is taken is passed over
+  and the others are written; two records of one write never share a key.
+- Keys do not expire: a key is taken for the life of the log.
+- Two writers with the same keyed command at once: one appends, the other finds the key under
+  the lock and appends nothing (tested with two processes).
+- A key is seen in whole records only. A torn last line is not read (Reader rules), so a key in
+  it is not taken: a retry is appended, glued onto the fragment, and when the fragment was a
+  whole record missing only its newline (which `append_line` never leaves: its one write holds
+  the newline) both records stand in the log. Replay does not remove the second.
+
 ## The plan (`plan.json`)
 
 A snapshot: what replaying the task's log gives, written whole and atomically by the one writer that
@@ -296,7 +331,8 @@ writer of an event, a history event included, rewrites `plan.json` after its app
 plan's lock, so the snapshot keeps up with the log. It is current when its `events` equals the
 `records` count `read_events` gives for the log; a reader that finds any other count (a writer that
 died between the two) replays. (A rewrite of the log that keeps its record count is not detected
-this way; its writer replaces the snapshot in the same lock.)
+this way; its writer replaces the snapshot in the same lock.) A reader or writer that wants to
+avoid reading the whole log goes on from the snapshot instead (From the offset, below).
 
 ```json
 {
@@ -308,7 +344,11 @@ this way; its writer replaces the snapshot in the same lock.)
                "pr": 41, "sha": "def5678", "added_by": "local_mgr",
                "added_at": "2026-12-01T09:00:02Z" } ],
   "chunks": { "K1": { "lane": "1", "status": "done" } },
-  "events": 29, "applied": 17, "ignored": 5, "unknown": 1
+  "events": 29, "applied": 17, "ignored": 5, "unknown": 1,
+  "keys": [ "book:41" ],
+  "log": { "segment": 0, "offset": 4421, "rules": 1, "tail": "282add73…", "plan": "041449fa…" },
+  "writer": { "attempts": { "1": 1 }, "started": [ "1" ], "unfinished_import": [],
+              "imported_source": "PLAN.md" }
 }
 ```
 
@@ -328,6 +368,64 @@ this way; its writer replaces the snapshot in the same lock.)
   family (`plan.`, `item.`, `chunk.`) whose name this reader does not know, whatever task it
   names (it is counted before any other check: it says what this reader cannot read). History
   events change no count beyond `events`.
+- `keys`: the idempotency keys taken in the log (Idempotency keys), sorted.
+- `log`: where in the log file the replay ended. `segment` is the log file (`0`: `events.jsonl`;
+  a later version may number more files, and a writer that does not know a segment replays in
+  full); `offset` the bytes applied, always up to and including a newline (a torn last line is
+  not applied, so `offset` stops before it); `rules` the version of the replay rules the plan
+  was built with (`REPLAY_RULES`, raised with any change to the vocabulary replay applies, to
+  how it applies or counts it, or to the reader rules, so a snapshot an older engine built is
+  replayed in full); `tail` the
+  SHA-256, in lower-case hex, of the 64 bytes before `offset` (fewer when `offset` is under 64;
+  of no bytes when it is 0); `plan` the seal: the SHA-256 of the file's canonical text with
+  `plan` set to 64 zeros (`dump_plan` computes it, so it is in the file only: a plan `replay`,
+  `replay_log`, `current_plan`, `rebuild` or a writer returns has no `plan` key; `load_plan`
+  returns the file as it is). The seal catches an edit that bypasses `dump_plan` (by hand, by a
+  tool); it is not a signature: code that rewrites the file through `dump_plan` seals it anew. Null in `replay(records, task)`, which has records and no file.
+- `writer`: what the writer's rules read from the log besides the plan, so that a writer going
+  on from the snapshot reads no record before the offset: `attempts`, each item id with the count
+  of this task's `item.started` records for it (applied or not; the next attempt is one more);
+  `started`, the ids with an `item.started`, or a migrated `item.ready`, `item.blocked` or
+  `item.decision`, after their last `item.handed_out` (the `item.answered` rule), in id order;
+  `unfinished_import`, `{id, title, source}` of each `item.added` with a source after the last
+  `plan.imported` (An unfinished import); `imported_source`, the `source` of the first
+  `plan.imported` that has one (null when none: `already imported`). Records of another task
+  count in none of them.
+- **Still schema 1.** `keys`, `log` and `writer` were added after the first version of this
+  page; a reader that predates them ignores them, as it ignores any field it does not know. Like
+  everything in `plan.json` they are a pure function of the log file: the same log gives the same
+  bytes, built in full or from an offset.
+
+### From the offset
+
+A writer (and `current_plan`) reads `plan.json`, and only the log's bytes after its `offset`:
+
+- It goes on from the snapshot when `plan.json` is the canonical text its seal (`log.plan`)
+  names — not edited since its writer wrote it —, a schema-1 plan of this task with `keys`,
+  `log` and `writer` of the shapes above (every item with its twelve keys, a status of the
+  list, a parent that is its id's), the `rules` and a `segment` it knows, and the log still holds what the
+  snapshot was built from: the file is at least `offset` bytes long, the byte before `offset` is a
+  newline, and the 64 bytes before it hash to `tail`. It then applies the records after `offset`
+  as replay would — `offset` is a line start, so they are read by the same rules (Reader rules):
+  a fragment left torn at the offset and the record later glued onto it make one glued line
+  there, read back as a full read reads it.
+- Otherwise it replays the whole log: no `plan.json`, one that is not JSON or of another shape
+  (an older writer's, without `log`), one edited by hand (its seal fails), another task's, older
+  replay rules, a segment it does not know, or a log that
+  is shorter than `offset`, or whose bytes before it changed (truncated, rewritten or replaced:
+  **offset-mismatched**). The next snapshot is then written from the full replay.
+- A hand edit of the log that leaves the bytes before `offset` as they were is not seen this
+  way (the snapshot is trusted up to its offset); `rebuild` replays in full whatever
+  `plan.json` holds, and is the repair after such an edit.
+- `plan.json` is written only by the writer under the plan's lock; a reader that finds records
+  after the offset applies them in memory and writes nothing.
+
+So a write reads the 64 bytes before the offset and what follows it, twice (before its append,
+and after it for the snapshot), and parses and writes `plan.json`: its cost grows with the new
+events and the size of the plan, not with the number of records in the log (measured: 247 log
+bytes read per `emit` on a 5 000- and on a 50 000-event log; tests/state.sh prints the times).
+The plan holds every key taken, and keys do not expire: a log whose events are all keyed (a
+migrated task) makes `plan.json`, and so each write, grow with the number of keyed events.
 
 ### Ids
 
@@ -362,7 +460,8 @@ this way; its writer replaces the snapshot in the same lock.)
 - Replay does not check that `deps` name items that exist or form no cycle: the writer that adds
   an item checks that.
 - **Deterministic.** The same log gives the same `plan.json`, byte for byte: nothing in it
-  depends on the time, the machine or the replaying process.
+  depends on the time, the machine or the replaying process, nor on whether it was replayed in
+  full or from an offset (From the offset).
 
 ### Canonical text
 
@@ -467,8 +566,9 @@ Standard library only; it imports nothing from `lipok.py` and loads on its own.
 | `sessions_dir(home=None)`, `session_path(id, home=None)` | `<home>/sessions`, `<home>/sessions/<id>.json`; `ValueError` for an id the Sessions rules refuse |
 | `append_line(path, line)` | `None`; one write of the line and its newline, nothing read first, no blank line of its own (an empty `line` is written as one; as above); `ValueError` for a newline, a carriage return or more than 4096 bytes; `OSError` for a failed or short write |
 | `read_events(path)` | `(records, stats)`: the schema-1 records in file order, those read back from glued lines included; `stats` = `{"lines", "records", "blank", "invalid", "other_schema", "torn", "glued"}`: counts of lines, except that an object read back from a glued line is counted again in `records`, `other_schema` or `invalid`. `OSError` other than a missing file propagates |
-| `replay(records, task)` | the plan of `task` (required: the log's folder names it) as a dict, as above; `records` are dicts, as `read_events` returns them; `ValueError` for a `task` that is not `t<n>` |
-| `dump_plan(plan)` | its canonical text (a `str`, ASCII, ending in `\n`) |
+| `replay(records, task, log=None)` | the plan of `task` (required: the log's folder names it) as a dict, as above; `records` are dicts, as `read_events` returns them; its `log` is the `log` given (null by default: records have no position); `ValueError` for a `task` that is not `t<n>` |
+| `replay_log(path, task)` | the plan a full replay of the log file gives, with its `log` position: the bytes of a current `plan.json` (`dump_plan`); a missing file is an empty log; `OSError` for one that cannot be read |
+| `dump_plan(plan)` | its canonical text (a `str`, ASCII, ending in `\n`); a plan with a `log` object gets its seal, `log.plan` |
 | `load_plan(path)` | `(plan, None)` for a schema-1 `plan.json`; `(None, why)` when missing, unreadable, not JSON, another schema, or without an `items` list of objects or a non-negative integer `events` |
 | `read_session(path)` | `(record, None)`, or `(None, why)` as the rules above say (`"missing"` when there is no file) |
 | `list_sessions(home=None)` | `(records, skipped)`: records sorted by id; `skipped` = `[(file name, why)]` |
@@ -477,9 +577,10 @@ Standard library only; it imports nothing from `lipok.py` and loads on its own.
 | `id_key(id)` | the sort key of an item id |
 | `parse_json(text)`, `is_schema1(rec)` | strict JSON, and the schema rule above |
 | `EVENTS`, `STATUSES`, `ITEM_KEYS`, `SESSION_KEYS`, `SCHEMA`, `MAX_LINE` | the vocabulary, the status set, the key lists, `1`, `4096` |
+| `KEY_MAX`, `LOG_WINDOW`, `REPLAY_RULES`, `DUPLICATE` | `200` (characters of a key), `64` (bytes hashed before the offset), `1` (the replay rules' version), `"duplicate"` |
 
 `python -I lipok_state.py replay EVENTS [--task T] | events EVENTS | plan PLAN | sessions` reads
-the same files from a shell and writes nothing. `replay` takes the task from `--task`, else from
+the same files from a shell and writes nothing; `replay` prints `replay_log`'s plan. `replay` takes the task from `--task`, else from
 the log's folder; a folder that is not `t<n>` without `--task` is a usage error (exit 2).
 `sessions` marks each session `ended` or `open` (`ended` null); it judges no liveness, having no
 threshold.
@@ -493,7 +594,9 @@ for an item's keys and for `chunks`, `applied`, `ignored` and `unknown`.
 The writer of the task log and its snapshot. Every write goes one way, under the plan's lock
 (`plan.json.lock`):
 
-1. take the lock; read the whole log and replay it;
+1. take the lock; read the state of the log: `plan.json` and the log's bytes after its offset,
+   or the whole log replayed when the snapshot cannot be gone on from (From the offset); an
+   event whose `key` is taken stops here, appends nothing and returns `duplicate`;
 2. a plan-changing event (not migrated) on a log not imported yet finishes or makes the import
    first (An import ends with `plan.imported`, above);
 3. check each record against the state the records before it leave (vocabulary, fields, the
@@ -501,13 +604,15 @@ The writer of the task log and its snapshot. Every write goes one way, under the
    cannot both pass a check that their lines, in the order they land, break;
 4. build every line (each at most 4096 bytes) before the first is appended, then append them
    with `append_line`;
-5. read and replay the whole log again and write `plan.json` atomically when its bytes differ —
-   the snapshot is then byte for byte what a fresh replay gives; release the lock.
+5. read the log after the offset again (what landed, a torn end glued onto included) and write
+   `plan.json` atomically when its bytes differ — the snapshot is then byte for byte what a
+   fresh full replay gives (`replay_log`); release the lock.
 
 A refusal at 2–4 appends nothing; step 5 runs all the same, so any writer, a refused one
 included, repairs a snapshot left stale by a writer that died between its append and its
-snapshot. A reader that finds a stale snapshot (Files, above: its `events` is not the log's
-record count) replays (`current_plan`); it writes nothing.
+snapshot. A reader that finds a stale snapshot (records after its offset) applies them in
+memory, or replays when the snapshot no longer describes the log (`current_plan`); it writes
+nothing.
 
 **One lock, one implementation.** `file_lock` and `write_atomic` are `lipok.py`'s, the same
 algorithm in this module (which imports nothing from `lipok.py`): the lock file `<path>.lock`
@@ -532,12 +637,12 @@ state is wired in.
 
 | Name | Does |
 |---|---|
-| `emit(repo, task, event, session=None, role="user", home=None, **fields)` | appends one event and rewrites `plan.json` (the steps above); returns the record. What only an import or a migration writes is refused: `plan.imported`, `item.added` with a `source`, any event with `migrated` (exempt from every writer rule, it could re-open a final item); `add` and `set_status` refuse them too. An `item.added` raises `plan_version` as `add` does |
+| `emit(repo, task, event, session=None, role="user", home=None, **fields)` | appends one event and rewrites `plan.json` (the steps above); returns the record, or `DUPLICATE` (nothing appended) when its `key` is taken. What only an import or a migration writes is refused: `plan.imported`, `item.added` with a `source`, any event with `migrated` (exempt from every writer rule, it could re-open a final item); `add` and `set_status` refuse them too. An `item.added` raises `plan_version` as `add` does |
 | `import_plan(repo, task, checklist_path, session=None, role="user", home=None)` | imports the checklist (What an import reads); finishes an unfinished import of the same file and refuses to start while one of another file is unfinished; returns the plan |
-| `add(repo, task, parent, title, deps=(), session=None, role="user", home=None)` | `item.added` with the next free id under `parent` (`None` or `""`: the top level) and `bump_plan_version` before the append; returns the new id |
-| `set_status(repo, task, id, status, session=None, role="user", home=None, **fields)` | the event that takes the item to `status`: `handed_out` `item.handed_out`, `working` `item.started` (from `blocked` or `decision`: `item.answered`), `ready` `item.ready`, `merged` `item.merged`, `blocked`, `decision`, `dropped` their events; `handed_out` takes `chunk` and `lane`, `ready` `pr` and `sha`, `merged` `pr` from the item when not given, `item.started` the next `attempt`; `pending` is refused (no return to pending); returns the record |
-| `rebuild(repo, task, home=None)` | step 5 alone; returns the plan |
-| `current_plan(repo, task, home=None)` | `(plan, "snapshot")` when `plan.json` is current, else `(replay, "replayed")`; writes nothing |
+| `add(repo, task, parent, title, deps=(), session=None, role="user", home=None, key=None)` | `item.added` with the next free id under `parent` (`None` or `""`: the top level) and `bump_plan_version` before the append; returns the new id, or `DUPLICATE` (nothing added, `plan_version` not raised) when `key` is taken |
+| `set_status(repo, task, id, status, session=None, role="user", home=None, **fields)` | the event that takes the item to `status`: `handed_out` `item.handed_out`, `working` `item.started` (from `blocked` or `decision`: `item.answered`), `ready` `item.ready`, `merged` `item.merged`, `blocked`, `decision`, `dropped` their events; `handed_out` takes `chunk` and `lane`, `ready` `pr` and `sha`, `merged` `pr` from the item when not given, `item.started` the next `attempt`; `pending` is refused (no return to pending); returns the record, or `DUPLICATE` when a `key` among `fields` is taken |
+| `rebuild(repo, task, home=None)` | step 5 alone, from a full replay whatever `plan.json` holds (the repair after a hand edit of the log); returns the plan |
+| `current_plan(repo, task, home=None)` | `(plan, "snapshot")` when `plan.json` is current (nothing after its offset but a torn line), else `(plan, "replayed")`: the records after the offset applied in memory, or the whole log replayed (From the offset); takes no lock, writes nothing |
 | `bump_plan_version(repo, task, home=None)` | `task.json`'s `plan_version` + 1 under its lock, every other key and their order kept; `None` when there is no `task.json`; `bad task.json` when it is not a JSON object |
 | `make_record(task, event, session=None, role="user", **fields)` | the record, checked against the vocabulary only (no state) |
 | `parse_checklist(text)` | `[{"id", "title", "mark", "line"}]`, as an import reads it |
@@ -547,7 +652,7 @@ state is wired in.
 `session` is the writing session's id or `None`; `role` is `manager`, `worker`, `executor` or
 `user`; `fields` are the event's own fields of the vocabulary, each of its type (a field given
 as `None` is left out), and only those the event carries: its Required and Optional columns,
-the five item fields on any item event (and `pr.merged`), `migrated` on any event, and `source`
+the five item fields on any item event (and `pr.merged`), `migrated` and `key` on any event, and `source`
 on `item.added`, `plan.imported` and a migrated item event. A record's keys are the common fields and then its own, so every key
 starts with a letter (the glued-line rule). `ts` is stamped when the record is checked, under the
 lock. Every refusal is a `Refused` with one of these reasons, and nothing is appended:
@@ -555,7 +660,7 @@ lock. Every refusal is a `Refused` with one of these reasons, and nothing is app
 | Reason | When |
 |---|---|
 | `unknown event`, `unknown field` | a name or a field the vocabulary does not have, or a field the event does not carry |
-| `bad field` | a field of the wrong type, a bad `role`, `session`, repo or task, `pending` or another unknown status for `set_status` (or an `id` among its fields), a `plan.imported` (with its required fields; without them `missing field` comes first), a `source` on `item.added` or `migrated` given to `emit`, `add` or `set_status`, a `plan.imported` whose `source` is not null exactly when `items` is 0 |
+| `bad field` | a field of the wrong type (a `key` that is not 1 to 200 printable ASCII characters without a space included), a bad `role`, `session`, repo or task, `pending` or another unknown status for `set_status` (or an `id` among its fields), a `plan.imported` (with its required fields; without them `missing field` comes first), a `source` on `item.added` or `migrated` given to `emit`, `add` or `set_status`, a `plan.imported` whose `source` is not null exactly when `items` is 0 |
 | `missing field` | a required field (the vocabulary) left out of an event that is not migrated |
 | `no such task` | the task's folder does not exist (it is never created by a write) |
 | `bad task.json` | `task.json` is there but not a JSON object (the import reads its `plan`, `add` raises its `plan_version`) |
@@ -572,7 +677,9 @@ lock. Every refusal is a `Refused` with one of these reasons, and nothing is app
 `python -I lipok_state.py import R T FILE | add R T PARENT TITLE [DEPS] | set R T ID STATUS
 [k=v ...] | emit R T EVENT [k=v ...] | rebuild R T` runs these from a shell, under `LIPOK_HOME`,
 for tests (the commands people and agents use are `lipok.py`'s): it prints `IMPORTED items=<n>`,
-`ADDED <id>`, `SET <id> <status> (<event>)`, `EMITTED <event>` or `REBUILT events=<n>`; for a
+`ADDED <id>`, `SET <id> <status> (<event>)`, `EMITTED <event>` or `REBUILT events=<n>`, and
+`DUPLICATE key=<key>` (exit 0) when `emit`, `set` or `add` (`add R T PARENT TITLE [DEPS]
+[key=K]`) is given a `key=` that is taken; for a
 refusal `REFUSED <reason>: <detail>` with exit 4, and `ERROR …` with exit 1 for a file it cannot
 read or write. `k=v` fields: `pr`, `attempt` and `items`
 are numbers, `deps` a comma-separated list, `session=` and `role=` the writer's; the rest

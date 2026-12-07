@@ -132,7 +132,23 @@
       "title": "Stage three"
     }
   ],
+  "keys": [],
+  "log": {
+    "offset": 2438,
+    "plan": "e39a10a1f1699c587dfdcd414f67849de95d4d498b7602a4e1101d9696cc77f1",
+    "rules": 1,
+    "segment": 0,
+    "tail": "f74db289a1418125b1815f668da4b08b75c769d6c8871a4dc9874f3576082bd6"
+  },
   "schema": 1,
   "task": "t1",
-  "unknown": 0
+  "unknown": 0,
+  "writer": {
+    "attempts": {},
+    "imported_source": "nested.md",
+    "started": [
+      "1.3"
+    ],
+    "unfinished_import": []
+  }
 }
