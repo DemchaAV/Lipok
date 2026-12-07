@@ -335,14 +335,14 @@ migration's records follow it. A migration that died left keyed records and no `
 the next `migrate` reads the files again and appends the records whose keys are not in the log
 (a status event the files now give differently is appended beside the first, and the last
 wins); an item it would add again under another title (a line inserted in a chunk's
-`plan.md` since moves the ids after it) is refused (`source changed`), nothing appended, for a
+`plan.md` since moves the ids after it) (or from a plan of another name) is refused (`source changed`), nothing appended, for a
 person to settle; until then every writer of the plan refuses (`needs migration`). A refused
 migration writes nothing: no log and no `plan.json`. A `migrate:` key is a migration's: any
 other writer is refused it (`bad field`). Two migrations, or a
 migration and a live command, at once: the lock orders them, keys keep each record once, and
 a live command's own records stay (tested with two processes migrating beside a third
 writing). A refusal of the checklist or of a chunk's `plan.md` (`bad checklist`, naming the
-file; also a chunk file that is not UTF-8), a plan that is gone, not UTF-8 or named by a
+file; also any 1.1.0 file of the task that is not UTF-8), a plan that is gone, not UTF-8 or named by a
 relative path (`no plan`: `migrate` is then given the plan, `migrate(…, checklist=FILE)`) or a
 `task.json` that is not an object (`bad task.json`) migrates nothing, for a person to settle. **Keys**: every record is
 keyed, so the plan holds one key per migrated record (the fixture of `tests/fixtures/state/migrate`:

@@ -1839,7 +1839,13 @@ def _migration(ctx, session, role, checklist=None):
             raise Refused("bad task.json", f"{tj.as_posix()}: {type(e).__name__}")
         if not isinstance(data, dict):
             raise Refused("bad task.json", f"{tj.as_posix()} is not an object")
-    plan_file = checklist if checklist is not None else ctx.named_plan(None)
+    try:
+        plan_file = checklist if checklist is not None else ctx.named_plan(None)
+    except Refused as e:   # import_plan would be refused too (needs migration): name the way out
+        if e.reason != "no plan":
+            raise
+        raise Refused("no plan", f"task.json names {data.get('plan')!r}, not an absolute path to a "
+                                 f"file: pass the plan to migrate (migrate R T FILE)")
     entries, source = [], None
     if plan_file is not None:
         text = _file_text(plan_file, "no plan")
@@ -2004,7 +2010,8 @@ def migrate(repo, task, session=None, role="user", home=None, checklist=None):
         for rec in recs:   # a died migration's items are the files' items still
             item = st.items.get(rec.get("id"))
             if rec["event"] == "item.added" and rec["key"] in st.keys and (
-                    item is None or item["title"] != rec["title"]):
+                    item is None or item["title"] != rec["title"]
+                    or rec["source"] not in {u["source"] for u in st.unfinished if u["id"] == rec["id"]}):
                 raise Refused("source changed", f"{rec['id']} {rec['title']!r} is not the item the "
                                                 f"migration that died added")
         for rec in recs:

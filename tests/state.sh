@@ -2197,6 +2197,10 @@ elif check == "migrate-rules":   # <fixture dir> <work dir>: refusals, matching 
     data["plan"] = "P.md"
     open(os.path.join(td, "task.json"), "w").write(json.dumps(data))
     refused("no plan", mig, home)
+    try:
+        mig(home)
+    except m.Refused as e:
+        assert e.detail.endswith("pass the plan to migrate (migrate R T FILE)"), str(e)
     plan, n = m.migrate(REPO, "t1", home=home, checklist=os.path.join(home, "P.md"))
     assert [(i["id"], i["status"], i["chunk"]) for i in plan["items"]] == [("1", "merged", "K1")]
     assert m.read_events(m.events_path(REPO, "t1", home))[0][-1]["source"] == "P.md"
@@ -2336,6 +2340,9 @@ elif check == "migrate-crash":   # <fixture dir> <work dir>: a migration that di
             open(k2, "w", encoding="utf-8").write(text.replace("- [>] fonts", "- [ ] hotfix\n- [>] fonts"))
             refused("source changed", mig, home)
             open(k2, "w", encoding="utf-8").write(text)
+            other = os.path.join(home, "OTHER.md")   # the same plan under another name
+            shutil.copy(os.path.join(home, "PLAN.md"), other)
+            refused("source changed", m.migrate, REPO, "t1", home=home, checklist=other)
         plan, n = mig(home)
         assert n == 55 - cut and log(home) == want_log, cut
         assert open(m.plan_path(REPO, "t1", home), "rb").read() == open(os.path.join(fx, "t1.plan.json"), "rb").read()
