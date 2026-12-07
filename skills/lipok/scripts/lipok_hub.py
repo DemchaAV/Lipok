@@ -145,7 +145,8 @@ WARNING on stderr.
            or null), reason (exit, timeout, killed, memory-limit), mem_limit (only for a job
            with mem_limit, above), backend_limit (only for a docker or wsl job, backends
            above), survivors (only when some process outlived the root, survivors below),
-           retry (only with ci in hub.json, retry below).
+           retry (only with ci in hub.json, retry below), offer (only for a run that was
+           offered to cloud CI while it was queued, defer below).
            An ad-hoc run (`-- cmd...`) adds "adhoc": true
            and cmd_hash (sha256 hex of the JSON list of the words after --, as given), so a
            class's history is not read as the job's own cmd; a run of the job's cmd has neither
@@ -315,6 +316,40 @@ WARNING on stderr.
            retry <job>: stopped before the re-run of job <id>` (under run --preflight the
            preflight then stops: preflight, above). Any other end (and every run without ci in
            hub.json) carries no retry key and is not re-run.
+  defer    queue-aware deferral (architecture section 5): only when all of these hold - hub.json's
+           ci.mode is hybrid, the job's ci_role is portable (its route is cloud), ci.defer_after_min
+           is set, and the run is under admission (schedule: true, not record-only). While such a
+           run is queued, each try estimates its wait (wait_estimate) from what admission sees
+           ahead of it: the running admitted jobs and reservations (the ledger less what step 1
+           would reap) and the waiters before it in line (queue_ahead, the queue less what would
+           be dropped). Each one's duration is the median duration_s of the last
+           DEFER_HISTORY_N = 20 history lines of its class within the newest
+           DEFER_HISTORY_MONTHS = 3 month files (a running one's elapsed time since it
+           spawned, else since admission, subtracted, never below 0); recovered lines are not
+           read. The class, not the job, is the unit because reservations and other repositories'
+           jobs have no job history of their own and share the machine by class. The running
+           jobs end, at the latest, after the longest of their remaining times, then the waiters
+           ahead run one after another: wait = max(remaining) + sum(the medians ahead), in whole
+           seconds (0 when nothing is ahead). It is an upper bound in one way and blind in
+           another: a waiter that admission would let this run pass (backfill) is still counted,
+           and work outside the hub (lock runs, other processes' memory) is not. A class with no
+           such history gives no estimate - a running reservation of a class no job has run yet
+           included: `HUB RUN no wait estimate for job <id>: no history of class <c>[, <c>...]`
+           on stderr (when that text changes), and nothing is offered. When the estimate is
+           above defer_after_min minutes, one stderr line `HUB RUN OFFER <job id>: estimated wait <m> min >
+           defer_after_min <n>; this job is portable and can run in cloud CI instead` (m the
+           estimate in whole minutes, rounded up); once per run, and once more only if the
+           estimate later passes twice defer_after_min (at most two lines; one when the first
+           estimate is already past twice). The job keeps waiting: the hub never cancels, re-routes
+           or switches anything; acting on the offer is the caller's. The queue entry carries
+           "wait_estimate": {wait_s, min, running, ahead, unknown (the classes without history),
+           defer_after_min, at} (rewritten with every try) and, once offered, "offer":
+           {estimate_min, defer_after_min, at, count}; the line is said only once the queue entry
+           holds the offer (a try that lost admit.lock writes no entry; the next try offers
+           again), and an offer due on the try that admits the run is neither said nor recorded.
+           An offered run's ledger entry and history line carry the offer too (hub why shows it
+           for a queued and an ended run, not a running one). A run without all four conditions
+           computes no estimate, says no line and writes neither key.
   Exit code: 0 PASS, 4 FAIL or RESULT MISMATCH, 5 TIMEOUT, 6 KILLED, 1 when the history line
   could not be written. hub run's own summary on stderr is `HUB RUN <verdict> exit=<code>
   reason=<reason> job=<id> history=<file>` (lock run's RELEASED may follow it). A run stopped
@@ -426,7 +461,12 @@ writes. Report only: it reads the lock and its queue and writes, reclaims or rem
            unknown>`, or `no owner pid (lock acquire)`, or `a lock run waits for it`). Also its
            place in line, how long it has waited, its priority, the reason it last wrote and the
            liveness of its process. A machine.json that is missing or fails config-check is the
-           reason itself.
+           reason itself. A run that estimates its wait (run, defer) adds the estimate it last
+           wrote (`estimate   <m> min (<n> running, <n> ahead; class medians), defer_after_min
+           <n>, <age> ago`, or `estimate   none: no history of class <c>, <age> ago`) and, once
+           offered, `offer      made <age> ago (offer <count>): estimated wait <m> min >
+           defer_after_min <n>`; --json adds wait_estimate and offer as the queue entry holds
+           them. Other waiters have neither line nor key.
   running  an admitted or record-only job: its class, vector, locks, age and owner liveness;
   reserved a reservation: holder, class, vector, locks, heartbeat age (stale past REAP_STALE_S);
   ended    a history line for the id: its verdict, its end and its reason (memory-limit for a
@@ -439,7 +479,9 @@ writes. Report only: it reads the lock and its queue and writes, reclaims or rem
            while it runs; `no re-run recorded (yet)` when neither exists, which stays so when
            the re-run was stopped or the first output could not be kept), or `retry attempt 2:
            the re-run of job <id> (infra: <pattern>)`; --json adds retry and, for attempt 1,
-           rerun (the re-run's job id or null).
+           rerun (the re-run's job id or null); for a run offered to cloud CI while queued
+           (run, defer), `offer made while queued (offer <count>): estimated wait <m> min >
+           defer_after_min <n>`, and --json adds offer.
   An id that none of them knows, and that is no lock folder, is `NOT FOUND <id>` (exit 3).
   Last line: `WHY <id> queued: <reason>` (`queued: may be admitted on its next try` when nothing
   holds it), `WHY <id> running`, `WHY <id> reserved`, `WHY <id> ended <verdict>`, or with --json
@@ -493,7 +535,11 @@ cannot be read (a folder, no access): exit 1. Files are UTF-8 JSON, a
 BOM allowed; an unknown key anywhere, or a key twice in one object, is refused (a misspelt key
 would otherwise be ignored).
   hub.json   repo (equal to R), checkout and ci {mode: cloud-first|hybrid|local-only,
-             status_context_prefix} (both without secrets), daemon_idle_env, schedule (true or
+             status_context_prefix, defer_after_min} (checkout and the prefix without secrets;
+             defer_after_min a whole number of minutes in 1..10080: the estimated wait above
+             which a queued portable job is offered to cloud CI, run "defer"; accepted with any
+             mode so a mode can change without it, and read only under hybrid),
+             daemon_idle_env, schedule (true or
              false: run under admission; true needs machine.json), mem_limit_margin_gb (a
              number of GB in 0..4096, default MEM_MARGIN_GB = 2: what mem_limit "auto" adds to
              commit_gb), gate_daemon_default (idle:<min>, 1..1440; off when absent), jobs (at
@@ -567,7 +613,8 @@ would otherwise be ignored).
   cmd, checkout, vector {cpu, ws_gb, commit_gb, pool, resources}, env, timeout_min, result,
   cleanup, probes, daemon_policy, daemon_default (true when daemon_policy is hub.json's
   gate_daemon_default), publish_status, ci_role, ci_mode (null without ci in hub.json,
-  local-only when ci has no mode), schedule, mem_limit_bytes (null without
+  local-only when ci has no mode), defer_after_min (ci's, null without it), schedule,
+  mem_limit_bytes (null without
   mem_limit), distro (null without), backend_limits (null for posix and windows; for docker and
   wsl {memory_bytes, cpus}, either null)}: the class preset with the job's numbers
   over it, the class's and the job's resources sorted, and for idle:<min> the idle table added
@@ -2488,6 +2535,9 @@ def why_job(home, jid, now=None):
                    waited_s=_age(q.get("enqueued"), now), said=q.get("reason"),
                    said_age_s=_age(q.get("heartbeat"), now), **waiting_reason(home, q, now))
         rec["class"] = rec.pop("class_")
+        for k in ("wait_estimate", "offer"):   # only a run that estimates its wait (run, defer)
+            if isinstance(q.get(k), dict):
+                rec[k] = q[k]
         return rec
     h = _history_of(hub, jid)
     if h is not None:
@@ -2503,6 +2553,8 @@ def why_job(home, jid, now=None):
             rec["retry"] = h["retry"]
             if isinstance(h["retry"], dict) and h["retry"].get("attempt") == 1:
                 rec["rerun"] = _rerun_of(hub, jid)
+        if isinstance(h.get("offer"), dict):
+            rec["offer"] = h["offer"]
         return rec
     return None
 
@@ -2517,6 +2569,27 @@ def _backend_limit_line(bl):
     return f"{where} limits: memory {size}, cpus {bl.get('cpus') or '-'}, {tail}"
 
 
+def _defer_lines(r, now):
+    """`hub why`'s lines for a waiter's wait estimate and offer (run, defer); [] without them."""
+    lines = []
+    est = r.get("wait_estimate")
+    if est:
+        age = _ago(_age(est.get("at"), now)) if now is not None else "?"
+        if est.get("wait_s") is None:
+            lines.append(f"estimate   none: no history of class {', '.join(map(str, est.get('unknown') or []))}, "
+                         f"{age} ago")
+        else:
+            lines.append(f"estimate   {est.get('min')} min ({est.get('running')} running, "
+                         f"{est.get('ahead')} ahead; class medians), defer_after_min "
+                         f"{est.get('defer_after_min')}, {age} ago")
+    of = r.get("offer")
+    if of:
+        age = _ago(_age(of.get("at"), now)) if now is not None else "?"
+        lines.append(f"offer      made {age} ago (offer {of.get('count')}): estimated wait "
+                     f"{of.get('estimate_min')} min > defer_after_min {of.get('defer_after_min')}")
+    return lines
+
+
 def _why_job_lines(r):
     jid = r["id"]
     if r["state"] == "queued":
@@ -2527,6 +2600,7 @@ def _why_job_lines(r):
                  f"{r['waiting']} in line, pid {r['pid']} {r['pid_state']}",
                  f"waits for  {r['reason'] or 'nothing: may be admitted on its next try'}",
                  f"last said  {r['said']} ({_ago(r['said_age_s'])} ago)"]
+        lines += _defer_lines(r, now=_epoch(r["t"]))
         lines.append(f"WHY {jid} queued: {r['reason'] or 'may be admitted on its next try'}")
         return lines
     if r["state"] == "ended":
@@ -2557,6 +2631,10 @@ def _why_job_lines(r):
         elif isinstance(rt, dict):
             again = f"re-run as job {r['rerun']}" if r.get("rerun") else "no re-run recorded (yet)"
             lines.append(f"retry attempt 1: {rt.get('reason')}; {again}")
+        of = r.get("offer")
+        if of:
+            lines.append(f"offer made while queued (offer {of.get('count')}): estimated wait "
+                         f"{of.get('estimate_min')} min > defer_after_min {of.get('defer_after_min')}")
         return lines + [f"WHY {jid} ended {r['verdict']}"]
     e = r["entry"]
     if e.get("unreadable"):
@@ -3040,11 +3118,14 @@ def check_hub(data, repo):
             reasons.append(f"checkout: looks like a secret ({why})")
     ci = data.get("ci", {})
     if not isinstance(ci, dict):
-        reasons.append(f"ci: an object {{mode, status_context_prefix}}, not {type(ci).__name__}")
+        reasons.append(f"ci: an object {{mode, status_context_prefix, defer_after_min}}, not {type(ci).__name__}")
     else:
         for k in ci:
-            if k not in ("mode", "status_context_prefix"):
+            if k not in ("mode", "status_context_prefix", "defer_after_min"):
                 reasons.append(f"ci: unknown key {_val(k)}")
+        if "defer_after_min" in ci and not _number(ci["defer_after_min"], 1, TIMEOUT_MAX, whole=True):
+            reasons.append(f"ci.defer_after_min: a whole number of minutes in 1..{TIMEOUT_MAX}, "
+                           f"not {_val(ci['defer_after_min'])}")
         if "mode" in ci and ci["mode"] not in CI_MODES:
             reasons.append(f"ci.mode: {_val(ci['mode'])} is not one of {', '.join(CI_MODES)}")
         if "status_context_prefix" in ci and not _line(ci["status_context_prefix"]):
@@ -3190,6 +3271,8 @@ def resolve_job(data, repo, name):
         "publish_status": job.get("publish_status", False),
         "ci_role": job.get("ci_role", "portable"),
         "ci_mode": ci_mode(data),
+        "defer_after_min": (int(data["ci"]["defer_after_min"])
+                            if "defer_after_min" in data.get("ci", {}) else None),
         "schedule": data.get("schedule") is True,
         "mem_limit_bytes": None if limit is None else int(round(limit * GB)),
         "distro": job.get("distro"),
@@ -3991,6 +4074,7 @@ def _run_one(opts, inner, cmd, ids=None):
              f"hub.json) never waits for the machine")
     if not inner and job["ci_mode"] is not None and ci_route(job["ci_mode"], job["ci_role"]) == "cloud":
         _say(f"HUB RUN ci: job {name} is left to cloud CI in mode {job['ci_mode']}")
+    defer = defer_after(job, machine)
     try:
         if inner:
             retry = ({"reason": opts["--retry-reason"], "of": opts["--retry-of"]}
@@ -4003,7 +4087,7 @@ def _run_one(opts, inner, cmd, ids=None):
         def attempt(retry=None):
             if machine is not None:
                 return _run_scheduled(job, name, out, argv, timeout_s, heartbeat_s, machine,
-                                      priority, adhoc, ids, retry)
+                                      priority, adhoc, ids, retry, defer)
             return _run_new(job, name, repo, out, cmd, argv, timeout_s, heartbeat_s, adhoc, ids,
                             retry)
         if job["ci_mode"] is None:   # no ci: no classification and no re-run
@@ -4225,6 +4309,8 @@ REAP_STALE_S = 120      # a reservation or a hub lock is reaped only with a hear
 ADMIT_POLL_S = 15       # a waiting job tries again after ADMIT_POLL_S..2*ADMIT_POLL_S seconds
 QUEUE_QUIET_S = 300     # a queue entry whose owner is not provably alive is dropped this stale
 STARVATION_MIN = 20     # machine.json starvation_min when absent (architecture section 1)
+DEFER_HISTORY_N = 20    # a wait estimate takes the median duration of a class's newest lines
+DEFER_HISTORY_MONTHS = 3   # read from the newest this many month files of the history at most
 CRASH_POINTS = ("after-lock", "after-ledger", "after-start", "after-end")   # LIPOK_HUB_TEST_CRASH
 DIMENSIONS = ("cpu", "ws_gb", "commit_gb")
 GB = 1024 ** 3
@@ -4424,7 +4510,7 @@ def recover_history(hub, m):
            "sha": m.get("sha"), "reason": m.get("reason") or "parent-died", "recovered": True}
     if m.get("adhoc") is True:
         rec.update(adhoc=True, cmd_hash=m.get("cmd_hash"))
-    for k in ("mem_limit", "backend_limit", "retry"):
+    for k in ("mem_limit", "backend_limit", "retry", "offer"):
         if isinstance(m.get(k), dict):
             rec[k] = m[k]
     if m.get("retry") == "none":
@@ -4757,7 +4843,7 @@ def take_locks(L, locks, names, meta, holder):
 
 
 def admit(job, job_id, ident, machine, counters, surveyed, enqueued, output, say, priority=None,
-          holder=None):
+          holder=None, extra=None):
     """One admission attempt (architecture section 1) under admit.lock: reap, sum the live
     reservations, fit (budget, pool, live guard), the line, the locks, the ledger entry. Returns
     (entry, None) when admitted, or (None, reason) after writing queue/<job>.json with the reason.
@@ -4765,7 +4851,8 @@ def admit(job, job_id, ident, machine, counters, surveyed, enqueued, output, say
     admit.lock's ownership is checked: a holder taken over meanwhile (it held the lock past
     LIPOK_HUB_ADMIT_STALE_S) removes its entry and its locks and tries again, so a successor that
     read the ledger before the entry existed never shares the budget with it. With `holder` the
-    attempt is a reservation's (reserve): its entry and its locks name no process."""
+    attempt is a reservation's (reserve): its entry and its locks name no process. `extra` (the
+    wait estimate and the offer: run, defer) is added to the queue entry, never to the ledger."""
     L = _lipok()
     res = holder is not None
     home = lipok_home()
@@ -4838,7 +4925,8 @@ def admit(job, job_id, ident, machine, counters, surveyed, enqueued, output, say
             "job_name": holder if res else job["job"], **({"reservation": True} if res else {}),
             "class": job["class"], "priority": priority, "enqueued": enqueued, "vector": job["vector"],
             "reason": reason, "pid": ident["pid"], "pid_start": ident["pid_start"],
-            "pid_space": ident["pid_space"], "heartbeat": _iso(time.time())}, indent=2) + "\n")
+            "pid_space": ident["pid_space"], "heartbeat": _iso(time.time()), **(extra or {})},
+            indent=2) + "\n")
         return None, reason
 
 
@@ -4877,11 +4965,121 @@ def _enqueued(since):
     return _iso(since)[:-1] + f".{int(since * 1000) % 1000:03d}Z"   # FIFO within a second
 
 
+def defer_after(job, machine):
+    """defer_after_min when a run of the resolved `job` makes the wait estimate and the cloud offer
+    (run, defer): ci.mode hybrid, ci_role portable, ci.defer_after_min set, and under admission
+    (`machine` loaded: schedule true, not an inner run). None otherwise."""
+    if (machine is None or job.get("ci_mode") != "hybrid" or job.get("ci_role") != "portable"
+            or not isinstance(job.get("defer_after_min"), int)):
+        return None
+    return job["defer_after_min"]
+
+
+def class_durations(hub, classes, per_class=DEFER_HISTORY_N, months=DEFER_HISTORY_MONTHS):
+    """{class: [duration_s, ...]} for each class in `classes`: the duration_s of its newest
+    `per_class` history lines, newest first. The newest `months` month files are read, newest
+    first, and reading stops once every class has `per_class`; a recovered line, one without a
+    finite duration_s of 0 or more, and an unreadable file or line are skipped."""
+    want = {c for c in classes if isinstance(c, str)}
+    found = {c: [] for c in want}
+    for f in sorted((hub / "history").glob("*.jsonl"), reverse=True)[:months]:
+        if all(len(v) >= per_class for v in found.values()):
+            break
+        try:
+            text = _text(f)
+        except (OSError, ValueError):
+            continue
+        for line in reversed(text.splitlines()):
+            try:
+                r = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(r, dict) or r.get("recovered") is True:
+                continue
+            c, d = r.get("class"), r.get("duration_s")
+            if not isinstance(c, str) or c not in want or len(found[c]) >= per_class:
+                continue
+            if isinstance(d, bool) or not isinstance(d, (int, float)) or not 0 <= d < float("inf"):
+                continue
+            found[c].append(float(d))
+            if len(found[c]) >= per_class and all(len(v) >= per_class for v in found.values()):
+                break
+    return found
+
+
+def wait_estimate(running, ahead, durations, now):
+    """The wait of a queued run (run, defer): `running` the live admitted ledger entries, `ahead`
+    the queue entries before it in line, `durations` class_durations' map. Each one's duration is
+    the median of its class's; a running one's elapsed time (since spawned, else started) is
+    subtracted, never below 0. wait = the longest remaining time + the sum of the medians ahead,
+    in whole seconds rounded up. {wait_s (None when a class has no history), running, ahead,
+    unknown (the sorted classes without history; an entry without a class string counts as
+    "?")}."""
+    import math
+    import statistics
+    unknown = set()
+
+    def median(e):
+        c = e.get("class") if isinstance(e, dict) else None
+        d = durations.get(c) if isinstance(c, str) else None
+        if not d:
+            unknown.add(c if isinstance(c, str) else "?")
+            return None
+        return statistics.median(d)
+
+    remaining = [0.0]
+    for e in running:
+        m = median(e)
+        if m is None:
+            continue
+        t0 = e.get("spawned") or e.get("started")
+        t0 = _epoch(t0) if isinstance(t0, str) else None
+        # below 0 (ran past its median) never wins: the max starts at 0
+        remaining.append(m - (max(0.0, now - t0) if t0 is not None else 0.0))
+    queued = [median(q) for q in ahead]
+    rec = {"wait_s": None, "running": len(running), "ahead": len(ahead), "unknown": sorted(unknown)}
+    if not unknown:
+        rec["wait_s"] = int(math.ceil(max(remaining) + sum(queued)))
+    return rec
+
+
+def offer_level(wait_s, after_min):
+    """0, 1 (the estimate is above defer_after_min minutes) or 2 (above twice that)."""
+    if wait_s is None:
+        return 0
+    return 2 if wait_s > 2 * after_min * 60 else 1 if wait_s > after_min * 60 else 0
+
+
+def queued_estimate(home, job_id, priority, enqueued, machine, surveyed, now):
+    """wait_estimate for queued run `job_id` from the files, as admission sees them: the admitted
+    ledger entries less what step 1 would reap, the waiters before it in line less what would be
+    dropped (`surveyed`, survey's result for this try). Reads the history once."""
+    hub = home / "hub"
+    reapable, droppable = surveyed
+    running, others = [], []
+    for p in sorted((hub / "ledger").glob("*.json")):
+        text, m = _record(p)
+        if m is not None and text not in reapable and m.get("admitted") is True:
+            running.append(m)
+    for p in sorted((hub / "queue").glob("*.json")):
+        text, w = _record(p)
+        if w is not None and w.get("job") != job_id and text not in droppable:
+            others.append(w)
+    me = {"job": job_id, "priority": priority, "enqueued": enqueued}
+    ahead = queue_ahead(me, others, machine.get("priorities", ["default"]))
+    durations = class_durations(hub, [e.get("class") for e in running + ahead])
+    return wait_estimate(running, ahead, durations, now)
+
+
 def await_admission(job, job_id, machine, since, output, stop, priority=None, holder=None,
-                    tag="HUB RUN"):
+                    tag="HUB RUN", defer=None):
     """Wait in this process until admit() takes the job (or the reservation, with `holder`):
     the admitted ledger entry, or None when a stop request came first. The queue entry is removed
-    on every exit; the ledger entry is the caller's."""
+    on every exit; the ledger entry is the caller's. With `defer` (defer_after_min; run, defer)
+    each try first estimates the wait (queued_estimate) and writes it into the queue entry; an
+    estimate above `defer` minutes is offered to cloud CI on stderr (once, and once more past
+    twice it), and the offer goes into the queue entry and the admitted ledger entry. The job
+    waits all the same."""
     import random
     runner = _runner()
     home = lipok_home()
@@ -4891,7 +5089,7 @@ def await_admission(job, job_id, machine, since, output, stop, priority=None, ho
     ident = {"pid": os.getpid(), "pid_start": runner.process_start(os.getpid()), "pid_space": space,
              "stopped": lambda: bool(stop[0])}
     enqueued = _enqueued(since)
-    told = None
+    told, told_none, said_level, offered = None, None, 0, None
     qfile = home / "hub" / "queue" / f"{job_id}.json"
     try:
         while True:
@@ -4899,16 +5097,46 @@ def await_admission(job, job_id, machine, since, output, stop, priority=None, ho
                 return None
             counters = _live_counters(machine)
             surveyed = survey(home, time.time(), runner, space, stale_s)
+            extra, est, offer, level = None, None, None, 0
+            if defer is not None:
+                now = time.time()
+                est = queued_estimate(home, job_id, priority, enqueued, machine, surveyed, now)
+                mins = None if est["wait_s"] is None else -(-est["wait_s"] // 60)
+                at = _iso(now)
+                extra = {"wait_estimate": dict(est, min=mins, defer_after_min=defer, at=at)}
+                level = offer_level(est["wait_s"], defer)
+                if level > said_level:   # said only if this try queues it again
+                    offer = {"estimate_min": mins, "defer_after_min": defer, "at": at,
+                             "count": (offered or {}).get("count", 0) + 1}
+                if offer or offered:
+                    extra["offer"] = offer or offered
             try:
                 entry, reason = admit(job, job_id, ident, machine, counters, surveyed, enqueued,
-                                      output, _say, priority, holder)
+                                      output, _say, priority, holder, extra)
             except _Stopped:
                 continue
             if entry is not None:
+                if offered:   # run_job writes it into the ledger entry and the history line
+                    entry["offer"] = offered
                 return entry
             if reason != told:
                 _say(f"{tag} queued {'reservation' if holder is not None else 'job'} {job_id}: {reason}")
                 told = reason
+            if est is not None and est["wait_s"] is None:
+                why = "no history of class " + ", ".join(est["unknown"])
+                if why != told_none:
+                    _say(f"{tag} no wait estimate for job {job_id}: {why}")
+                    told_none = why
+            elif est is not None:
+                told_none = None
+            # said only once the queue entry holds it (a try that lost admit.lock writes none:
+            # the next try offers again)
+            written = _record(qfile)[1] if offer else None
+            if offer and isinstance(written, dict) and written.get("offer") == offer:
+                _say(f"{tag} OFFER {job_id}: estimated wait {offer['estimate_min']} min > "
+                     f"defer_after_min {defer}; this job is portable and can run in cloud CI "
+                     f"instead")
+                said_level, offered = level, offer
             end = time.time() + random.uniform(poll, 2 * poll)
             while not stop[0] and time.time() < end:
                 time.sleep(min(0.2, max(0.0, end - time.time())))
@@ -4920,10 +5148,11 @@ def await_admission(job, job_id, machine, since, output, stop, priority=None, ho
 
 
 def _run_scheduled(job, name, out, argv, timeout_s, heartbeat_s, machine, priority=None,
-                   adhoc=None, ids=None, retry=None):
+                   adhoc=None, ids=None, retry=None, defer=None):
     """A run under admission: wait in this process until admit() takes the job, then run it
     (run_job) with the admitted ledger entry and the locks admission took. The job id is added
-    to `ids` when given."""
+    to `ids` when given. `defer` (defer_after: defer_after_min, or None) makes the wait estimate
+    and the cloud offer while queued."""
     import shutil
     import tempfile
     L = _lipok()
@@ -4941,7 +5170,7 @@ def _run_scheduled(job, name, out, argv, timeout_s, heartbeat_s, machine, priori
     output = os.path.join(out, f"{name}.txt") if out else os.path.join(control, "output.txt")
     entry = None
     try:
-        entry = await_admission(job, job_id, machine, since, output, stop, priority)
+        entry = await_admission(job, job_id, machine, since, output, stop, priority, defer=defer)
         if entry is None:
             print(f"HUB RUN job {job_id} did not start (stopped while queued)")
             return 4
@@ -5343,6 +5572,8 @@ def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s, a
                **retry_mark(job, verdict, reason, output, retry)}
         if survivors:
             rec["survivors"] = survivors
+        if admission is not None and isinstance(admission.get("offer"), dict):
+            rec["offer"] = admission["offer"]   # offered to cloud CI while queued (defer)
         path = hub / "history" / f"{rec['started'][:7]}.jsonl"
         rc = RUN_EXIT[verdict]
         if admission is not None:   # the end, kept until the history line is written
