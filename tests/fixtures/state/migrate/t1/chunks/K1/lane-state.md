@@ -1,0 +1,19 @@
+task: t1
+lane: 1
+repo: acme/widgets
+chunk: K1
+item: parser-core — the plan line
+slug: parser-core
+attempt: 2
+key: t1/L1/K1/parser-core#2
+status: MERGED
+report: none
+pr: 11
+watch: none
+gate-run: none
+rerun: none
+last-turn: none
+turn: 2026-12-01T08:00:00Z
+booked: none
+paused: no
+planned-attempts: 1

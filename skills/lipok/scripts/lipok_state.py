@@ -6,7 +6,8 @@ snapshot that replaying the log gives; each Lipok session has one file, sessions
 The formats, the rules a reader follows and the rules a writer keeps are docs/state/schema.md.
 This module reads them, replays a log into a plan and appends one line safely (the read side),
 and writes events under the plan's lock with the snapshot rewritten after each (the write side:
-emit, import_plan, add, set_status, rebuild; the lock and atomic write lipok.py uses). A writer
+emit, import_plan, add, set_status, rebuild, and migrate, which builds the log of a task that
+ran before it from Lipok 1.1.0's files; the lock and atomic write lipok.py uses). A writer
 goes on from plan.json, which records the log offset it was replayed to, and reads only the log's
 bytes after it (a full replay when the snapshot no longer describes the log); an event may carry
 an idempotency key, and one whose key the log already holds is not written again. The log
@@ -31,6 +32,7 @@ Usage (writes, for tests; the user's commands are lipok.py's):
   python -I lipok_state.py emit R T EVENT [k=v ...]
                                                 k=v: the event's fields; session= and role= too
   python -I lipok_state.py rebuild R T          replay the log, rewrite plan.json if it differs
+  python -I lipok_state.py migrate R T          build the log and plan.json of a 1.1.0 task
   (R the repository owner/name, T the task t<n>, under LIPOK_HOME)
 Exit codes: 0 done, 1 a file cannot be read or is not schema 1, 2 usage, 4 refused
 (REFUSED <reason>: <detail>).
@@ -1069,6 +1071,8 @@ def make_record(task, event, session=None, role="user", **fields):
         if key not in ("schema", "ts", "event", "task", "session", "role") \
                 and key not in ALLOWED[event] and not (key == "source" and rec.get("migrated") is True):
             raise Refused("unknown field", f"{key} on {event}")
+    if rec.get("migrated") is not True and str(rec.get("key", "")).startswith("migrate:"):
+        raise Refused("bad field", f"key {rec['key']!r}: migrate: keys are a migration's")
     if rec.get("migrated") is not True:
         missing = [k for k in REQUIRED[event] if k not in rec]
         if missing:
@@ -1224,10 +1228,14 @@ def _load_state(events_file, plan_file, task, full=False):
 
 def _snapshot(events_file, plan_file, task, full=False):
     """Bring plan.json up to the log (incrementally, unless `full`) and write it when its bytes
-    differ. The caller holds the lock. Returns the plan."""
+    differ. The caller holds the lock. A task with neither a log nor plan.json (one refused
+    before its first record, say a task of Lipok 1.1.0 not migrated yet) keeps having neither:
+    there is nothing to snapshot. Returns the plan."""
     st, raw = _load_state(events_file, plan_file, task, full)
     plan = st.to_plan()
     text = dump_plan(plan)
+    if raw is None and not any(p.is_file() for _n, p in log_segments(events_file)):
+        return plan
     if raw != text.encode("ascii"):
         write_atomic(plan_file, text)
     return plan
@@ -1355,6 +1363,8 @@ class _Ctx:
                 self.import_from(checklist, [], session, role)
             return
         if pending:
+            if _migrating(self.state.keys):   # a migration that died: migrate finishes it
+                raise Refused("needs migration", f"{self.task}: its migration did not finish")
             source = pending[0]["source"]
             if checklist is not None and pathlib.Path(checklist).name != source:
                 raise Refused("unfinished import", f"of {source}, not {pathlib.Path(checklist).name}")
@@ -1680,6 +1690,298 @@ def set_status(repo, task, item_id, status, session=None, role="user", home=None
     return DUPLICATE if out is None else out[-1]
 
 
+# ---------------------------------------------------------------- write: migration
+
+CHUNK_PLAN = "plan.md"   # a chunk's plan: the source of its sub-items
+CHUNK_DIR_RE = re.compile(r"K[0-9]+")
+LANE_DIR_RE = re.compile(r"[1-9][0-9]*")
+PR_REF_RE = re.compile(r"(?<![0-9A-Za-z_#&])#([1-9][0-9]*)(?![0-9A-Za-z_])")
+# a commit's short or full hash: hex digits holding at least one digit and one letter (a number
+# or a word of a-f alone is not taken for one)
+SHA_REF_RE = re.compile(r"(?<![0-9A-Za-z_])((?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])[0-9a-f]{7,40})(?![0-9A-Za-z_])")
+LEAD_NUMBER_RE = re.compile(r"([1-9][0-9]*(?:\.[1-9][0-9]*)*)[.):]?(?:[ \t]|$)")
+REPORT_PR_RE = re.compile(r"PR:[ \t]*#([1-9][0-9]*)(?![0-9])")
+REPORT_HEAD_RE = re.compile(r"(?<![A-Za-z])HEAD:[ \t]*([0-9a-f]{7,40})(?![0-9A-Za-z])")
+# the worker's item status in lane-state.md -> the item's (MERGED and DROPPED are final)
+LANE_ITEM_STATUS = {"WORKING": "working", "REVIEWED": "working", "PAUSED": "working",
+                    "DECISION": "decision", "BLOCKED": "blocked", "MERGED": "merged",
+                    "DROPPED": "dropped"}
+MARK_STATUS = {" ": "pending", "~": "handed_out", ">": "ready", "x": "merged", "X": "merged"}
+
+
+def _migrating(keys):
+    """True when the log holds a migration's item or chunk records (their keys)."""
+    return any(k.startswith(("migrate:item.", "migrate:chunk.")) for k in keys)
+
+
+def _fields(text):
+    """`key: value` lines, as lipok.py's read_fields reads a lane state."""
+    out = {}
+    for line in text.splitlines():
+        if line.strip() and not line.lstrip().startswith("#"):
+            k, sep, v = line.partition(":")
+            if sep:
+                out[k.strip()] = v.strip()
+    return out
+
+
+def _file_text(path):
+    """The text of a file, or None when there is no file there."""
+    return _read_text(path) if pathlib.Path(path).is_file() else None
+
+
+def _only(regex, text):
+    """The one value `regex` finds in `text` (its first group), or None for none or several."""
+    found = {m.group(1) for m in regex.finditer(text)}
+    return found.pop() if len(found) == 1 else None
+
+
+def _num(v):
+    """A positive integer written as digits, or None ("none", "", anything else)."""
+    return int(v) if isinstance(v, str) and LANE_DIR_RE.fullmatch(v) else None
+
+
+def _brief_ids(text, entries):
+    """The ids of the checklist items (`entries`, parse_checklist's) a chunk's brief.md lists
+    under its ITEMS: line ("- [~] 2 Title"): the item whose title is the line's text, else the
+    one whose title starts with it and a space (a line the Manager annotated since: "Title =
+    #21 OPEN"), else the one whose title starts with the line's leading number ("2 Title", which
+    parse_checklist does not read as a number), else the item with that number as its id; a line
+    naming none of them, or two, is passed over."""
+    by_title, lead = {}, {}
+    for e in entries:
+        by_title.setdefault(e["title"], []).append(e["id"])
+        m = LEAD_NUMBER_RE.match(e["title"])
+        if m:
+            lead.setdefault(m.group(1), []).append(e["id"])
+    known = {e["id"] for e in entries}
+    ids, on = [], False
+    for line in text.splitlines():
+        if line.startswith("ITEMS:"):
+            on = True
+            line = line[len("ITEMS:"):]
+            if not line.strip():
+                continue
+        if on:
+            m = ITEM_LINE_RE.fullmatch(line)
+            if not m:
+                if line.strip():
+                    on = False
+                continue
+            body = m.group(3)
+            num = LEAD_NUMBER_RE.match(body)
+            num = num.group(1) if num else None
+            starts = [e["id"] for e in entries if body and e["title"].startswith(body + " ")]
+            for found in (by_title.get(body, []), starts, lead.get(num, []), [num] if num in known else []):
+                if len(found) == 1:
+                    ids.append(found[0])
+                    break
+    return ids
+
+
+def _report(text):
+    """(PR, HEAD) of an executor report's header (the lines before its first ---)."""
+    head = text.split("\n---", 1)[0]
+    pr, sha = REPORT_PR_RE.search(head), REPORT_HEAD_RE.search(head)
+    return int(pr.group(1)) if pr else None, sha.group(1) if sha else None
+
+
+def _slug_line(slug, entries):
+    """The index of the one entry whose title names `slug` as a word, or None."""
+    if not slug or slug == "none":
+        return None
+    word = re.compile(r"(?<![A-Za-z0-9_-])" + re.escape(slug) + r"(?![A-Za-z0-9_-])")
+    hits = [n for n, e in enumerate(entries) if word.search(e["title"])]
+    return hits[0] if len(hits) == 1 else None
+
+
+def _migration(ctx, session, role):
+    """The records a migration writes for the 1.1.0 files of ctx's task, in their order
+    (docs/state/schema.md, "Migration"): task.created; per item, in id order, item.added and its
+    one status event (or item.moved for a pending item a chunk names); per chunk,
+    chunk.handed_out and chunk.done; per lane, lane.deployed and lane.paused; pr.merged for
+    each booked PR no item carries; task.closed; plan.imported. Every record is migrated and
+    keyed `migrate:<event>:<id | chunk | lane | pr | task>`, built from the files only."""
+    tdir, task = ctx.tdir, ctx.task
+    tj = tdir / "task.json"
+    data = {}
+    if tj.is_file():
+        try:
+            data = json.loads(_read_text(tj))
+        except (OSError, ValueError) as e:
+            raise Refused("bad task.json", f"{tj.as_posix()}: {type(e).__name__}")
+        if not isinstance(data, dict):
+            raise Refused("bad task.json", f"{tj.as_posix()} is not an object")
+    plan_file = ctx.named_plan(None)
+    entries, source = [], None
+    if plan_file is not None:
+        text = _read_text(plan_file)
+        if _progress_start(text.split("\n")) is not None:
+            entries, source = parse_checklist(text), pathlib.Path(plan_file).name
+            if not _source(source):
+                raise Refused("bad field", f"source {source!r}")
+    items = {e["id"]: {"title": e["title"], "source": source, "status": MARK_STATUS[e["mark"]],
+                       "chunk": None, "lane": None, "owner": None, "pr": None, "sha": None,
+                       "attempt": None} for e in entries}
+    for it in items.values():
+        if it["status"] in ("ready", "merged"):
+            pr = _only(PR_REF_RE, it["title"])
+            it["pr"], it["sha"] = int(pr) if pr else None, _only(SHA_REF_RE, it["title"])
+
+    ldir = tdir / "lanes"
+    lanes = {d.name: _fields(_file_text(d / "state.md") or "")
+             for d in sorted(ldir.iterdir() if ldir.is_dir() else (), key=lambda p: int(p.name)
+                             if LANE_DIR_RE.fullmatch(p.name) else 0)
+             if d.is_dir() and LANE_DIR_RE.fullmatch(d.name)}
+    current = {f["chunk"]: n for n, f in lanes.items() if CHUNK_DIR_RE.fullmatch(f.get("chunk", ""))}
+    booked = sorted({_num(b.strip()) for f in lanes.values() for b in f.get("booked", "").split(",")}
+                    - {None})
+
+    chunks = []
+    cdir = tdir / "chunks"
+    names = [d.name for d in (cdir.iterdir() if cdir.is_dir() else ())
+             if d.is_dir() and CHUNK_DIR_RE.fullmatch(d.name)]
+    for k in sorted(names, key=lambda n: int(n[1:])):
+        kd = cdir / k
+        ls = _fields(_file_text(kd / "lane-state.md") or "")
+        lane = ls.get("lane") if LANE_DIR_RE.fullmatch(ls.get("lane", "")) else current.get(k)
+        lf = lanes.get(lane, {}) if lane else {}
+        here = lf.get("chunk") == k   # the lane's current chunk
+        worker = lf.get("worker") if here and lf.get("worker") not in (None, "", "none") else None
+        done = (kd / "done.md").is_file() or (here and lf.get("chunk-status") == "DONE")
+        chunks.append((k, lane, done))
+        ids = list(dict.fromkeys(_brief_ids(_file_text(kd / "brief.md") or "", entries)))
+        for i in ids:   # a later chunk naming the item again wins
+            items[i].update(chunk=k, lane=lane, owner=worker)
+        if len(ids) != 1:   # sub-items need the one item they belong to
+            continue
+        _sub_items(items, ids[0], kd, k, lane, worker, lf if here else {}, ls, set(booked))
+    for it in items.values():   # a ready item (or sub-item) whose PR is booked was merged since
+        if it["status"] == "ready" and it["pr"] in booked:
+            it.update(status="merged", sha=None)
+    return _records(task, session, role, data, items, chunks, lanes, booked, source)
+
+
+def _sub_items(items, parent, kd, chunk, lane, worker, lane_f, ls, booked):
+    """Add the items of chunk `chunk`'s plan.md under `parent`, with the status its marks, its
+    lane state and its reports show."""
+    text = _file_text(kd / CHUNK_PLAN)
+    if text is None or _progress_start(text.split("\n")) is None:
+        return
+    try:
+        entries = parse_checklist(text)
+    except Refused as e:
+        raise Refused(e.reason, f"{kd.name}/{CHUNK_PLAN}: {e.detail}")
+    prefix = parent + "."
+    n0 = max([int(i[len(prefix):]) for i in items if i.startswith(prefix)
+              and "." not in i[len(prefix):]], default=0)
+    reports = {}
+    rdir = kd / "reports"
+    for rp in sorted(rdir.iterdir() if rdir.is_dir() else (), key=lambda p: p.name):
+        if rp.is_file() and rp.suffix == ".md":
+            n = _slug_line(rp.stem, entries)
+            if n is not None:
+                reports[n] = _report(_read_text(rp))
+    cur = _slug_line(ls.get("slug"), entries)
+    ready_pr = _num(lane_f.get("pr")) if lane_f.get("pr-status") == "READY" else None
+    for n, e in enumerate(entries):
+        head, _, rest = e["id"].partition(".")
+        new_id = f"{parent}.{n0 + int(head)}" + (f".{rest}" if rest else "")
+        pr_line, sha_line = _only(PR_REF_RE, e["title"]), _only(SHA_REF_RE, e["title"])
+        pr_line = int(pr_line) if pr_line else None
+        rep_pr, rep_head = reports.get(n, (None, None))
+        lane_status = LANE_ITEM_STATUS.get(ls.get("status")) if n == cur else None
+        cur_pr = _num(ls.get("pr")) if n == cur else None
+        it = {"title": e["title"], "source": CHUNK_PLAN, "chunk": chunk, "lane": lane,
+              "owner": worker, "pr": None, "sha": None, "attempt": None}
+        if e["mark"] in "xX" or lane_status == "merged":
+            pr = pr_line or (rep_pr if rep_pr in booked else None) or (cur_pr if cur_pr in booked else None)
+            it.update(status="merged", pr=pr, sha=sha_line)
+        elif lane_status == "dropped":
+            it.update(status="dropped")
+        elif e["mark"] == ">" or (ready_pr is not None and ready_pr in (pr_line, rep_pr, cur_pr)):
+            pr = pr_line or rep_pr or cur_pr or ready_pr
+            it.update(status="ready", pr=pr, sha=rep_head if rep_pr == pr and rep_head else sha_line)
+        elif lane_status in ("decision", "blocked", "working"):
+            it.update(status=lane_status, pr=cur_pr or rep_pr)
+            if lane_status == "working":
+                it["attempt"] = _num(ls.get("attempt"))
+        else:
+            it.update(status=MARK_STATUS[e["mark"]])
+        items[new_id] = it
+
+
+def _records(task, session, role, data, items, chunks, lanes, booked, source):
+    def rec(event, key, **fields):
+        return make_record(task, event, session, role, migrated=True, key=f"migrate:{event}:{key}",
+                           **fields)
+    out = []
+    title = data.get("title")
+    if _title(title):
+        out.append(rec("task.created", task, title=title))
+    for i in sorted(items, key=id_key):
+        it = items[i]
+        out.append(rec("item.added", i, id=i, title=it["title"], source=it["source"]))
+        where = {k: it[k] for k in ("chunk", "lane", "owner")}
+        if it["status"] == "pending":
+            if it["chunk"] is not None or it["lane"] is not None:
+                out.append(rec("item.moved", i, id=i, chunk=it["chunk"], lane=it["lane"]))
+            continue
+        event = STATUS_EVENT[it["status"]]
+        if it["status"] in FINAL:
+            where["owner"] = None
+        out.append(rec(event, i, id=i, pr=it["pr"], sha=it["sha"], attempt=it["attempt"], **where))
+    for k, lane, done in chunks:
+        out.append(rec("chunk.handed_out", k, chunk=k, lane=lane))
+        if done:
+            out.append(rec("chunk.done", k, chunk=k, lane=lane))
+    for n, f in lanes.items():
+        if f.get("worker") not in (None, "", "none"):
+            out.append(rec("lane.deployed", n, lane=n))
+        if f.get("paused") == "yes":
+            out.append(rec("lane.paused", n, lane=n))
+    carried = {it["pr"] for it in items.values() if it["status"] == "merged"}
+    for pr in booked:
+        if pr not in carried:
+            out.append(rec("pr.merged", pr, pr=pr))
+    if data.get("status") == "closed":
+        out.append(rec("task.closed", task))
+    out.append(rec("plan.imported", task, items=len(items), source=source if items else None))
+    return out
+
+
+def migrate(repo, task, session=None, role="user", home=None):
+    """Build the log of a task that ran before its log existed (Lipok 1.1.0) from its files, and
+    plan.json from the log, under the plan's lock (docs/state/schema.md, "Migration"): the
+    plan's checklist and its marks, chunks/<K>/ (brief.md's ITEMS, plan.md and its marks,
+    lane-state.md, reports/*.md, done.md), lanes/<N>/state.md (chunk, chunk-status, pr,
+    pr-status, booked, worker, paused) and task.json (title, plan, status). Every record is
+    migrated and keyed, so a migration run again, or racing another, writes each record once,
+    and one that died is finished by the next run. A migration that finished (its plan.imported
+    is in the log) is not run again: nothing is appended. Refused("already imported") for a
+    task whose log has a plan of its own (an import, items or chunks not written by a
+    migration); history events (a session's) do not count. Reads nothing it then changes: the
+    1.1.0 files stay as they are. Returns (plan, the number of records appended)."""
+    def decide(ctx):
+        st = ctx.state
+        if f"migrate:plan.imported:{task}" in st.keys:
+            return   # migrated: nothing to do
+        if st.plan["imported_at"] is not None or (
+                (st.items or st.plan["chunks"]) and not _migrating(st.keys)):
+            raise Refused("already imported", f"{task} has a plan of its own in its log")
+        recs = _migration(ctx, session, role)
+        for rec in recs:   # a died migration's items are the files' items still
+            item = st.items.get(rec.get("id"))
+            if rec["event"] == "item.added" and rec["key"] in st.keys and (
+                    item is None or item["title"] != rec["title"]):
+                raise Refused("source changed", f"{rec['id']} {rec['title']!r} is not the item the "
+                                                f"migration that died added")
+        for rec in recs:
+            ctx.put(rec, imported=True, skip_duplicate=True)
+    out, plan = _write(repo, task, home, decide)
+    return plan, len(out or ())
+
+
 # ---------------------------------------------------------------- CLI
 
 def _out(text):
@@ -1689,7 +1991,7 @@ def _out(text):
 
 USAGE = ("USAGE lipok_state.py replay EVENTS [--task T] | events EVENTS | plan PLAN | sessions"
          " | import R T FILE | add R T PARENT TITLE [DEPS] [key=K] | set R T ID STATUS [k=v ...]"
-         " | emit R T EVENT [k=v ...] | rebuild R T")
+         " | emit R T EVENT [k=v ...] | rebuild R T | migrate R T")
 _INT_FIELDS = ("pr", "attempt", "items")
 
 
@@ -1742,6 +2044,9 @@ def _write_cmd(cmd, rest):
                   else f"EMITTED {rec['event']}")
     elif cmd == "rebuild" and not rest:
         print(f"REBUILT events={rebuild(repo, task)['events']}")
+    elif cmd == "migrate" and not rest:
+        plan, n = migrate(repo, task)
+        print(f"MIGRATED items={len(plan['items'])} appended={n}")
     else:
         print(USAGE)
         return 2
@@ -1750,7 +2055,7 @@ def _write_cmd(cmd, rest):
 
 def main(argv):
     task = None
-    if argv and argv[0] in ("import", "add", "set", "emit", "rebuild"):
+    if argv and argv[0] in ("import", "add", "set", "emit", "rebuild", "migrate"):
         try:
             return _write_cmd(argv[0], argv[1:])
         except Refused as e:

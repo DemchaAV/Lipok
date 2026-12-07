@@ -1,10 +1,11 @@
 # Lipok execution state — file formats (schema 1)
 
 Status: **the contract.** This page fixes the three files of the Execution State Engine, the
-rules every reader follows and the rules every writer keeps. The read side, the safe append and
-the write side of the task log and its snapshot are built (`skills/lipok/scripts/lipok_state.py`:
-the read API and the write API, below); the commands that call the write side, the migration
-of running tasks and the session registration come later and keep to this page unchanged. The
+rules every reader follows and the rules every writer keeps. The read side, the safe append,
+the write side of the task log and its snapshot, and the migration of a task that ran before
+its log existed are built (`skills/lipok/scripts/lipok_state.py`: the read API and the write
+API, below); the commands that call the write side and the session registration come later and
+keep to this page unchanged. The
 fixtures in `tests/fixtures/state/` are this page in files, and `tests/state.sh` holds the code
 to both.
 
@@ -267,7 +268,8 @@ does not have yet (and the status event of a marked one still `pending`) and the
 when that file has the source's name (or as the checklist an import is given). A log that names
 no source is imported from scratch: a task that ran before its log existed (it has the files of
 an older Lipok: a folder under its `chunks/`) is migrated — a writer that cannot migrate refuses
-it (`needs migration`) and writes nothing; any other imports the plan its `task.json` names, or
+it (`needs migration`) and writes nothing, and so does a log whose unfinished import is a
+migration's (its records carry `migrate:` keys: `migrate` finishes it); any other imports the plan its `task.json` names, or
 writes `plan.imported` with `items: 0` and a null `source` when it names none (no `task.json`,
 or an empty `plan`) or the plan it names has no Progress section. A `plan` that is not an
 absolute path to a file (a relative one would depend on the folder the writer runs in, so two
@@ -291,6 +293,59 @@ refusals) and from the required fields: they carry what the migration read (`chu
 `item.started` without an `owner` leaves the owner unknown). In the snapshot, `added_at` and
 `imported_at` of a migrated task are the migration's time, not the item's: `plan.json` does not
 mark migrated items, and a reader that needs to tell reads the log.
+
+**What `migrate` reads** (Lipok 1.1.0's files; it changes none of them and adds only
+`events.jsonl` and `plan.json`), and the records it writes, in this order:
+
+| File, field | Record |
+|---|---|
+| `task.json` `title` | `task.created` (`title`) |
+| the checklist of the plan `task.json` names (`plan`, an absolute path), read by `parse_checklist` | per item `item.added` (`id`, `title`, `source` the plan's base name), and its mark's status event: `[~]` `item.handed_out`, `[>]` `item.ready`, `[x]` `item.merged`; a ready or merged one with `pr` and `sha` when its line names exactly one `#<n>` and one commit hash (7 to 40 hex digits, at least one digit and one letter) |
+| `chunks/<K>/brief.md`, the `- [m] …` lines under `ITEMS:` | the item each names gets `chunk` `K` and the chunk's `lane` on its status event (a later chunk naming it again wins), and `owner` the lane's `worker` while `K` is the lane's chunk and the item not final; a `pending` item named so gets `item.moved` instead. A line names the item whose title is its text, else the one whose title starts with its text and a space (a line annotated since, `Title = #21 OPEN`), else the one whose title starts with its leading number (`2 Title`: such a line has a file-order id, `parse_checklist` reads no number without `.`, `)` or `:`), else the item with that number as its id; a line naming no item, or two, is passed over |
+| `chunks/<K>/plan.md` (its Progress checklist, by `parse_checklist`), when the brief names exactly one item | its lines as sub-items of that item (`source` `plan.md`), ids next free under it after its own children in the checklist (and earlier chunks'), in chunk and file order: `[x]` merged (`pr` and `sha` from the line; else the `PR:` of its report, or the lane state's `pr`, when that PR is booked), `[>]` ready (`pr` from the line, its report or the lane state; `sha` the report's `HEAD` when its `PR:` is that PR, else the line's), `[~]` handed out, `[ ]` pending (`item.moved` with the chunk and lane) |
+| `chunks/<K>/lane-state.md` (`lane`, `slug`, `status`, `attempt`, `pr`) | the chunk's `lane` (else the lane whose state names `K`); its item — the one plan.md line naming `slug` as a word — `WORKING`, `REVIEWED` or `PAUSED`: `item.started` (`attempt`); `DECISION` / `BLOCKED`: `item.decision` / `item.blocked`; `MERGED` / `DROPPED`: `item.merged` / `item.dropped`; a `[x]` mark stays merged, and `[>]` (or the lane's READY PR) wins over working, decision and blocked |
+| `chunks/<K>/reports/<slug>.md` header (`PR`, `HEAD`, above its first `---`) | `pr` and `sha` as above, for the one plan.md line naming `<slug>` |
+| `lanes/<N>/state.md` `pr`, `pr-status: READY` | the chunk's item with that PR is ready |
+| `chunks/<K>/` itself; `done.md`, or the lane state's `chunk-status: DONE` for its chunk | `chunk.handed_out` (`chunk`, `lane`); `chunk.done` |
+| `lanes/<N>/state.md` `worker`, `paused` | `lane.deployed` for a lane with a worker; `lane.paused` for `paused: yes` |
+| `lanes/<N>/state.md` `booked` | a ready item (checklist or chunk line) whose PR is booked is merged (the PR was booked before its mark was set; its merge commit unknown); `pr.merged` (`pr`, no `id`) for each booked PR no merged item carries |
+| `task.json` `status: closed` | `task.closed` |
+| — | `plan.imported` (`items` all the items above, `source` the plan's base name, null with no items) |
+
+Every record carries `migrated: true` and the key `migrate:<event>:<what>` — the item id, the
+chunk, the lane, the PR number or the task (`migrate:item.merged:2.3`,
+`migrate:chunk.done:K1`, `migrate:plan.imported:t1`) — built from the files alone, never from a
+time. **What it cannot know**, it leaves out or approximates, and says so here: the times
+(every `ts` is the migration's, `migrated: true`), the order and the number of past transitions
+(one status event per item, so `writer.attempts` counts one `item.started`, not the lane
+state's `attempt`), who added an item (`added_by` null), deps (written as prose in 1.1.0), the
+owner of a finished item or of an item of a chunk that is not its lane's current one, the PR or
+commit of a line that names none or several, and a chunk dropped (its `chunk.handed_out` only: there is no
+event for a dropped chunk). Sub-items of a chunk whose brief names several items (or none) are
+not written: such a chunk has no one parent for them; their merged PRs are its `pr.merged`
+history. A chunk's lines do not belong to a checklist the plan renders (their `source` is
+`plan.md`).
+
+**Once only.** A log that holds the migration's `plan.imported` (its key) is migrated:
+`migrate` appends nothing again, whatever the 1.1.0 files say since. A log with a plan of its
+own — an import's `plan.imported`, or items or chunks no migration wrote — is refused
+(`already imported`); history alone (a session registered first) is not a plan, and the
+migration's records follow it. A migration that died left keyed records and no `plan.imported`:
+the next `migrate` reads the files again and appends the records whose keys are not in the log
+(a status event the files now give differently is appended beside the first, and the last
+wins); an item it would add again under another title (a line inserted in a chunk's
+`plan.md` since moves the ids after it) is refused (`source changed`), nothing appended, for a
+person to settle; until then every writer of the plan refuses (`needs migration`). A refused
+migration writes nothing: no log and no `plan.json`. A `migrate:` key is a migration's: any
+other writer is refused it (`bad field`). Two migrations, or a
+migration and a live command, at once: the lock orders them, keys keep each record once, and
+a live command's own records stay (tested with two processes migrating beside a third
+writing). A refusal of the checklist or of a chunk's `plan.md` (`bad checklist`, naming the
+file), a plan that is gone or named by a relative path (`no plan`) or a `task.json` that is not
+an object (`bad task.json`) migrates nothing, for a person to settle. **Keys**: every record is
+keyed, so the plan holds one key per migrated record (the fixture of `tests/fixtures/state/migrate`:
+20 items, 5 chunks, 3 lanes and 2 PRs no item carries make 55 records, 55 keys), and keys do not
+expire.
 
 ### Idempotency keys
 
@@ -674,7 +729,9 @@ The writer of the task log and its snapshot. Every write goes one way, under the
 5. read the log after the offset again (what landed, a torn end glued onto included) and write
    `plan.json` atomically when its bytes differ — the snapshot is then byte for byte what a
    fresh full replay gives (`replay_log`); seal the live file when it is past the limit
-   (Segments: a rename and `plan.json` written again); release the lock.
+   (Segments: a rename and `plan.json` written again); release the lock. A task that has
+   neither a log nor `plan.json` keeps having neither (a write refused before its first record,
+   such as one on a task that needs migration): there is nothing to snapshot.
 
 A refusal at 2–4 appends nothing; step 5 runs all the same, so any writer, a refused one
 included, repairs a snapshot left stale by a writer that died between its append and its
@@ -709,6 +766,7 @@ state is wired in.
 | `import_plan(repo, task, checklist_path, session=None, role="user", home=None)` | imports the checklist (What an import reads); finishes an unfinished import of the same file and refuses to start while one of another file is unfinished; returns the plan |
 | `add(repo, task, parent, title, deps=(), session=None, role="user", home=None, key=None)` | `item.added` with the next free id under `parent` (`None` or `""`: the top level) and `bump_plan_version` before the append; returns the new id, or `DUPLICATE` (nothing added, `plan_version` not raised) when `key` is taken |
 | `set_status(repo, task, id, status, session=None, role="user", home=None, **fields)` | the event that takes the item to `status`: `handed_out` `item.handed_out`, `working` `item.started` (from `blocked` or `decision`: `item.answered`), `ready` `item.ready`, `merged` `item.merged`, `blocked`, `decision`, `dropped` their events; `handed_out` takes `chunk` and `lane`, `ready` `pr` and `sha`, `merged` `pr` from the item when not given, `item.started` the next `attempt`; `pending` is refused (no return to pending); returns the record, or `DUPLICATE` when a `key` among `fields` is taken |
+| `migrate(repo, task, session=None, role="user", home=None)` | the migration (Migration, above) under the plan's lock: `(plan, the number of records appended)`, 0 when the task is migrated already; refusals as above |
 | `rebuild(repo, task, home=None)` | step 5 alone, from a full replay whatever `plan.json` holds (the repair after a hand edit of the log); returns the plan |
 | `current_plan(repo, task, home=None)` | `(plan, "snapshot")` when `plan.json` is current (nothing after its offset but a torn line), else `(plan, "replayed")`: the records after the offset applied in memory, or the whole log replayed (From the offset); takes no lock, writes nothing |
 | `bump_plan_version(repo, task, home=None)` | `task.json`'s `plan_version` + 1 under its lock, every other key and their order kept; `None` when there is no `task.json`; `bad task.json` when it is not a JSON object |
@@ -728,7 +786,7 @@ lock. Every refusal is a `Refused` with one of these reasons, and nothing is app
 | Reason | When |
 |---|---|
 | `unknown event`, `unknown field` | a name or a field the vocabulary does not have, or a field the event does not carry |
-| `bad field` | a field of the wrong type (a `key` that is not 1 to 200 printable ASCII characters without a space included), a bad `role`, `session`, repo or task, `pending` or another unknown status for `set_status` (or an `id` among its fields), a `plan.imported` (with its required fields; without them `missing field` comes first), a `source` on `item.added` or `migrated` given to `emit`, `add` or `set_status`, a `plan.imported` whose `source` is not null exactly when `items` is 0 |
+| `bad field` | a field of the wrong type (a `key` that is not 1 to 200 printable ASCII characters without a space included, or a `migrate:` key on a record that is not migrated), a bad `role`, `session`, repo or task, `pending` or another unknown status for `set_status` (or an `id` among its fields), a `plan.imported` (with its required fields; without them `missing field` comes first), a `source` on `item.added` or `migrated` given to `emit`, `add` or `set_status`, a `plan.imported` whose `source` is not null exactly when `items` is 0 |
 | `missing field` | a required field (the vocabulary) left out of an event that is not migrated |
 | `no such task` | the task's folder does not exist (it is never created by a write) |
 | `bad task.json` | `task.json` is there but not a JSON object (the import reads its `plan`, `add` raises its `plan_version`) |
@@ -739,13 +797,14 @@ lock. Every refusal is a `Refused` with one of these reasons, and nothing is app
 | `not next id`, `id taken` | `item.added` with an id that is not the next free one, or one already added (a dropped one included) |
 | `final parent`, `dep dropped`, `cycle` | the `item.added` and `item.edited` rules |
 | `bad checklist`, `no plan`, `too long` | a checklist an import cannot read, or one `task.json` names by a relative path or that is gone; a record over 4096 bytes |
-| `already imported`, `unfinished import`, `source changed`, `needs migration` | the import rules |
+| `already imported`, `unfinished import`, `source changed`, `needs migration` | the import and migration rules (`source changed` also for a migration re-run on files that moved its items) |
 | `locked` | the lock was not free within 30 s |
 
 `python -I lipok_state.py import R T FILE | add R T PARENT TITLE [DEPS] | set R T ID STATUS
-[k=v ...] | emit R T EVENT [k=v ...] | rebuild R T` runs these from a shell, under `LIPOK_HOME`,
-for tests (the commands people and agents use are `lipok.py`'s): it prints `IMPORTED items=<n>`,
-`ADDED <id>`, `SET <id> <status> (<event>)`, `EMITTED <event>` or `REBUILT events=<n>`, and
+[k=v ...] | emit R T EVENT [k=v ...] | rebuild R T | migrate R T` runs these from a shell, under
+`LIPOK_HOME`, for tests (the commands people and agents use are `lipok.py`'s): it prints
+`IMPORTED items=<n>`, `ADDED <id>`, `SET <id> <status> (<event>)`, `EMITTED <event>`,
+`REBUILT events=<n>` or `MIGRATED items=<n> appended=<n>`, and
 `DUPLICATE key=<key>` (exit 0) when `emit`, `set` or `add` (`add R T PARENT TITLE [DEPS]
 [key=K]`) is given a `key=` that is taken; for a
 refusal `REFUSED <reason>: <detail>` with exit 4, and `ERROR …` with exit 1 for a file it cannot

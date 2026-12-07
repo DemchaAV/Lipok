@@ -1,0 +1,19 @@
+task: t1
+lane: 2
+repo: acme/widgets
+chunk: K4
+item: json — the plan line
+slug: json
+attempt: 1
+key: t1/L2/K4/json#1
+status: DECISION
+report: none
+pr: none
+watch: none
+gate-run: none
+rerun: none
+last-turn: none
+turn: 2026-12-01T08:00:00Z
+booked: none
+paused: no
+planned-attempts: 1
