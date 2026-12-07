@@ -1,7 +1,8 @@
 """lipok_hub.py - the resource hub's command line. Run with `python -I lipok_hub.py <command> ...`.
 
 Status: every command is built (`run` without --sha-check and --dirty, which are a usage error);
-`report` is lipok_hub_report.py beside this file (cmd_report). The table is the contract of
+`report` is lipok_hub_report.py beside this file (cmd_report), `dashboard` lipok_dashboard.py
+(cmd_dashboard). The table is the contract of
 docs/resource-hub/architecture.md, "CLI"; every command is also `lipok.py hub <command>`.
 
 Commands (a machine-readable result comes with --json; the last line is the one to read):
@@ -28,6 +29,10 @@ Commands (a machine-readable result comes with --json; the last line is the one 
                                    the hub's report page from the ledger, history and samples
                                    (lipok_hub_report.py: its arguments, output, last line and
                                    exit code; at least one of --html and --json)
+  dashboard --html --out FILE [--repo R] [--task T]
+                                   one page of the Lipok projects, tasks, plans, sessions and
+                                   the machine (lipok_dashboard.py: its arguments, output, last
+                                   line and exit code; --serve is not built yet)
   mcp      [--json]                agent sessions, their MCP servers, duplicates, orphans
   reap     [--dry-run] [--json]    end ledger entries whose owner is gone, with proof
   config-check --repo R [--json]   check a repository's hub.json, and machine.json when present
@@ -717,6 +722,7 @@ COMMANDS = (
     "why",
     "sample",
     "report",
+    "dashboard",
     "mcp",
     "reap",
     "config-check",
@@ -6074,11 +6080,31 @@ def cmd_report(args):
     return mod.main(["lipok_hub_report.py", *args])
 
 
+def cmd_dashboard(args):
+    """`hub dashboard ...` is `lipok_dashboard.py ...`: the module beside this file, loaded by
+    absolute path as cmd_report loads the report, gets the arguments unchanged and this module
+    (for ledger_view and SESSION_STALE_MIN, so it does not load a second copy); its main's
+    output, last line and exit code are the command's own. No bytecode is written beside it."""
+    import importlib.util
+    path = pathlib.Path(__file__).resolve().parent / "lipok_dashboard.py"
+    keep = sys.dont_write_bytecode
+    try:
+        sys.dont_write_bytecode = True
+        spec = importlib.util.spec_from_file_location("lipok_dashboard", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    except Exception as e:   # missing, or any failure of its module code: the file is not usable
+        raise Broken(f"ERROR cannot load {path}: {type(e).__name__}: {e}")
+    finally:
+        sys.dont_write_bytecode = keep
+    return mod.main(["lipok_dashboard.py", *args], hub=sys.modules.get(__name__))
+
+
 IMPLEMENTED = {"ci": cmd_ci, "run": cmd_run, "sample": cmd_sample, "mcp": cmd_mcp, "status": cmd_status,
                "why": cmd_why, "config-check": cmd_config_check, "reserve": cmd_reserve,
                "release": cmd_release, "heartbeat": cmd_heartbeat, "reap": cmd_reap,
                "publish-status": cmd_publish_status, "report": cmd_report,
-               "sessions": cmd_sessions}
+               "sessions": cmd_sessions, "dashboard": cmd_dashboard}
 
 
 def main(argv):
