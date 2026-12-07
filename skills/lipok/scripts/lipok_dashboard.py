@@ -38,7 +38,8 @@ render(home, now, repo=None, task=None, hub=None) returns the page as a string (
 page); `--serve` is not built yet and is a usage error.
 
 Options: --html and --out FILE go together and are required; --repo OWNER/NAME limits the page to
-one project; --task t<n> to that task (in every project, or in --repo's).
+one project (its folder name, matched exactly, case included); --task t<n> to that task (in every
+project, or in --repo's).
 
 Exit codes (Lipok's): 0 done, 1 the page could not be written, 2 usage, 4 refused (--out is a
 folder, or inside <LIPOK_HOME>). The page is written to a temporary file beside FILE and moved
@@ -317,7 +318,7 @@ def task_model(st, home, folder, tid, sessions, notes, every=()):
             per.setdefault(sid, []).append(i)
         if r.get("event") == "item.started" and isinstance(r.get("id"), str):
             started.append(i)
-    if t["title"] is None:   # a task.json without a title: the log's task.created names it
+    if not t["title"]:   # a task.json without a title: the log's task.created names it
         for r in records:
             if r.get("event") == "task.created" and isinstance(r.get("title"), str) and r["title"]:
                 t["title"] = r["title"]
@@ -355,12 +356,13 @@ def task_model(st, home, folder, tid, sessions, notes, every=()):
         else:
             rows.append(dict(f, file=True, state=f"{f['state']}, its file names "
                              f"{f['project'] or '-'} {f['task'] or '-'}"))
+    total, rows = len(rows), rows[:ROWS]   # file-backed first, then the ids only the log names
     for s in rows:
         idx = per.get(s["id"], [])
         s["anchor"] = anchor("s", folder, tid, s["id"])
         s["events_total"] = len(idx)
         s["events"] = [event_row(records[i]) for i in idx[:-SESSION_ROWS - 1:-1]]
-    t["sessions"] = rows
+    t["sessions_total"], t["sessions"] = total, rows
     return t
 
 
@@ -519,6 +521,7 @@ def machine_html(m):
         out.append(nodata("no machine sample (hub sample)"))
     else:
         mem, com, cpu = sec(s, "memory"), sec(s, "commit"), sec(s, "cpu")
+        cpu_pct = text(cpu.get("percent"))
         lim, tot = com.get("limit"), com.get("total")
         pct = (f"{tot / lim:.0%}" if isinstance(tot, (int, float)) and isinstance(lim, (int, float))
                and lim > 0 else "-")
@@ -527,7 +530,7 @@ def machine_html(m):
                    f"<span>RAM available <b>{esc(gb(mem.get('physical_available')))}</b> of"
                    f" {esc(gb(mem.get('physical_total')))} GB</span>"
                    f"<span>commit <b>{esc(gb(tot))}</b> of {esc(gb(lim))} GB ({esc(pct)})</span>"
-                   f"<span>CPU <b>{esc(text(cpu.get('percent')) + '%' if cpu.get('percent') is not None else '-')}</b></span></div>")
+                   f"<span>CPU <b>{esc(cpu_pct + '%' if cpu_pct is not None else '-')}</b></span></div>")
     out.append("<h3>Running jobs and reservations</h3>")
     rows = []
     for e in v["running"]:
@@ -629,7 +632,7 @@ def task_html(t):
                 c = t["started"].get(text(i.get("id")))
                 return "-" if c is None else f"{c['count']} started" + (
                     f", last attempt {c['last']}" if c["last"] else "")
-            out.append(table(["id", "title", "status", "chunk", "lane", "owner", "attempts", "PR"],
+            out.append(table(["id", "title", "status", "chunk", "lane", "owner", "item.started", "PR"],
                              [(text(i.get("id")), text(i.get("title")),
                                (text(i.get("status")), STATUS_CSS.get(text(i.get("status")), "")),
                                text(i.get("chunk")) or "-", text(i.get("lane")) or "-",
@@ -659,14 +662,16 @@ def task_html(t):
     if t["lanes"]:
         out.append("<h4>Lanes</h4>")
         out.append(table(["lane", *LANE_KEYS], [(ln["lane"], *(ln[k] or "-" for k in LANE_KEYS))
-                                                for ln in t["lanes"][:ROWS]]))
+                                                for ln in t["lanes"][:ROWS]])
+                   + more(min(len(t["lanes"]), ROWS), len(t["lanes"]), "lanes"))
     if t["chunks"]:
         out.append("<h4>Chunks</h4>")
         out.append(table(["chunk", "[ ] not started", "[~] handed out", "[>] ready", "[x] merged",
-                          "item status", "item key", "PR"],
+                          "item status", "item key", "attempt", "PR"],
                          [(c["chunk"], *((c["marks"][m] if c["plan"] else "-") for m in MARKS),
-                           c["status"] or "-", c["key"] or "-", c["pr"] or "-")
-                          for c in t["chunks"][:ROWS]]))
+                           c["status"] or "-", c["key"] or "-", c["attempt"] or "-", c["pr"] or "-")
+                          for c in t["chunks"][:ROWS]])
+                   + more(min(len(t["chunks"]), ROWS), len(t["chunks"]), "chunks"))
     out.append("<h4>Sessions of this task</h4>")
     if t["sessions"]:
         out.append('<ul class="sessions">')
@@ -682,7 +687,7 @@ def task_html(t):
                                                             for e in s["events"]])
                            + more(len(s["events"]), s["events_total"], "events"))
             out.append("</li>")
-        out.append("</ul>")
+        out.append("</ul>" + more(len(t["sessions"]), t["sessions_total"], "sessions"))
     else:
         out.append(nodata("no session file names this task and the log names none"))
     out.append("<h4>History</h4>")
@@ -746,8 +751,13 @@ def page(rec):
                          + ", ".join(f'<a href="#{esc(t["anchor"])}">{esc(t["id"])}</a>'
                                      for t in p["tasks"]) + "</li>" for p in rec["projects"])
                + "</ul></li></ul></nav>")
-    out += machine_html(rec["machine"])
-    out += sessions_html(rec)
+    for part, title, anchor_ in ((machine_html, "Machine", "machine"),
+                                 (sessions_html, "Sessions", "sessions")):
+        try:
+            out += part(rec["machine"] if part is machine_html else rec)
+        except Exception as e:   # a file of a shape no check foresaw: this panel only
+            out.append(f'<h2 id="{anchor_}">{title}</h2>'
+                       + nodata(f"cannot be shown: {type(e).__name__}: {e}"))
     out.append('<h2 id="projects">Projects</h2>')
     if not rec["projects"]:
         out.append(nodata("no project with a task"))

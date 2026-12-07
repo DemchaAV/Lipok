@@ -167,7 +167,7 @@ before=$(snap "$O")
 dp old 0 "DASHBOARD $T/out/old.html tasks=1 sessions=0" "$O" -- "${D[@]}" --html --out "$T/out/old.html"
 t old-unchanged 0 "" -- test "$before" = "$(snap "$O")"
 t old-page 0 "OK" -- "${C[@]}" has "$T/out/old.html" "t2 — Old task" "status active, created 2026-11-01T00:00:00Z, repo o/r" "a task from before the state engine" "<td>1</td><td>K1</td><td>WORKING</td><td>12</td><td>none</td><td>local_w1</td><td>no</td>" "<td>2</td><td>none</td><td>none</td><td>-</td>"
-t old-marks 0 "OK" -- "${C[@]}" has "$T/out/old.html" "<td>K1</td><td>1</td><td>1</td><td>1</td><td>3</td><td>WORKING</td><td>t2/L1/K1/gamma#3</td><td>none</td>" "<td>K2</td><td>-</td><td>-</td><td>-</td><td>-</td>"
+t old-marks 0 "OK" -- "${C[@]}" has "$T/out/old.html" "<td>K1</td><td>1</td><td>1</td><td>1</td><td>3</td><td>WORKING</td><td>t2/L1/K1/gamma#3</td><td>3</td><td>none</td>" "<td>K2</td><td>-</td><td>-</td><td>-</td><td>-</td>"
 t old-attempts 0 "OK" -- "${C[@]}" has "$T/out/old.html" "<td>report</td><td>K1</td><td>gamma</td><td>3</td><td>WORKING</td><td>-</td><td>feat/gamma</td><td>none</td><td>-</td>"
 t old-header-only 0 "OK" -- "${C[@]}" lacks "$T/out/old.html" "2099-01-01"
 t old-no-plan 0 "OK" -- "${C[@]}" lacks "$T/out/old.html" "<h4>Plan</h4>" "plan: "
@@ -320,6 +320,21 @@ dp odd 0 "DASHBOARD $T/out/odd.html tasks=1 sessions=3" "$W" -- "${D[@]}" --html
 t odd-page 0 "OK" -- "${C[@]}" has "$T/out/odd.html" "plan: plan.json</p>" "<td>Renderer</td>" "<b>local_wk2</b> <span class=\"\">stale, its file names acme/widgets t9</span>"
 t odd-no-fake-missing 0 "OK" -- "${C[@]}" lacks "$T/out/odd.html" "local_wk2</b> <span class=\"\">no session file"
 t odd-anchors 0 "OK" -- "${C[@]}" anchors "$T/out/odd.html"
+# a sample value of the wrong type, an empty task.json title, a log naming 300 sessions
+OS="$T/odd2/home"; OST="$OS/projects/o-r/tasks/t1"; mkdir -p "$OST" "$OS/hub/samples"
+printf '{"schema":1,"t":"2026-12-07T00:00:00Z","cpu":{"available":true,"percent":{"x":1}},"memory":{"available":true,"physical_total":"x"}}\n' > "$OS/hub/samples/2026-12-07.jsonl"
+printf '{"title": ""}' > "$OST/task.json"
+python -I -c "
+import json, sys
+with open(sys.argv[1], 'w', newline='\\n') as f:
+    f.write(json.dumps({'schema': 1, 'ts': '2026-12-01T00:00:00Z', 'event': 'task.created', 'task': 't1', 'session': 'local_0', 'role': 'manager', 'title': 'From the log'}) + '\\n')
+    for n in range(1, 300):
+        f.write(json.dumps({'schema': 1, 'ts': '2026-12-01T00:00:01Z', 'event': 'gate.passed', 'task': 't1', 'session': 'local_%d' % n, 'role': 'worker', 'verdict': 'PASS'}) + '\\n')
+" "$OST/events.jsonl"
+dp odd2 0 "DASHBOARD $T/out/odd2.html tasks=1 sessions=0" "$OS" -- "${D[@]}" --html --out "$T/out/odd2.html"
+t odd2-page 0 "OK" -- "${C[@]}" has "$T/out/odd2.html" "t1 — From the log" "CPU <b>-</b>" "RAM available <b>-</b> of - GB" "200 of 300 sessions shown, 100 more not shown"
+t odd2-capped 0 "OK" -- python -I -c "import sys; p=open(sys.argv[1],encoding='utf-8').read(); n=p.count('<li class=\"session\"'); assert n == 200, n; print('OK')" "$T/out/odd2.html"
+t odd2-anchors 0 "OK" -- "${C[@]}" anchors "$T/out/odd2.html"
 
 # --- --repo and --task ---------------------------------------------------------------------------
 R="$T/two/home"; mkdir -p "$T/two"; cp -R "$FX" "$R"; mkdir -p "$R/projects/o-r/tasks/t2" "$R/projects/o-r/tasks/t3" "$R/projects/o-r/tasks/x9" "$R/projects/empty"
@@ -338,9 +353,11 @@ dp task-repo 0 "DASHBOARD $T/out/t3.html tasks=1 sessions=0" "$R" -- "${D[@]}" -
 t task-repo-page 0 "OK" -- "${C[@]}" lacks "$T/out/t3.html" "Second" "Widgets 2.0"
 
 # --- through the hub and lipok.py ---------------------------------------------------------------
+before=$(snap "$K/home")
 dp hub 0 "DASHBOARD $T/out/hub.html tasks=1 sessions=3" "$K/home" -- "${HD[@]}" --html --out "$T/out/hub.html"
 t hub-same 0 "OK" -- "${C[@]}" has "$T/out/hub.html" "plan: plan.json</p>" "<td>report</td><td>K1</td><td>parser</td>"
 dp lipok 0 "DASHBOARD $T/out/lipok.html tasks=1 sessions=3" "$K/home" -- "${LD[@]}" --html --out "$T/out/lipok.html"
+t forwards-unchanged 0 "" -- test "$before" = "$(snap "$K/home")"
 dp hub-serve 2 "$USE" "$K/home" -- "${HD[@]}" --serve
 dp hub-usage 2 "$USE" "$K/home" -- "${HD[@]}"
 t hub-help 0 "" -- sh -c '"$@" --help | head -1 | grep -q "^lipok_dashboard.py - "' _ "${HD[@]}"
