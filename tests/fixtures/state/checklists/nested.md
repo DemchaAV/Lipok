@@ -6,8 +6,8 @@
     - [~] Detail B1
     - [ ] Detail B2
   - [>] Step C
-- [ ] Stage two
-	- [ ] Tabbed step
+- [x] Stage two
+	- [x] Tabbed step
 - [ ] Stage three
 
 # The end

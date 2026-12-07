@@ -1020,7 +1020,7 @@ class _Ctx:
         return plan
 
     def import_from(self, path, pending, session, role, auto=False):
-        """Put an import of `path` (None: no items): the items replay does not have yet, a
+        """Put an import of `path` (None: no items): the items replay does not have yet, then a
         migrated status event for each marked one still pending, then plan.imported. `pending`:
         the lines of an unfinished import, which the file must still hold. `auto` (the import a
         first write makes, of the plan task.json names): a plan without a Progress section is an
@@ -1050,10 +1050,11 @@ class _Ctx:
         taken = [e["id"] for e in entries if e["id"] in items and e["id"] not in mine]
         if taken:
             raise Refused("id taken", f"{taken[0]} of {source} is already an item")
-        for e in entries:
+        for e in entries:   # every item first: a finished parent still takes its children
             if e["id"] not in items:
                 self.put(make_record(self.task, "item.added", session, role, id=e["id"],
                                      title=e["title"], source=source), imported=True)
+        for e in entries:
             event = MARK_EVENT[e["mark"]]
             if event and items[e["id"]]["status"] == "pending":
                 self.put(make_record(self.task, event, session, role, id=e["id"],
@@ -1069,11 +1070,17 @@ def emit(repo, task, event, session=None, role="user", home=None, **fields):
     event is checked against the vocabulary (make_record) and, for an item or chunk event,
     against the transition table and the id rules on the state replayed under that same lock,
     so the order of the lines and the checks agree. A plan-changing event on a log not imported
-    yet finishes the import first. An item.added carrying a source is refused (only an import
-    writes one). Returns the record appended; Refused for any rule it breaks, nothing appended."""
+    yet finishes the import first. Refused("bad field") for what only an import or a
+    migration writes: plan.imported, an item.added carrying a source, an event with `migrated`
+    (exempt from every writer rule). Returns the record appended; Refused for any rule it
+    breaks, nothing appended."""
     rec = make_record(task, event, session, role, **fields)
+    if event == "plan.imported":
+        raise Refused("bad field", "plan.imported: only an import writes it")
     if event == "item.added" and "source" in rec:
         raise Refused("bad field", "source: only an import writes item.added with a source")
+    if "migrated" in rec:
+        raise Refused("bad field", "migrated: only a migration or an import writes it")
 
     def decide(ctx):
         if _plan_changing(rec) and rec.get("migrated") is not True:
@@ -1104,7 +1111,27 @@ def current_plan(repo, task, home=None):
 MARK_EVENT = {" ": None, "~": "item.handed_out", ">": "item.ready", "x": "item.merged",
               "X": "item.merged"}
 PROGRESS_RE = re.compile(r"(?i)##[ \t]+(?:Progress|Прогресс)\b.*")
-FENCE_RE = re.compile(r"[ \t]*(?:```|~~~)")
+FENCE_RE = re.compile(r"[ \t]*(`{3,}|~{3,})(.*)")
+
+
+def _fences(lines):
+    """(index, line without its CR, inside a fenced code block) for each line; a fence line
+    itself counts as inside. A fence opens with three or more backticks or tildes and closes
+    with a run of the same character at least as long and nothing after it (CommonMark)."""
+    fence = None
+    for n, line in enumerate(lines):
+        line = line.rstrip("\r")
+        m = FENCE_RE.match(line)
+        if fence is None and m:
+            fence = m.group(1)
+            yield n, line, True
+        elif fence is not None:
+            if (m and m.group(1)[0] == fence[0] and len(m.group(1)) >= len(fence)
+                    and not m.group(2).strip()):
+                fence = None
+            yield n, line, True
+        else:
+            yield n, line, False
 END_RE = re.compile(r"#{1,2}[ \t]")
 ITEM_LINE_RE = re.compile(r"([ \t]*)[-*+][ \t]+\[([ ~>xX])\][ \t]+(.*?)[ \t]*")
 NUMBER_RE = re.compile(r"([1-9][0-9]*(?:\.[1-9][0-9]*)*)([.):])?[ \t]+(\S.*)")
@@ -1112,12 +1139,8 @@ NUMBER_RE = re.compile(r"([1-9][0-9]*(?:\.[1-9][0-9]*)*)([.):])?[ \t]+(\S.*)")
 
 def _progress_start(lines):
     """The index of the first Progress heading outside a fenced code block, or None."""
-    fenced = False
-    for n, line in enumerate(lines):
-        line = line.rstrip("\r")
-        if FENCE_RE.match(line):
-            fenced = not fenced
-        elif not fenced and PROGRESS_RE.fullmatch(line):
+    for n, line, fenced in _fences(lines):
+        if not fenced and PROGRESS_RE.fullmatch(line):
             return n
     return None
 
@@ -1131,20 +1154,17 @@ def parse_checklist(text):
     "3.2 C"), keeps the number as its id and leaves it out of the title; its parent is the id
     without its last part, which must be an item above it. Any other item gets the next free id
     under the item it is indented under, so with no numbers: 1, 2, 3, then 3.1, 3.2 under 3.
-    The heading is matched in any case; lines inside a fenced code block (``` or ~~~) are
-    neither items nor headings. Refused("bad checklist") for no section, a duplicate id, a
+    The heading is matched in any case; lines inside a fenced code block (``` or ~~~, closed by
+    the same character) are neither items nor headings. A title that starts like a numbered id
+    ("3.5 inch drive" with no item 3 above it) is refused, not read as a title. Refused("bad checklist") for no section, a duplicate id, a
     numbered sub-item whose parent is not above it, or an empty title."""
     lines = text.split("\n")
     start = _progress_start(lines)
     if start is None:
         raise Refused("bad checklist", "no '## Progress' section")
-    entries, stack, ids, fenced = [], [], set(), False
-    for n in range(start + 1, len(lines)):
-        line = lines[n].rstrip("\r")
-        if FENCE_RE.match(line):
-            fenced = not fenced
-            continue
-        if fenced:
+    entries, stack, ids = [], [], set()
+    for n, line, fenced in _fences(lines):
+        if n <= start or fenced:
             continue
         if END_RE.match(line):
             break
@@ -1286,8 +1306,8 @@ def _pairs(args):
     out = {}
     for a in args:
         k, eq, v = a.partition("=")
-        if not eq or not k:
-            return None
+        if not eq or not k or k in ("home", "repo", "task"):
+            return None   # positional, or not the CLI's to set
         if k in _INT_FIELDS and v.isdigit():
             v = int(v)
         elif k == "deps":
@@ -1313,7 +1333,7 @@ def _write_cmd(cmd, rest):
     elif cmd in ("set", "emit") and len(rest) >= (2 if cmd == "set" else 1):
         head = 2 if cmd == "set" else 1
         fields = _pairs(rest[head:])
-        if fields is None:
+        if fields is None or (cmd == "set" and "id" in fields):
             print(USAGE)
             return 2
         session, role = fields.pop("session", None), fields.pop("role", "user")
@@ -1339,7 +1359,7 @@ def main(argv):
         except Refused as e:
             _out(f"REFUSED {e}\n")
             return 4
-        except (OSError, ValueError) as e:
+        except (OSError, ValueError, TypeError) as e:
             _out(f"ERROR {e}\n")
             return 1
     if len(argv) == 4 and argv[0] == "replay" and argv[2] == "--task":

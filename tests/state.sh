@@ -538,7 +538,7 @@ if check == "import-fixtures":   # <fixtures dir> <work dir>
                      ("10", "Ten", "pending"), ("11", "After ten", "pending")],
         "nested": [("1", "Stage one", "pending"), ("1.1", "Step A", "merged"), ("1.2", "Step B", "pending"),
                    ("1.2.1", "Detail B1", "handed_out"), ("1.2.2", "Detail B2", "pending"),
-                   ("1.3", "Step C", "ready"), ("2", "Stage two", "pending"), ("2.1", "Tabbed step", "pending"),
+                   ("1.3", "Step C", "ready"), ("2", "Stage two", "merged"), ("2.1", "Tabbed step", "merged"),
                    ("3", "Stage three", "pending")],
     }
     for name, rows in want.items():
@@ -573,9 +573,17 @@ if check == "import-fixtures":   # <fixtures dir> <work dir>
             assert [(e["id"], e["title"]) for e in ents] == [(i, t) for i, t, _ in rows]
             assert all(data.split(b"\n")[e["line"] - 1].rstrip(b"\r").endswith(e["title"].encode()) for e in ents)
             refused("already imported", m.import_plan, REPO, "t1", cl, home=home)
+            # every item.added before the first status event: a finished parent takes its children
+            names = [r["event"] for r in recs]
+            assert names.index("plan.imported") == len(names) - 1
+            assert all(n == "item.added" for n in names[:len(rows)]), names
             # the heading in any case finds the same items
             low = data.decode("utf-8").replace("## Progress", "## progress").replace("## Прогресс", "## ПРОГРЕСС")
             assert [(e["id"], e["title"]) for e in m.parse_checklist(low)] == [(i, t) for i, t, _ in rows]
+    # a fence closes only on the same character: a ``` inside ~~~ does not end it
+    text = ("## Progress\n~~~\n- [ ] In\n```\n- [ ] Still in\n~~~ not a close\n~~~~\n- [ ] Out\n"
+            "```text\n# not the end\n```\n- [ ] Out two\n")
+    assert [(e["id"], e["title"]) for e in m.parse_checklist(text)] == [("1", "Out"), ("2", "Out two")]
     # bad checklists: refused, nothing written
     home = os.path.join(w, "bad")
     H = home
@@ -620,8 +628,8 @@ elif check == "import-crash":   # <fixtures dir> <work dir>
     fresh(whole)
     m.import_plan(REPO, "t1", os.path.join(fx, "nested.md"), session="local_mgr", role="manager", home=whole)
     full = log(whole).split(b"\n")[:-1]
-    assert len(full) == 13, len(full)
-    for cut in (1, 4, 6, 12):   # a writer that died after `cut` lines of the import
+    assert len(full) == 15, len(full)   # 9 items, 5 status events, plan.imported
+    for cut in (1, 4, 9, 11, 14):   # a writer that died after `cut` lines of the import
         for finisher in ("import", "add", "emit"):
             home = os.path.join(w, f"crash-{cut}-{finisher}")
             H = home
@@ -632,11 +640,11 @@ elif check == "import-crash":   # <fixtures dir> <work dir>
                               role="manager", home=home)
                 assert log(home) == log(whole), (cut, finisher)
             elif finisher == "add":   # any writer finishes it first, from the plan task.json names
-                m.add(REPO, "t1", "2", "Later", session="local_mgr", role="manager", home=home)
-                assert log(home).split(b"\n")[:13] == full, (cut, finisher)
+                m.add(REPO, "t1", "1", "Later", session="local_mgr", role="manager", home=home)
+                assert log(home).split(b"\n")[:15] == full, (cut, finisher)
             else:
-                emit(home, "item.handed_out", id="2", chunk="K1", lane=1, session="local_mgr", role="manager")
-                assert log(home).split(b"\n")[:13] == full, (cut, finisher)
+                emit(home, "item.handed_out", id="3", chunk="K1", lane=1, session="local_mgr", role="manager")
+                assert log(home).split(b"\n")[:15] == full, (cut, finisher)
             same(home)
     # the source is gone, or no longer holds what was added: refused, nothing appended
     home = os.path.join(w, "crash-gone")
@@ -882,12 +890,18 @@ elif check == "emit-rules":   # <work dir>: the vocabulary, fields, chunks and i
     refused("missing field", emit, home, "task.created")
     refused("bad field", emit, home, "plan.imported", items=2, source=None)
     refused("bad field", emit, home, "plan.imported", items=0, source="P.md")
+    # the import's own records: source is null exactly when items is 0
+    refused("bad field", m.make_record, "t1", "plan.imported", items=2, source=None)
+    refused("bad field", m.make_record, "t1", "plan.imported", items=0, source="P.md")
+    assert m.make_record("t1", "plan.imported", items=0, source=None)["source"] is None
     refused("too long", emit, home, "item.edited", id="1", title="x" * 4000)
     refused("no such item", emit, home, "item.blocked", id="9")
     refused("no such item", emit, home, "pr.merged", id="9", pr=3)
-    # a migrated event may leave out its required fields and is exempt from the table
-    emit(home, "item.ready", id="1", migrated=True)
-    emit(home, "item.handed_out", id="1", migrated=True)
+    # emit writes nothing only an import or a migration writes: migrated events (exempt from
+    # every writer rule, so they could re-open a merged item) and plan.imported
+    refused("bad field", emit, home, "item.ready", id="1", migrated=True)
+    refused("bad field", emit, home, "item.handed_out", id="1", migrated=True)
+    refused("bad field", emit, home, "plan.imported", items=3, source="x.md")
     # history events: no transition check, and plan.json follows the log all the same
     for e, f in (("gate.passed", {"verdict": "PASS"}), ("pr.opened", {"pr": 9}), ("lane.paused", {"lane": 1}),
                  ("session.registered", {"sid": "local_x", "lane": 2}), ("task.closed", {}),
@@ -1156,6 +1170,9 @@ elif check == "cli":   # <work dir> <fixtures dir>: the write commands from a sh
     assert run("emit", REPO, "t1", "item.started", "id=4", "attempt=x")[0] == 4
     assert run("emit", REPO, "t1", "item.blocked", "id") [0] == 2
     assert run("rebuild", REPO, "t1")[1].startswith("REBUILT events=")
+    for bad in (["set", REPO, "t1", "4", "ready", "id=2"], ["emit", REPO, "t1", "gate.passed", "verdict=x", "home=" + w],
+                ["emit", REPO, "t1", "gate.passed", "task=t2"]):
+        assert run(*bad[0:1], *bad[1:])[0] == 2, bad
     assert run("add", REPO, "t1")[0] == 2
     assert run("import", REPO, "t1", os.path.join(fx, "nested.md")) == (4, "REFUSED already imported: t1 imported nested.md")
     it = items(same(home))
