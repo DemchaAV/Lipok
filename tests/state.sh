@@ -98,6 +98,10 @@ elif check == "other-schema":
     write(os.path.join(d, "schemas.jsonl"), lines)
     recs, st = m.read_events(os.path.join(d, "schemas.jsonl"))
     assert [r["id"] for r in recs] == ["1"] and st["other_schema"] == 7 and st["invalid"] == 0, st
+    for bad, why in (('{"schema": 1, "items": []}', "no events count"), ('{"schema": 1, "items": [], "events": true}', "no events count"),
+                     ('{"schema": 1, "events": 0}', "no items list")):
+        open(os.path.join(d, "p.json"), "w").write(bad)
+        assert m.load_plan(os.path.join(d, "p.json")) == (None, why), bad
     for bad in ('{"schema": 2, "items": []}', '{"items": []}', '{"schema": true, "items": []}'):
         open(os.path.join(d, "p.json"), "w").write(bad)
         plan, why = m.load_plan(os.path.join(d, "p.json"))
@@ -198,6 +202,19 @@ elif check == "ignored":
     # an event without a task before any event has one: ignored, never the plan's task
     p = m.replay([ev("item.added", id="9", title="x", task=None)] + BASE)
     assert (p["ignored"], p["applied"], p["task"]) == (1, 3, "t1") and [i["id"] for i in p["items"]] == ["1", "2", "2.1"], p
+    # a stray event of another task first: with the task given, it is ignored and the plan stays
+    stray = [ev("item.started", id="9", task="t2"), ev("chunk.done", chunk="K1", task="junk")]
+    p = m.replay(stray + BASE, "t1")
+    assert (p["task"], p["ignored"], p["applied"], p["chunks"]) == ("t1", 2, 3, {}), p
+    p = m.replay(stray[1:] + BASE)   # without it, only a t<n> can become the plan's task
+    assert (p["task"], p["ignored"], p["applied"]) == ("t1", 1, 3), p
+    for bad in ("1", "T1", "", 1):
+        try:
+            m.replay(BASE, bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError(bad)
 elif check == "deterministic":
     d = args[0]
     first = m.dump_plan(m.replay(m.read_events(args[1])[0]))
@@ -229,6 +246,10 @@ elif check == "session-files":
     rec = {"schema": 1, "id": "w.1", "role": "worker", "project": "o/r", "task": "t1", "lane": "1",
            "folder": "f", "registered": "x", "last_seen": "x", "ended": None}
     json.dump(rec, open(m.session_path("w.1"), "w"))
+    for k, v in (("role", 5), ("ended", 0), ("folder", None), ("task", ["t1"])):
+        json.dump(dict(rec, id="bad", **{k: v}), open(m.session_path("bad"), "w"))
+        assert m.read_session(m.session_path("bad")) == (None, f"field {k} is not a string"), (k, v)
+    os.remove(m.session_path("bad"))
     for junk in ("w.1.json.lock", "w.1.json.abc.tmp", "notes.txt"):
         open(os.path.join(m.sessions_dir(), junk), "w").write("{")
     recs, skipped = m.list_sessions()
@@ -342,6 +363,10 @@ t cli-replay 0 "" -- cmp "$T/replay1.json" "$PLAN"
 t cli-replay-again 0 "" -- cmp "$T/replay2.json" "$PLAN"
 t cli-replay-copy 0 "" -- cmp "$T/replay3.json" "$PLAN"
 t cli-replay-quiet 0 "" -- test ! -s "$T/replay1.err"
+"${S[@]}" replay "$T/a b/events.jsonl" --task t1 > "$T/replay4.json"
+t cli-replay-task 0 "" -- cmp "$T/replay4.json" "$PLAN"
+t cli-replay-other-task 0 '  "task": "t2",' -- sh -c '"$@" | grep "\"task\""' _ "${S[@]}" replay "$LOG" --task t2
+t cli-replay-bad-task 2 "USAGE --task must be t<n>" -- "${S[@]}" replay "$LOG" --task x1
 t cli-events 0 "EVENTS lines=35 records=29 blank=1 invalid=1 other_schema=3 torn=1" -- "${S[@]}" events "$LOG"
 t cli-events-missing 0 "EVENTS lines=0 records=0 blank=0 invalid=0 other_schema=0 torn=0" -- "${S[@]}" events "$T/none.jsonl"
 t cli-plan 0 "PLAN items=5" -- "${S[@]}" plan "$PLAN"
@@ -349,8 +374,8 @@ t cli-plan-missing 1 "ERROR $T/none.json: missing" -- "${S[@]}" plan "$T/none.js
 t cli-sessions-empty 0 "SESSIONS 0 skipped=0" -- env LIPOK_HOME="$T/empty" "${S[@]}" sessions
 t cli-sessions 0 "SESSIONS 3 skipped=4" -- env LIPOK_HOME="$FX/home" "${S[@]}" sessions
 t cli-sessions-skipped 0 "SKIPPED local_future.json: schema 2, not 1" -- sh -c 'LIPOK_HOME="$1" python -I "$2" sessions | grep "^SKIPPED local_future"' _ "$FX/home" "$T/alone/lipok_state.py"
-t cli-usage 2 "USAGE lipok_state.py replay EVENTS | events EVENTS | plan PLAN | sessions" -- "${S[@]}"
-t cli-usage-args 2 "USAGE lipok_state.py replay EVENTS | events EVENTS | plan PLAN | sessions" -- "${S[@]}" replay
+t cli-usage 2 "USAGE lipok_state.py replay EVENTS [--task T] | events EVENTS | plan PLAN | sessions" -- "${S[@]}"
+t cli-usage-args 2 "USAGE lipok_state.py replay EVENTS [--task T] | events EVENTS | plan PLAN | sessions" -- "${S[@]}" replay
 t fixtures-untouched 0 "" -- test "$(sums)" = "$FXSUM"
 t home-untouched 0 "" -- test -z "$(ls -A "$LIPOK_HOME" 2>/dev/null | grep -v '^sessions$')"
 echo "PASS=$PASS FAIL=$FAIL"

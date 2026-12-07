@@ -57,7 +57,7 @@ Fields every event has:
 | `role` | string | `manager`, `worker`, `executor` or `user` |
 
 Event fields, present where the event needs them: `id` (item id), `parent`, `title`, `deps`
-(list of item ids), `chunk` (`K<n>`), `lane` (string or non-negative integer), `owner` (session
+(list of item ids), `chunk` (a chunk name, `K<n>` by convention), `lane` (string or non-negative integer), `owner` (session
 id), `pr` (positive integer), `sha` (string), `verdict` (string), `attempt` (integer), `source`
 (a file's base name), `items` (a count), `sid` (the session a `session.*` event is about: `id`
 always means an item id, so a filter on `id` never meets a session).
@@ -96,7 +96,8 @@ today. The names above cover the transitions the existing commands make — `tas
 lines. Not covered yet, and added as names of their own when a writer needs them: the other keys
 `task-set` and `set` change (they stay in `task.json` and lane state as today), a change of an
 item's title or deps after `item.added`, and a return to `pending`. Because replay counts every
-plan-family name it does not know (`unknown`, below), such an addition is visible to an older
+name of the `plan.`, `item.` or `chunk.` family it does not know (`unknown`, below), such an
+addition there is visible to an older
 reader rather than silently lost.
 
 ## The plan (`plan.json`)
@@ -105,7 +106,9 @@ A snapshot: what replaying the task's log gives, written whole and atomically by
 that holds the lock on it (`plan.json.lock`, the lock `lipok.py`'s `file_lock` takes on
 `plan.json`). The log is the truth; a lost, stale or unreadable `plan.json` is rebuilt by
 replaying the log. The snapshot is current when its `events` equals the `records` count
-`read_events` gives for the log; a reader that finds it lower replays.
+`read_events` gives for the log; a reader that finds any other count replays. (A rewrite of the
+log that keeps its record count is not detected this way; its writer replaces the snapshot in
+the same lock.)
 
 ```json
 {
@@ -121,7 +124,8 @@ replaying the log. The snapshot is current when its `events` equals the `records
 }
 ```
 
-- `task`: the `task` of the first plan-changing event that has one; `imported_at`: the `ts` of the last
+- `task`: the task the replay was asked for — writers and readers pass the `t<n>` of the log's
+  folder; without one, the first `t<n>` a plan-changing event names; `imported_at`: the `ts` of the last
   `plan.imported` (null when none).
 - `items`: every item, in id order (`2` < `3` < `3.1` < `3.2` < `10`), each with all twelve keys,
   null where unset. `parent` is the id without its last part (`3.2` → `3`, `3` → null); `deps`
@@ -184,8 +188,8 @@ One JSON object per file, written whole and atomically. The file name is the ses
 | `ended` | string or null | when it ended; null while it runs |
 
 A reader lists every `*.json` in `sessions/`, uses the schema-1 records whose `id` is their file
-name and that have every field of the table, ended ones included, and reports every other file
-(another schema, not JSON, a mismatched id, a missing field) without stopping. Fields not in the
+name and that have every field of the table with its type, ended ones included, and reports every
+other file (another schema, not JSON, a mismatched id, a missing field or one of another type) without stopping. Fields not in the
 table are ignored. Other names in the folder (a writer's `.tmp`, a `.lock`) are
 not session files.
 
@@ -199,8 +203,8 @@ not session files.
   missing.
 - A line that is not UTF-8 JSON of an object with a string `event` and a string `ts` is
   **invalid**: skipped and counted (a byte-order mark before the first line makes it invalid; the
-writer never writes one). A record of another schema is skipped and counted. Blank
-  lines are skipped.
+  writer never writes one). A record of another schema is skipped and counted. Blank lines are
+  skipped.
 - A missing log is an empty log.
 
 ## The read API (`lipok_state.py`)
@@ -215,14 +219,14 @@ Standard library only; it imports nothing from `lipok.py` and loads on its own.
 | `sessions_dir(home=None)`, `session_path(id, home=None)` | `<home>/sessions`, `<home>/sessions/<id>.json`; `ValueError` for an id that cannot be a file name |
 | `append_line(path, line)` | `None`; one write as above; `ValueError` for a newline, a carriage return or more than 4096 bytes; `OSError` for a failed or short write |
 | `read_events(path)` | `(records, stats)`: the schema-1 records in file order; `stats` = `{"lines", "records", "blank", "invalid", "other_schema", "torn"}`. `OSError` other than a missing file propagates |
-| `replay(records)` | the plan as a dict, as above |
+| `replay(records, task=None)` | the plan of `task` as a dict, as above; `ValueError` for a `task` that is not `t<n>` |
 | `dump_plan(plan)` | its canonical text (a `str`, ASCII, ending in `\n`) |
-| `load_plan(path)` | `(plan, None)` for a schema-1 `plan.json`; `(None, why)` when missing, unreadable, not JSON, another schema or without an `items` list |
+| `load_plan(path)` | `(plan, None)` for a schema-1 `plan.json`; `(None, why)` when missing, unreadable, not JSON, another schema, or without an `items` list or an integer `events` |
 | `read_session(path)` | `(record, None)`, or `(None, why)` as the rules above say (`"missing"` when there is no file) |
 | `list_sessions(home=None)` | `(records, skipped)`: records sorted by id; `skipped` = `[(file name, why)]` |
 | `id_key(id)` | the sort key of an item id |
 | `parse_json(text)`, `is_schema1(rec)` | strict JSON, and the schema rule above |
 | `EVENTS`, `STATUSES`, `ITEM_KEYS`, `SESSION_KEYS`, `SCHEMA`, `MAX_LINE` | the vocabulary, the status set, the key lists, `1`, `4096` |
 
-`python -I lipok_state.py replay EVENTS | events EVENTS | plan PLAN | sessions` reads the same
+`python -I lipok_state.py replay EVENTS [--task T] | events EVENTS | plan PLAN | sessions` reads the same
 files from a shell and writes nothing.

@@ -10,7 +10,9 @@ replays a log into a plan and appends one line safely; it writes no snapshot and
 Standard library only; importable on its own (it imports nothing from lipok.py).
 
 Usage (read-only, for tests and for a look at a task):
-  python -I lipok_state.py replay EVENTS        the canonical plan.json that EVENTS gives
+  python -I lipok_state.py replay EVENTS [--task T]
+                                                the canonical plan.json that EVENTS gives, for
+                                                task T (default: the log's folder, when it is t<n>)
   python -I lipok_state.py events EVENTS        what reading EVENTS kept and skipped
   python -I lipok_state.py plan PLAN            check a plan.json; prints its item count
   python -I lipok_state.py sessions             the sessions under <LIPOK_HOME>/sessions
@@ -102,8 +104,8 @@ def append_line(path, line):
     alone, and the kernel puts each WriteFile at the end of the file.
 
     ValueError for a line that holds a newline or a carriage return, or that is longer than
-    MAX_LINE bytes with its newline: one line is one record, and a write that small is never
-    split. A file whose last byte is not a newline ends in a torn line (a writer killed mid-write):
+    MAX_LINE bytes with its newline: one line is one record, and a write that small is
+    not split by a local file system. A file whose last byte is not a newline ends in a torn line (a writer killed mid-write):
     the write then starts with a newline, so the new record stays a line of its own. Two writers
     that both see the torn end add one blank line between them, which readers skip."""
     if not isinstance(line, str) or "\n" in line or "\r" in line:
@@ -273,7 +275,7 @@ def new_plan(task=None):
             "events": 0, "applied": 0, "ignored": 0, "unknown": 0}
 
 
-def replay(events):
+def replay(events, task=None):
     """The plan that `events` (records in file order, as read_events returns them) give.
 
     Plan-changing events (plan.*, item.*, chunk.*, pr.merged with an "id") are applied in file
@@ -283,8 +285,13 @@ def replay(events):
     Unknown fields are passed over; so are unknown event names, and one of a plan family is
     counted in "unknown", so a reader can tell that a newer writer's log held more than it
     applied. Nothing in the result depends on when it runs.
+    `task` (t<n>) is the task whose plan this is: events of any other task, or of none, are
+    ignored. Writers and readers pass the task of the log's folder. Without it, the plan's task
+    is the first t<n> a plan-changing event names.
     The result is the plan.json object, with "items" a list in id order."""
-    plan = new_plan()
+    if task is not None and (not isinstance(task, str) or not TASK_RE.fullmatch(task)):
+        raise ValueError(f"task must be t<n>, got {task!r}")
+    plan = new_plan(task)
     items = plan["items"]
     for ev in events:
         plan["events"] += 1
@@ -298,7 +305,7 @@ def replay(events):
             plan["unknown"] += 1   # a newer writer's plan event: passed over, and counted
             continue
         task = ev.get("task")
-        if plan["task"] is None and _str(task):
+        if plan["task"] is None and isinstance(task, str) and TASK_RE.fullmatch(task):
             plan["task"] = task
         if not _str(task) or task != plan["task"] or not _apply(plan, items, name, ev):
             plan["ignored"] += 1
@@ -396,6 +403,8 @@ def load_plan(path):
         return None, f"schema {plan.get('schema')!r}, not 1"
     if not isinstance(plan.get("items"), list):
         return None, "no items list"
+    if type(plan.get("events")) is not int:
+        return None, "no events count"
     return plan, None
 
 
@@ -425,6 +434,10 @@ def read_session(path):
     missing = [k for k in SESSION_KEYS if k not in rec]
     if missing:
         return None, f"missing field {missing[0]}"
+    for k in SESSION_KEYS[1:]:
+        v = rec[k]
+        if not (isinstance(v, str) or (v is None and k in ("task", "lane", "ended"))):
+            return None, f"field {k} is not a string"
     return rec, None
 
 
@@ -456,6 +469,12 @@ def _out(text):
 
 
 def main(argv):
+    task = None
+    if len(argv) == 4 and argv[0] == "replay" and argv[2] == "--task":
+        argv, task = argv[:2], argv[3]
+        if not TASK_RE.fullmatch(task):
+            print("USAGE --task must be t<n>")
+            return 2
     if len(argv) == 2 and argv[0] in ("replay", "events", "plan"):
         cmd, path = argv
         try:
@@ -471,7 +490,10 @@ def main(argv):
             print(f"ERROR cannot read {path}: {e}")
             return 1
         if cmd == "replay":
-            _out(dump_plan(replay(records)))
+            if task is None:   # the log's own folder names its task, as task_dir lays it out
+                folder = pathlib.Path(path).resolve().parent.name
+                task = folder if TASK_RE.fullmatch(folder) else None
+            _out(dump_plan(replay(records, task)))
         else:
             print("EVENTS " + " ".join(f"{k}={stats[k]}" for k in
                                        ("lines", "records", "blank", "invalid", "other_schema", "torn")))
@@ -489,7 +511,7 @@ def main(argv):
             _out(f"SKIPPED {name}: {why}\n")
         print(f"SESSIONS {len(records)} skipped={len(skipped)}")
         return 0
-    print("USAGE lipok_state.py replay EVENTS | events EVENTS | plan PLAN | sessions")
+    print("USAGE lipok_state.py replay EVENTS [--task T] | events EVENTS | plan PLAN | sessions")
     return 2
 
 
