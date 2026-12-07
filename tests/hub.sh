@@ -7,7 +7,7 @@
 # admit.lock takeover, concurrent runs; the line (backfill, starvation, --priority), hub why for
 # jobs and reservations, hub status from the ledger, hub reap, reserve/release/heartbeat; CI
 # routing (ci_role, hub ci plan, hub run --preflight, the cloud note); hub publish-status on
-# gate-run records with a fake gh.
+# gate-run records with a fake gh; the retry rule of a hub.json with ci (infra_failures, one re-run).
 # Usage: bash tests/hub.sh <path to lipok_hub.py> <empty test dir>
 set -u
 PY="$1"; T="$2"
@@ -3553,4 +3553,301 @@ t ps-prof-junk-says 0 "" -- grep -q "^REFUSED no Lipok profile for o/ps ([^E].*p
 psprof "$PSGATE"
 t ps-prof-back 0 "PUBLISH DRY-RUN local/gate ${PSH:0:12}" -- PS gate --repo o/ps --record "$PSD/ok"
 t ps-prof-gh 0 "" -- gh_quiet
+# The retry rule (hub.json with ci): a FAIL or RESULT MISMATCH whose output holds one of the Lipok
+# profile's infra_failures runs once more (attempt 2, a new job id, history linked by retry.of); a
+# code failure is never re-run (retry "none"); TIMEOUT, KILLED and PASS carry no key; without ci no
+# key and no re-run. The jobs count their own runs in a file.
+RTJ="$LIPOK_HOME/projects/o-rt"; RTD="$T/rt"; mkdir -p "$RTJ" "$RTD"
+INFRA="lost communication with the server"
+cat > "$J/rt.py" <<'PYEOF'
+import os, sys, time
+mode, count = sys.argv[1], sys.argv[2]
+with open(count, "a", encoding="utf-8") as f:
+    f.write(mode + "\n")
+runs = len(open(count, encoding="utf-8").read().splitlines())
+msg = os.environ.get("RT_MSG", "lost communication with the server")
+if mode == "once":       # an infra failure the first time, a pass after
+    if runs == 1: print("step", flush=True); print("Error: " + msg, flush=True); print("GATE FAIL"); sys.exit(1)
+    print("GATE PASS"); sys.exit(0)
+if mode == "always":     # the same infra failure every time
+    print("Error: " + msg, flush=True); print("GATE FAIL"); sys.exit(1)
+if mode == "code":       # a failure of the change itself
+    print("assertion failed: 1 != 2", flush=True); print("GATE FAIL"); sys.exit(1)
+if mode == "mismatch":   # exit 0 but the wrong last line, with the infra sign in the output
+    print("Error: " + msg, flush=True); print("GATE FAIL"); sys.exit(0)
+if mode == "pass":
+    print("Error: " + msg + " (recovered)", flush=True); print("GATE PASS"); sys.exit(0)
+if mode == "hang":       # the infra sign, then never ends: TIMEOUT
+    print("Error: " + msg, flush=True); time.sleep(60); sys.exit(1)
+sys.exit(9)
+PYEOF
+RP="python -I '$J/rt.py'"
+R2='"result": {"exit_code": true, "last_line": "GATE PASS"}'
+rtconf() { # rtconf <ci json or "none">: o/rt's hub.json
+  local ci=""
+  [ "$1" != none ] && ci="\"ci\": $1,"
+  cat > "$RTJ/hub.json" <<JEOF
+{"repo": "o/rt", $ci "jobs": {
+ "once": {"class": "office", "backend": "$BE", "cmd": "$RP once '$RTD/once.n'", $R2},
+ "always": {"class": "office", "backend": "$BE", "cmd": "$RP always '$RTD/always.n'", $R2},
+ "code": {"class": "office", "backend": "$BE", "cmd": "$RP code '$RTD/code.n'", $R2},
+ "mismatch": {"class": "office", "backend": "$BE", "cmd": "$RP mismatch '$RTD/mismatch.n'", $R2},
+ "pass": {"class": "office", "backend": "$BE", "cmd": "$RP pass '$RTD/pass.n'", $R2},
+ "hang": {"class": "office", "backend": "$BE", "cmd": "$RP hang '$RTD/hang.n'", $R2},
+ "lonce": {"class": "office", "backend": "$BE", "cmd": "$RP once '$RTD/lonce.n'", $R2, "resources": ["hubtest"]},
+ "pre": {"class": "office", "backend": "$BE", "cmd": "$RP once '$RTD/pre.n'", $R2, "ci_role": "preflight"}}}
+JEOF
+}
+rtprof() { # rtprof <infra_failures json or "none"> [repo]: o/rt's Lipok profile
+  local inf=""
+  [ "$1" != none ] && inf=", \"infra_failures\": $1"
+  cat > "$RTJ/project.json" <<JEOF
+{"repo": "${2:-o/rt}", "main_checkout": "/x", "base_branch": "main", "gate": "x"$inf}
+JEOF
+}
+rtreset() { rm -f "$RTD"/*.n; }
+runs() { [ -f "$RTD/$1.n" ] && wc -l < "$RTD/$1.n" | tr -d ' ' || echo 0; }
+# rh.py <job_name>: the history lines of o/rt's job, as a JSON list
+cat > "$T/rh.py" <<'PYEOF'
+import glob, json, os, sys
+files = sorted(glob.glob(os.path.join(os.environ["LIPOK_HOME"], "hub", "history", "*.jsonl")))
+recs = [json.loads(l) for f in files for l in open(f, encoding="utf-8").read().splitlines()]
+print(json.dumps([r for r in recs if r["repo"] == "o/rt" and r["job_name"] == sys.argv[1]]))
+PYEOF
+RH_() { python -I "$T/rh.py" "$1"; }
+# rcheck.py <history json> <since> <expected...>: the lines from index <since> on, one expected
+# form each: "none", "-" (no retry key), "1:<pattern>" or "2:<pattern>" (attempt 2 linked to the
+# line before it); with the verdicts after "=" (e.g. "1:p=FAIL")
+cat > "$T/rcheck.py" <<'PYEOF'
+import json, sys
+recs = json.loads(sys.argv[1])[int(sys.argv[2]):]
+want = sys.argv[3:]
+assert len(recs) == len(want), (len(recs), want, recs)
+for i, (r, w) in enumerate(zip(recs, want)):
+    form, _, verdict = w.partition("=")
+    if verdict:
+        assert r["verdict"] == verdict, (i, r["verdict"], verdict)
+    if form == "-":
+        assert "retry" not in r, (i, r)
+    elif form == "none":
+        assert r["retry"] == "none", (i, r)
+    else:
+        n, _, pat = form.partition(":")
+        if n == "1":
+            assert r["retry"] == {"reason": "infra: " + pat, "attempt": 1}, (i, r)
+        else:
+            assert r["retry"] == {"reason": "infra: " + pat, "attempt": 2, "of": recs[i - 1]["job"]}, (i, r)
+            assert r["job"] != recs[i - 1]["job"], r
+print("OK")
+PYEOF
+RC() { python -I "$T/rcheck.py" "$@"; }
+RTS="HUB RUN retry once: infrastructure failure \"$INFRA\" (attempt 2)"
+rtconf '{"mode": "hybrid"}'
+rtprof '["The runner has received a shutdown signal", "lost communication with the server"]'
+# an infra failure: one re-run, a new job id, the re-run's verdict, exit code and last line
+rtreset
+s rt-once 0 inrepo "${H[@]}" run --repo o/rt --job once
+t rt-once-last 0 "GATE PASS" -- tail -1 "$T/rt-once.out"
+t rt-once-said 0 "" -- grep -qxF "$RTS" "$T/rt-once.out"
+t rt-once-runs 0 "2" -- runs once
+t rt-once-hist 0 "OK" -- RC "$(RH_ once)" 0 "1:$INFRA=FAIL" "2:$INFRA=PASS"
+t rt-once-ledger 0 "" -- ledger_empty
+# hub why names the retry on both lines; --json carries retry and rerun
+RT1=$(python -I -c "import json,sys; print(json.loads(sys.argv[1])[0]['job'])" "$(RH_ once)")
+RT2=$(python -I -c "import json,sys; print(json.loads(sys.argv[1])[1]['job'])" "$(RH_ once)")
+s rt-why-1 0 "${H[@]}" why "$RT1"
+t rt-why-1-last 0 "WHY $RT1 ended FAIL" -- tail -1 "$T/rt-why-1.out"
+t rt-why-1-says 0 "" -- grep -qxF "retry attempt 1: infra: $INFRA; re-run as job $RT2" "$T/rt-why-1.out"
+s rt-why-2 0 "${H[@]}" why "$RT2"
+t rt-why-2-says 0 "" -- grep -qxF "retry attempt 2: the re-run of job $RT1 (infra: $INFRA)" "$T/rt-why-2.out"
+s rt-why-json 0 "${H[@]}" why "$RT1" --json
+t rt-why-json-rec 0 "OK" -- python -I -c "import json,sys; r=json.loads(open(sys.argv[1],encoding='utf-8').read().splitlines()[-1]); assert r['retry']=={'reason':'infra: '+sys.argv[3],'attempt':1} and r['rerun']==sys.argv[2], r; print('OK')" "$T/rt-why-json.out" "$RT2" "$INFRA"
+# a second infra failure is not run again: two runs, the re-run's FAIL and exit code
+rtreset
+s rt-always 4 inrepo "${H[@]}" run --repo o/rt --job always
+t rt-always-runs 0 "2" -- runs always
+t rt-always-hist 0 "OK" -- RC "$(RH_ always)" 0 "1:$INFRA=FAIL" "2:$INFRA=FAIL"
+t rt-always-said-once 0 "1" -- sh -c "grep -c '^HUB RUN retry always: ' '$T/rt-always.out'"
+t rt-always-last 0 "GATE FAIL" -- tail -1 "$T/rt-always.out"
+# a stop request after the first job ended (here: while its output is echoed) caught by the run's
+# own handlers still prevents the re-run: one run, the first run's exit code, the stop line
+cat > "$T/rtstop.py" <<'PYEOF'
+import importlib.util, os, shutil, signal, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(sys.argv[1])))
+spec = importlib.util.spec_from_file_location("lipok_hub", sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+real = shutil.copyfileobj
+def echo(*a, **k):   # run_job echoes the output last: the stop comes then
+    signal.raise_signal(signal.SIGINT)
+    return real(*a, **k)
+shutil.copyfileobj = echo
+rc = m.cmd_run(["--repo", "o/rt", "--job", "always"])
+print("RC", rc)
+PYEOF
+rtreset
+s rt-stop 0 inrepo python -I "$T/rtstop.py" "$T/a b/lipok_hub.py"
+t rt-stop-rc 0 "RC 4" -- tail -1 "$T/rt-stop.out"
+t rt-stop-runs 0 "1" -- runs always
+t rt-stop-said 0 "" -- grep -q "^HUB RUN retry always: stopped before the re-run of job h-" "$T/rt-stop.out"
+# a code failure is never re-run: retry "none", one run, no retry line; hub why says so
+rtreset
+s rt-code 4 inrepo "${H[@]}" run --repo o/rt --job code
+t rt-code-runs 0 "1" -- runs code
+t rt-code-hist 0 "OK" -- RC "$(RH_ code)" 0 "none=FAIL"
+t rt-code-quiet 1 "" -- grep -q "HUB RUN retry" "$T/rt-code.out"
+RTC=$(python -I -c "import json,sys; print(json.loads(sys.argv[1])[0]['job'])" "$(RH_ code)")
+s rt-why-code 0 "${H[@]}" why "$RTC"
+t rt-why-code-says 0 "" -- grep -qxF "retry none: a code failure, never re-run" "$T/rt-why-code.out"
+# RESULT MISMATCH is classified as FAIL is
+rtreset
+s rt-mismatch 4 inrepo "${H[@]}" run --repo o/rt --job mismatch
+t rt-mismatch-hist 0 "OK" -- RC "$(RH_ mismatch)" 0 "1:$INFRA=RESULT MISMATCH" "2:$INFRA=RESULT MISMATCH"
+# PASS and TIMEOUT carry no key and are not re-run, whatever the output holds
+rtreset
+s rt-pass 0 inrepo "${H[@]}" run --repo o/rt --job pass
+t rt-pass-hist 0 "OK" -- RC "$(RH_ pass)" 0 "-=PASS"
+s rt-hang 5 inrepo env LIPOK_HUB_TIMEOUT_S=2 "${H[@]}" run --repo o/rt --job hang
+t rt-hang-hist 0 "OK" -- RC "$(RH_ hang)" 0 "-=TIMEOUT"
+t rt-hang-runs 0 "1" -- runs hang
+# the first pattern in the profile's order that the output holds is named
+rtreset
+s rt-order 0 inrepo env RT_MSG="lost communication with the server; The runner has received a shutdown signal" "${H[@]}" run --repo o/rt --job once
+t rt-order-said 0 "" -- grep -qxF 'HUB RUN retry once: infrastructure failure "The runner has received a shutdown signal" (attempt 2)' "$T/rt-order.out"
+# under lock run (resources): the re-run goes through lock run again; the lock is free afterwards
+rtreset
+s rt-locked 0 inrepo "${H[@]}" run --repo o/rt --job lonce
+t rt-locked-last 0 "GATE PASS" -- tail -1 "$T/rt-locked.out"
+t rt-locked-hist 0 "OK" -- RC "$(RH_ lonce)" 0 "1:$INFRA=FAIL" "2:$INFRA=PASS"
+t rt-locked-free 0 "hubtest: free" -- python -I "$T/a b/lipok.py" lock show hubtest
+# run --preflight: the retry applies per job, and PREFLIGHT reads the re-run's line
+rtreset
+s rt-pre 0 inrepo "${H[@]}" run --repo o/rt --preflight
+t rt-pre-last 0 "PREFLIGHT PASS 1" -- tail -1 "$T/rt-pre.out"
+t rt-pre-hist 0 "OK" -- RC "$(RH_ pre)" 0 "1:$INFRA=FAIL" "2:$INFRA=PASS"
+# under admission ("schedule": true): each run is admitted, the re-run under its own id
+RTM=$(cat "$MJ" 2>/dev/null)
+echo '{"cpu": 4, "ws_gb": 8, "commit_gb": 8}' > "$MJ"
+cat > "$RTJ/hub.json" <<JEOF
+{"repo": "o/rt", "ci": {}, "schedule": true, "jobs": {
+ "once": {"class": "office", "backend": "$BE", "cmd": "$RP once '$RTD/sonce.n'", $R2, "cpu": 0.1, $Z}}}
+JEOF
+rtreset
+N0=$(python -I -c "import json,sys; print(len(json.loads(sys.argv[1])))" "$(RH_ once)")
+s rt-sched 0 inrepo "${SCH[@]}" run --repo o/rt --job once
+t rt-sched-hist 0 "OK" -- RC "$(RH_ once)" "$N0" "1:$INFRA=FAIL" "2:$INFRA=PASS"
+t rt-sched-admitted 0 "2" -- sh -c "grep -c '^HUB RUN admitted job h-' '$T/rt-sched.out'"
+t rt-sched-ledger 0 "" -- ledger_empty
+if [ -n "$RTM" ]; then printf '%s\n' "$RTM" > "$MJ"; else rm -f "$MJ"; fi
+# no infra list, no profile, a profile for another repository, or only unusable entries (an empty
+# string would match every output): every failure is a code failure
+rtconf '{"mode": "local-only"}'
+for c in "none|none" "list-not-list|\"lost communication\"" "junk|[\"\", \"  \", 7, null, [\"lost\"], \"\ud800lost\"]" "other|[\"lost communication with the server\"]|o/other" "noprof|-"; do
+  IFS='|' read -r nm inf rp <<EOF
+$c
+EOF
+  if [ "$inf" = "-" ]; then rm -f "$RTJ/project.json"; else rtprof "$inf" "$rp"; fi
+  rtreset
+  N0=$(python -I -c "import json,sys; print(len(json.loads(sys.argv[1])))" "$(RH_ once)")
+  s "rt-$nm" 4 inrepo "${H[@]}" run --repo o/rt --job once
+  t "rt-$nm-hist" 0 "OK" -- RC "$(RH_ once)" "$N0" "none=FAIL"
+  t "rt-$nm-runs" 0 "1" -- runs once
+done
+printf '{not json' > "$RTJ/project.json"
+rtreset
+N0=$(python -I -c "import json,sys; print(len(json.loads(sys.argv[1])))" "$(RH_ once)")
+s rt-badjson 4 inrepo "${H[@]}" run --repo o/rt --job once
+t rt-badjson-hist 0 "OK" -- RC "$(RH_ once)" "$N0" "none=FAIL"
+# without ci: no retry key and no re-run, though the profile names the failure (pinned)
+rtconf none
+rtprof '["lost communication with the server"]'
+rtreset
+N0=$(python -I -c "import json,sys; print(len(json.loads(sys.argv[1])))" "$(RH_ once)")
+s rt-noci 4 inrepo "${H[@]}" run --repo o/rt --job once
+t rt-noci-hist 0 "OK" -- RC "$(RH_ once)" "$N0" "-=FAIL"
+t rt-noci-runs 0 "1" -- runs once
+t rt-noci-quiet 1 "" -- grep -q "HUB RUN retry" "$T/rt-noci.out"
+N0=$(python -I -c "import json,sys; print(len(json.loads(sys.argv[1])))" "$(RH_ code)")
+s rt-noci-code 4 inrepo "${H[@]}" run --repo o/rt --job code
+t rt-noci-code-hist 0 "OK" -- RC "$(RH_ code)" "$N0" "-=FAIL"
+# the re-run's options are inner only, both or neither, an id and an infra reason
+t rt-usage-outer 2 "$RU" -- "${H[@]}" run --repo o/rt --job once --retry-of h-20260101-000000-abcdef --retry-reason "infra: x"
+IN=(--inner --job-id h-20260101-000000-abcdef --control "$T" --output "$T/x" --since 1)
+t rt-usage-half 2 "$RU" -- "${H[@]}" run --repo o/rt --job once "${IN[@]}" --retry-of h-20260101-000000-abcdef
+t rt-usage-id 2 "$RU" -- "${H[@]}" run --repo o/rt --job once "${IN[@]}" --retry-of ../x --retry-reason "infra: x"
+t rt-usage-reason 2 "$RU" -- "${H[@]}" run --repo o/rt --job once "${IN[@]}" --retry-of h-20260101-000000-abcdef --retry-reason "code"
+t rt-usage-pre 2 "$PU: --preflight takes no --retry-of" -- "${H[@]}" run --repo o/rt --preflight --retry-of h-20260101-000000-abcdef
+# the pieces: run_with_retry's decisions (a stop between the runs included), infra_match across
+# a chunk boundary, retry_mark's table, and a recovered line keeping the mark
+cat > "$T/rtprobe.py" <<'PYEOF'
+import importlib.util, json, os, pathlib, signal, sys, tempfile
+sys.path.insert(0, os.path.dirname(os.path.abspath(sys.argv[1])))
+spec = importlib.util.spec_from_file_location("lipok_hub", sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+home = pathlib.Path(tempfile.mkdtemp()); os.environ["LIPOK_HOME"] = str(home)
+hist = home / "hub" / "history"; hist.mkdir(parents=True)
+before = signal.getsignal(signal.SIGINT)
+def fake(marks, stop_after=None):
+    calls, ids = [], []
+    def attempt(retry=None):
+        calls.append(retry)
+        jid = "h-20260101-00000%d-abcdef" % len(calls)
+        ids.append(jid)
+        rec = {"job": jid, "repo": "o/p", "job_name": "j", "verdict": "FAIL"}
+        mark = marks[len(calls) - 1]
+        if mark is not None:
+            rec["retry"] = mark
+        with open(hist / "2026-01.jsonl", "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec) + "\n")
+        if stop_after == len(calls):
+            signal.raise_signal(signal.SIGINT)   # reaches run_with_retry's own handler
+        return 40 + len(calls)
+    return calls, ids, attempt
+c, ids, a = fake([{"reason": "infra: x", "attempt": 1}, {"reason": "infra: x", "attempt": 2}])
+assert m.run_with_retry("j", ids, a) == 42 and c == [None, {"reason": "infra: x", "of": ids[0]}], c
+c, ids, a = fake(["none"])
+assert m.run_with_retry("j", ids, a) == 41 and c == [None], c
+c, ids, a = fake([None])
+assert m.run_with_retry("j", ids, a) == 41 and c == [None], c
+c, ids, a = fake([{"reason": "not infra", "attempt": 1}])
+assert m.run_with_retry("j", ids, a) == 41 and c == [None], c
+c, ids, a = fake([{"reason": "infra: x", "attempt": 1}], stop_after=1)
+assert m.run_with_retry("j", ids, a) == 41 and c == [None], c
+assert signal.getsignal(signal.SIGINT) is before   # handlers restored
+c, ids, a = fake([{"reason": "infra: x", "attempt": 1}])
+ids_none = []
+def silent(retry=None):   # refused before it had a job id
+    c.append(retry); return 4
+assert m.run_with_retry("j", ids_none, silent) == 4 and c == [None], c
+# infra_match: a pattern across a chunk boundary, profile order, an unreadable file
+out = home / "out.txt"
+out.write_bytes(b"x" * 10 + b"status code: 429" + b"y" * 10 + "été lost".encode("utf-8"))
+assert m.infra_match(out, ["status code: 429"], chunk=16) == "status code: 429"
+assert m.infra_match(out, ["été lost", "status code: 429"], chunk=3) == "été lost"
+assert m.infra_match(out, ["nope"], chunk=4) is None
+assert m.infra_match(out, [], chunk=4) is None
+assert m.infra_match(home / "missing.txt", ["x"]) is None
+# retry_mark's table
+os.makedirs(home / "projects" / "o-p")
+(home / "projects" / "o-p" / "project.json").write_text(json.dumps({"repo": "o/p", "infra_failures": ["429"]}), encoding="utf-8")
+job = {"repo": "o/p", "ci_mode": "hybrid"}
+assert m.retry_mark(job, "FAIL", "exit", out) == {"retry": {"reason": "infra: 429", "attempt": 1}}
+assert m.retry_mark(job, "RESULT MISMATCH", "exit", out) == {"retry": {"reason": "infra: 429", "attempt": 1}}
+for v, r in (("FAIL", "memory-limit"), ("TIMEOUT", "timeout"), ("KILLED", "killed"), ("KILLED", "memory-limit"), ("PASS", "exit")):
+    assert m.retry_mark(job, v, r, out) == {}, (v, r)
+assert m.retry_mark(job, "FAIL", "exit", home / "missing.txt") == {"retry": "none"}
+assert m.retry_mark(job, "TIMEOUT", "timeout", out, {"reason": "infra: 429", "of": "h-1"}) == {"retry": {"reason": "infra: 429", "attempt": 2, "of": "h-1"}}
+assert m.retry_mark(dict(job, ci_mode=None), "FAIL", "exit", out) == {}
+assert m.retry_mark(dict(job, ci_mode=None), "FAIL", "exit", out, {"reason": "infra: 429", "of": "h-1"}) == {}
+# a recovered line keeps the mark (an admitted entry carries it)
+hub = home / "hub"
+for jid, mark in (("h-20260102-000000-aaaaaa", {"reason": "infra: 429", "attempt": 2, "of": "h-1"}),
+                  ("h-20260102-000000-bbbbbb", "none"), ("h-20260102-000000-cccccc", None)):
+    e = {"job": jid, "pid": 1, "started": "2026-01-02T00:00:00Z", "repo": "o/p", "job_name": "j"}
+    if mark is not None:
+        e["retry"] = mark
+    rec = m.recover_history(hub, e)
+    assert rec.get("retry") == mark and (mark is not None or "retry" not in rec), rec
+print("OK rtprobe")
+PYEOF
+t rt-pieces 0 "OK rtprobe" -- python -I "$T/rtprobe.py" "$T/a b/lipok_hub.py"
 echo "PASS=$PASS FAIL=$FAIL"

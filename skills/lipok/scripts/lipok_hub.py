@@ -143,7 +143,8 @@ WARNING on stderr.
            code; null when it could not start), verdict, sha (git HEAD of the current folder,
            or null), reason (exit, timeout, killed, memory-limit), mem_limit (only for a job
            with mem_limit, above), backend_limit (only for a docker or wsl job, backends
-           above), survivors (only when some process outlived the root, survivors below).
+           above), survivors (only when some process outlived the root, survivors below),
+           retry (only with ci in hub.json, retry below).
            An ad-hoc run (`-- cmd...`) adds "adhoc": true
            and cmd_hash (sha256 hex of the JSON list of the words after --, as given), so a
            class's history is not read as the job's own cmd; a run of the job's cmd has neither
@@ -280,6 +281,27 @@ WARNING on stderr.
   ci       a run of one job (--job) whose route under hub.json's ci.mode is cloud (ci, below)
            still runs, since the caller chose it, after one line on stderr: `HUB RUN ci: job J
            is left to cloud CI in mode M`. Without ci in hub.json there is no route and no line.
+  retry    only with ci in hub.json (architecture section 5, "Retries"). A run that ends FAIL or
+           RESULT MISMATCH by its own exit (reason exit: never TIMEOUT, KILLED, a run ended at
+           or after its memory limit, or PASS) has its output (stdout and stderr, as the output
+           file holds them) searched for each of the repository's Lipok profile infra_failures,
+           in the profile's order, as a plain substring of the file's UTF-8 bytes; only one-line,
+           non-blank strings that encode as UTF-8 count. No profile (none, unreadable, another repository's), no
+           list, or no match: a code failure, history `"retry": "none"`, never re-run (and never
+           run again to "confirm" it). A match is an infrastructure failure: history `"retry":
+           {"reason": "infra: <pattern>", "attempt": 1}` (the first pattern that matched), and
+           after one stderr line `HUB RUN retry <job>: infrastructure failure "<pattern>"
+           (attempt 2)` the job runs once more exactly as the first time (a new job id, the same
+           admission, locks, ledger and output path; with --out DIR/<job>.txt is rewritten), and
+           its history line carries `"retry": {"reason": "infra: <pattern>", "attempt": 2, "of":
+           <the first job id>}` whatever it ends as (an admitted entry carries it too, so a
+           recovered line keeps it; a record-only entry is never recovered). The re-run is never re-run, even after a second infra
+           failure. The last line and the exit code are the re-run's; run --preflight reads its
+           history line for the verdict. A stop request while the first job runs ends it KILLED
+           (no re-run); one after its job ended (while hub run records it or echoes its output)
+           or between the two runs ends hub run with the first run's exit code after `HUB RUN
+           retry <job>: stopped before the re-run of job <id>`. Any other end (and every
+           run without ci in hub.json) carries no retry key and is not re-run.
   Exit code: 0 PASS, 4 FAIL or RESULT MISMATCH, 5 TIMEOUT, 6 KILLED, 1 when the history line
   could not be written. hub run's own summary on stderr is `HUB RUN <verdict> exit=<code>
   reason=<reason> job=<id> history=<file>` (lock run's RELEASED may follow it). A run stopped
@@ -398,7 +420,11 @@ writes. Report only: it reads the lock and its queue and writes, reclaims or rem
            run ended at its memory limit); for a job with mem_limit, the limit and whether it was
            enforced or skipped (with the reason); for a docker or wsl job, its backend limits
            and their label or unit, or why they were skipped; for a run that left survivors,
-           how many, in and outside its tree, and how many were killed.
+           how many, in and outside its tree, and how many were killed; for a run with a retry
+           key (run, retry), `retry none: a code failure, never re-run`, `retry attempt 1:
+           infra: <pattern>; re-run as job <id>` (or `no re-run recorded`), or `retry attempt 2:
+           the re-run of job <id> (infra: <pattern>)`; --json adds retry and, for attempt 1,
+           rerun (the re-run's job id or null).
   An id that none of them knows, and that is no lock folder, is `NOT FOUND <id>` (exit 3).
   Last line: `WHY <id> queued: <reason>` (`queued: may be admitted on its next try` when nothing
   holds it), `WHY <id> running`, `WHY <id> reserved`, `WHY <id> ended <verdict>`, or with --json
@@ -2398,6 +2424,26 @@ def _history_of(hub, jid):
     return found
 
 
+def _rerun_of(hub, jid):
+    """The job id of the history line that is the re-run of job `jid` (retry.of), or None."""
+    found = None
+    for f in sorted((hub / "history").glob("*.jsonl")):
+        try:
+            text = _text(f)
+        except (OSError, ValueError):
+            continue
+        for line in text.splitlines():
+            if f'"of": "{jid}"' in line:
+                try:
+                    r = json.loads(line)
+                except ValueError:
+                    continue
+                if (isinstance(r, dict) and isinstance(r.get("retry"), dict)
+                        and r["retry"].get("of") == jid and isinstance(r.get("job"), str)):
+                    found = r["job"]
+    return found
+
+
 def why_job(home, jid, now=None):
     """The record `hub why <job|reservation>` prints, or None when neither the ledger, the queue
     nor the history knows `jid`."""
@@ -2431,6 +2477,10 @@ def why_job(home, jid, now=None):
                 rec[k] = h[k]
         if isinstance(h.get("survivors"), list) and h["survivors"]:
             rec["survivors"] = h["survivors"]
+        if isinstance(h.get("retry"), dict) or h.get("retry") == "none":
+            rec["retry"] = h["retry"]
+            if isinstance(h["retry"], dict) and h["retry"].get("attempt") == 1:
+                rec["rerun"] = _rerun_of(hub, jid)
         return rec
     return None
 
@@ -2477,6 +2527,14 @@ def _why_job_lines(r):
             killed = lambda xs: sum(1 for x in xs if x.get("killed") is True)
             lines.append(f"survivors {len(sv)} after the root exited: {len(own)} in the job's tree "
                          f"({killed(own)} killed), {len(out)} outside it ({killed(out)} ended)")
+        rt = r.get("retry")
+        if rt == "none":
+            lines.append("retry none: a code failure, never re-run")
+        elif isinstance(rt, dict) and rt.get("attempt") == 2:
+            lines.append(f"retry attempt 2: the re-run of job {rt.get('of')} ({rt.get('reason')})")
+        elif isinstance(rt, dict):
+            again = f"re-run as job {r['rerun']}" if r.get("rerun") else "no re-run recorded"
+            lines.append(f"retry attempt 1: {rt.get('reason')}; {again}")
         return lines + [f"WHY {jid} ended {r['verdict']}"]
     e = r["entry"]
     if e.get("unreadable"):
@@ -3228,6 +3286,23 @@ def record_path(given):
     return p.parent / "gate-result.json" if p.is_file() else p
 
 
+def lipok_profile(repo):
+    """(the Lipok profile of `repo`, None, False) or (None, why it cannot be used, whether it is
+    missing or unreadable): none, unreadable, not a JSON object, or one for another repository.
+    publish-status refuses on the reason; the retry rule (run) reads no infra_failures then."""
+    L = _lipok()
+    try:
+        _, prof = L.load_profile(repo)
+    except (L.NotFound, L.Broken, OSError) as e:
+        why = re.sub(r"^ERROR ", "", str(e))
+        return None, f"no Lipok profile for {repo} ({why})", True
+    if not isinstance(prof, dict):
+        return None, f"the Lipok profile for {repo} is not a JSON object", False
+    if prof.get("repo") not in (None, repo):
+        return None, f"the Lipok profile is for {prof.get('repo')!r}, not {repo}", False
+    return prof, None, False
+
+
 def publish_refusals(repo, job, data, path):
     """Why `job` of `repo` (its passed hub.json `data`) may not publish the record at `path`:
     (reasons, record). The config gates first (ci, publish_status: no record is read without
@@ -3244,16 +3319,10 @@ def publish_refusals(repo, job, data, path):
     if reasons:
         return reasons, None
     L = _lipok()
-    try:
-        _, prof = L.load_profile(repo)
-    except (L.NotFound, L.Broken, OSError) as e:
-        why = re.sub(r"^ERROR ", "", str(e))
-        return _printable([f"no Lipok profile for {repo} ({why}): the gate's current config hash "
-                           f"cannot be checked"]), None
-    if not isinstance(prof, dict):
-        return [f"the Lipok profile for {repo} is not a JSON object"], None
-    if prof.get("repo") not in (None, repo):
-        return [f"the Lipok profile is for {prof.get('repo')!r}, not {repo}"], None
+    prof, why, missing = lipok_profile(repo)
+    if prof is None:
+        return _printable([why + (": the gate's current config hash cannot be checked"
+                                  if missing else "")]), None
     if not path.is_file():
         return _printable([f"no gate record: {path.as_posix()} is not a file"]), None
     try:
@@ -3512,6 +3581,9 @@ RUN_USE = "hub run --repo R --job J [--out DIR] [--priority P] [-- cmd...]"
 PREFLIGHT_USE = "hub run --repo R --preflight [--out DIR] [--priority P]"
 RUN_LATER = ("--sha-check", "--dirty")   # not built yet
 RUN_INNER = ("--job-id", "--control", "--output", "--since")
+RUN_RETRY = ("--retry-of", "--retry-reason")   # inner only: the re-run of an infra failure
+RETRY_VERDICTS = ("FAIL", "RESULT MISMATCH")   # the verdicts an infra failure is looked for in
+_retry_stop = None   # run_with_retry's stop flag while it runs; each run's handlers pass a stop on
 RUN_JOB_ID = re.compile(r"h-[0-9]{8}-[0-9]{6}-[0-9a-f]{6}")
 RES_ID = re.compile(r"r-[0-9]{8}-[0-9]{6}-[0-9a-f]{6}")   # a reservation (reserve)
 
@@ -3570,6 +3642,66 @@ def run_verdict(result, stopped, timed_out, code, last):
     return "FAIL" if not any(checks) else "RESULT MISMATCH"
 
 
+def infra_patterns(repo):
+    """The Lipok profile's infra_failures for `repo`: its one-line, non-blank strings, in the
+    profile's order (one that is not UTF-8, a lone surrogate, is left out too). No profile (none,
+    unreadable, another repository's), no list, or anything else in its place gives []: nothing
+    is an infrastructure failure then."""
+    prof, _, _ = lipok_profile(repo)
+    found = prof.get("infra_failures") if prof is not None else None
+    return [p for p in found if _line(p) and _utf8(p)] if isinstance(found, list) else []
+
+
+def _utf8(text):
+    """Whether `text` encodes as UTF-8 (a lone surrogate, valid in JSON, does not)."""
+    try:
+        text.encode("utf-8")
+        return True
+    except UnicodeError:
+        return False
+
+
+def infra_match(output, patterns, chunk=1 << 20):
+    """The first of `patterns` (profile order) that occurs in the file `output` as a plain
+    substring of its UTF-8 bytes, or None (also when the file cannot be read). The file is read
+    in chunks that overlap by the longest pattern, so no occurrence is missed at a boundary."""
+    if not patterns:
+        return None
+    wanted = [(p, p.encode("utf-8")) for p in patterns]
+    keep = max(len(b) for _, b in wanted) - 1
+    seen = set()
+    try:
+        with open(output, "rb") as f:
+            tail = b""
+            while True:
+                block = f.read(chunk)
+                if not block:
+                    break
+                window = tail + block
+                seen.update(p for p, b in wanted if b in window)
+                tail = window[-keep:] if keep else b""
+    except OSError:
+        return None
+    return next((p for p, _ in wanted if p in seen), None)
+
+
+def retry_mark(job, verdict, reason, output, retry=None):
+    """The history line's retry key (architecture section 5, "Retries"), as {"retry": ...} or {}.
+    Only for a hub.json with ci: the re-run (`retry` = {reason, of}) is {reason, attempt: 2, of};
+    a first run that ended FAIL or RESULT MISMATCH by its own exit (reason exit: not a timeout, a
+    stop or the memory limit) is {reason: "infra: <pattern>", attempt: 1} when its output holds
+    one of the profile's infra_failures, else "none" (a code failure: never re-run). Any other
+    end, or no ci, has no key."""
+    if job.get("ci_mode") is None:
+        return {}
+    if retry is not None:
+        return {"retry": {"reason": retry["reason"], "attempt": 2, "of": retry["of"]}}
+    if verdict not in RETRY_VERDICTS or reason != "exit":
+        return {}
+    p = infra_match(output, infra_patterns(job["repo"]))
+    return {"retry": {"reason": f"infra: {p}", "attempt": 1} if p is not None else "none"}
+
+
 def tree_working_set(table, pid, members=None):
     """The private working set (the working set where that is unread) summed over process `pid`,
     its descendants in `table` and, when `members` (a dict pid -> start the caller keeps between
@@ -3617,7 +3749,7 @@ def _run_args(args):
         args, cmd = args[:i], args[i + 1:]
         if not cmd:
             raise Usage(f"{RUN_USE}: nothing after --")
-    names = ("--repo", "--job", "--out", "--priority") + RUN_INNER
+    names = ("--repo", "--job", "--out", "--priority") + RUN_INNER + RUN_RETRY
     opts, inner, i = {}, False, 0
     while i < len(args):
         a = args[i]
@@ -3645,7 +3777,7 @@ def _run_args(args):
     if not opts.get("--repo"):
         raise Usage(f"{RUN_USE}: --repo is required")
     if opts.get("--preflight"):
-        given = [k for k in RUN_INNER if k in opts]
+        given = [k for k in RUN_INNER + RUN_RETRY if k in opts]
         clash = ("--job" if "--job" in opts else "-- cmd..." if cmd is not None
                  else "--inner" if inner else given[0] if given else None)
         if clash:
@@ -3663,6 +3795,12 @@ def _run_args(args):
         raise Usage(f"{RUN_USE}: --job is required")
     given = [k for k in RUN_INNER if opts.get(k)]
     if (inner and len(given) < len(RUN_INNER)) or (not inner and any(k in opts for k in RUN_INNER)):
+        raise Usage(RUN_USE)
+    retry = [k for k in RUN_RETRY if k in opts]
+    if retry and (not inner or len(retry) < len(RUN_RETRY)
+                  or not RUN_JOB_ID.fullmatch(opts["--retry-of"])
+                  or not _line(opts["--retry-reason"])
+                  or not opts["--retry-reason"].startswith("infra: ")):
         raise Usage(RUN_USE)
     try:
         hub_paths(opts["--repo"])
@@ -3824,14 +3962,63 @@ def _run_one(opts, inner, cmd, ids=None):
         _say(f"HUB RUN ci: job {name} is left to cloud CI in mode {job['ci_mode']}")
     try:
         if inner:
+            retry = ({"reason": opts["--retry-reason"], "of": opts["--retry-of"]}
+                     if "--retry-of" in opts else None)
             return run_job(job, argv, opts["--output"], opts["--job-id"], opts["--control"],
-                           float(opts["--since"]), timeout_s, heartbeat_s, adhoc=adhoc)
-        if machine is not None:
-            return _run_scheduled(job, name, out, argv, timeout_s, heartbeat_s, machine,
-                                  priority, adhoc, ids)
-        return _run_new(job, name, repo, out, cmd, argv, timeout_s, heartbeat_s, adhoc, ids)
+                           float(opts["--since"]), timeout_s, heartbeat_s, adhoc=adhoc,
+                           retry=retry)
+        ids = [] if ids is None else ids
+
+        def attempt(retry=None):
+            if machine is not None:
+                return _run_scheduled(job, name, out, argv, timeout_s, heartbeat_s, machine,
+                                      priority, adhoc, ids, retry)
+            return _run_new(job, name, repo, out, cmd, argv, timeout_s, heartbeat_s, adhoc, ids,
+                            retry)
+        if job["ci_mode"] is None:   # no ci: no classification and no re-run
+            return attempt()
+        return run_with_retry(name, ids, attempt)
     except OSError as e:
         raise Broken(f"ERROR {type(e).__name__}: {e}")
+
+
+def _pass_stop(stop):
+    """Hand a stop request that `stop` (a run's own flag, from its own signal handlers) caught on
+    to run_with_retry's flag, when one runs: a request that came after the run had ended its job
+    (while it wrote its history line or echoed its output) still prevents the re-run."""
+    if _retry_stop is not None and stop and stop[0]:
+        _retry_stop[0] = _retry_stop[0] or stop[0]
+
+
+def run_with_retry(name, ids, attempt):
+    """The retry rule of a hub.json with ci: `attempt(retry=None)` runs the job once (a new job id
+    in `ids`); when that run's history line says {attempt: 1} (an infra failure, retry_mark), it
+    runs once more as attempt({reason, of: the first job id}) after one stderr line, and the
+    second run's exit code is the result. A code failure, any other verdict, a run with no
+    history line, or a stop request (SIGINT, SIGTERM, SIGHUP, Ctrl-Break) that reached this
+    process between the two runs: no re-run. A second infra failure is not run again."""
+    global _retry_stop
+    L = _lipok()
+    stop = [0]
+    old = L.gate_stop_signals(stop)   # each run sets its own handlers while it runs, and
+    _retry_stop = stop                # passes what they caught on (_pass_stop)
+    try:
+        rc = attempt()
+        first = ids[-1] if ids else None
+        rec = _history_of(lipok_home() / "hub", first) if first else None
+        mark = rec.get("retry") if rec else None
+        if not (isinstance(mark, dict) and mark.get("attempt") == 1
+                and isinstance(mark.get("reason"), str) and mark["reason"].startswith("infra: ")):
+            return rc
+        if stop[0]:
+            _say(f"HUB RUN retry {name}: stopped before the re-run of job {first}")
+            return rc
+        _say(f'HUB RUN retry {name}: infrastructure failure "{mark["reason"][len("infra: "):]}" '
+             f'(attempt 2)')
+        return attempt({"reason": mark["reason"], "of": first})
+    finally:
+        _retry_stop = None
+        L.gate_restore_signals(old)
 
 
 def hashlib_sha256(text):
@@ -3840,28 +4027,29 @@ def hashlib_sha256(text):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def _run_new(job, name, repo, out, cmd, argv, timeout_s, heartbeat_s, adhoc=None, ids=None):
+def _run_new(job, name, repo, out, cmd, argv, timeout_s, heartbeat_s, adhoc=None, ids=None,
+             retry=None):
     """A new run: its job id (added to `ids` when given); under lock run when the job names
-    resources."""
+    resources. `retry` ({reason, of}) marks the re-run of an infra failure (run_with_retry)."""
     job_id = _new_id("h")
     if ids is not None:
         ids.append(job_id)
     if out:
         os.makedirs(out, exist_ok=True)
     if job["vector"]["resources"]:
-        return _run_locked(repo, name, out, cmd, job_id, job["vector"]["resources"])
+        return _run_locked(repo, name, out, cmd, job_id, job["vector"]["resources"], retry)
     import shutil
     import tempfile
     control = tempfile.mkdtemp(prefix="lipok-hub-run-")
     try:
         output = os.path.join(out, f"{name}.txt") if out else os.path.join(control, "output.txt")
         return run_job(job, argv, output, job_id, None, time.time(), timeout_s, heartbeat_s,
-                       adhoc=adhoc)
+                       adhoc=adhoc, retry=retry)
     finally:
         shutil.rmtree(control, ignore_errors=True)
 
 
-def _run_locked(repo, name, out, cmd, job_id, res):
+def _run_locked(repo, name, out, cmd, job_id, res, retry=None):
     """Re-enter hub run under `lipok.py lock run <resources>`, as gate-run re-enters itself
     (lipok.py gate_run_locked): the locks are taken all or none and released by lock run on every
     exit; the inner run writes the ledger and the history while they are held. A stop request
@@ -3878,6 +4066,7 @@ def _run_locked(repo, name, out, cmd, job_id, res):
     inner = ([sys.executable, "-I", me, "run", "--repo", repo, "--job", name, "--inner",
               "--job-id", job_id, "--control", control, "--output", output,
               "--since", repr(time.time())] + (["--out", out] if out else [])
+             + (["--retry-of", retry["of"], "--retry-reason", retry["reason"]] if retry else [])
              + (["--", *cmd] if cmd is not None else []))
     lock = [sys.executable, "-I", str(pathlib.Path(L.__file__).resolve()), "lock", "run",
             ",".join(res), "--holder", f"hub/{job_id}", "--repo", repo, "--"] + inner
@@ -3912,6 +4101,7 @@ def _run_locked(repo, name, out, cmd, job_id, res):
                 shutil.copyfileobj(f, sys.stdout.buffer)
             sys.stdout.flush()
     finally:
+        _pass_stop(stop)
         L.gate_restore_signals(old)
         if not (terminated and os.name == "nt"):   # gate-run's rule: an inner run may read it
             shutil.rmtree(control, ignore_errors=True)
@@ -4159,9 +4349,11 @@ def recover_history(hub, m):
            "sha": m.get("sha"), "reason": m.get("reason") or "parent-died", "recovered": True}
     if m.get("adhoc") is True:
         rec.update(adhoc=True, cmd_hash=m.get("cmd_hash"))
-    for k in ("mem_limit", "backend_limit"):
+    for k in ("mem_limit", "backend_limit", "retry"):
         if isinstance(m.get(k), dict):
             rec[k] = m[k]
+    if m.get("retry") == "none":
+        rec["retry"] = "none"
     if isinstance(m.get("survivors"), list) and m["survivors"]:
         rec["survivors"] = m["survivors"]
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -4653,7 +4845,7 @@ def await_admission(job, job_id, machine, since, output, stop, priority=None, ho
 
 
 def _run_scheduled(job, name, out, argv, timeout_s, heartbeat_s, machine, priority=None,
-                   adhoc=None, ids=None):
+                   adhoc=None, ids=None, retry=None):
     """A run under admission: wait in this process until admit() takes the job, then run it
     (run_job) with the admitted ledger entry and the locks admission took. The job id is added
     to `ids` when given."""
@@ -4680,7 +4872,7 @@ def _run_scheduled(job, name, out, argv, timeout_s, heartbeat_s, machine, priori
         _say(f"HUB RUN admitted job {job_id} after {int(time.time() - since)}s")
         _crash("after-ledger")
         return run_job(job, argv, output, job_id, None, since, timeout_s, heartbeat_s,
-                       admission=entry, stop=stop, adhoc=adhoc)
+                       admission=entry, stop=stop, adhoc=adhoc, retry=retry)
     finally:
         if entry is not None:   # run_job removes the entry itself; it is left only by an error before
             try:
@@ -4688,6 +4880,7 @@ def _run_scheduled(job, name, out, argv, timeout_s, heartbeat_s, machine, priori
             except OSError:
                 pass
             release_hub_locks(L, home / "locks", entry.get("locks") or [], job_id, os.getpid())
+        _pass_stop(stop)
         L.gate_restore_signals(old)
         shutil.rmtree(control, ignore_errors=True)
 
@@ -4845,13 +5038,15 @@ def _survivor_line(s, cgroup=False):
 
 
 def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s, admission=None,
-            stop=None, adhoc=None):
+            stop=None, adhoc=None, retry=None):
     """Run the job once as its parent: the ledger entry, the spawn, the heartbeat, the timeout,
     the working-set samples, the history line; the job's output echoed to stdout last. Under
     admission, `admission` is the ledger entry admit() wrote and `stop` the stop flag the caller's
     signal handlers set: the entry gets the additive fields, the locks admission took get the
     job's root and every heartbeat in their meta.json, and they are released at the end. `adhoc`,
-    the cmd_hash of an ad-hoc run (`-- cmd`), marks its history line (and an admitted entry)."""
+    the cmd_hash of an ad-hoc run (`-- cmd`), marks its history line (and an admitted entry);
+    `retry` ({reason, of}) marks the re-run of an infra failure, and retry_mark gives the line's
+    retry key."""
     import shutil
     L, runner = _lipok(), _runner()
     marks = {} if adhoc is None else {"adhoc": True, "cmd_hash": adhoc}
@@ -4949,7 +5144,8 @@ def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s, a
                      "output_size": 0, "cpu_s": 0.0, **mem}
         else:   # what a recovered history line needs, should this process die
             entry = dict(admission, started=_iso(began), heartbeat=_iso(began), sha=sha,
-                         wait_s=max(0, int(began - since)), **marks, **mem)
+                         wait_s=max(0, int(began - since)), **marks, **mem,
+                         **retry_mark(job, None, None, None, retry))   # a re-run's link only
         L.write_atomic(ledger, json.dumps(entry, indent=2) + "\n")   # the reservation: must exist
         try:
             try:
@@ -5065,7 +5261,8 @@ def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s, a
                "class": job["class"], "wait_s": max(0, int(began - since)), "started": _iso(began),
                "ended": _iso(time.time()), "duration_s": round(duration, 3),
                "cpu_s": round(cpu, 3), "peak_commit": peak_commit, "peak_ws": peak_ws,
-               "exit": code, "verdict": verdict, "sha": sha, "reason": reason, **marks, **mem}
+               "exit": code, "verdict": verdict, "sha": sha, "reason": reason, **marks, **mem,
+               **retry_mark(job, verdict, reason, output, retry)}
         if survivors:
             rec["survivors"] = survivors
         path = hub / "history" / f"{rec['started'][:7]}.jsonl"
@@ -5075,6 +5272,8 @@ def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s, a
                                               "peak_ws", "exit", "verdict", "reason")})
             if survivors:   # a recovered line keeps them
                 entry["survivors"] = survivors
+            if "retry" in rec:   # and the retry mark
+                entry["retry"] = rec["retry"]
             note(entry)
             _crash("after-end")   # admission only, as every crash point
         try:
@@ -5112,6 +5311,7 @@ def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s, a
                 _say(f"ERROR cannot remove {ledger.as_posix()}: {e}")
                 break
         if own_signals:
+            _pass_stop(stop)
             L.gate_restore_signals(old)
 
 
