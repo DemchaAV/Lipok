@@ -43,6 +43,9 @@ def ev(event, **kw):
 BASE = [ev("item.added", id="1", title="One"), ev("item.added", id="2", title="Two", deps=["1"]),
         ev("item.added", id="2.1", title="Two one")]
 
+def R(events):   # every log of these checks is task t1's
+    return m.replay(events, "t1")
+
 def write(p, lines):
     with open(p, "wb") as f:
         f.write(b"".join(l.encode("utf-8") + b"\n" for l in lines))
@@ -84,9 +87,9 @@ elif check == "fixture-plan":
 elif check == "unknown-fields":
     plain = BASE + [ev("item.started", id="1"), ev("item.ready", id="1", pr=3, sha="a1")]
     extra = [dict(r, zzz={"deep": [1, None]}, mood="x") for r in plain]
-    assert m.dump_plan(m.replay(plain)) == m.dump_plan(m.replay(extra))
+    assert m.dump_plan(R(plain)) == m.dump_plan(R(extra))
     # an unknown event name of a plan family is passed over: neither applied nor ignored
-    p = m.replay(BASE + [ev("item.archived", id="1"), ev("chunk.split", chunk="K1")])
+    p = R(BASE + [ev("item.archived", id="1"), ev("chunk.split", chunk="K1")])
     assert (p["applied"], p["ignored"], p["unknown"], p["events"]) == (3, 0, 2, 5), p
 elif check == "other-schema":
     d = args[0]
@@ -99,6 +102,8 @@ elif check == "other-schema":
     recs, st = m.read_events(os.path.join(d, "schemas.jsonl"))
     assert [r["id"] for r in recs] == ["1"] and st["other_schema"] == 7 and st["invalid"] == 0, st
     for bad, why in (('{"schema": 1, "items": []}', "no events count"), ('{"schema": 1, "items": [], "events": true}', "no events count"),
+                     ('{"schema": 1, "items": [], "events": -1}', "no events count"),
+                     ('{"schema": 1, "items": [1], "events": 0}', "an item is not an object"),
                      ('{"schema": 1, "events": 0}', "no items list")):
         open(os.path.join(d, "p.json"), "w").write(bad)
         assert m.load_plan(os.path.join(d, "p.json")) == (None, why), bad
@@ -144,7 +149,7 @@ elif check == "torn":
     m.append_line(p, json.dumps(ev("item.dropped", id="2")))
     recs, st = m.read_events(p)
     assert st["torn"] == 0 and st["invalid"] == 2 and len(recs) == 30, st
-    assert recs[-1]["event"] == "item.dropped" and m.replay(recs)["items"][1]["status"] == "dropped"
+    assert recs[-1]["event"] == "item.dropped" and R(recs)["items"][1]["status"] == "dropped"
     m.append_line(p, json.dumps(ev("item.dropped", id="3")))   # a whole end: no blank line added
     recs, st2 = m.read_events(p)
     assert st2["blank"] == st["blank"] and len(recs) == 31, st2
@@ -152,38 +157,38 @@ elif check == "file-order":
     # file order, not ts: the later line wins although its ts is earlier
     a = BASE + [ev("item.ready", id="1", ts="2026-12-02T00:00:00Z"),
                 ev("item.started", id="1", ts="2026-12-01T00:00:00Z")]
-    assert m.replay(a)["items"][0]["status"] == "working"
+    assert R(a)["items"][0]["status"] == "working"
     b = BASE + [a[4], a[3]]
-    assert m.replay(b)["items"][0]["status"] == "ready"
+    assert R(b)["items"][0]["status"] == "ready"
 elif check == "mapping":
     table = {"item.handed_out": "handed_out", "item.started": "working", "item.ready": "ready",
              "item.merged": "merged", "item.blocked": "blocked", "item.decision": "decision",
              "item.answered": "working", "item.dropped": "dropped"}   # docs/state/schema.md
     assert set(table) == {e for e in m.EVENTS if e.startswith("item.")} - {"item.added", "item.moved"}
     for name, want in table.items():
-        p = m.replay(BASE + [ev(name, id="2")])
+        p = R(BASE + [ev(name, id="2")])
         assert p["items"][1]["status"] == want and p["applied"] == 4, (name, p)
-    p = m.replay(BASE + [ev("pr.merged", id="2", pr=7, sha="s")])
+    p = R(BASE + [ev("pr.merged", id="2", pr=7, sha="s")])
     assert (p["items"][1]["status"], p["items"][1]["pr"], p["applied"]) == ("merged", 7, 4), p
-    p = m.replay(BASE + [ev("pr.merged", pr=7), ev("pr.merged", pr=7, id=None), ev("pr.verified", id="1", pr=7),
+    p = R(BASE + [ev("pr.merged", pr=7), ev("pr.merged", pr=7, id=None), ev("pr.verified", id="1", pr=7),
                          ev("gate.failed"), ev("task.closed"), ev("lane.paused", lane=1),
                          ev("session.ended", sid="s1"), ev("frob.x", id="1")])
     assert (p["applied"], p["ignored"], p["unknown"], p["events"]) == (3, 0, 0, 11), p
     assert all(i["status"] == "pending" for i in p["items"])
-    p = m.replay(BASE + [ev("item.started", id="1", session="w9")])
+    p = R(BASE + [ev("item.started", id="1", session="w9")])
     assert p["items"][0]["owner"] == "w9"
-    p = m.replay(BASE + [ev("item.started", id="1", session="w9", owner="w1")])
+    p = R(BASE + [ev("item.started", id="1", session="w9", owner="w1")])
     assert p["items"][0]["owner"] == "w1"
-    p = m.replay(BASE + [ev("chunk.handed_out", chunk="K3", lane=2), ev("chunk.done", chunk="K3")])
+    p = R(BASE + [ev("chunk.handed_out", chunk="K3", lane=2), ev("chunk.done", chunk="K3")])
     assert p["chunks"] == {"K3": {"lane": "2", "status": "done"}}, p["chunks"]
-    p = m.replay([ev("plan.imported", ts="2026-12-03T00:00:00Z")] + BASE)
+    p = R([ev("plan.imported", ts="2026-12-03T00:00:00Z")] + BASE)
     assert p["imported_at"] == "2026-12-03T00:00:00Z" and p["items"][2]["parent"] == "2"
-    p = m.replay(BASE + [ev("item.added", id="10", title="Ten"), ev("item.added", id="2.10", title="x"),
+    p = R(BASE + [ev("item.added", id="10", title="Ten"), ev("item.added", id="2.10", title="x"),
                          ev("item.added", id="2.2", title="y")])
     assert [i["id"] for i in p["items"]] == ["1", "2", "2.1", "2.2", "2.10", "10"], p["items"]
 elif check == "ignored":
     # each event below cannot apply: counted, and the plan is otherwise the plan without it
-    base = m.dump_plan(m.replay(BASE))
+    base = m.dump_plan(R(BASE))
     bad = [ev("item.started", id="7"), ev("item.added", id="1", title="again"),
            ev("item.added", id="5.1", title="no parent"), ev("item.added", id="3", title="t", parent="1"),
            ev("item.added", id="2.2", title="t", parent=None), ev("item.added", id="3"),
@@ -196,19 +201,25 @@ elif check == "ignored":
            ev("item.dropped", id="1", task=1), ev("item.dropped", id=1), ev("item.dropped"),
            ev("chunk.done"), ev("chunk.done", chunk="K1", lane=[1]), ev("item.started", id="1", chunk="")]
     for b in bad:
-        p = m.replay(BASE + [b])
+        p = R(BASE + [b])
         assert p["ignored"] == 1 and p["applied"] == 3, (b, p)
         assert m.dump_plan(dict(p, ignored=0, events=3)) == base, b
     # an event without a task before any event has one: ignored, never the plan's task
-    p = m.replay([ev("item.added", id="9", title="x", task=None)] + BASE)
+    p = R([ev("item.added", id="9", title="x", task=None)] + BASE)
     assert (p["ignored"], p["applied"], p["task"]) == (1, 3, "t1") and [i["id"] for i in p["items"]] == ["1", "2", "2.1"], p
     # a stray event of another task first: with the task given, it is ignored and the plan stays
     stray = [ev("item.started", id="9", task="t2"), ev("chunk.done", chunk="K1", task="junk")]
-    p = m.replay(stray + BASE, "t1")
+    p = R(stray + BASE)
     assert (p["task"], p["ignored"], p["applied"], p["chunks"]) == ("t1", 2, 3, {}), p
-    p = m.replay(stray[1:] + BASE)   # without it, only a t<n> can become the plan's task
-    assert (p["task"], p["ignored"], p["applied"]) == ("t1", 1, 3), p
-    for bad in ("1", "T1", "", 1):
+    p = m.replay(stray[:1] + BASE + [ev("pr.merged", id="1", pr=3, task="t2")], "t1")
+    assert (p["task"], p["ignored"], p["applied"]) == ("t1", 2, 3), p
+    try:
+        m.replay(BASE)   # the task is required: no default that a stray event could decide
+    except TypeError:
+        pass
+    else:
+        raise AssertionError("replay without a task")
+    for bad in ("1", "T1", "", 1, None, "t0", "t01"):
         try:
             m.replay(BASE, bad)
         except ValueError:
@@ -217,16 +228,16 @@ elif check == "ignored":
             raise AssertionError(bad)
 elif check == "deterministic":
     d = args[0]
-    first = m.dump_plan(m.replay(m.read_events(args[1])[0]))
+    first = m.dump_plan(R(m.read_events(args[1])[0]))
     shutil.copyfile(args[1], os.path.join(d, "copy.jsonl"))
-    again = m.dump_plan(m.replay(m.read_events(os.path.join(d, "copy.jsonl"))[0]))
+    again = m.dump_plan(R(m.read_events(os.path.join(d, "copy.jsonl"))[0]))
     assert first == again == open(args[2], "rb").read().decode("ascii")
     assert first.endswith("}\n") and "\r" not in first and first.isascii()
     # the order of keys inside a record and of deps does not matter
     a = BASE + [ev("item.added", id="3", title="Zé\ud800", deps=["2", "1", "2"])]
     b = [dict(reversed(list(r.items()))) for r in a[:3]] + [ev("item.added", id="3", title="Zé\ud800", deps=["1", "2"])]
-    assert m.dump_plan(m.replay(a)) == m.dump_plan(m.replay(b))
-    assert "\\u00e9\\ud800" in m.dump_plan(m.replay(a))
+    assert m.dump_plan(R(a)) == m.dump_plan(R(b))
+    assert "\\u00e9\\ud800" in m.dump_plan(R(a))
 elif check == "sessions":
     recs, skipped = m.list_sessions(args[0])
     assert [r["id"] for r in recs] == ["local_mgr", "local_wk1", "local_wk2"], recs
@@ -246,9 +257,9 @@ elif check == "session-files":
     rec = {"schema": 1, "id": "w.1", "role": "worker", "project": "o/r", "task": "t1", "lane": "1",
            "folder": "f", "registered": "x", "last_seen": "x", "ended": None}
     json.dump(rec, open(m.session_path("w.1"), "w"))
-    for k, v in (("role", 5), ("ended", 0), ("folder", None), ("task", ["t1"])):
+    for k, v in (("role", 5), ("ended", 0), ("folder", None), ("task", ["t1"]), ("project", ""), ("lane", "")):
         json.dump(dict(rec, id="bad", **{k: v}), open(m.session_path("bad"), "w"))
-        assert m.read_session(m.session_path("bad")) == (None, f"field {k} is not a string"), (k, v)
+        assert m.read_session(m.session_path("bad")) == (None, f"field {k} is not a non-empty string"), (k, v)
     os.remove(m.session_path("bad"))
     for junk in ("w.1.json.lock", "w.1.json.abc.tmp", "notes.txt"):
         open(os.path.join(m.sessions_dir(), junk), "w").write("{")
@@ -358,7 +369,7 @@ t short-write 0 "OK short-write" -- "${P[@]}" short-write "$T"
 cp "$PY" "$T/a b/lipok_state.py"
 cp "$LOG" "$T/a b/events.jsonl"
 for i in 1 2; do "${S[@]}" replay "$LOG" > "$T/replay$i.json" 2>"$T/replay$i.err"; done
-python -I "$T/a b/lipok_state.py" replay "$T/a b/events.jsonl" > "$T/replay3.json"
+python -I "$T/a b/lipok_state.py" replay "$T/a b/events.jsonl" --task t1 > "$T/replay3.json"
 t cli-replay 0 "" -- cmp "$T/replay1.json" "$PLAN"
 t cli-replay-again 0 "" -- cmp "$T/replay2.json" "$PLAN"
 t cli-replay-copy 0 "" -- cmp "$T/replay3.json" "$PLAN"
@@ -367,6 +378,7 @@ t cli-replay-quiet 0 "" -- test ! -s "$T/replay1.err"
 t cli-replay-task 0 "" -- cmp "$T/replay4.json" "$PLAN"
 t cli-replay-other-task 0 '  "task": "t2",' -- sh -c '"$@" | grep "\"task\""' _ "${S[@]}" replay "$LOG" --task t2
 t cli-replay-bad-task 2 "USAGE --task must be t<n>" -- "${S[@]}" replay "$LOG" --task x1
+t cli-replay-no-task 2 "USAGE replay: the log's folder is not t<n>; name the task with --task T" -- "${S[@]}" replay "$T/a b/events.jsonl"
 t cli-events 0 "EVENTS lines=35 records=29 blank=1 invalid=1 other_schema=3 torn=1" -- "${S[@]}" events "$LOG"
 t cli-events-missing 0 "EVENTS lines=0 records=0 blank=0 invalid=0 other_schema=0 torn=0" -- "${S[@]}" events "$T/none.jsonl"
 t cli-plan 0 "PLAN items=5" -- "${S[@]}" plan "$PLAN"

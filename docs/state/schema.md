@@ -124,8 +124,8 @@ the same lock.)
 }
 ```
 
-- `task`: the task the replay was asked for — writers and readers pass the `t<n>` of the log's
-  folder; without one, the first `t<n>` a plan-changing event names; `imported_at`: the `ts` of the last
+- `task`: the task the replay was asked for — the `t<n>` of the log's folder, which writers and
+  readers always pass; `imported_at`: the `ts` of the last
   `plan.imported` (null when none).
 - `items`: every item, in id order (`2` < `3` < `3.1` < `3.2` < `10`), each with all twelve keys,
   null where unset. `parent` is the id without its last part (`3.2` → `3`, `3` → null); `deps`
@@ -181,7 +181,7 @@ One JSON object per file, written whole and atomically. The file name is the ses
 | `role` | string | `manager` or `worker` (executors are attempts under their item, not sessions) |
 | `project` | string | `owner/repo` |
 | `task` | string or null | `t<n>` |
-| `lane` | string or null | the worker's lane |
+| `lane` | string or null | the worker's lane, in its string form (`"1"`, as plan.json writes it) |
 | `folder` | string | the session's working folder |
 | `registered` | string | when it was registered |
 | `last_seen` | string | when it was last heard from |
@@ -189,7 +189,8 @@ One JSON object per file, written whole and atomically. The file name is the ses
 
 A reader lists every `*.json` in `sessions/`, uses the schema-1 records whose `id` is their file
 name and that have every field of the table with its type, ended ones included, and reports every
-other file (another schema, not JSON, a mismatched id, a missing field or one of another type) without stopping. Fields not in the
+other file (another schema, not JSON, a mismatched id, a missing field, or one that is not a
+non-empty string where the table says string). Values are not checked further. without stopping. Fields not in the
 table are ignored. Other names in the folder (a writer's `.tmp`, a `.lock`) are
 not session files.
 
@@ -219,9 +220,9 @@ Standard library only; it imports nothing from `lipok.py` and loads on its own.
 | `sessions_dir(home=None)`, `session_path(id, home=None)` | `<home>/sessions`, `<home>/sessions/<id>.json`; `ValueError` for an id that cannot be a file name |
 | `append_line(path, line)` | `None`; one write as above; `ValueError` for a newline, a carriage return or more than 4096 bytes; `OSError` for a failed or short write |
 | `read_events(path)` | `(records, stats)`: the schema-1 records in file order; `stats` = `{"lines", "records", "blank", "invalid", "other_schema", "torn"}`. `OSError` other than a missing file propagates |
-| `replay(records, task=None)` | the plan of `task` as a dict, as above; `ValueError` for a `task` that is not `t<n>` |
+| `replay(records, task)` | the plan of `task` (required: the log's folder names it) as a dict, as above; `ValueError` for a `task` that is not `t<n>` |
 | `dump_plan(plan)` | its canonical text (a `str`, ASCII, ending in `\n`) |
-| `load_plan(path)` | `(plan, None)` for a schema-1 `plan.json`; `(None, why)` when missing, unreadable, not JSON, another schema, or without an `items` list or an integer `events` |
+| `load_plan(path)` | `(plan, None)` for a schema-1 `plan.json`; `(None, why)` when missing, unreadable, not JSON, another schema, or without an `items` list of objects or a non-negative integer `events` |
 | `read_session(path)` | `(record, None)`, or `(None, why)` as the rules above say (`"missing"` when there is no file) |
 | `list_sessions(home=None)` | `(records, skipped)`: records sorted by id; `skipped` = `[(file name, why)]` |
 | `id_key(id)` | the sort key of an item id |

@@ -12,7 +12,7 @@ Standard library only; importable on its own (it imports nothing from lipok.py).
 Usage (read-only, for tests and for a look at a task):
   python -I lipok_state.py replay EVENTS [--task T]
                                                 the canonical plan.json that EVENTS gives, for
-                                                task T (default: the log's folder, when it is t<n>)
+                                                task T (default: the log's folder, which must then be t<n>)
   python -I lipok_state.py events EVENTS        what reading EVENTS kept and skipped
   python -I lipok_state.py plan PLAN            check a plan.json; prints its item count
   python -I lipok_state.py sessions             the sessions under <LIPOK_HOME>/sessions
@@ -54,7 +54,7 @@ SESSION_KEYS = ("schema", "id", "role", "project", "task", "lane", "folder", "re
 
 ID_RE = re.compile(r"[1-9][0-9]*(?:\.[1-9][0-9]*)*")
 REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
-TASK_RE = re.compile(r"t[0-9]+")
+TASK_RE = re.compile(r"t[1-9][0-9]*")
 NAME_RE = re.compile(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*")   # a session id as a file name
 
 
@@ -275,7 +275,7 @@ def new_plan(task=None):
             "events": 0, "applied": 0, "ignored": 0, "unknown": 0}
 
 
-def replay(events, task=None):
+def replay(events, task):
     """The plan that `events` (records in file order, as read_events returns them) give.
 
     Plan-changing events (plan.*, item.*, chunk.*, pr.merged with an "id") are applied in file
@@ -285,11 +285,10 @@ def replay(events, task=None):
     Unknown fields are passed over; so are unknown event names, and one of a plan family is
     counted in "unknown", so a reader can tell that a newer writer's log held more than it
     applied. Nothing in the result depends on when it runs.
-    `task` (t<n>) is the task whose plan this is: events of any other task, or of none, are
-    ignored. Writers and readers pass the task of the log's folder. Without it, the plan's task
-    is the first t<n> a plan-changing event names.
+    `task` (t<n>) is the task whose plan this is, the one the log's folder names: events of any
+    other task, or of none, are ignored, so a stray event cannot take the plan over.
     The result is the plan.json object, with "items" a list in id order."""
-    if task is not None and (not isinstance(task, str) or not TASK_RE.fullmatch(task)):
+    if not isinstance(task, str) or not TASK_RE.fullmatch(task):
         raise ValueError(f"task must be t<n>, got {task!r}")
     plan = new_plan(task)
     items = plan["items"]
@@ -304,10 +303,7 @@ def replay(events, task=None):
         if name not in EVENTS:
             plan["unknown"] += 1   # a newer writer's plan event: passed over, and counted
             continue
-        task = ev.get("task")
-        if plan["task"] is None and isinstance(task, str) and TASK_RE.fullmatch(task):
-            plan["task"] = task
-        if not _str(task) or task != plan["task"] or not _apply(plan, items, name, ev):
+        if ev.get("task") != task or not _apply(plan, items, name, ev):
             plan["ignored"] += 1
         else:
             plan["applied"] += 1
@@ -403,8 +399,10 @@ def load_plan(path):
         return None, f"schema {plan.get('schema')!r}, not 1"
     if not isinstance(plan.get("items"), list):
         return None, "no items list"
-    if type(plan.get("events")) is not int:
+    if type(plan.get("events")) is not int or plan["events"] < 0:
         return None, "no events count"
+    if not all(isinstance(i, dict) for i in plan["items"]):
+        return None, "an item is not an object"
     return plan, None
 
 
@@ -436,8 +434,8 @@ def read_session(path):
         return None, f"missing field {missing[0]}"
     for k in SESSION_KEYS[1:]:
         v = rec[k]
-        if not (isinstance(v, str) or (v is None and k in ("task", "lane", "ended"))):
-            return None, f"field {k} is not a string"
+        if not (_str(v) or (v is None and k in ("task", "lane", "ended"))):
+            return None, f"field {k} is not a non-empty string"
     return rec, None
 
 
@@ -491,8 +489,10 @@ def main(argv):
             return 1
         if cmd == "replay":
             if task is None:   # the log's own folder names its task, as task_dir lays it out
-                folder = pathlib.Path(path).resolve().parent.name
-                task = folder if TASK_RE.fullmatch(folder) else None
+                task = pathlib.Path(path).resolve().parent.name
+                if not TASK_RE.fullmatch(task):
+                    print("USAGE replay: the log's folder is not t<n>; name the task with --task T")
+                    return 2
             _out(dump_plan(replay(records, task)))
         else:
             print("EVENTS " + " ".join(f"{k}={stats[k]}" for k in
