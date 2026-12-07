@@ -9,8 +9,9 @@ and writes events under the plan's lock with the snapshot rewritten after each (
 emit, import_plan, add, set_status, rebuild; the lock and atomic write lipok.py uses). A writer
 goes on from plan.json, which records the log offset it was replayed to, and reads only the log's
 bytes after it (a full replay when the snapshot no longer describes the log); an event may carry
-an idempotency key, and one whose key the log already holds is not written again. Session
-files are not written yet.
+an idempotency key, and one whose key the log already holds is not written again. The log
+rolls into segments: past SEGMENT_LIMIT bytes a writer seals events.jsonl as events.<n>.jsonl,
+and every reader reads the segments in order as one file. Session files are not written yet.
 
 Standard library only; importable on its own (it imports nothing from lipok.py).
 
@@ -54,6 +55,13 @@ DUPLICATE = "duplicate"   # what emit, add and set_status return for a key alrea
 # and the reader rules: _parse_lines, _unglue, GLUE_RE): raised with any change to them, so a
 # snapshot an older engine built is replayed in full, not gone on from.
 REPLAY_RULES = 1
+# The log rolls into segments (docs/state/schema.md, "Segments"): a writer seals the live file,
+# events.jsonl, as events.<n>.jsonl once it holds SEGMENT_LIMIT bytes or more. The variable
+# SEGMENT_ENV, a positive integer, replaces the limit; it exists for tests, which roll a log of a
+# few hundred bytes.
+SEGMENT_LIMIT = 8 * 1024 * 1024
+SEGMENT_ENV = "LIPOK_STATE_SEGMENT_BYTES"
+SEGMENT_RE = re.compile(r"events\.(0|[1-9][0-9]*)\.jsonl")
 _HOLE = '"plan": "' + "0" * 64 + '"'   # log.plan while the canonical text is hashed (dump_plan)
 
 # The closed event vocabulary (docs/state/schema.md, "Events"). New names are added, never
@@ -233,12 +241,69 @@ def read_events(path):
     A line that is not UTF-8 JSON of an object with a string "event" and a string "ts" is
     "invalid"; an object whose schema is not 1 is "other_schema". None of these stops the read.
     A missing file is no records. Other OSError (unreadable) propagates."""
-    try:
-        data = pathlib.Path(path).read_bytes()
-    except FileNotFoundError:
-        data = b""
+    data, _starts = _read_log(path, 0)
     records, stats, _end = _parse_lines(data)
     return records, stats
+
+
+def log_segments(path):
+    """[(number, path)] of the files of the log whose live file is `path`, in the order they are
+    read: its sealed segments events.<n>.jsonl in the same folder, by number, and then the live
+    file itself, numbered one past the last sealed one (0 when there is none). Only a log named
+    events.jsonl has sealed segments: any other path is a log of one file. The live file need
+    not exist (a missing file is empty)."""
+    p = pathlib.Path(path)
+    sealed = []
+    if p.name == "events.jsonl":
+        try:
+            names = os.listdir(p.parent)
+        except (FileNotFoundError, NotADirectoryError):
+            names = []
+        sealed = sorted(int(mt.group(1)) for mt in map(SEGMENT_RE.fullmatch, names) if mt)
+    out = [(n, p.parent / f"events.{n}.jsonl") for n in sealed]
+    out.append((sealed[-1] + 1 if sealed else 0, p))
+    return out
+
+
+def segment_limit():
+    """The size in bytes past which a writer seals the live file: SEGMENT_ENV when it is set to
+    a positive integer (tests), else SEGMENT_LIMIT."""
+    v = os.environ.get(SEGMENT_ENV, "")
+    return int(v) if v.isascii() and v.isdigit() and int(v) > 0 else SEGMENT_LIMIT
+
+
+def _size(path):
+    try:
+        return os.stat(path).st_size
+    except FileNotFoundError:
+        return 0
+
+
+def _read_log(path, start):
+    """(data, starts): the bytes of the log whose live file is `path` (all its segments, as one
+    file: log_segments) from byte `start` of that whole to its end, and {segment number: the
+    byte of the whole where that segment starts}. A segment wholly before `start` is not read:
+    its size is its file's. A log shorter than `start` gives fewer bytes than its place says,
+    which the caller's checks see (_load_state). The list of segments is read again after
+    the bytes, and the read is made again when it changed (a writer sealed the live file in
+    between), so the bytes are never half the old layout and half the new."""
+    for _ in range(100):
+        segs = log_segments(path)
+        starts, parts, pos = {}, [], 0
+        for i, (n, p) in enumerate(segs):
+            starts[n] = pos
+            if i < len(segs) - 1:
+                size = _size(p)
+                if pos + size <= start:
+                    pos += size
+                    continue
+            skip = max(0, start - pos)
+            b = _read_from(p, skip)
+            parts.append(b)
+            pos += skip + len(b)
+        if log_segments(path) == segs:
+            return b"".join(parts), starts
+    raise OSError(f"{pathlib.Path(path).as_posix()}: its segments kept changing while it was read")
 
 
 def _parse_lines(data):
@@ -379,12 +444,12 @@ def replay_log(path, task):
     log; OSError for one that cannot be read."""
     if not isinstance(task, str) or not TASK_RE.fullmatch(task):
         raise ValueError(f"task must be t<n>, got {task!r}")
-    data = _read_from(path, 0)
+    data, starts = _read_log(path, 0)
     records, _stats, end = _parse_lines(data)
     state = _State(task)
     for ev in records:
         state.add(ev)
-    state.log = _position(data, 0, end)
+    state.log = _position(data, 0, end, starts)
     return state.to_plan()
 
 
@@ -398,13 +463,21 @@ def _read_from(path, start):
         return b""
 
 
-def _position(data, start, end):
-    """The "log" object of a plan replayed up to byte `end` of `data`, which holds the log file
-    from byte `start`: the segment (0: events.jsonl), the offset (the bytes applied, always up to
-    and including a newline: a torn line is not applied) and the SHA-256 of the LOG_WINDOW bytes
-    before it (fewer at the start of the file)."""
-    return {"segment": 0, "offset": start + end, "rules": REPLAY_RULES,
-            "tail": hashlib.sha256(data[max(0, end - LOG_WINDOW):end]).hexdigest()}
+def _position(data, start, end, starts):
+    """The "log" object of a plan replayed up to byte `end` of `data`, which holds the log (its
+    segments as one file) from byte `start`; `starts` maps each segment's number to the byte
+    where it starts (_read_log). The position, byte `start + end` of the whole (always just
+    after a newline: a torn line is not applied), is written in the highest-numbered segment
+    that starts at or before it: `segment`, `offset` within it, and `base`, where it starts
+    (only for a segment past 0, so a log of one file gives what it gave before segments); then
+    the SHA-256 of the LOG_WINDOW bytes of the whole before it (fewer at its start)."""
+    pos = start + end
+    seg = max(n for n, s in starts.items() if s <= pos)
+    log = {"segment": seg, "offset": pos - starts[seg], "rules": REPLAY_RULES,
+           "tail": hashlib.sha256(data[max(0, end - LOG_WINDOW):end]).hexdigest()}
+    if seg:
+        log["base"] = starts[seg]
+    return log
 
 
 def _key(v):
@@ -433,6 +506,7 @@ class _State:
         self.unfinished, self.imported_source = [], None
         self.log = None
         self.from_snapshot, self.tail_records, self.snapshot_offset = False, 0, None
+        self.read_end = None   # the byte of the whole log the read ended at (_load_state)
 
     def add(self, rec):
         """Replay one record and track what the writer reads."""
@@ -496,12 +570,15 @@ class _State:
     @classmethod
     def from_plan(cls, plan, task):
         """The state a plan.json object (parsed) holds, to go on from; None when it is not a
-        snapshot of `task` this writer can go on from (a field missing or of the wrong shape, a
-        segment it does not know): the caller then replays the log in full."""
+        snapshot of `task` this writer can go on from (a field missing or of the wrong shape; a
+        `base` on segment 0, or none on a later one): the caller then replays the log in full.
+        Whether the segment is one of the log's is the caller's check (_load_state)."""
         try:
             log, w = plan["log"], plan["writer"]
-            if (plan.get("task") != task or type(log.get("segment")) is not int
-                    or log["segment"] != 0 or not _count(log.get("offset"))
+            if (plan.get("task") != task or not _count(log.get("segment"))
+                    or ("base" in log) != (log["segment"] > 0)
+                    or ("base" in log and not _count(log["base"]))
+                    or not _count(log.get("offset"))
                     or type(log.get("rules")) is not int or log["rules"] != REPLAY_RULES
                     or not isinstance(log.get("tail"), str) or not HEX64_RE.fullmatch(log["tail"])):
                 return None
@@ -1057,10 +1134,12 @@ def _task_paths(repo, task, home):
 def _load_state(events_file, plan_file, task, full=False):
     """(state, plan.json's bytes as read or None): the state of the log, read from plan.json and
     the log's bytes after the offset it records, or by a full replay when plan.json cannot be
-    gone on from (missing, unreadable, of another shape, another task, a segment this writer
-    does not know: _State.from_plan) or no longer describes the log (offset-mismatched: the
-    file is shorter than the offset, the byte before the offset is not a newline, or the
-    LOG_WINDOW bytes before it hash to another value — a log truncated, rewritten or replaced).
+    gone on from (missing, unreadable, of another shape, another task: _State.from_plan) or no
+    longer describes the log (offset-mismatched: its segment is not one of the log's, or the
+    segments before it no longer add up to its `base` — a record appended to a sealed segment
+    after it was sealed —, the log is shorter than the offset, the byte before the offset is not
+    a newline, or the LOG_WINDOW bytes before it hash to another value — a log truncated,
+    rewritten or replaced). The log is all its segments read as one file (_read_log).
     `full`: replay in full whatever plan.json holds (rebuild). The state's `log` is where the
     read ended; `from_snapshot` and `tail_records` say how it was read. Writes nothing."""
     try:
@@ -1078,15 +1157,19 @@ def _load_state(events_file, plan_file, task, full=False):
             st = _State.from_plan(plan, task)
     start = 0
     if st is not None:
-        off = st.log["offset"]
+        seg = st.log["segment"]
+        off = st.log.get("base", 0) + st.log["offset"]   # the snapshot's byte in the whole log
         start = max(0, off - LOG_WINDOW)
-        data = _read_from(events_file, start)
+        data, starts = _read_log(events_file, start)
         head = data[:off - start]
-        if (len(head) != off - start or (off and not head.endswith(b"\n"))
+        # its segment is not the log's, or the sealed ones before it grew (a late record)
+        if (seg not in starts or starts[seg] != st.log.get("base", 0)
+                or len(head) != off - start or (off and not head.endswith(b"\n"))
                 or hashlib.sha256(head).hexdigest() != st.log["tail"]):
             st = None   # offset-mismatched: replay in full
     if st is None:
-        start, data, p = 0, _read_from(events_file, 0), 0
+        start, p = 0, 0
+        data, starts = _read_log(events_file, 0)
         st = _State(task)
     else:
         p = off - start
@@ -1095,7 +1178,8 @@ def _load_state(events_file, plan_file, task, full=False):
     for r in records:
         st.add(r)
     st.tail_records = len(records)
-    st.log = _position(data, start, p + end)
+    st.log = _position(data, start, p + end, starts)
+    st.read_end = start + p + end
     return st, raw
 
 
@@ -1142,7 +1226,39 @@ def _write(repo, task, home, decide):
         # The log is read again rather than the state above reused: the snapshot is then what
         # landed in the file (a torn end glued onto, say), byte for byte a fresh replay.
         plan = _snapshot(events_file, plan_file, task)
+        plan = _rotate(events_file, plan_file, task, plan)
     return ctx.out, plan
+
+
+def _rotate(events_file, plan_file, task, plan):
+    """Seal the live file when it holds segment_limit() bytes or more (docs/state/schema.md,
+    "Segments"). The caller holds the plan's lock and has just written `plan` to plan.json, whose
+    position is in the live file. A live file that ends in a torn line is not sealed (the next
+    append, glued onto it, ends it whole). It is renamed to events.<n>.jsonl (n its number), and
+    plan.json written again from there: it covers the sealed segment to its end, records a lock-
+    free writer appended since the first snapshot included, and is the checkpoint the next
+    segment starts from; the next append creates the new live file. A rename that Windows refuses
+    (a reader has the file open) is tried again for a second, then left to the next writer.
+    Returns the plan as plan.json now holds it."""
+    live, size = log_segments(events_file)[-1][0], _size(events_file)
+    if size < segment_limit() or (plan.get("log") or {}).get("segment") != live:
+        return plan
+    with open(events_file, "rb") as f:
+        f.seek(size - 1)
+        if f.read(1) != b"\n":
+            return plan
+    sealed = events_file.parent / f"events.{live}.jsonl"
+    if sealed.exists():   # not a layout this writer made: leave it as it is
+        return plan
+    for i in range(20):
+        try:
+            os.rename(events_file, sealed)
+            break
+        except OSError as e:   # the write has landed: a rename that fails only waits
+            if not isinstance(e, PermissionError) or i == 19:
+                return plan
+            time.sleep(0.05)
+    return _snapshot(events_file, plan_file, task)
 
 
 def _read_text(path):
@@ -1330,7 +1446,7 @@ def current_plan(repo, task, home=None):
     rebuild) rewrites a stale snapshot."""
     tdir = task_dir(repo, task, home)
     st, _raw = _load_state(tdir / "events.jsonl", tdir / "plan.json", task)
-    current = st.from_snapshot and st.log["offset"] == st.snapshot_offset   # nothing after it
+    current = st.from_snapshot and st.read_end == st.snapshot_offset   # nothing after it
     return st.to_plan(), "snapshot" if current else "replayed"
 
 
