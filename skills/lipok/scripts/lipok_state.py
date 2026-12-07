@@ -76,7 +76,8 @@ def task_dir(repo, task, home=None):
         raise ValueError(f"repo must be owner/name, got {repo!r}")
     if not isinstance(task, str) or not TASK_RE.fullmatch(task):
         raise ValueError(f"task must be t<n>, got {task!r}")
-    return pathlib.Path(home or lipok_home()) / "projects" / repo.replace("/", "-") / "tasks" / task
+    base = lipok_home() if home is None else pathlib.Path(home)
+    return base / "projects" / repo.replace("/", "-") / "tasks" / task
 
 
 def events_path(repo, task, home=None):
@@ -88,7 +89,7 @@ def plan_path(repo, task, home=None):
 
 
 def sessions_dir(home=None):
-    return pathlib.Path(home or lipok_home()) / "sessions"
+    return pathlib.Path(lipok_home() if home is None else home) / "sessions"
 
 
 def session_path(session_id, home=None):
@@ -297,7 +298,8 @@ def replay(events, task):
     applied. Nothing in the result depends on when it runs.
     `task` (t<n>) is the task whose plan this is, the one the log's folder names: events of any
     other task, or of none, are ignored, so a stray event cannot take the plan over.
-    The result is the plan.json object, with "items" a list in id order."""
+    The result is the plan.json object, with "items" a list in id order. Each record is a dict,
+    as read_events returns them."""
     if not isinstance(task, str) or not TASK_RE.fullmatch(task):
         raise ValueError(f"task must be t<n>, got {task!r}")
     plan = new_plan(task)
@@ -367,7 +369,8 @@ def _apply(plan, items, name, ev):
     for key, value in (("chunk", chunk), ("lane", lane), ("owner", owner), ("pr", pr), ("sha", sha)):
         if value is not None:
             item[key] = _lane(value) if key == "lane" else value
-    if owner is None and name == "item.started" and _str(ev.get("session")):
+    if (owner is None and name == "item.started" and _str(ev.get("session"))
+            and ev.get("migrated") is not True):   # a migration is not the owner
         item["owner"] = ev["session"]
     if name not in ("item.added", "item.moved"):
         item["status"] = "merged" if name == "pr.merged" else ITEM_STATUS[name]

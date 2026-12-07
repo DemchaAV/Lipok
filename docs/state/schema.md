@@ -64,7 +64,8 @@ Fields every event has:
 | `role` | string | `manager`, `worker`, `executor` or `user` |
 
 Any event may also carry `migrated: true`: it was written by the migration of a task that ran
-before this log existed. Replay ignores it.
+before this log existed. Replay reads it in one place only: a migrated `item.started` without an
+`owner` does not make its session the owner (below).
 
 An event's own fields, with their types: `id` (item id), `parent` (item id), `title` (non-empty
 string), `deps` (list of item ids), `chunk` (non-empty string, `K<n>` by convention), `lane`
@@ -93,7 +94,7 @@ any of the five item fields of the rule below may ride on any item event.
 |---|---|---|---|---|
 | `task.created` | a task is created | `title` | — | history |
 | `task.closed` | a task is closed | — | — | history |
-| `plan.imported` | a plan's checklist is imported (its items follow as `item.added`) | `source`, `items` | — | sets `imported_at` |
+| `plan.imported` | a plan's import is complete (after its items' `item.added` lines) | `source`, `items` | — | sets `imported_at` |
 | `item.added` | an item gets its id | **`id`**, **`title`** | `parent`, `deps`, `chunk`, `lane`, `owner` | adds the item, `pending` |
 | `item.moved` | an item changes chunk or lane | **`id`**, `chunk` or `lane` | the other, `owner` | status unchanged |
 | `item.handed_out` | an item is handed to a lane | **`id`**, `chunk`, `lane` | `owner` | `handed_out` |
@@ -118,7 +119,9 @@ any of the five item fields of the rule below may ride on any item event.
 One rule sets an item's fields, for every item event (`item.*`, and `pr.merged` with an `id`):
 each of `chunk`, `lane`, `owner`, `pr` and `sha` the event carries with a value sets the item's;
 one it does not carry, or carries as null, leaves the item's as it was. `item.started` without
-an `owner` makes the event's `session` the owner. Every one of those five fields an event
+an `owner` makes the event's `session` the owner — unless it is migrated (`migrated: true`):
+the session that migrates a task is not the owner, and the owner stays as it was. Every one of
+those five fields an event
 carries is type-checked first, and one of the wrong type rejects the whole event.
 
 There is no generic event (such as a raw "line received"): the log records changes of the task's
@@ -146,8 +149,8 @@ replays, and the last event wins.
 | `handed_out` | `item.handed_out` again (another lane or owner), `item.started`, `item.blocked`, `item.decision`, `item.merged` / `pr.merged`, `item.dropped`, `item.moved` |
 | `working` | `item.started` (a new attempt), `item.handed_out` (to another lane, its lane gone), `item.ready`, `item.blocked`, `item.decision`, `item.merged` / `pr.merged`, `item.dropped`, `item.moved` |
 | `ready` | `item.merged` / `pr.merged` (→ `merged`), `item.ready` again (verified again after a push), `item.started` (a fix attempt → `working`), `item.handed_out` (to another lane, its lane gone), `item.blocked`, `item.decision`, `item.dropped`, `item.moved` |
-| `blocked` | `item.answered` (→ `working`), `item.handed_out`, `item.decision`, `item.merged` / `pr.merged`, `item.dropped`, `item.moved` |
-| `decision` | `item.answered` (→ `working`), `item.handed_out`, `item.blocked`, `item.merged` / `pr.merged`, `item.dropped`, `item.moved` |
+| `blocked` | `item.answered` (→ `working`), `item.handed_out`, `item.blocked` again (another block), `item.decision`, `item.merged` / `pr.merged`, `item.dropped`, `item.moved` |
+| `decision` | `item.answered` (→ `working`), `item.handed_out`, `item.blocked`, `item.decision` again (another question), `item.merged` / `pr.merged`, `item.dropped`, `item.moved` |
 | `merged` | none: final |
 | `dropped` | none: final |
 
@@ -161,34 +164,45 @@ replays, and the last event wins.
   writer made has been handed out and has its chunk and lane.
 - **`item.answered` sets `working`**, whatever the status was before; the writer writes it for a
   `blocked` or `decision` item that has been **started** — the log holds an `item.started` with
-  its id, or a migrated status event for it (a migrated item may lack the chunk and lane a
+  its id (migrated or not), or a migrated `item.ready`, `item.blocked` or `item.decision` for it
+  (the migration cannot tell whether such an item started, and it may lack the chunk and lane a
   hand-out needs). One that has not been started is answered with `item.handed_out` to its
   current chunk and lane.
 - **No re-open.** `merged` and `dropped` are final. Work that has to happen again (a regression,
   a follow-up, a dropped item brought back) is a new item: `item.added` with the next free id,
   which may name the old one in `deps` when it is merged. There is no return to `pending`.
+- **A wrong booking is not corrected by an event**: a merge or a drop booked on the wrong id has
+  no event that undoes it. The repair is by hand — remove the line from the log and replay — and
+  is not supported by any command.
 - **`item.added` is refused** under a `merged` or `dropped` parent (a final item takes no new
   children), when a `deps` id does not exist or is `dropped` (a merged dep is satisfied, a
   dropped one never will be), or when its id is not the next free one (Ids, below).
 - **`item.dropped` is refused** while an item that is not final has the dropped one as its parent
   or in its `deps`: those are dropped (or finished) first. Until an event that edits `deps`
   exists, an item whose dep is dropped is dropped with it.
+- **Chunks**: `chunk.handed_out` for a chunk that is not `done` (first, or again to another
+  lane); `chunk.done` only for a chunk that is `handed_out`. `done` is final: a chunk worked
+  again is a new chunk name.
 
-**Every log's plan starts with `plan.imported`.** The writer that creates a task appends it
-(with `items: 0` when the task has no plan yet) before any item event. A task whose log holds no
-`plan.imported` — missing, or holding history events only, say the `session.*` lines of a session
-that was registered first — is a task that ran before its log existed, and **is not migrated
-yet**: every writer of a plan-changing event checks this under the plan's lock and migrates it
-first. History events already in the log stay where they are; migration appends after them.
+**An import ends with `plan.imported`.** The writer that creates a task imports its plan under
+the plan's lock: the items' `item.added` lines first, then `plan.imported` with their count
+(`items: 0` when the task has no plan yet), before any other plan-changing event. So a log
+holding a `plan.imported` holds its whole import. A log without one — missing, holding history
+events only (say the `session.*` lines of a session registered first), or holding the first
+`item.added` lines of an import whose writer died — is **not imported yet**: every writer of a
+plan-changing event checks this under the plan's lock and finishes the import first, appending
+the items replay does not have yet and then `plan.imported`. Lines already in the log stay.
 
-**Migration.** Under the plan's lock, appended once — the `plan.imported` it writes is what
-"once" is keyed on: `plan.imported`, then for each item its `item.added` and, when it is past
-`pending`, **one** status event that takes it straight to the status it has (`item.handed_out`,
-`item.started`, `item.ready`, `item.merged`, `item.blocked`, `item.decision` or `item.dropped`),
-all with `migrated: true`. These events are exempt from every writer rule of this section (the
-table, the next-id rule, the refusals) and from the required fields: they carry what the
-migration read (`chunk`, `lane`, `owner`, `pr`, `sha`) and leave out what it cannot know, never
-an invented value. In the snapshot, `added_at` and `imported_at` of a migrated task are the
+**Migration** is that import for a task that ran before its log existed: for each item, in id
+order (a parent before its children), its `item.added` and, when it is past `pending`, **one**
+status event that takes it straight to the status it has (`item.handed_out`, `item.started`,
+`item.ready`, `item.merged`, `item.blocked`, `item.decision` or `item.dropped`), then
+`plan.imported` — all with `migrated: true`. A migration that died is finished like any import:
+an item replay has is not added again, and one whose status event is missing gets it. These
+events are exempt from every writer rule of this section (the table, the next-id rule, the
+refusals) and from the required fields: they carry what the migration read (`chunk`, `lane`,
+`owner`, `pr`, `sha`) and leave out what it cannot know, never an invented value (a migrated
+`item.started` without an `owner` leaves the owner unknown). In the snapshot, `added_at` and `imported_at` of a migrated task are the
 migration's time, not the item's: `plan.json` does not mark migrated items, and a reader that
 needs to tell reads the log.
 
@@ -253,7 +267,8 @@ the same lock.)
 - **Status** is set by the event, as the vocabulary says; replay does not police the order of
   transitions (the writer does, above). The last event wins.
 - **An event that cannot apply is skipped and counted in `ignored`, never fatal:** an item event
-  for an id no `item.added` has added; an `item.added` for an id already added, without a title,
+  (`pr.merged` with an `id` included) whose `id` is not an item id, or names one no `item.added`
+  has added; an `item.added` for an id already added, without a title,
   for a sub-item whose parent is not there, or whose `parent` field contradicts its id; a field
   of the wrong type (a `pr` that is not a positive integer, `deps` that is not a list of ids, …),
   which rejects the whole event; an event without a string `task`, or of another task than the

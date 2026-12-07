@@ -1,10 +1,10 @@
 {"schema":1,"ts":"2026-12-01T09:00:00Z","event":"task.created","task":"t1","session":"local_mgr","role":"manager","title":"Widgets 2.0"}
 {"schema":1,"ts":"2026-12-01T09:00:01Z","event":"session.registered","task":"t1","session":"local_mgr","role":"manager","sid":"local_mgr"}
-{"schema":1,"ts":"2026-12-01T09:00:02Z","event":"plan.imported","task":"t1","session":"local_mgr","role":"manager","source":"PLAN.md","items":4}
 {"schema":1,"ts":"2026-12-01T09:00:02Z","event":"item.added","task":"t1","session":"local_mgr","role":"manager","id":"1","title":"Parser"}
 {"schema":1,"ts":"2026-12-01T09:00:02Z","event":"item.added","task":"t1","session":"local_mgr","role":"manager","id":"2","title":"Renderer","deps":["1"]}
 {"schema":1,"ts":"2026-12-01T09:00:02Z","event":"item.added","task":"t1","session":"local_mgr","role":"manager","id":"3","title":"Docs \u2014 guide","deps":["2","1","2"]}
 {"schema":1,"ts":"2026-12-01T09:00:02Z","event":"item.added","task":"t1","session":"local_mgr","role":"manager","id":"3.1","parent":"3","title":"API reference"}
+{"schema":1,"ts":"2026-12-01T09:00:02Z","event":"plan.imported","task":"t1","session":"local_mgr","role":"manager","source":"PLAN.md","items":4}
 {"schema":1,"ts":"2026-12-01T09:00:03Z","event":"item.added","task":"t1","session":"local_mgr","role":"manager","id":"2","title":"Renderer again"}
 {"schema":1,"ts":"2026-12-01T09:00:03Z","event":"item.added","task":"t1","session":"local_mgr","role":"manager","id":"4.1","title":"Orphan"}
 {"schema":1,"ts":"2026-12-01T09:05:00Z","event":"lane.deployed","task":"t1","session":"local_mgr","role":"manager","lane":1}

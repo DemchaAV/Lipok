@@ -184,6 +184,16 @@ elif check == "mapping":
     assert p["items"][0]["owner"] == "w9"
     p = R(BASE + [ev("item.started", id="1", session="w9", owner="w1")])
     assert p["items"][0]["owner"] == "w1"
+    # a migrated start without an owner leaves it unknown: the migrating session is not the owner
+    p = R(BASE + [ev("item.started", id="1", session="mig", migrated=True)])
+    assert p["items"][0]["owner"] is None and p["items"][0]["status"] == "working", p["items"][0]
+    p = R(BASE + [ev("item.started", id="1", session="mig", migrated=True, owner="w4")])
+    assert p["items"][0]["owner"] == "w4"
+    p = R(BASE + [ev("item.started", id="1", session="mig", migrated="yes")])   # only true counts
+    assert p["items"][0]["owner"] == "mig"
+    # replay does not check that deps exist (the writer does)
+    p = R(BASE + [ev("item.added", id="3", title="t", deps=["9", "2.5"])])
+    assert p["applied"] == 4 and p["items"][3]["deps"] == ["2.5", "9"], p
     # one rule for every item event: chunk, lane, owner, pr and sha, where carried, are set
     p = R(BASE + [ev("item.added", id="3", title="T", chunk="K2", lane=4, owner="w2", pr=5, sha="s5")])
     three = p["items"][3]
@@ -220,7 +230,8 @@ elif check == "ignored":
            ev("item.moved", id="1", lane=-1), ev("item.handed_out", id="1", owner=3),
            ev("item.dropped", id="1", task="t2"), ev("item.dropped", id="1", task=None),
            ev("item.dropped", id="1", task=1), ev("item.dropped", id=1), ev("item.dropped"),
-           ev("chunk.done"), ev("chunk.done", chunk="K1", lane=[1]), ev("item.started", id="1", chunk="")]
+           ev("chunk.done"), ev("chunk.done", chunk="K1", lane=[1]), ev("item.started", id="1", chunk=""),
+           ev("pr.merged", id="x", pr=3)]
     for b in bad:
         p = R(BASE + [b])
         assert p["ignored"] == 1 and p["applied"] == 3, (b, p)
@@ -319,6 +330,9 @@ elif check == "paths":
             raise AssertionError(sid)
     for sid in ("console", "nul_1", "a.nul", "com10", "local_1f.x", "x" * 200):
         assert m.session_path(sid).name == sid + ".json", sid
+    # an explicit home, an empty one included, is used as given (empty: the current folder)
+    assert m.task_dir("a/b", "t1", home="") == m.pathlib.Path("projects/a-b/tasks/t1")
+    assert m.sessions_dir("") == m.pathlib.Path("sessions")
     os.environ["LIPOK_HOME"] = os.path.join(home, "other")
     assert m.sessions_dir() == m.pathlib.Path(home, "other", "sessions")   # read at each call
 elif check == "default-home":   # run without LIPOK_HOME
