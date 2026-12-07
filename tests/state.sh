@@ -93,6 +93,9 @@ elif check == "unknown-fields":
     # an unknown event name of a plan family is passed over: neither applied nor ignored
     p = R(BASE + [ev("item.archived", id="1"), ev("chunk.split", chunk="K1")])
     assert (p["applied"], p["ignored"], p["unknown"], p["events"]) == (3, 0, 2, 5), p
+    # ... whatever task it names: "unknown" says what this reader cannot read, before any check
+    p = R(BASE + [ev("item.archived", id="1", task="t2"), ev("chunk.split", task=None)])
+    assert (p["applied"], p["ignored"], p["unknown"]) == (3, 0, 2), p
 elif check == "other-schema":
     d = args[0]
     lines = [json.dumps(ev("item.added", id="1", title="A"))]
@@ -424,6 +427,7 @@ t cli-events 0 "EVENTS lines=35 records=29 blank=1 invalid=1 other_schema=3 torn
 t cli-events-missing 0 "EVENTS lines=0 records=0 blank=0 invalid=0 other_schema=0 torn=0" -- "${S[@]}" events "$T/none.jsonl"
 t cli-plan 0 "PLAN items=5" -- "${S[@]}" plan "$PLAN"
 t cli-plan-missing 1 "ERROR $T/none.json: missing" -- "${S[@]}" plan "$T/none.json"
+t cli-plan-nonascii 1 "ERROR $T/\\xe9.json: missing" -- "${S[@]}" plan "$T/é.json"
 t cli-sessions-empty 0 "SESSIONS 0 skipped=0" -- env LIPOK_HOME="$T/empty" "${S[@]}" sessions
 t cli-sessions 0 "SESSIONS 3 skipped=4" -- env LIPOK_HOME="$FX/home" "${S[@]}" sessions
 t cli-sessions-skipped 0 "SKIPPED local_future.json: schema 2, not 1" -- sh -c 'LIPOK_HOME="$1" python -I "$2" sessions | grep "^SKIPPED local_future"' _ "$FX/home" "$T/alone/lipok_state.py"

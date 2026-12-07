@@ -8,8 +8,8 @@ writer and the session registration come later and keep to this page unchanged. 
 
 ## Files
 
-All under `<LIPOK_HOME>` (the `LIPOK_HOME` environment variable, else `~/.lipok`), never in a
-repository:
+All under `<LIPOK_HOME>` (the `LIPOK_HOME` environment variable when it is set, else `~/.lipok`;
+set to an empty string it means the current folder, as in `lipok.py`), never in a repository:
 
 ```text
 <LIPOK_HOME>/
@@ -20,7 +20,8 @@ repository:
 ```
 
 `<task>` is `t<n>`; `<owner>-<repo>` is the repository's `owner/name` with `/` turned into `-`,
-as `lipok.py` names project folders. A task's events live in one log, not one per session: a
+as `lipok.py` names project folders (so `a-b/c` and `a/b-c` share one folder, as they do there
+today). A task's events live in one log, not one per session: a
 task spans a Manager, workers and executors, and its state is the replay of one ordered file.
 Each event names its session, so a per-session view is a filter.
 
@@ -47,7 +48,9 @@ Each event names its session, so a per-session view is a filter.
 One JSON object per line, UTF-8, LF. Each line is written by `append_line`: one write of at most
 4096 bytes with its newline (plus one leading newline when it repairs a torn end, below), so
 concurrent writers never interleave or split a line. A line with a newline or carriage return in
-it, or a longer one, is refused before anything is written.
+it, or a longer one, is refused before anything is written. `lipok_state.append_line` is the
+canonical writer of these logs: it is the hub's `append_line` algorithm plus the line checks and
+the torn-end repair, and the hub's own copy, for its own files, does not have to follow it.
 
 Fields every event has:
 
@@ -139,23 +142,28 @@ replays, and the last event wins.
 
 | From | Allowed events (→ status) |
 |---|---|
-| `pending` | `item.handed_out` (→ `handed_out`), `item.started` (→ `working`), `item.dropped`, `item.moved` |
+| `pending` | `item.handed_out` (→ `handed_out`), `item.started` (→ `working`), `item.merged` / `pr.merged` (→ `merged`), `item.dropped`, `item.moved` |
 | `handed_out` | `item.handed_out` again (another lane or owner), `item.started`, `item.blocked`, `item.decision`, `item.merged` / `pr.merged`, `item.dropped`, `item.moved` |
 | `working` | `item.started` (a new attempt), `item.handed_out` (to another lane, its lane gone), `item.ready`, `item.blocked`, `item.decision`, `item.merged` / `pr.merged`, `item.dropped`, `item.moved` |
-| `ready` | `item.merged` / `pr.merged` (→ `merged`), `item.ready` again (verified again after a push), `item.started` (a fix attempt → `working`), `item.blocked`, `item.decision`, `item.dropped` |
+| `ready` | `item.merged` / `pr.merged` (→ `merged`), `item.ready` again (verified again after a push), `item.started` (a fix attempt → `working`), `item.handed_out` (to another lane, its lane gone), `item.blocked`, `item.decision`, `item.dropped`, `item.moved` |
 | `blocked` | `item.answered` (→ `working`), `item.handed_out`, `item.decision`, `item.merged` / `pr.merged`, `item.dropped`, `item.moved` |
 | `decision` | `item.answered` (→ `working`), `item.handed_out`, `item.blocked`, `item.merged` / `pr.merged`, `item.dropped`, `item.moved` |
 | `merged` | none: final |
 | `dropped` | none: final |
 
 - **A merge is a fact**: `item.merged` (or `pr.merged` with the id) is allowed from every status
-  that is not final, since a PR can be merged before it was verified.
+  that is not final, since a PR can be merged before it was verified (or delivered an item that
+  was still `pending`).
+- The table governs status only. Any of the five item fields may ride on any allowed item event
+  (the field rule above); `item.moved` is the event for a change of chunk or lane alone.
 - **A `pending` item is not blocked** or waiting on a decision: nobody works on it yet (an
-  unmerged dep is computed from `deps`, not a status). So every `blocked` or `decision` item has
-  been handed out and has its chunk and lane.
-- **`item.answered` sets `working`**, whatever the status was before; the writer writes it only
-  for a `blocked` or `decision` item that has been **started** — the log holds an `item.started`
-  with its id. One that has not is answered with `item.handed_out` to its current chunk and lane.
+  unmerged dep is computed from `deps`, not a status). So every `blocked` or `decision` item a
+  writer made has been handed out and has its chunk and lane.
+- **`item.answered` sets `working`**, whatever the status was before; the writer writes it for a
+  `blocked` or `decision` item that has been **started** — the log holds an `item.started` with
+  its id, or a migrated status event for it (a migrated item may lack the chunk and lane a
+  hand-out needs). One that has not been started is answered with `item.handed_out` to its
+  current chunk and lane.
 - **No re-open.** `merged` and `dropped` are final. Work that has to happen again (a regression,
   a follow-up, a dropped item brought back) is a new item: `item.added` with the next free id,
   which may name the old one in `deps` when it is merged. There is no return to `pending`.
@@ -166,8 +174,15 @@ replays, and the last event wins.
   or in its `deps`: those are dropped (or finished) first. Until an event that edits `deps`
   exists, an item whose dep is dropped is dropped with it.
 
-**Migration.** A task that ran before its log existed is migrated once, before any other writer
-appends to its log: `plan.imported`, then for each item its `item.added` and, when it is past
+**Every log's plan starts with `plan.imported`.** The writer that creates a task appends it
+(with `items: 0` when the task has no plan yet) before any item event. A task whose log holds no
+`plan.imported` — missing, or holding history events only, say the `session.*` lines of a session
+that was registered first — is a task that ran before its log existed, and **is not migrated
+yet**: every writer of a plan-changing event checks this under the plan's lock and migrates it
+first. History events already in the log stay where they are; migration appends after them.
+
+**Migration.** Under the plan's lock, appended once — the `plan.imported` it writes is what
+"once" is keyed on: `plan.imported`, then for each item its `item.added` and, when it is past
 `pending`, **one** status event that takes it straight to the status it has (`item.handed_out`,
 `item.started`, `item.ready`, `item.merged`, `item.blocked`, `item.decision` or `item.dropped`),
 all with `migrated: true`. These events are exempt from every writer rule of this section (the
@@ -213,8 +228,9 @@ the same lock.)
   `done`).
 - `events`: the records replayed; `applied`: the plan-changing events that changed it;
   `ignored`: the plan-changing events that could not apply; `unknown`: the events of a plan
-  family (`plan.`, `item.`, `chunk.`) whose name this reader does not know. History events
-  change no count beyond `events`.
+  family (`plan.`, `item.`, `chunk.`) whose name this reader does not know, whatever task it
+  names (it is counted before any other check: it says what this reader cannot read). History
+  events change no count beyond `events`.
 
 ### Ids
 

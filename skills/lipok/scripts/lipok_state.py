@@ -505,13 +505,13 @@ def main(argv):
             if cmd == "plan":
                 plan, why = load_plan(path)
                 if plan is None:
-                    print(f"ERROR {path}: {why}")
+                    _out(f"ERROR {path}: {why}\n")
                     return 1
                 print(f"PLAN items={len(plan['items'])}")
                 return 0
             records, stats = read_events(path)
         except OSError as e:
-            print(f"ERROR cannot read {path}: {e}")
+            _out(f"ERROR cannot read {path}: {e}\n")
             return 1
         if cmd == "replay":
             if task is None:   # the log's own folder names its task, as task_dir lays it out
@@ -528,7 +528,7 @@ def main(argv):
         try:
             records, skipped = list_sessions()
         except OSError as e:
-            print(f"ERROR cannot read {sessions_dir()}: {e}")
+            _out(f"ERROR cannot read {sessions_dir()}: {e}\n")
             return 1
         for r in records:
             state = "ended" if r.get("ended") is not None else "open"   # liveness: session_state
