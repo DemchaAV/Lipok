@@ -1,12 +1,20 @@
 #!/usr/bin/env bash
-# Tests for lipok_state.py, the read side of the execution state (docs/state/schema.md): the
+# Tests for lipok_state.py, the execution state (docs/state/schema.md). The read side: the
 # fixtures under tests/fixtures/state load as the schema says; a torn last line, invalid lines,
 # unknown fields and records of other schemas are skipped and counted; replay is in file order,
 # deterministic and byte-stable (two replays, a replay of a copied log and the committed
 # plan.json agree); every rule of replay that ignores an event; sessions; paths under
 # LIPOK_HOME; append_line's limits, a record appended onto a torn end read back from the glued
 # line, and two processes appending 1000 lines each to one file with no line lost, torn or
-# blank; the module loads alone under -I.
+# blank; the module loads alone under -I. The write side (wprobe.py, each check in its own
+# folder under the test dir, never LIPOK_HOME): checklist imports (LF and CRLF, numbered with
+# gaps, nested, marks) against committed snapshots; an import a crash cut short, finished by the
+# next writer; the import a first write makes; add's ids, refusals and plan_version; every item
+# event from every status against the transition table written out; set_status; the vocabulary
+# and field checks; item.edited and cycles; chunks; the snapshot repaired after a writer died
+# between append and snapshot; one lock with lipok.py's file_lock, both ways; two processes
+# writing one task at once beside lipok.py task-set; emit's time on a 5000-event log (printed
+# as a TIMING line before the result); the write CLI.
 # The fixture log also holds events a writer refuses but replay applies (id `5` added after `3`,
 # not the next free id; `item.blocked` on item 2 and `item.decision` on item 3.1 while they are
 # `pending`): replay checks no writer rule, and these are not examples of legal transitions.
@@ -57,7 +65,7 @@ def write(p, lines):
 if check == "top-imports":
     # Windows-only modules and lipok.py only inside a function body: the module loads anywhere.
     import ast
-    allowed = {"datetime", "json", "os", "pathlib", "re", "sys"}
+    allowed = {"contextlib", "datetime", "json", "os", "pathlib", "re", "sys", "tempfile", "time"}
     tree = ast.parse(open(path, encoding="utf-8").read())
     for node in tree.body:
         if isinstance(node, ast.Import):
@@ -187,7 +195,7 @@ elif check == "mapping":
     table = {"item.handed_out": "handed_out", "item.started": "working", "item.ready": "ready",
              "item.merged": "merged", "item.blocked": "blocked", "item.decision": "decision",
              "item.answered": "working", "item.dropped": "dropped"}   # docs/state/schema.md
-    assert set(table) == {e for e in m.EVENTS if e.startswith("item.")} - {"item.added", "item.moved"}
+    assert set(table) == {e for e in m.EVENTS if e.startswith("item.")} - {"item.added", "item.moved", "item.edited"}
     for name, want in table.items():
         p = R(BASE + [ev(name, id="2")])
         assert p["items"][1]["status"] == want and p["applied"] == 4, (name, p)
@@ -444,6 +452,739 @@ t append-limits 0 "OK append-limits" -- "${P[@]}" append-limits "$T"
 t append-concurrent 0 "OK append-concurrent" -- "${P[@]}" append-concurrent "$T"
 t short-write 0 "OK short-write" -- "${P[@]}" short-write "$T"
 
+# The write side: wprobe.py <module path> <check> [args]
+cat > "$T/wprobe.py" <<'WPYEOF'
+import importlib.util, json, os, shutil, subprocess, sys, time
+path, check, args = sys.argv[1], sys.argv[2], sys.argv[3:]
+spec = importlib.util.spec_from_file_location("lipok_state", path)
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+REPO = "acme/widgets"
+CLOCK = "2026-12-01T09:00:00Z"
+
+
+def fresh(home, task="t1", plan=None, task_json=True):
+    """A task folder under `home`, with a task.json (lipok.py's keys) naming `plan`."""
+    td = m.task_dir(REPO, task, home)
+    if os.path.exists(td):
+        shutil.rmtree(td)
+    os.makedirs(td)
+    if task_json:
+        data = {"id": task, "title": "Widgets", "repo": REPO, "plan": plan or "", "scheme": "flat",
+                "lanes": 2, "item_profile": "", "created": CLOCK, "status": "active",
+                "plan_version": 1, "arch": "v6"}
+        with open(os.path.join(td, "task.json"), "w", encoding="utf-8", newline="\n") as f:
+            f.write(json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    return td
+
+
+def log(home, task="t1"):
+    p = m.events_path(REPO, task, home)
+    return open(p, "rb").read() if os.path.exists(p) else b""
+
+
+def same(home, task="t1"):
+    """plan.json is byte for byte the replay of the whole log."""
+    recs, _ = m.read_events(m.events_path(REPO, task, home))
+    want = m.dump_plan(m.replay(recs, task)).encode("ascii")
+    got = open(m.plan_path(REPO, task, home), "rb").read()
+    assert got == want, "plan.json is not the replay of the log"
+    return json.loads(got)
+
+
+H = None   # the home of the check running: refused() reads its t1 log
+
+
+def refused(reason, fn, *a, **kw):
+    """fn(*a, **kw) raises Refused(reason) and appends nothing to t1's log (under kw's home, else H)."""
+    home = kw.get("home", H)
+    before = log(home) if home else None
+    try:
+        fn(*a, **kw)
+    except m.Refused as e:
+        assert e.reason == reason, (reason, e.reason, str(e))
+    else:
+        raise AssertionError(f"not refused ({reason}): {fn.__name__} {a} {kw}")
+    if home:
+        assert log(home) == before, f"a refusal ({reason}) appended"
+
+
+def items(plan):
+    return {i["id"]: i for i in plan["items"]}
+
+
+def emit(home, event, **kw):
+    return m.emit(REPO, "t1", event, home=home, **kw)
+
+
+def lipok(lk_path):
+    lp = os.path.join(os.path.dirname(os.path.abspath(lk_path)), "lipok.py")
+    s = importlib.util.spec_from_file_location("lipok", lp)
+    lk = importlib.util.module_from_spec(s); s.loader.exec_module(lk)
+    return lk
+
+
+if check == "import-fixtures":   # <fixtures dir> <work dir>
+    fx, w = args
+    m.now = lambda: CLOCK
+    want = {
+        "flat": [("1", "Parser", "pending"), ("2", "Renderer — handed out", "handed_out"),
+                 ("3", "Docs: guide", "ready"), ("4", "Release notes", "merged"),
+                 ("5", "Benchmarks", "merged"), ("6", "Star bullet", "pending"),
+                 ("7", "Plus bullet", "pending"), ("8", "After the sub-heading", "pending")],
+        "numbered": [("1", "Parser", "merged"), ("2", "Renderer", "pending"), ("5", "Release", "pending"),
+                     ("6", "Unnumbered after five", "pending"), ("6.1", "Sub numbered", "pending"),
+                     ("6.2", "Sub unnumbered", "pending"),
+                     ("7", "2026 roadmap keeps its number in the title", "pending"),
+                     ("10", "Ten", "pending"), ("11", "After ten", "pending")],
+        "nested": [("1", "Stage one", "pending"), ("1.1", "Step A", "merged"), ("1.2", "Step B", "pending"),
+                   ("1.2.1", "Detail B1", "handed_out"), ("1.2.2", "Detail B2", "pending"),
+                   ("1.3", "Step C", "ready"), ("2", "Stage two", "pending"), ("2.1", "Tabbed step", "pending"),
+                   ("3", "Stage three", "pending")],
+    }
+    for name, rows in want.items():
+        src = os.path.join(fx, name + ".md")
+        lf = open(src, "rb").read()
+        assert b"\r" not in lf, name
+        for variant, data in (("lf", lf), ("crlf", lf.replace(b"\n", b"\r\n"))):
+            home = os.path.join(w, f"{name}-{variant}")
+            H = home
+            os.makedirs(os.path.join(home, "src"), exist_ok=True)
+            cl = os.path.join(home, "src", name + ".md")
+            open(cl, "wb").write(data)
+            fresh(home)
+            plan = m.import_plan(REPO, "t1", cl, session="local_mgr", role="manager", home=home)
+            got = [(i["id"], i["title"], i["status"]) for i in plan["items"]]
+            assert got == rows, (name, variant, got)
+            assert same(home) == plan
+            # the committed snapshot of this import, byte for byte, LF and CRLF alike
+            assert open(m.plan_path(REPO, "t1", home), "rb").read() == \
+                open(os.path.join(fx, name + ".plan.json"), "rb").read(), (name, variant)
+            recs, st = m.read_events(m.events_path(REPO, "t1", home))
+            assert st["records"] == st["lines"], st
+            # the import's item.added lines are the mapping: each id with its title and source
+            added = [(r["id"], r["title"], r["source"]) for r in recs if r["event"] == "item.added"]
+            assert added == [(i, t, name + ".md") for i, t, _ in rows], added
+            assert recs[-1]["event"] == "plan.imported" and recs[-1]["items"] == len(rows)
+            assert recs[-1]["source"] == name + ".md"
+            assert all(r["migrated"] is True for r in recs if r["event"] not in ("item.added", "plan.imported"))
+            assert all("migrated" not in r for r in recs if r["event"] in ("item.added", "plan.imported"))
+            # parse_checklist gives every line its id again, so marks can be rendered back
+            ents = m.parse_checklist(data.decode("utf-8"))
+            assert [(e["id"], e["title"]) for e in ents] == [(i, t) for i, t, _ in rows]
+            assert all(data.split(b"\n")[e["line"] - 1].rstrip(b"\r").endswith(e["title"].encode()) for e in ents)
+            refused("already imported", m.import_plan, REPO, "t1", cl, home=home)
+            # the heading in any case finds the same items
+            low = data.decode("utf-8").replace("## Progress", "## progress").replace("## Прогресс", "## ПРОГРЕСС")
+            assert [(e["id"], e["title"]) for e in m.parse_checklist(low)] == [(i, t) for i, t, _ in rows]
+    # bad checklists: refused, nothing written
+    home = os.path.join(w, "bad")
+    H = home
+    fresh(home)
+    for text in ("# No progress\n- [ ] A\n", "## Progress\n- [ ] 1. A\n- [ ] 1) B\n",
+                 "## Progress\n- [ ] A\n- [ ] 1. B\n", "## Progress\n- [ ] 3.2 Orphan\n",
+                 "## Progress\n- [ ] 1. A\n  - [ ] 2.1 Not under 2\n"):
+        p = os.path.join(w, "bad.md")
+        open(p, "w", encoding="utf-8").write(text)
+        refused("bad checklist", m.import_plan, REPO, "t1", p, home=home)
+    assert log(home) == b""
+    refused("no plan", m.import_plan, REPO, "t1", os.path.join(w, "none.md"), home=home)
+    # a title too long for one log line: refused before anything is appended
+    p = os.path.join(w, "long.md")
+    open(p, "w", encoding="utf-8").write("## Progress\n- [ ] A\n- [ ] " + "x" * 4000 + "\n")
+    refused("too long", m.import_plan, REPO, "t1", p, home=home)
+    # an empty section imports no items: source null, and a checklist can still be imported
+    p = os.path.join(w, "empty.md")
+    open(p, "w", encoding="utf-8").write("## Progress\n\nNothing yet.\n")
+    plan = m.import_plan(REPO, "t1", p, home=home)
+    recs, _ = m.read_events(m.events_path(REPO, "t1", home))
+    assert [(r["event"], r["items"], r["source"]) for r in recs] == [("plan.imported", 0, None)], recs
+    m.add(REPO, "t1", None, "Added by hand", home=home)
+    refused("id taken", m.import_plan, REPO, "t1", os.path.join(fx, "flat.md"), home=home)
+elif check == "import-later":   # <fixtures dir> <work dir>: a checklist after an import of nothing
+    fx, w = args
+    home = os.path.join(w, "later")
+    H = home
+    fresh(home)
+    p = os.path.join(w, "empty2.md")
+    open(p, "w", encoding="utf-8").write("## Progress\n")
+    m.import_plan(REPO, "t1", p, home=home)
+    plan = m.import_plan(REPO, "t1", os.path.join(fx, "nested.md"), home=home)
+    assert len(plan["items"]) == 9 and same(home) == plan
+    recs, _ = m.read_events(m.events_path(REPO, "t1", home))
+    assert [r["event"] for r in recs].count("plan.imported") == 2 and recs[-1]["source"] == "nested.md"
+    refused("already imported", m.import_plan, REPO, "t1", os.path.join(fx, "flat.md"), home=home)
+elif check == "import-crash":   # <fixtures dir> <work dir>
+    fx, w = args
+    m.now = lambda: CLOCK
+    whole = os.path.join(w, "whole")
+    fresh(whole)
+    m.import_plan(REPO, "t1", os.path.join(fx, "nested.md"), session="local_mgr", role="manager", home=whole)
+    full = log(whole).split(b"\n")[:-1]
+    assert len(full) == 13, len(full)
+    for cut in (1, 4, 6, 12):   # a writer that died after `cut` lines of the import
+        for finisher in ("import", "add", "emit"):
+            home = os.path.join(w, f"crash-{cut}-{finisher}")
+            H = home
+            fresh(home, plan=os.path.join(fx, "nested.md"))
+            open(m.events_path(REPO, "t1", home), "wb").write(b"\n".join(full[:cut]) + b"\n")
+            if finisher == "import":
+                m.import_plan(REPO, "t1", os.path.join(fx, "nested.md"), session="local_mgr",
+                              role="manager", home=home)
+                assert log(home) == log(whole), (cut, finisher)
+            elif finisher == "add":   # any writer finishes it first, from the plan task.json names
+                m.add(REPO, "t1", "2", "Later", session="local_mgr", role="manager", home=home)
+                assert log(home).split(b"\n")[:13] == full, (cut, finisher)
+            else:
+                emit(home, "item.handed_out", id="2", chunk="K1", lane=1, session="local_mgr", role="manager")
+                assert log(home).split(b"\n")[:13] == full, (cut, finisher)
+            same(home)
+    # the source is gone, or no longer holds what was added: refused, nothing appended
+    home = os.path.join(w, "crash-gone")
+    H = home
+    fresh(home, plan=os.path.join(w, "elsewhere", "nested.md"))
+    open(m.events_path(REPO, "t1", home), "wb").write(b"\n".join(full[:4]) + b"\n")
+    refused("unfinished import", m.add, REPO, "t1", None, "X", home=home)
+    refused("unfinished import", emit, home, "item.dropped", id="1")
+    # importing another checklist does not skip the unfinished one, nor finish it in its place
+    refused("unfinished import", m.import_plan, REPO, "t1", os.path.join(fx, "flat.md"), home=home)
+    emit(home, "gate.passed", verdict="PASS")   # a history event does not need the import
+    changed = os.path.join(w, "changed", "nested.md")
+    os.makedirs(os.path.dirname(changed), exist_ok=True)
+    open(changed, "w", encoding="utf-8").write("## Progress\n- [ ] Stage one renamed\n")
+    refused("source changed", m.import_plan, REPO, "t1", changed, home=home)
+elif check == "auto-import":   # <fixtures dir> <work dir>
+    fx, w = args
+    home = os.path.join(w, "auto")
+    H = home
+    fresh(home, plan=os.path.join(fx, "flat.md"))   # the plan task.json names is imported first
+    assert m.add(REPO, "t1", None, "Ninth", home=home) == "9"
+    plan = same(home)
+    assert plan["imported_at"] is not None and len(plan["items"]) == 9
+    fresh(home, plan="")   # none named: plan.imported with no items, then the event
+    assert m.add(REPO, "t1", None, "First", home=home) == "1"
+    recs, _ = m.read_events(m.events_path(REPO, "t1", home))
+    assert [(r["event"], r.get("items"), r.get("source", "-")) for r in recs] == [
+        ("plan.imported", 0, None), ("item.added", None, "-")], recs
+    fresh(home, task_json=False)   # no task.json: the same, and no plan_version to raise
+    assert m.add(REPO, "t1", None, "First", home=home) == "1"
+    assert not os.path.exists(os.path.join(m.task_dir(REPO, "t1", home), "task.json"))
+    td = fresh(home, plan=os.path.join(fx, "flat.md"))   # chunk folders: a task of an older Lipok
+    os.makedirs(os.path.join(td, "chunks", "K1"))
+    refused("needs migration", m.add, REPO, "t1", None, "X", home=home)
+    refused("needs migration", m.import_plan, REPO, "t1", os.path.join(fx, "flat.md"), home=home)
+    emit(home, "session.seen", sid="local_wk1")   # history: no import needed
+    os.rmdir(os.path.join(td, "chunks", "K1"))
+    os.makedirs(os.path.join(td, "chunks"), exist_ok=True)   # an empty chunks folder is a new task
+    assert m.add(REPO, "t1", None, "X", home=home) == "9"
+    try:
+        m.add(REPO, "t9", None, "X", home=home)
+    except m.Refused as e:
+        assert e.reason == "no such task" and not os.path.exists(m.task_dir(REPO, "t9", home))
+    else:
+        raise AssertionError("a missing task folder")
+    # a plan named by a relative path (it would depend on the writer's folder), or one that is
+    # gone: refused, never read as "no plan"; a plan without a Progress section imports nothing
+    os.chdir(w)   # so the relative names below are files from here: refused all the same
+    shutil.copyfile(os.path.join(fx, "flat.md"), os.path.join(w, "rel.md"))
+    os.makedirs(os.path.join(w, "sub"), exist_ok=True)
+    shutil.copyfile(os.path.join(fx, "flat.md"), os.path.join(w, "sub", "rel.md"))
+    for named in ("rel.md", os.path.join("sub", "rel.md"), os.path.join(w, "gone.md")):
+        assert named.endswith("gone.md") or os.path.isfile(named)
+        fresh(home, plan=named)
+        refused("no plan", m.add, REPO, "t1", None, "X", home=home)
+        refused("no plan", emit, home, "chunk.handed_out", chunk="K1", lane=1)
+        assert log(home) == b""
+    prose = os.path.join(w, "prose.md")
+    open(prose, "w", encoding="utf-8").write("# A plan\n\nNo checklist here.\n- [ ] Not under a Progress heading\n")
+    fresh(home, plan=prose)
+    emit(home, "chunk.handed_out", chunk="K1", lane=1)
+    recs, _ = m.read_events(m.events_path(REPO, "t1", home))
+    assert [(r["event"], r.get("items"), r.get("source", "-")) for r in recs] == [
+        ("plan.imported", 0, None), ("chunk.handed_out", None, "-")], recs
+    refused("bad checklist", m.import_plan, REPO, "t1", prose, home=home)   # asked for: refused
+    td = fresh(home)
+    open(os.path.join(td, "task.json"), "w").write("{not json")
+    refused("bad task.json", m.add, REPO, "t1", None, "X", home=home)
+    open(os.path.join(td, "task.json"), "w").write("[1]")
+    refused("bad task.json", emit, home, "item.added", id="1", title="X")
+elif check == "add-rules":   # <work dir>
+    home = os.path.join(args[0], "add")
+    H = home
+    td = fresh(home)
+    tj = os.path.join(td, "task.json")
+    before = json.loads(open(tj, encoding="utf-8").read())
+    assert m.add(REPO, "t1", None, "One", home=home) == "1"
+    assert m.add(REPO, "t1", "", "Two", deps=["1"], home=home) == "2"
+    assert [m.add(REPO, "t1", "2", t, home=home) for t in ("a", "b", "c")] == ["2.1", "2.2", "2.3"]
+    assert m.add(REPO, "t1", "2.2", "deep", home=home) == "2.2.1"
+    emit(home, "item.dropped", id="2.3")
+    assert m.add(REPO, "t1", "2", "d", home=home) == "2.4"   # 2.3 dropped: never reused
+    emit(home, "item.dropped", id="2.4")
+    assert m.add(REPO, "t1", "2", "e", home=home) == "2.5"   # the highest child dropped too
+    assert m.add(REPO, "t1", None, "Three", deps=["2.1", "1", "2.1"], home=home) == "3"
+    plan = same(home)
+    it = items(plan)
+    assert it["3"]["deps"] == ["1", "2.1"] and it["2.1"]["parent"] == "2" and it["2.2.1"]["parent"] == "2.2"
+    after = json.loads(open(tj, encoding="utf-8").read())
+    assert after["plan_version"] == before["plan_version"] + 9, after   # one per add
+    assert list(after) == list(before) and {k: v for k, v in after.items() if k != "plan_version"} == \
+        {k: v for k, v in before.items() if k != "plan_version"}
+    assert open(tj, "rb").read().endswith(b"}\n") and b"\r" not in open(tj, "rb").read()
+    refused("no such item", m.add, REPO, "t1", "7", "x", home=home)
+    refused("no such item", m.add, REPO, "t1", None, "x", deps=["9"], home=home)
+    refused("cycle", m.add, REPO, "t1", None, "x", deps=["4"], home=home)   # its own new id
+    refused("dep dropped", m.add, REPO, "t1", None, "x", deps=["2.3"], home=home)
+    emit(home, "item.merged", id="1", pr=5)
+    refused("final parent", m.add, REPO, "t1", "1", "x", home=home)
+    refused("final parent", m.add, REPO, "t1", "2.3", "x", home=home)
+    assert m.add(REPO, "t1", None, "After a merged dep", deps=["1"], home=home) == "4"
+    for bad in ("", "two\nlines", "cr\r", 5):
+        refused("bad field", m.add, REPO, "t1", None, bad, home=home)
+    refused("missing field", m.add, REPO, "t1", None, None, home=home)
+    refused("too long", m.add, REPO, "t1", None, "x" * 4000, home=home)
+    # the bump is inside the plan's lock, before the append: a bad task.json refuses the add
+    good = open(tj, "rb").read()
+    open(tj, "w").write("{broken")
+    refused("bad task.json", m.add, REPO, "t1", None, "x", home=home)
+    open(tj, "wb").write(good)
+    refused("bad field", m.add, REPO, "t1", "02", "x", home=home)
+    refused("bad field", m.add, REPO, "t1", None, "x", deps=["x"], home=home)
+    # item.added through emit: only the next id, a parent field that agrees, no source
+    refused("not next id", emit, home, "item.added", id="7", title="gap")
+    refused("id taken", emit, home, "item.added", id="2.3", title="reuse")   # dropped: still taken
+    refused("id taken", emit, home, "item.added", id="2", title="again")
+    refused("bad field", emit, home, "item.added", id="5", title="t", parent="1")
+    refused("bad field", emit, home, "item.added", id="5", title="t", source="PLAN.md")
+    emit(home, "item.added", id="5", title="Five", parent=None)   # emit leaves task.json alone
+    assert json.loads(open(tj, encoding="utf-8").read())["plan_version"] == before["plan_version"] + 10
+    same(home)
+elif check == "table":   # <work dir>: every item event from every status, against the schema's table
+    home = os.path.join(args[0], "table")
+    H = home
+    allowed = {   # docs/state/schema.md, "Transitions", written out (item.edited: any live status)
+        "pending": {"item.handed_out", "item.started", "item.merged", "pr.merged", "item.dropped", "item.moved", "item.edited"},
+        "handed_out": {"item.handed_out", "item.started", "item.blocked", "item.decision", "item.merged", "pr.merged", "item.dropped", "item.moved", "item.edited"},
+        "working": {"item.started", "item.handed_out", "item.ready", "item.blocked", "item.decision", "item.merged", "pr.merged", "item.dropped", "item.moved", "item.edited"},
+        "ready": {"item.merged", "pr.merged", "item.ready", "item.started", "item.handed_out", "item.blocked", "item.decision", "item.dropped", "item.moved", "item.edited"},
+        "blocked": {"item.answered", "item.handed_out", "item.blocked", "item.decision", "item.merged", "pr.merged", "item.dropped", "item.moved", "item.edited"},
+        "decision": {"item.answered", "item.handed_out", "item.blocked", "item.decision", "item.merged", "pr.merged", "item.dropped", "item.moved", "item.edited"},
+        "merged": set(), "dropped": set(),
+    }
+    reach = {"pending": [], "handed_out": [("item.handed_out", {"chunk": "K1", "lane": 1})],
+             "working": [("item.started", {"attempt": 1})],
+             "ready": [("item.started", {"attempt": 1}), ("item.ready", {"pr": 3, "sha": "a"})],
+             "blocked": [("item.started", {"attempt": 1}), ("item.blocked", {})],
+             "decision": [("item.started", {"attempt": 1}), ("item.decision", {})],
+             "merged": [("item.merged", {"pr": 3})], "dropped": [("item.dropped", {})]}
+    fields = {"item.handed_out": {"chunk": "K2", "lane": 2}, "item.started": {"attempt": 2},
+              "item.ready": {"pr": 4, "sha": "b"}, "item.merged": {"pr": 4}, "pr.merged": {"pr": 4},
+              "item.blocked": {}, "item.decision": {}, "item.answered": {}, "item.dropped": {},
+              "item.moved": {"lane": 3}, "item.edited": {"title": "Renamed"}}
+    to = {"item.handed_out": "handed_out", "item.started": "working", "item.ready": "ready",
+          "item.merged": "merged", "pr.merged": "merged", "item.blocked": "blocked",
+          "item.decision": "decision", "item.answered": "working", "item.dropped": "dropped"}
+    assert set(fields) == {e for e in m.EVENTS if e.startswith("item.")} - {"item.added"} | {"pr.merged"}
+    n = 0
+    for status, path_ in reach.items():
+        for event, f in fields.items():
+            fresh(home)
+            m.add(REPO, "t1", None, "One", home=home)
+            for e, ff in path_:
+                emit(home, e, id="1", **ff)
+            assert items(same(home))["1"]["status"] == status
+            if event in allowed[status]:
+                emit(home, event, id="1", **f)
+                it = items(same(home))["1"]
+                assert it["status"] == to.get(event, status), (status, event, it)
+                n += 1
+            else:
+                refused("transition", emit, home, event, id="1", **f)
+    assert n == sum(len(v) for v in allowed.values()), n
+elif check == "set-rules":   # <work dir>
+    home = os.path.join(args[0], "set")
+    H = home
+    fresh(home)
+    for t in ("One", "Two", "Three"):
+        m.add(REPO, "t1", None, t, home=home)
+    m.add(REPO, "t1", "1", "One one", home=home)
+    S = lambda i, s, **kw: m.set_status(REPO, "t1", i, s, home=home, **kw)
+    refused("bad field", S, "1", "pending")
+    refused("bad field", S, "1", "done")
+    refused("no such item", S, "9", "working")
+    refused("missing field", S, "1", "handed_out")   # no chunk or lane known yet
+    assert S("1", "handed_out", chunk="K1", lane=1)["event"] == "item.handed_out"
+    r = S("1", "working", session="local_wk1", role="worker")
+    assert (r["event"], r["attempt"]) == ("item.started", 1)
+    assert S("1", "working")["attempt"] == 2
+    assert S("1", "handed_out")["chunk"] == "K1"   # chunk and lane from the item
+    refused("missing field", S, "1", "ready")   # no pr or sha known yet
+    S("1", "working")
+    assert S("1", "ready", pr=7, sha="abc")["event"] == "item.ready"
+    r = S("1", "merged")
+    assert (r["event"], r["pr"]) == ("item.merged", 7)
+    it = items(same(home))["1"]
+    assert (it["status"], it["pr"], it["sha"], it["owner"], it["lane"]) == ("merged", 7, "abc", "local_wk1", "1"), it
+    refused("transition", S, "1", "working")   # merged is final
+    # working from blocked or decision is item.answered, once the item was started since its hand-out
+    S("2", "handed_out", chunk="K1", lane=1)
+    S("2", "blocked")
+    refused("not started", S, "2", "working")
+    refused("not started", emit, home, "item.answered", id="2")
+    S("2", "handed_out")   # the answer for one not started
+    S("2", "working")
+    S("2", "decision")
+    assert S("2", "working")["event"] == "item.answered"
+    S("2", "blocked")
+    S("2", "handed_out", lane=2)
+    S("2", "decision")
+    refused("not started", S, "2", "working")   # handed out again since it started
+    S("3", "working")   # started with no hand-out: chunk and lane unknown, answered allowed
+    S("3", "blocked")
+    assert S("3", "working")["event"] == "item.answered"
+    # a drop waits for the items that have it as parent or dep
+    m.add(REPO, "t1", None, "Four", deps=["3"], home=home)
+    refused("has dependents", S, "3", "dropped")
+    S("4", "dropped")
+    S("3", "dropped")
+    refused("transition", S, "3", "working")
+    m.add(REPO, "t1", "2", "Two one", home=home)
+    refused("has dependents", S, "2", "dropped")
+    same(home)
+elif check == "emit-rules":   # <work dir>: the vocabulary, fields, chunks and item.edited
+    home = os.path.join(args[0], "emit")
+    H = home
+    fresh(home)
+    for t in ("One", "Two", "Three"):
+        m.add(REPO, "t1", None, t, home=home)
+    refused("unknown event", emit, home, "item.archived", id="1")
+    refused("unknown event", emit, home, "frob")
+    refused("unknown field", emit, home, "item.blocked", id="1", mood="x")
+    refused("unknown field", emit, home, "item.blocked", id="1", ts="2026-01-01T00:00:00Z")
+    # a field the vocabulary has, on an event that does not carry it
+    refused("unknown field", emit, home, "item.blocked", id="1", title="zzz")
+    refused("unknown field", emit, home, "item.started", id="1", attempt=1, deps=["2"])
+    refused("unknown field", emit, home, "gate.passed", verdict="PASS", deps=["1"], items=3)
+    refused("unknown field", emit, home, "session.seen", sid="s", pr=3)
+    refused("unknown field", emit, home, "item.moved", id="1", chunk="K1", source="P.md")
+    refused("bad field", emit, home, "item.blocked", id="1", role="robot")
+    refused("bad field", emit, home, "item.blocked", id="1", session="")
+    for k, v in (("id", 1), ("id", "01"), ("pr", "5"), ("pr", 0), ("pr", True), ("lane", -1), ("lane", ""),
+                 ("sha", ""), ("owner", 3), ("attempt", 0), ("items", -1), ("migrated", False),
+                 ("deps", "1"), ("deps", ["x"]), ("source", "a/b.md"), ("title", "a\nb"), ("sid", "")):
+        refused("bad field", emit, home, "item.moved", **dict({"id": "1", "chunk": "K1"}, **{k: v}))
+    refused("missing field", emit, home, "item.handed_out", id="1", chunk="K1")
+    refused("missing field", emit, home, "item.started", id="1")
+    refused("missing field", emit, home, "item.moved", id="1")
+    refused("missing field", emit, home, "item.edited", id="1")
+    refused("missing field", emit, home, "item.ready", id="1", pr=3)
+    refused("missing field", emit, home, "pr.verified", pr=3, sha="a")
+    refused("missing field", emit, home, "session.seen")
+    refused("missing field", emit, home, "task.created")
+    refused("bad field", emit, home, "plan.imported", items=2, source=None)
+    refused("bad field", emit, home, "plan.imported", items=0, source="P.md")
+    refused("too long", emit, home, "item.edited", id="1", title="x" * 4000)
+    refused("no such item", emit, home, "item.blocked", id="9")
+    refused("no such item", emit, home, "pr.merged", id="9", pr=3)
+    # a migrated event may leave out its required fields and is exempt from the table
+    emit(home, "item.ready", id="1", migrated=True)
+    emit(home, "item.handed_out", id="1", migrated=True)
+    # history events: no transition check, and plan.json follows the log all the same
+    for e, f in (("gate.passed", {"verdict": "PASS"}), ("pr.opened", {"pr": 9}), ("lane.paused", {"lane": 1}),
+                 ("session.registered", {"sid": "local_x", "lane": 2}), ("task.closed", {}),
+                 ("gate.failed", {"verdict": "FAIL", "sha": "abc", "id": "1"}),
+                 ("pr.verified", {"pr": 9, "sha": "abc", "verdict": "OK", "id": "1"})):
+        emit(home, e, **f)
+    assert same(home)["events"] == len(m.read_events(m.events_path(REPO, "t1", home))[0])
+    # chunks: handed out again until done; done only when handed out; done is final
+    refused("transition", emit, home, "chunk.done", chunk="K1")
+    emit(home, "chunk.handed_out", chunk="K1", lane=1)
+    emit(home, "chunk.handed_out", chunk="K1", lane=2)
+    emit(home, "chunk.done", chunk="K1")
+    refused("transition", emit, home, "chunk.done", chunk="K1")
+    refused("transition", emit, home, "chunk.handed_out", chunk="K1", lane=1)
+    assert same(home)["chunks"] == {"K1": {"lane": "2", "status": "done"}}
+    # item.edited: title and deps; deps must exist, not be dropped, not close a cycle
+    emit(home, "item.edited", id="2", title="Two, renamed")
+    emit(home, "item.edited", id="2", deps=["1", "3", "1"])
+    refused("cycle", emit, home, "item.edited", id="2", deps=["2"])
+    refused("cycle", emit, home, "item.edited", id="3", deps=["2"])
+    refused("cycle", emit, home, "item.edited", id="1", deps=["3", "2"])
+    refused("no such item", emit, home, "item.edited", id="1", deps=["7"])
+    m.add(REPO, "t1", None, "Four", home=home)
+    emit(home, "item.dropped", id="4")
+    refused("dep dropped", emit, home, "item.edited", id="1", deps=["4"])
+    refused("transition", emit, home, "item.edited", id="4", title="dropped is final")
+    it = items(same(home))
+    assert (it["2"]["title"], it["2"]["deps"], it["2"]["status"]) == ("Two, renamed", ["1", "3"], "pending"), it["2"]
+    emit(home, "item.edited", id="2", deps=[])   # a dep removed: the item can be dropped alone
+    emit(home, "item.dropped", id="3")
+    assert items(same(home))["2"]["deps"] == []
+    # an item.edited of an older writer's log: what replay does with it
+    ev = lambda **kw: dict({"schema": 1, "ts": CLOCK, "event": "item.edited", "task": "t1"}, **kw)
+    base = [dict(ev(id="1", title="A"), event="item.added"), dict(ev(id="2", title="B"), event="item.added")]
+    p = m.replay(base + [ev(id="1", title="A2", deps=["2"], lane=3)], "t1")
+    assert (p["items"][0]["title"], p["items"][0]["deps"], p["items"][0]["lane"], p["applied"]) == ("A2", ["2"], "3", 3), p
+    for bad in (ev(id="1"), ev(id="1", title=""), ev(id="1", deps="2"), ev(id="9", title="x"),
+                ev(id="1", title="x", pr="5"), ev(id="1", title=None, deps=None)):
+        p = m.replay(base + [bad], "t1")
+        assert (p["ignored"], p["applied"], p["items"][0]["title"]) == (1, 2, "A"), (bad, p)
+    refused("no such task", m.emit, REPO, "t7", "gate.passed", verdict="x", home=home)
+    refused("bad field", m.emit, "acme", "t1", "gate.passed", verdict="x", home=home)
+elif check == "repair":   # <work dir>: a writer that died between its append and its snapshot
+    home = os.path.join(args[0], "repair")
+    H = home
+    fresh(home)
+    m.add(REPO, "t1", None, "One", home=home)
+    ev = {"schema": 1, "ts": CLOCK, "event": "item.started", "task": "t1", "session": "s", "role": "worker",
+          "id": "1", "attempt": 1}
+    m.append_line(m.events_path(REPO, "t1", home), json.dumps(ev))
+    plan, how = m.current_plan(REPO, "t1", home)
+    assert how == "replayed" and plan["items"][0]["status"] == "working", (how, plan)
+    stale = open(m.plan_path(REPO, "t1", home), "rb").read()
+    m.rebuild(REPO, "t1", home)
+    plan2, how = m.current_plan(REPO, "t1", home)
+    assert how == "snapshot" and plan2 == plan and same(home) == plan
+    assert open(m.plan_path(REPO, "t1", home), "rb").read() != stale
+    # the next writer repairs it too, a refused one included
+    m.append_line(m.events_path(REPO, "t1", home), json.dumps(dict(ev, event="item.blocked")))
+    refused("transition", emit, home, "item.ready", id="1", pr=1, sha="a")
+    assert m.current_plan(REPO, "t1", home)[1] == "snapshot" and same(home)["items"][0]["status"] == "blocked"
+    # a torn end (a writer killed mid-write): the next record is glued onto it and read back
+    with open(m.events_path(REPO, "t1", home), "ab") as f:
+        f.write(b'{"schema":1,"ts":"2026-12-01T09:00:00Z","eve')
+    assert m.current_plan(REPO, "t1", home)[1] == "snapshot"   # a torn line is not a record
+    emit(home, "item.answered", id="1")
+    recs, st = m.read_events(m.events_path(REPO, "t1", home))
+    assert st["glued"] == 1 and recs[-1]["event"] == "item.answered" and same(home)["items"][0]["status"] == "working"
+    # a snapshot that cannot be written (plan.json is a folder): a refusal still says its reason;
+    # a write that landed raises the OSError, and the next writer repairs the snapshot
+    os.remove(m.plan_path(REPO, "t1", home))
+    os.makedirs(m.plan_path(REPO, "t1", home))
+    refused("transition", emit, home, "item.answered", id="1")
+    n = len(m.read_events(m.events_path(REPO, "t1", home))[0])
+    try:
+        emit(home, "item.blocked", id="1")
+    except OSError:
+        pass
+    else:
+        raise AssertionError("a snapshot that could not be written passed")
+    assert len(m.read_events(m.events_path(REPO, "t1", home))[0]) == n + 1
+    os.rmdir(m.plan_path(REPO, "t1", home))
+    m.rebuild(REPO, "t1", home)
+    assert same(home)["items"][0]["status"] == "blocked"
+    emit(home, "item.answered", id="1")
+    # a lost, broken or foreign plan.json is rewritten; an identical one is left alone
+    for junk in (None, b"{", b'{"schema": 2, "items": []}'):
+        if junk is None:
+            os.remove(m.plan_path(REPO, "t1", home))
+        else:
+            open(m.plan_path(REPO, "t1", home), "wb").write(junk)
+        assert m.current_plan(REPO, "t1", home)[1] == "replayed"
+        m.rebuild(REPO, "t1", home)
+        same(home)
+    mt = os.stat(m.plan_path(REPO, "t1", home)).st_mtime_ns
+    time.sleep(0.05)
+    m.rebuild(REPO, "t1", home)
+    assert os.stat(m.plan_path(REPO, "t1", home)).st_mtime_ns == mt
+    td = m.task_dir(REPO, "t1", home)
+    assert sorted(os.listdir(td)) == ["events.jsonl", "plan.json", "task.json"], os.listdir(td)   # no .lock or .tmp left
+elif check == "hold":   # <lock|lipok> <file> <seconds> <ready file> [<lipok.py source>]: hold a lock
+    kind, f, secs, ready = args[0], args[1], float(args[2]), args[3]
+    lock = lipok(args[4]).file_lock if kind == "lipok" else m.file_lock
+    with lock(f):
+        open(ready, "w").write("held")
+        time.sleep(secs)
+    sys.exit(0)
+elif check == "locks":   # <work dir> <lipok_state.py source>: one lock with lipok.py's file_lock
+    w, src = args
+    lk = lipok(src)
+    home = os.path.join(w, "locks")
+    H = home
+    fresh(home)
+    m.add(REPO, "t1", None, "One", home=home)
+    pp = str(m.plan_path(REPO, "t1", home))
+    tj = os.path.join(m.task_dir(REPO, "t1", home), "task.json")
+
+    def held(kind, f, secs=1.5):
+        ready = os.path.join(w, f"ready-{kind}")
+        if os.path.exists(ready):
+            os.remove(ready)
+        p = subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), path, "hold", kind, f,
+                              str(secs), ready, src])
+        end = time.time() + 20
+        while not os.path.exists(ready):
+            assert time.time() < end and p.poll() is None, "the holder did not start"
+            time.sleep(0.02)
+        return p
+
+    # lipok.py holds plan.json's lock: emit waits for it, then writes
+    p = held("lipok", pp)
+    t0 = time.time()
+    emit(home, "item.started", id="1", attempt=1)
+    waited = time.time() - t0
+    assert p.wait() == 0 and waited > 0.8, waited
+    # this module holds it: lipok.py's file_lock waits
+    p = held("lock", pp)
+    t0 = time.time()
+    with lk.file_lock(pp):
+        waited = time.time() - t0
+    assert p.wait() == 0 and waited > 0.8, waited
+    # task.json: lipok.py's lock (the one task-set takes) holds bump_plan_version back
+    p = held("lipok", tj)
+    t0 = time.time()
+    assert m.bump_plan_version(REPO, "t1", home) == 3
+    waited = time.time() - t0
+    assert p.wait() == 0 and waited > 0.8, waited
+    # the lock file: <path>.lock holding "<pid> <UTC time>" and a line end (CRLF on Windows, where
+    # os.open's descriptor is in text mode), the form lipok.py's own lock file has; gone after
+    form = r"[0-9]+ [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z" + ("\r\n" if os.name == "nt" else "\n")
+    with lk.file_lock(pp):
+        theirs = open(pp + ".lock", "rb").read().decode()
+    with m.file_lock(pp):
+        body = open(pp + ".lock", "rb").read().decode()
+        assert m.re.fullmatch(form, body) and m.re.fullmatch(form, theirs), (body, theirs)
+        assert body.split()[0] == theirs.split()[0] == str(os.getpid())
+        try:
+            with m.file_lock(pp, timeout=0.3):
+                raise AssertionError("taken twice")
+        except m.Refused as e:
+            assert e.reason == "locked", e
+        try:
+            with lk.file_lock(pp, timeout=0.3):
+                raise AssertionError("lipok.py took a held lock")
+        except lk.Refused:
+            pass
+    assert not os.path.exists(pp + ".lock")
+    # a lock left by a killed process (older than 120 s) is taken over
+    open(pp + ".lock", "w").write("99999 2026-01-01T00:00:00Z\n")
+    old = time.time() - 300
+    os.utime(pp + ".lock", (old, old))
+    emit(home, "item.blocked", id="1")
+    assert not os.path.exists(pp + ".lock")
+    same(home)
+elif check == "worker":   # <home> <tag> <n>: add, hand out, start and emit, n times
+    home, tag, n = args[0], args[1], int(args[2])
+    for i in range(n):
+        new = m.add(REPO, "t1", None, f"w{tag}-{i}", session=f"local_w{tag}", role="worker", home=home)
+        m.set_status(REPO, "t1", new, "handed_out", chunk="K1", lane=tag, home=home)
+        m.set_status(REPO, "t1", new, "working", session=f"local_w{tag}", role="worker", home=home)
+        m.emit(REPO, "t1", "gate.passed", verdict=f"{tag}-{i}", home=home)
+elif check == "task-setter":   # <home> <lipok_state.py source> <n>: lipok.py task-set, n times
+    os.environ["LIPOK_HOME"] = args[0]
+    lk = lipok(args[1])
+    for i in range(int(args[2])):
+        lk.cmd_task_set(["--repo", REPO, f"item_profile=v{i}"])
+elif check == "concurrent":   # <work dir> <lipok_state.py source>
+    w, src = args
+    home = os.path.join(w, "concurrent")
+    H = home
+    td = fresh(home)
+    os.makedirs(os.path.join(home, "projects", "acme-widgets"), exist_ok=True)
+    open(os.path.join(home, "projects", "acme-widgets", "active"), "w").write("t1\n")
+    n = 25
+    me = [sys.executable, "-I", os.path.abspath(__file__), path]
+    procs = [subprocess.Popen(me + ["worker", home, str(t), str(n)]) for t in (1, 2)]
+    procs.append(subprocess.Popen(me + ["task-setter", home, src, str(n)]))
+    assert [p.wait() for p in procs] == [0, 0, 0]
+    plan = same(home)
+    recs, st = m.read_events(m.events_path(REPO, "t1", home))
+    assert st["records"] == st["lines"] == 1 + 4 * 2 * n and st["invalid"] == st["torn"] == st["glued"] == 0, st
+    assert [i["id"] for i in plan["items"]] == [str(k) for k in range(1, 2 * n + 1)], plan["items"]
+    assert sorted(i["title"] for i in plan["items"]) == sorted(f"w{t}-{i}" for t in (1, 2) for i in range(n))
+    assert all(i["status"] == "working" and i["lane"] == i["title"][1] and i["owner"] == "local_w" + i["title"][1]
+               for i in plan["items"]), plan["items"]
+    assert plan["events"] == len(recs) and plan["ignored"] == 0
+    for t in "12":   # each writer's items in its own order
+        mine = [int(i["id"]) for i in plan["items"] if i["title"].startswith(f"w{t}-")]
+        assert mine == sorted(mine) and [i["title"] for i in sorted(plan["items"], key=lambda i: int(i["id"]))
+                                         if i["title"].startswith(f"w{t}-")] == [f"w{t}-{k}" for k in range(n)]
+    data = json.loads(open(os.path.join(td, "task.json"), encoding="utf-8").read())
+    assert (data["plan_version"], data["item_profile"]) == (1 + 2 * n, f"v{n - 1}"), data
+    assert sorted(os.listdir(td)) == ["events.jsonl", "plan.json", "task.json"], os.listdir(td)
+elif check == "cost":   # <work dir> <timing file>: emit on a 5000-event log
+    home = os.path.join(args[0], "cost")
+    H = home
+    fresh(home)
+    m.add(REPO, "t1", None, "Zero", home=home)
+    lines = []
+    for i in range(2, 1001):
+        lines.append({"schema": 1, "ts": CLOCK, "event": "item.added", "task": "t1", "session": "s",
+                      "role": "manager", "id": str(i), "title": f"Item {i} with a title of some length"})
+    for i in range(1, 1001):
+        for e, f in (("item.handed_out", {"chunk": "K1", "lane": "1"}), ("item.started", {"attempt": 1}),
+                     ("item.ready", {"pr": i, "sha": f"{i:07x}"}), ("item.merged", {"pr": i})):
+            lines.append(dict({"schema": 1, "ts": CLOCK, "event": e, "task": "t1", "session": "s",
+                               "role": "worker", "id": str(i)}, **f))
+    with open(m.events_path(REPO, "t1", home), "ab") as fh:
+        fh.write(b"".join(json.dumps(r).encode() + b"\n" for r in lines))
+    m.add(REPO, "t1", None, "Last", home=home)
+    m.rebuild(REPO, "t1", home)
+    assert same(home)["events"] >= 5000
+    times = []
+    for k in range(5):
+        t0 = time.perf_counter()
+        emit(home, "gate.passed", verdict=f"run{k}")
+        times.append(time.perf_counter() - t0)
+    t0 = time.perf_counter()
+    m.add(REPO, "t1", "1001", "Sub", home=home)
+    t_add = time.perf_counter() - t0
+    events = same(home)["events"]
+    best, worst = min(times), max(times)
+    open(args[1], "w").write(f"TIMING emit on a {events}-event log: best {best * 1000:.0f} ms, "
+                             f"worst {worst * 1000:.0f} ms of 5; add {t_add * 1000:.0f} ms\n")
+    assert worst < 1.0 and t_add < 1.0, (times, t_add)
+elif check == "cli":   # <work dir> <fixtures dir>: the write commands from a shell
+    w, fx = args
+    home = os.path.join(w, "cli")
+    H = home
+    fresh(home)
+    env = dict(os.environ, LIPOK_HOME=home)
+    S = [sys.executable, "-I", path]
+
+    def run(*a):
+        r = subprocess.run(S + list(a), env=env, capture_output=True, text=True)
+        return r.returncode, r.stdout.strip().splitlines()[-1] if r.stdout.strip() else ""
+    assert run("import", REPO, "t1", os.path.join(fx, "nested.md")) == (0, "IMPORTED items=9")
+    assert run("add", REPO, "t1", "1.2", "Detail B3", "1.1") == (0, "ADDED 1.2.3")
+    assert run("add", REPO, "t1", "-", "Four") == (0, "ADDED 4")
+    assert run("set", REPO, "t1", "4", "handed_out", "chunk=K2", "lane=1") == (0, "SET 4 handed_out (item.handed_out)")
+    assert run("set", REPO, "t1", "4", "working", "session=local_w1", "role=worker") == (0, "SET 4 working (item.started)")
+    assert run("emit", REPO, "t1", "item.ready", "id=4", "pr=12", "sha=abc") == (0, "EMITTED item.ready")
+    assert run("emit", REPO, "t1", "item.edited", "id=4", "deps=1,2") == (0, "EMITTED item.edited")
+    assert run("emit", REPO, "t1", "item.edited", "id=1", "deps=4") == (4, "REFUSED cycle: 1 -> 4 -> ... -> 1")
+    assert run("set", REPO, "t1", "4", "pending") == (4, "REFUSED bad field: status 'pending': there is no return to pending")
+    assert run("emit", REPO, "t1", "item.started", "id=4", "attempt=x")[0] == 4
+    assert run("emit", REPO, "t1", "item.blocked", "id") [0] == 2
+    assert run("rebuild", REPO, "t1")[1].startswith("REBUILT events=")
+    assert run("add", REPO, "t1")[0] == 2
+    assert run("import", REPO, "t1", os.path.join(fx, "nested.md")) == (4, "REFUSED already imported: t1 imported nested.md")
+    it = items(same(home))
+    assert (it["4"]["status"], it["4"]["pr"], it["4"]["owner"], it["4"]["deps"], it["1.2.3"]["deps"]) == \
+        ("ready", 12, "local_w1", ["1", "2"], ["1.1"]), it["4"]
+    recs, _ = m.read_events(m.events_path(REPO, "t1", home))
+    assert recs[-1]["role"] == "user" and recs[-1]["session"] is None
+else:
+    print(f"unknown check {check}")
+    sys.exit(1)
+print(f"OK {check}")
+WPYEOF
+W=(python -I "$T/wprobe.py" "$T/alone/lipok_state.py")
+mkdir -p "$T/w"
+t import-fixtures 0 "OK import-fixtures" -- "${W[@]}" import-fixtures "$FX/checklists" "$T/w"
+t import-later 0 "OK import-later" -- "${W[@]}" import-later "$FX/checklists" "$T/w"
+t import-crash 0 "OK import-crash" -- "${W[@]}" import-crash "$FX/checklists" "$T/w"
+t auto-import 0 "OK auto-import" -- "${W[@]}" auto-import "$FX/checklists" "$T/w"
+t add-rules 0 "OK add-rules" -- "${W[@]}" add-rules "$T/w"
+t table 0 "OK table" -- "${W[@]}" table "$T/w"
+t set-rules 0 "OK set-rules" -- "${W[@]}" set-rules "$T/w"
+t emit-rules 0 "OK emit-rules" -- "${W[@]}" emit-rules "$T/w"
+t repair 0 "OK repair" -- "${W[@]}" repair "$T/w"
+t locks 0 "OK locks" -- "${W[@]}" locks "$T/w" "$PY"
+t concurrent 0 "OK concurrent" -- "${W[@]}" concurrent "$T/w" "$PY"
+t cost 0 "OK cost" -- "${W[@]}" cost "$T/w" "$T/timing.txt"
+t write-cli 0 "OK cli" -- "${W[@]}" cli "$T/w" "$FX/checklists"
+t write-unknown 1 "unknown check nothing" -- "${W[@]}" nothing
+
 # The CLI, run on the module alone in a folder and on a copy in a folder whose name has a space:
 # replay writes the committed plan.json byte for byte, twice, from the log and from a copy of it.
 cp "$PY" "$T/a b/lipok_state.py"
@@ -467,8 +1208,9 @@ t cli-plan-nonascii 1 "ERROR $T/\\xe9.json: missing" -- "${S[@]}" plan "$T/é.js
 t cli-sessions-empty 0 "SESSIONS 0 skipped=0" -- env LIPOK_HOME="$T/empty" "${S[@]}" sessions
 t cli-sessions 0 "SESSIONS 3 skipped=4" -- env LIPOK_HOME="$FX/home" "${S[@]}" sessions
 t cli-sessions-skipped 0 "SKIPPED local_future.json: schema 2, not 1" -- sh -c 'LIPOK_HOME="$1" python -I "$2" sessions | grep "^SKIPPED local_future"' _ "$FX/home" "$T/alone/lipok_state.py"
-t cli-usage 2 "USAGE lipok_state.py replay EVENTS [--task T] | events EVENTS | plan PLAN | sessions" -- "${S[@]}"
-t cli-usage-args 2 "USAGE lipok_state.py replay EVENTS [--task T] | events EVENTS | plan PLAN | sessions" -- "${S[@]}" replay
+t cli-usage 2 "USAGE lipok_state.py replay EVENTS [--task T] | events EVENTS | plan PLAN | sessions | import R T FILE | add R T PARENT TITLE [DEPS] | set R T ID STATUS [k=v ...] | emit R T EVENT [k=v ...] | rebuild R T" -- "${S[@]}"
+t cli-usage-args 2 "USAGE lipok_state.py replay EVENTS [--task T] | events EVENTS | plan PLAN | sessions | import R T FILE | add R T PARENT TITLE [DEPS] | set R T ID STATUS [k=v ...] | emit R T EVENT [k=v ...] | rebuild R T" -- "${S[@]}" replay
 t fixtures-untouched 0 "" -- test "$(sums)" = "$FXSUM"
 t home-untouched 0 "" -- test -z "$(ls -A "$LIPOK_HOME" 2>/dev/null | grep -v '^sessions$')"
+[ -f "$T/timing.txt" ] && cat "$T/timing.txt"
 echo "PASS=$PASS FAIL=$FAIL"
