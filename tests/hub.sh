@@ -8,7 +8,8 @@
 # jobs and reservations, hub status from the ledger, hub reap, reserve/release/heartbeat; CI
 # routing (ci_role, hub ci plan, hub run --preflight, the cloud note); hub publish-status on
 # gate-run records with a fake gh; the retry rule of a hub.json with ci (infra_failures, one re-run);
-# queue-aware deferral (ci.defer_after_min: the wait estimate and the cloud offer).
+# queue-aware deferral (ci.defer_after_min: the wait estimate and the cloud offer); hub sessions
+# and the sessions line of hub status, read through lipok_state.py beside lipok_hub.py.
 # Usage: bash tests/hub.sh <path to lipok_hub.py> <empty test dir>
 # (on Windows the test dir in drive-letter form, `cygpath -m`: paths the scripts print compare to it)
 set -u
@@ -27,10 +28,11 @@ mkdir -p "$T/a b"; cp "$PY" "$T/a b/lipok_hub.py"
 cp "$(dirname "$PY")/lipok_runner.py" "$T/a b/lipok_runner.py"   # hub why loads it from its own folder
 cp "$(dirname "$PY")/lipok.py" "$T/a b/lipok.py"   # hub run reuses gate-run's helpers and lock run
 cp "$(dirname "$PY")/lipok_hub_report.py" "$T/a b/lipok_hub_report.py"   # hub report forwards to it
+cp "$(dirname "$PY")/lipok_state.py" "$T/a b/lipok_state.py"   # hub sessions and status read sessions with it
 H=(python -I "$T/a b/lipok_hub.py")
 
 # The table of docs/resource-hub/architecture.md, "CLI".
-CMDS="run reserve release heartbeat status why sample report mcp reap config-check ci publish-status"
+CMDS="run reserve release heartbeat status sessions why sample report mcp reap config-check ci publish-status"
 # hub report is lipok_hub_report.py beside it: the arguments unchanged, the report's output, last
 # line and exit code (its content is tests/hub_report.sh's). Each case has a LIPOK_HOME of its own;
 # rp reads \ in the last line as / (a Windows path), so REPORT's path compares as written.
@@ -81,7 +83,7 @@ if check == "top-imports":
     # module loads on every OS and under -I. Portable stdlib (subprocess, shutil) is allowed.
     import ast
     bad = {"_winapi", "msvcrt", "winreg", "ctypes", "nt", "_overlapped", "winsound", "_ctypes",
-           "lipok", "lipok_runner", "lipok_hub"}
+           "lipok", "lipok_runner", "lipok_hub", "lipok_state"}
     mine = os.path.splitext(os.path.basename(path))[0]
     def walk(node):
         for child in ast.iter_child_nodes(node):
@@ -4328,4 +4330,151 @@ s df-record 0 inrepo "${DF[@]}" run --repo o/df --job port
 t df-record-quiet 1 "" -- grep -q "OFFER\|no wait estimate\|queued" "$T/df-record.out"
 t df-record-hist 0 "OK" -- python -I -c "import json,sys; r=[json.loads(l) for l in open(sys.argv[1],encoding='utf-8')]; p=r[-1]; assert p['job_name']=='port' and 'offer' not in p, p; print('OK')" "$(dfall)"
 t df-ledger-empty 0 "" -- test -z "$(ls -A "$DFH/hub/ledger" 2>/dev/null)"
+# hub sessions: the session files under <LIPOK_HOME>/sessions through lipok_state.py beside
+# lipok_hub.py (list_sessions, session_state), and the one sessions line of hub status. Every
+# case has a LIPOK_HOME of its own under $T; the state fixtures are copied, never read in place.
+FXS="$(cd "$(dirname "$0")" && pwd)/fixtures/state/home/sessions"
+SSU="USAGE hub sessions [--all] [--stale-min N] [--json]"
+SF="$T/ses-fix"; mkdir -p "$SF"; cp -R "$FXS" "$SF/sessions"
+# the fixtures' last_seen are fixed past dates: stale at the default 6 h, active under a huge
+# threshold; local_wk1 is ended; the other four files are not usable sessions
+rp ses-fix 0 "SESSIONS shown=2 active=0 stale=2 ended=1 skipped=4 stale_after=360m" "$SF" -- "${H[@]}" sessions
+LIPOK_HOME="$SF" "${H[@]}" sessions > "$T/ses-fix.out" 2>&1
+t ses-fix-mgr 0 "" -- grep -q "^stale  local_mgr manager acme/widgets task t1 lane - seen .* ago (2026-12-01T12:31:00Z)$" "$T/ses-fix.out"
+t ses-fix-wk2 0 "" -- grep -q "^stale  local_wk2 worker acme/widgets task t1 lane 2 seen .* ago (2026-12-01T12:30:00Z)$" "$T/ses-fix.out"
+t ses-fix-no-ended 1 "" -- grep -q "local_wk1" "$T/ses-fix.out"
+t ses-fix-skipped 0 "4" -- grep -c "^SKIPPED " "$T/ses-fix.out"
+t ses-fix-future 0 "" -- grep -qx "SKIPPED local_future.json: schema 2, not 1" "$T/ses-fix.out"
+t ses-fix-renamed 0 "" -- grep -qx "SKIPPED local_renamed.json: id 'local_other' is not the file name" "$T/ses-fix.out"
+t ses-fix-thin 0 "" -- grep -qx "SKIPPED local_thin.json: missing field project" "$T/ses-fix.out"
+t ses-fix-torn 0 "" -- grep -q "^SKIPPED local_torn.json: not JSON: " "$T/ses-fix.out"
+rp ses-fix-all 0 "SESSIONS shown=3 active=2 stale=0 ended=1 skipped=4 stale_after=100000000m" "$SF" -- "${H[@]}" sessions --all --stale-min 100000000
+LIPOK_HOME="$SF" "${H[@]}" sessions --all --stale-min=100000000 > "$T/ses-all.out" 2>&1
+t ses-all-ended 0 "" -- grep -q "^ended  local_wk1 worker acme/widgets task t1 lane 1 seen .* ago (2026-12-01T11:00:01Z) ended 2026-12-01T11:05:00Z$" "$T/ses-all.out"
+t ses-all-active 0 "2" -- grep -c "^active " "$T/ses-all.out"
+rp ses-via-lipok 0 "SESSIONS shown=2 active=0 stale=2 ended=1 skipped=4 stale_after=360m" "$SF" -- python -I "$T/a b/lipok.py" hub sessions
+LIPOK_HOME="$SF" "${H[@]}" sessions --json > "$T/ses-json.out" 2>&1
+LIPOK_HOME="$SF" "${H[@]}" sessions --json --all --stale-min 100000000 > "$T/ses-json-all.out" 2>&1
+t ses-json 0 "OK" -- python -I -c "
+import json, sys
+r = json.loads(open(sys.argv[1], encoding='utf-8').read().splitlines()[-1])
+a = json.loads(open(sys.argv[2], encoding='utf-8').read().splitlines()[-1])
+keys = {'id', 'role', 'project', 'task', 'lane', 'folder', 'registered', 'last_seen', 'ended', 'state', 'last_seen_age_s'}
+assert set(r) == {'t', 'all', 'stale_after_min', 'sessions', 'skipped', 'counts'}, sorted(r)
+assert r['all'] is False and r['stale_after_min'] == 360, r
+assert [(s['id'], s['state']) for s in r['sessions']] == [('local_mgr', 'stale'), ('local_wk2', 'stale')], r['sessions']
+assert all(set(s) == keys and isinstance(s['last_seen_age_s'], int) and s['last_seen_age_s'] > 0 for s in r['sessions']), r['sessions']
+assert r['counts'] == {'shown': 2, 'active': 0, 'stale': 2, 'ended': 1, 'skipped': 4}, r['counts']
+assert [s['file'] for s in r['skipped']] == ['local_future.json', 'local_renamed.json', 'local_thin.json', 'local_torn.json'], r['skipped']
+assert all(isinstance(s['why'], str) and s['why'] for s in r['skipped']), r['skipped']
+assert a['all'] is True and a['stale_after_min'] == 100000000, a
+assert [(s['id'], s['state']) for s in a['sessions']] == [('local_mgr', 'active'), ('local_wk1', 'ended'), ('local_wk2', 'active')], a['sessions']
+assert a['sessions'][1]['ended'] == '2026-12-01T11:05:00Z' and a['sessions'][0]['lane'] is None, a['sessions']
+assert a['counts'] == {'shown': 3, 'active': 2, 'stale': 0, 'ended': 1, 'skipped': 4}, a['counts']
+print('OK')" "$T/ses-json.out" "$T/ses-json-all.out"
+# the threshold decides: a session seen 2 h ago is active at the default 6 h and stale at 60 min;
+# one seen now is active at both
+SN="$T/ses-now"; mkdir -p "$SN/sessions"
+python -I -c "
+import json, os, sys, time
+d = sys.argv[1]
+def stamp(ago):
+    return time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() - ago))
+for sid, ago, ended in (('local_now', 0, None), ('local_2h', 7200, None), ('local_done', 0, stamp(0))):
+    rec = {'schema': 1, 'id': sid, 'role': 'worker', 'project': 'o/r', 'task': None, 'lane': None,
+           'folder': '/w', 'registered': stamp(9000), 'last_seen': stamp(ago), 'ended': ended}
+    open(os.path.join(d, sid + '.json'), 'w', encoding='utf-8').write(json.dumps(rec))
+" "$SN/sessions"
+rp ses-now 0 "SESSIONS shown=2 active=2 stale=0 ended=1 skipped=0 stale_after=360m" "$SN" -- "${H[@]}" sessions
+rp ses-now-60 0 "SESSIONS shown=2 active=1 stale=1 ended=1 skipped=0 stale_after=60m" "$SN" -- "${H[@]}" sessions --stale-min 60
+LIPOK_HOME="$SN" "${H[@]}" sessions --stale-min 60 > "$T/ses-now-60.out" 2>&1
+t ses-now-60-2h 0 "" -- grep -q "^stale  local_2h worker o/r task - lane - seen 2h0[0-9]m ago (" "$T/ses-now-60.out"
+t ses-now-60-now 0 "" -- grep -q "^active local_now worker o/r task - lane - seen [0-9]*s ago (" "$T/ses-now-60.out"
+rp ses-now-all 0 "SESSIONS shown=3 active=2 stale=0 ended=1 skipped=0 stale_after=360m" "$SN" -- "${H[@]}" sessions --all
+# an empty home (no sessions folder) and an empty folder: no sessions, exit 0
+SE="$T/ses-empty"; mkdir -p "$SE"
+rp ses-empty 0 "SESSIONS shown=0 active=0 stale=0 ended=0 skipped=0 stale_after=360m" "$SE" -- "${H[@]}" sessions
+t ses-empty-one-line 0 "1" -- sh -c "LIPOK_HOME='$SE' \"\$@\" sessions | wc -l | tr -d ' '" _ "${H[@]}"
+t ses-empty-json 0 "OK" -- sh -c "LIPOK_HOME='$SE' \"\$@\" sessions --json --all | python -I -c \"import json,sys; r=json.load(sys.stdin); assert r['sessions'] == [] and r['skipped'] == [] and r['counts'] == {'shown': 0, 'active': 0, 'stale': 0, 'ended': 0, 'skipped': 0}, r; print('OK')\"" _ "${H[@]}"
+t ses-empty-untouched 0 "" -- test -z "$(ls -A "$SE")"
+mkdir -p "$SE/sessions"
+rp ses-empty-dir 0 "SESSIONS shown=0 active=0 stale=0 ended=0 skipped=0 stale_after=360m" "$SE" -- "${H[@]}" sessions
+# hostile and garbage files: each skipped with its reason, never a stop; a field with a line
+# break in it is escaped, so it cannot forge a line of its own
+SG="$T/ses-garbage"; mkdir -p "$SG/sessions/dir.json"
+printf '\377\376garbage\000' > "$SG/sessions/local_bin.json"
+: > "$SG/sessions/local_empty.json"
+printf '[1, 2]' > "$SG/sessions/local_list.json"
+printf '{"schema": 1, "schema": 1}' > "$SG/sessions/local_dupe.json"
+printf 'not a session' > "$SG/sessions/local_x.json.tmp"
+printf '{"schema": 1, "id": "local_evil", "role": "worker\\nSESSIONS shown=99", "project": "o/r", "task": null, "lane": null, "folder": "/w", "registered": "2026-12-01T09:00:00Z", "last_seen": "yesterday", "ended": null}' > "$SG/sessions/local_evil.json"
+rp ses-garbage 0 "SESSIONS shown=1 active=0 stale=1 ended=0 skipped=5 stale_after=360m" "$SG" -- "${H[@]}" sessions
+LIPOK_HOME="$SG" "${H[@]}" sessions > "$T/ses-garbage.out" 2>&1
+t ses-garbage-bin 0 "" -- grep -qx "SKIPPED local_bin.json: unreadable: UnicodeDecodeError" "$T/ses-garbage.out"
+t ses-garbage-empty 0 "" -- grep -q "^SKIPPED local_empty.json: not JSON: " "$T/ses-garbage.out"
+t ses-garbage-list 0 "" -- grep -qx "SKIPPED local_list.json: not an object" "$T/ses-garbage.out"
+t ses-garbage-dupe 0 "" -- grep -qx "SKIPPED local_dupe.json: not JSON: duplicate key 'schema'" "$T/ses-garbage.out"
+t ses-garbage-dir 0 "" -- grep -q "^SKIPPED dir.json: unreadable: " "$T/ses-garbage.out"
+t ses-garbage-tmp 1 "" -- grep -q "local_x" "$T/ses-garbage.out"
+t ses-garbage-evil 0 "" -- grep -qx 'stale  local_evil worker\\nSESSIONS shown=99 o/r task - lane - seen ? (yesterday)' "$T/ses-garbage.out"
+t ses-garbage-forged 1 "" -- grep -q "^SESSIONS shown=99" "$T/ses-garbage.out"
+LIPOK_HOME="$SG" "${H[@]}" sessions --json > "$T/ses-garbage-json.out" 2>&1
+t ses-garbage-json 0 "OK" -- python -I -c "
+import json, sys
+r = json.loads(open(sys.argv[1], encoding='utf-8').read().splitlines()[-1])
+assert [s['role'] for s in r['sessions']] == ['worker\nSESSIONS shown=99'] and r['sessions'][0]['last_seen_age_s'] is None, r
+assert len(r['skipped']) == 5, r['skipped']
+print('OK')" "$T/ses-garbage-json.out"
+# a sessions folder that cannot be read (a file in its place): hub sessions says so, exit 1
+SU2="$T/ses-unread"; mkdir -p "$SU2"; printf 'x' > "$SU2/sessions"
+rp ses-unread 1 "ERROR cannot read *sessions: *" "$SU2" -- "${H[@]}" sessions
+# reading writes nothing: the copied fixtures are byte for byte the originals, and the homes
+# hold nothing new
+t ses-fix-untouched 0 "" -- diff -r "$FXS" "$SF/sessions"
+t ses-fix-home 0 "sessions" -- sh -c "ls -A '$SF'"
+t ses-no-bytecode 0 "" -- sh -c "! ls -A '$T/a b/__pycache__' 2>/dev/null | grep -q '^lipok_state'"
+# usage
+t ses-usage-zero 2 "$SSU: --stale-min needs a whole number of minutes, 1 to 999999999, not 0" -- "${H[@]}" sessions --stale-min 0
+t ses-usage-word 2 "$SSU: --stale-min needs a whole number of minutes, 1 to 999999999, not x" -- "${H[@]}" sessions --stale-min=x
+t ses-usage-negative 2 "$SSU: --stale-min needs a whole number of minutes, 1 to 999999999, not -5" -- "${H[@]}" sessions --stale-min=-5
+t ses-usage-missing 2 "$SSU: --stale-min needs a value" -- "${H[@]}" sessions --stale-min
+t ses-usage-long 2 "$SSU: --stale-min needs a whole number of minutes, 1 to 999999999, not 1000000000" -- "${H[@]}" sessions --stale-min 1000000000
+t ses-usage-twice 2 "$SSU: --stale-min given twice" -- "${H[@]}" sessions --stale-min 5 --stale-min 6
+t ses-usage-arg 2 "$SSU: unknown argument --frob" -- "${H[@]}" sessions --frob
+t ses-help 0 "" -- sh -c "\"\$@\" sessions --help | head -1 | grep -q '^sessions: \`sessions \[--all\] \[--stale-min N\] \[--json\]\`'" _ "${H[@]}"
+# hub status: one sessions line before the last, a sessions key in --json; the flag views have none
+rp ses-status 0 "STATUS running=0 reservations=0 queued=0" "$SF" -- "${H[@]}" status
+t ses-status-line 0 "sessions: active=0 stale=2 ended=1 stale_after=360m" -- sh -c "LIPOK_HOME='$SF' \"\$@\" status | tail -2 | head -1" _ "${H[@]}"
+t ses-status-one 0 "1" -- sh -c "LIPOK_HOME='$SF' \"\$@\" status | grep -c '^sessions: '" _ "${H[@]}"
+t ses-status-empty 0 "sessions: active=0 stale=0 ended=0 stale_after=360m" -- sh -c "LIPOK_HOME='$SE' \"\$@\" status | tail -2 | head -1" _ "${H[@]}"
+t ses-status-json 0 "OK" -- sh -c "LIPOK_HOME='$SF' \"\$@\" status --json | python -I -c \"import json,sys; r=json.load(sys.stdin); assert r['sessions'] == {'active': 0, 'stale': 2, 'ended': 1, 'skipped': 4, 'stale_after_min': 360}, r; assert set(r) == {'t', 'ledger', 'note', 'sessions'}, r; print('OK')\"" _ "${H[@]}"
+t ses-status-flag 1 "" -- sh -c "LIPOK_HOME='$SF' \"\$@\" status --unmanaged --ws-mb 999999 --commit-mb 999999 | grep -q '^sessions'" _ "${H[@]}"
+t ses-status-flag-json 0 "OK" -- sh -c "LIPOK_HOME='$SF' \"\$@\" status --unmanaged --ws-mb 999999 --commit-mb 999999 --json | python -I -c \"import json,sys; r=json.load(sys.stdin); assert 'sessions' not in r, sorted(r); print('OK')\"" _ "${H[@]}"
+# hub status never fails for the sessions: an unreadable folder, a lipok_state.py that is missing
+# ("alone" holds lipok_hub.py only), one that fails to load, and one that loads and then fails
+rp ses-status-unread 0 "STATUS running=0 reservations=0 queued=0" "$SU2" -- "${H[@]}" status
+t ses-status-unread-line 0 "" -- sh -c "LIPOK_HOME='$SU2' \"\$@\" status | grep -q '^sessions: unavailable (cannot read .*sessions: .*)$'" _ "${H[@]}"
+rp ses-alone-status 0 "STATUS running=0 reservations=0 queued=0" "$SF" -- python -I "$T/alone/lipok_hub.py" status
+t ses-alone-line 0 "" -- sh -c "LIPOK_HOME='$SF' python -I '$T/alone/lipok_hub.py' status | tr '\\\\' '/' | grep -q '^sessions: unavailable (cannot load .*/alone/lipok_state.py: FileNotFoundError: .*)$'"
+t ses-alone-json 0 "OK" -- sh -c "LIPOK_HOME='$SF' python -I '$T/alone/lipok_hub.py' status --json | python -I -c \"import json,sys; r=json.load(sys.stdin); assert list(r['sessions']) == ['unavailable'] and r['sessions']['unavailable'].startswith('cannot load '), r; print('OK')\""
+rp ses-alone 1 "ERROR cannot load *lipok_state.py: FileNotFoundError: *" "$SF" -- python -I "$T/alone/lipok_hub.py" sessions
+t ses-alone-no-module 0 "" -- test ! -e "$T/alone/lipok_state.py"
+mkdir -p "$T/badstate" "$T/failstate" "$T/exitstate"
+cp "$PY" "$T/badstate/lipok_hub.py"; cp "$PY" "$T/failstate/lipok_hub.py"; cp "$PY" "$T/exitstate/lipok_hub.py"
+printf 'raise RuntimeError("boom")\n' > "$T/badstate/lipok_state.py"
+sed 's/^def list_sessions(home=None):$/def list_sessions(home=None):\n    raise ValueError("broken reader")/' "$(dirname "$PY")/lipok_state.py" > "$T/failstate/lipok_state.py"
+t ses-failstate-made 0 "1" -- grep -c 'raise ValueError("broken reader")' "$T/failstate/lipok_state.py"
+rp ses-bad-status 0 "STATUS running=0 reservations=0 queued=0" "$SF" -- python -I "$T/badstate/lipok_hub.py" status
+t ses-bad-line 0 "" -- sh -c "LIPOK_HOME='$SF' python -I '$T/badstate/lipok_hub.py' status | grep -q '^sessions: unavailable (cannot load .*lipok_state.py: RuntimeError: boom)$'"
+rp ses-bad 1 "ERROR cannot load *lipok_state.py: RuntimeError: boom" "$SF" -- python -I "$T/badstate/lipok_hub.py" sessions
+rp ses-fail 1 "ERROR ValueError: broken reader" "$SF" -- python -I "$T/failstate/lipok_hub.py" sessions
+printf 'import sys
+sys.exit(3)
+' > "$T/exitstate/lipok_state.py"
+rp ses-exit-status 0 "STATUS running=0 reservations=0 queued=0" "$SF" -- python -I "$T/exitstate/lipok_hub.py" status
+t ses-exit-line 0 "" -- sh -c "LIPOK_HOME='$SF' python -I '$T/exitstate/lipok_hub.py' status | grep -q '^sessions: unavailable (cannot load .*lipok_state.py: SystemExit: 3)$'"
+rp ses-exit 1 "ERROR cannot load *lipok_state.py: SystemExit: 3" "$SF" -- python -I "$T/exitstate/lipok_hub.py" sessions
+rp ses-fail-status 0 "STATUS running=0 reservations=0 queued=0" "$SF" -- python -I "$T/failstate/lipok_hub.py" status
+t ses-fail-line 0 "sessions: unavailable (ValueError: broken reader)" -- sh -c "LIPOK_HOME='$SF' python -I '$T/failstate/lipok_hub.py' status | tail -2 | head -1"
+t ses-fail-json 0 "OK" -- sh -c "LIPOK_HOME='$SF' python -I '$T/failstate/lipok_hub.py' status --json | python -I -c \"import json,sys; r=json.load(sys.stdin); assert r['sessions'] == {'unavailable': 'ValueError: broken reader'}, r; print('OK')\""
 echo "PASS=$PASS FAIL=$FAIL"
