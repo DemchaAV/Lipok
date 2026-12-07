@@ -7,7 +7,8 @@
 # admit.lock takeover, concurrent runs; the line (backfill, starvation, --priority), hub why for
 # jobs and reservations, hub status from the ledger, hub reap, reserve/release/heartbeat; CI
 # routing (ci_role, hub ci plan, hub run --preflight, the cloud note); hub publish-status on
-# gate-run records with a fake gh; the retry rule of a hub.json with ci (infra_failures, one re-run).
+# gate-run records with a fake gh; the retry rule of a hub.json with ci (infra_failures, one re-run);
+# queue-aware deferral (ci.defer_after_min: the wait estimate and the cloud offer).
 # Usage: bash tests/hub.sh <path to lipok_hub.py> <empty test dir>
 set -u
 PY="$1"; T="$2"
@@ -3993,4 +3994,304 @@ for j in self lself; do
   RJ=$(python -I -c "import json,sys; print(json.loads(sys.argv[1])[-1]['job'])" "$(RH_ "$j")")
   t "rt-why-live-$j-says" 0 "" -- grep -q "^retry attempt 1: infra: $INFRA; re-run as job $RJ\$" "$T/rt-why-live-$j.out"
 done
+# Queue-aware deferral (ci.defer_after_min): config-check of the key; the wait estimate, the offer
+# level and the offer bookkeeping of await_admission as pure functions on fixed history files and
+# stubs; live, in a LIPOK_HOME of its own (its history is the estimate's input), a portable job of
+# a hybrid repository queued behind a running job is offered to cloud CI once and keeps waiting,
+# hub why shows the estimate and the offer, and every other case (other modes, platform and
+# preflight jobs, no key, no ci, record-only) estimates nothing, says nothing and writes no key.
+DOU="ci.defer_after_min: a whole number of minutes in 1..10080, not"
+ciconf '{"mode": "hybrid", "defer_after_min": 30}'
+t df-config-ok 0 "CONFIG OK" -- "${H[@]}" config-check --repo o/ci
+s df-config-json 0 "${H[@]}" config-check --repo o/ci --json
+t df-config-json-rec 0 "OK" -- python -I -c "import json,sys; j=json.loads(open(sys.argv[1],encoding='utf-8').read().splitlines()[-1])['jobs']; assert all(v['defer_after_min']==30 and type(v['defer_after_min']) is int for v in j.values()), j; print('OK')" "$T/df-config-json.out"
+ciconf '{"mode": "hybrid", "defer_after_min": 30.0}'
+s df-config-float 0 "${H[@]}" config-check --repo o/ci --json
+t df-config-float-int 0 "OK" -- python -I -c "import json,sys; j=json.loads(open(sys.argv[1],encoding='utf-8').read().splitlines()[-1])['jobs']; assert all(type(v['defer_after_min']) is int for v in j.values()), j; print('OK')" "$T/df-config-float.out"
+for v in 1 10080; do
+  ciconf "{\"mode\": \"local-only\", \"defer_after_min\": $v}"
+  t "df-config-edge-$v" 0 "CONFIG OK" -- "${H[@]}" config-check --repo o/ci
+done
+ciconf '{"defer_after_min": 5}'
+t df-config-no-mode 0 "CONFIG OK" -- "${H[@]}" config-check --repo o/ci
+ciconf '{"mode": "cloud-first", "defer_after_min": 5}'
+t df-config-cloud 0 "CONFIG OK" -- "${H[@]}" config-check --repo o/ci
+for pair in "0|0" "10081|10081" "2.5|2.5" '"30"|'"'30'" "true|True" "null|None" "-1|-1" '[5]|a list'; do
+  v="${pair%%|*}"; shown="${pair#*|}"
+  ciconf "{\"mode\": \"hybrid\", \"defer_after_min\": $v}"
+  t "df-config-bad-$v" 4 "CONFIG FAIL $DOU $shown" -- "${H[@]}" config-check --repo o/ci
+done
+ciconf '{"mode": "hybrid", "defer_after_min": 0}'
+t df-config-bad-run 4 "CONFIG FAIL $DOU 0" -- "${H[@]}" run --repo o/ci --job port
+ciconf '{"mode": "hybrid", "defer_min": 5}'
+t df-config-misspelt 4 "CONFIG FAIL ci: unknown key 'defer_min'" -- "${H[@]}" config-check --repo o/ci
+ciconf none
+s df-config-none 0 "${H[@]}" config-check --repo o/ci --json
+t df-config-none-null 0 "OK" -- python -I -c "import json,sys; j=json.loads(open(sys.argv[1],encoding='utf-8').read().splitlines()[-1])['jobs']; assert all(v['defer_after_min'] is None for v in j.values()), j; print('OK')" "$T/df-config-none.out"
+t df-help-run 0 "" -- python -I -c "import subprocess, sys; o = subprocess.run(sys.argv[1:], capture_output=True, text=True).stdout; assert o.startswith('run: ') and 'defer    queue-aware deferral' in o and 'HUB RUN OFFER <job id>' in o, o" "${H[@]}" run --help
+t df-help-why 0 "" -- python -I -c "import subprocess, sys; o = subprocess.run(sys.argv[1:], capture_output=True, text=True).stdout; assert o.startswith('why: ') and 'offer made while queued' in o, o" "${H[@]}" why --help
+# the pure parts: class_durations on fixed history files, wait_estimate, offer_level, defer_after,
+# hub why's lines, and await_admission's offer bookkeeping with admit and the estimate stubbed
+cat > "$T/dfunit.py" <<'PYEOF'
+import importlib.util, io, json, os, pathlib, sys, tempfile, contextlib
+sys.path.insert(0, os.path.dirname(os.path.abspath(sys.argv[1])))
+spec = importlib.util.spec_from_file_location("lipok_hub", sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+check = sys.argv[2]
+if check == "durations":
+    hub = pathlib.Path(tempfile.mkdtemp())
+    (hub / "history").mkdir()
+    line = lambda c, d, **k: json.dumps(dict({"class": c, "duration_s": d}, **k))
+    (hub / "history" / "2026-01.jsonl").write_text("\n".join([
+        line("office", 1), line("office", 2), line("office", 3)]) + "\n", encoding="utf-8")
+    (hub / "history" / "2026-02.jsonl").write_text("\n".join([
+        line("office", 4), "{not json", line("office", 5, recovered=True), line("office", True),
+        line("office", -1), line("office", "6"), '{"class": "office", "duration_s": NaN}',
+        '{"class": "office", "duration_s": Infinity}', line(["office"], 7), "[1]",
+        line("bench", 8), line("office", 9)]) + "\n", encoding="utf-8")
+    got = m.class_durations(hub, ["office", "bench", "vm-gate", None, ["x"]], per_class=3)
+    assert got == {"office": [9.0, 4.0, 3.0], "bench": [8.0], "vm-gate": []}, got
+    got = m.class_durations(hub, ["office"])
+    assert got == {"office": [9.0, 4.0, 3.0, 2.0, 1.0]}, got   # DEFER_HISTORY_N reaches back
+    assert m.class_durations(hub, []) == {}
+    assert m.class_durations(pathlib.Path(tempfile.mkdtemp()), ["office"]) == {"office": []}
+    # the newest month is read first, and an older one is not read once every class is full
+    (hub / "history" / "2025-12.jsonl").mkdir()   # unreadable: would be skipped anyway
+    calls = []
+    real = m._text
+    m._text = lambda p: calls.append(p.name) or real(p)
+    m.class_durations(hub, ["office"], per_class=2)
+    assert calls == ["2026-02.jsonl"], calls
+    m._text = real
+    # only the newest `months` files are read
+    assert m.class_durations(hub, ["office"], months=1) == {"office": [9.0, 4.0]}
+    assert m.class_durations(hub, ["office"], months=2)["office"][-1] == 1.0
+elif check == "estimate":
+    now = 1_000_000.0
+    iso = lambda t: m._iso(t)
+    d = {"office": [600.0, 500.0, 700.0], "build-gate": [300.0], "build-quick": [60.0, 20.0]}
+    run = [{"class": "office", "spawned": iso(now - 100), "started": iso(now - 900)},
+           {"class": "build-gate", "started": iso(now - 100)},
+           {"class": "build-quick", "started": iso(now - 1000)}]
+    ahead = [{"class": "office"}, {"class": "build-quick"}]
+    r = m.wait_estimate(run, ahead, d, now)
+    # office: median 600 less 100 since spawned = 500; build-gate 300 less 100 = 200; build-quick
+    # 40 less 1000 = 0; the longest (500), then the medians ahead one after another: 600 + 40
+    assert r == {"wait_s": 1140, "running": 3, "ahead": 2, "unknown": []}, r
+    assert m.wait_estimate([], [], d, now) == {"wait_s": 0, "running": 0, "ahead": 0, "unknown": []}
+    r = m.wait_estimate([{"class": "office", "started": "garbage"}], [], {"office": [10.2]}, now)
+    assert r["wait_s"] == 11, r   # no usable start: nothing subtracted; rounded up
+    r = m.wait_estimate([{"class": "office", "spawned": iso(now + 50)}], [], {"office": [10.0]}, now)
+    assert r["wait_s"] == 10, r   # a start in the future subtracts nothing
+    r = m.wait_estimate(run, ahead + [{"class": "vm-gate"}, {"job": "x"}, "junk"], d, now)
+    assert r["wait_s"] is None and r["unknown"] == ["?", "vm-gate"] and r["ahead"] == 5, r
+    r = m.wait_estimate([{"class": "office"}], [], {"office": []}, now)
+    assert r["wait_s"] is None and r["unknown"] == ["office"], r
+elif check == "level":
+    assert [m.offer_level(w, 1) for w in (None, 0, 60, 61, 120, 121)] == [0, 0, 0, 1, 1, 2]
+    assert [m.offer_level(w, 6) for w in (360, 361, 720, 721)] == [0, 1, 1, 2]
+    job = {"ci_mode": "hybrid", "ci_role": "portable", "defer_after_min": 5}
+    assert m.defer_after(job, {}) == 5
+    assert m.defer_after(job, None) is None   # record-only, or an inner run
+    for k, v in (("ci_mode", "cloud-first"), ("ci_mode", "local-only"), ("ci_mode", None),
+                 ("ci_role", "platform"), ("ci_role", "preflight"), ("defer_after_min", None)):
+        assert m.defer_after(dict(job, **{k: v}), {}) is None, (k, v)
+elif check == "lines":
+    now = 1_000_000.0
+    r = {"wait_estimate": {"wait_s": 600, "min": 10, "running": 1, "ahead": 2, "unknown": [],
+                           "defer_after_min": 5, "at": m._iso(now - 3)},
+         "offer": {"estimate_min": 10, "defer_after_min": 5, "at": m._iso(now - 90), "count": 1}}
+    assert m._defer_lines(r, now) == [
+        "estimate   10 min (1 running, 2 ahead; class medians), defer_after_min 5, 3s ago",
+        "offer      made 1m ago (offer 1): estimated wait 10 min > defer_after_min 5"], m._defer_lines(r, now)
+    r = {"wait_estimate": {"wait_s": None, "min": None, "running": 1, "ahead": 0,
+                           "unknown": ["build-gate", "office"], "defer_after_min": 5, "at": m._iso(now)}}
+    assert m._defer_lines(r, now) == ["estimate   none: no history of class build-gate, office, 0s ago"], m._defer_lines(r, now)
+    assert m._defer_lines({}, now) == []
+elif check == "offers":
+    # await_admission with the estimate and admit stubbed: wait_s per try, admitted on the last
+    home = pathlib.Path(tempfile.mkdtemp())
+    os.environ["LIPOK_HOME"] = str(home)
+    os.environ["LIPOK_HUB_ADMIT_POLL_S"] = "0.001"
+    (home / "hub" / "queue").mkdir(parents=True)
+    def run(waits, defer, admitted_at=None, lost=()):
+        seq, extras = list(waits), []
+        def est(*a):
+            w = seq.pop(0)
+            return {"wait_s": w, "running": 1, "ahead": 0, "unknown": [] if w is not None else ["office"]}
+        def admit(job, job_id, ident, machine, counters, surveyed, enqueued, output, say, priority,
+                  holder, extra):
+            extras.append(extra)
+            q = home / "hub" / "queue" / (job_id + ".json")
+            if q.exists():
+                q.unlink()
+            if not seq or len(extras) == admitted_at:
+                return {"job": job_id}, None
+            if len(extras) in lost:   # admit.lock taken over: no queue entry written
+                return None, "admit.lock was taken over during this admission; trying again"
+            q.write_text(json.dumps(dict(extra or {}, reason="cpu 2/2 reserved, needs 2")), encoding="utf-8")
+            return None, "cpu 2/2 reserved, needs 2"
+        m.queued_estimate, m.admit = est, admit
+        m.survey = lambda *a: (set(), set())
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            entry = m.await_admission({"repo": "o/p"}, "h-20260101-000000-abcdef", {}, 0.0, "x", [0],
+                                      defer=defer)
+        return entry, extras, [l for l in err.getvalue().splitlines() if l.strip()]
+    OFF = "HUB RUN OFFER h-20260101-000000-abcdef: estimated wait %d min > defer_after_min 6; this job is portable and can run in cloud CI instead"
+    # 400 s (7 min) > 6: offer 1; 500 still level 1: nothing; 800 > 12 min: offer 2; then nothing
+    entry, extras, said = run([400, 500, 800, 900, 100], 6)
+    offers = [l for l in said if l.startswith("HUB RUN OFFER")]
+    assert offers == [OFF % 7, OFF % 14], said
+    assert entry["offer"]["count"] == 2 and entry["offer"]["estimate_min"] == 14, entry
+    assert extras[0]["wait_estimate"]["wait_s"] == 400 and extras[0]["offer"]["count"] == 1, extras[0]
+    assert extras[1]["offer"]["count"] == 1 and extras[3]["offer"]["count"] == 2, extras
+    assert extras[0]["wait_estimate"]["min"] == 7 and extras[0]["wait_estimate"]["defer_after_min"] == 6, extras[0]
+    # past twice at once: one line only
+    entry, extras, said = run([800, 900, 100], 6)
+    assert [l for l in said if l.startswith("HUB RUN OFFER")] == [OFF % 14], said
+    # an estimate that never passes: no line, no offer key anywhere
+    entry, extras, said = run([300, 360, 0], 6)
+    assert not [l for l in said if "OFFER" in l] and "offer" not in entry, said
+    assert all("offer" not in e for e in extras), extras
+    # a try whose queue entry was not written (admit.lock lost) says nothing; the next one offers
+    entry, extras, said = run([400, 400, 100], 6, lost=(1,))
+    assert [l for l in said if l.startswith("HUB RUN OFFER")] == [OFF % 7], said
+    assert extras[1]["offer"]["count"] == 1 and entry["offer"]["count"] == 1, (extras, entry)
+    lost_at = [i for i, l in enumerate(said) if "admit.lock was taken over" in l]
+    queued_at = [i for i, l in enumerate(said) if "cpu 2/2 reserved" in l]
+    offer_at = [i for i, l in enumerate(said) if l.startswith("HUB RUN OFFER")]
+    assert lost_at and queued_at and lost_at[0] < queued_at[0] < offer_at[0], said   # on try 2
+    # admitted on the very try that would offer: no line, and the admitted entry has no offer
+    entry, extras, said = run([400, 400], 6, admitted_at=1)
+    assert not [l for l in said if "OFFER" in l] and "offer" not in entry, (said, entry)
+    # no history: said once (while the text stays the same), nothing offered
+    entry, extras, said = run([None, None, None, 100], 6)
+    none = [l for l in said if "no wait estimate" in l]
+    assert none == ["HUB RUN no wait estimate for job h-20260101-000000-abcdef: no history of class office"], said
+    assert not [l for l in said if "OFFER" in l] and "offer" not in entry, said
+    # without defer: no estimate at all (admit gets no extra)
+    called = []
+    m.queued_estimate = lambda *a: called.append(1)
+    m.admit = lambda *a: (extras.append(a[-1]) or ({"job": "x"}, None))
+    extras = []
+    entry = m.await_admission({"repo": "o/p"}, "h-20260101-000000-abcdef", {}, 0.0, "x", [0])
+    assert not called and extras == [None] and "offer" not in entry, (called, extras)
+print("OK " + check)
+PYEOF
+for c in durations estimate level lines offers; do
+  t "df-unit-$c" 0 "OK $c" -- python -I "$T/dfunit.py" "$T/a b/lipok_hub.py" "$c"
+done
+# live, in its own LIPOK_HOME: "hold" takes the whole cpu budget while "port" (portable), "plat"
+# (platform) or "pre" (preflight) queue behind it
+DFH="$T/dfhome"; DFJ="$DFH/projects/o-df"; mkdir -p "$DFJ" "$DFH/hub/history"
+echo '{"cpu": 2, "ws_gb": 8, "commit_gb": 8}' > "$DFH/hub/machine.json"
+DF=(env LIPOK_HOME="$DFH" LIPOK_HUB_ADMIT_POLL_S=0.2 "${H[@]}")
+DFQ="$DFH/hub/queue"
+# hold.py <sentinel>: holds the budget until dfq has read what it needs (the sentinel exists), so a
+# slow runner cannot let the waiter through before its queue entry is read; 120 s at most
+cat > "$J/hold.py" <<'PYEOF'
+import os, sys, time
+end = time.time() + 120
+while not os.path.exists(sys.argv[1]) and time.time() < end:
+    time.sleep(0.05)
+print("GATE PASS")
+PYEOF
+DFS="$T/df-release"
+dfconf() { # dfconf <ci json or "none"> [schedule true|false]
+  local ci=""
+  [ "$1" != none ] && ci="\"ci\": $1,"
+  cat > "$DFJ/hub.json" <<JEOF
+{"repo": "o/df", "schedule": ${2:-true}, $ci "jobs": {
+ "hold": {"class": "office", "backend": "$BE", "cmd": "python -I '$J/hold.py' '$DFS'", "cpu": 2, $Z, "ci_role": "platform"},
+ "port": {"class": "office", "backend": "$BE", "cmd": "$JP pass", "cpu": 2, $Z},
+ "plat": {"class": "office", "backend": "$BE", "cmd": "$JP pass", "cpu": 2, $Z, "ci_role": "platform"},
+ "pre": {"class": "office", "backend": "$BE", "cmd": "$JP pass", "cpu": 2, $Z, "ci_role": "preflight"}}}
+JEOF
+}
+# dfall: every history line of the deferral home in one file (a run near a month boundary writes
+# to the next month's file), printed as its path
+dfall() { cat "$DFH"/hub/history/*.jsonl > "$T/df-all.jsonl"; echo "$T/df-all.jsonl"; }
+dfseed() { # dfseed <duration s>: 25 office lines of that duration, the newest history
+  python -I -c "import json, sys; open(sys.argv[1], 'a', encoding='utf-8').write(''.join(json.dumps({'schema': 1, 'job': 'h-20260101-000000-%06x' % i, 'repo': 'o/x', 'job_name': 'seed', 'class': 'office', 'duration_s': float(sys.argv[2]), 'verdict': 'PASS'}) + '\n' for i in range(25)))" "$DFH/hub/history/$(date -u +%Y-%m).jsonl" "$1"
+}
+# dfq <tag> <job>: hold runs; <job> queues behind it; its queue entry is copied once it has said its
+# reason (and, when it estimates, once the estimate is in), then both end
+dfq() {
+  local tag="$1" job="$2" want="${3:-}"
+  [ -z "$want" ] && want='"reason"'
+  rm -f "$T/df-$tag.q" "$DFS"
+  inrepo "${DF[@]}" run --repo o/df --job hold > "$T/df-$tag-hold.out" 2>&1 & local a=$!
+  env LIPOK_HOME="$DFH" python -I "$T/waitfor.py" 30 "$DFH/hub/ledger/*.json" '"spawned"' > /dev/null
+  inrepo "${DF[@]}" run --repo o/df --job "$job" > "$T/df-$tag.out" 2>&1 & local b=$!
+  python -I "$T/waitfor.py" 30 "$DFQ/*.json" "$want" > /dev/null && cat "$DFQ"/*.json > "$T/df-$tag.q" 2>/dev/null
+  if [ "${4:-}" = why ]; then
+    DFID=$(ls "$DFQ" | head -1 | sed 's/\.json$//')
+    env LIPOK_HOME="$DFH" "${H[@]}" why "$DFID" > "$T/df-$tag-why.out" 2>&1
+    env LIPOK_HOME="$DFH" "${H[@]}" why "$DFID" --json > "$T/df-$tag-why.json" 2>&1
+  fi
+  : > "$DFS"   # hold ends now
+  wait $a; local ra=$?; wait $b; local rb=$?
+  t "df-$tag-rc" 0 "00" -- echo "$ra$rb"
+  t "df-$tag-read" 0 "" -- test -s "$T/df-$tag.q"
+}
+# no history of the class ahead: no estimate, said once, nothing offered, the job waits and passes
+dfconf '{"mode": "hybrid", "defer_after_min": 1}'
+dfq nohist port '"wait_estimate"'
+t df-nohist-said 0 "1" -- sh -c "grep -c '^HUB RUN no wait estimate for job h-[0-9a-f-]*: no history of class office\$' '$T/df-nohist.out'"
+t df-nohist-quiet 1 "" -- grep -q "OFFER" "$T/df-nohist.out"
+t df-nohist-entry 0 "OK" -- python -I -c "import json,sys; q=json.load(open(sys.argv[1],encoding='utf-8')); e=q['wait_estimate']; assert e['wait_s'] is None and e['min'] is None and e['unknown']==['office'] and e['running']==1 and e['ahead']==0 and e['defer_after_min']==1 and 'offer' not in q, q; print('OK')" "$T/df-nohist.q"
+t df-nohist-last 0 "GATE PASS" -- tail -1 "$T/df-nohist.out"
+t df-nohist-hist 0 "OK" -- python -I -c "import json,sys; r=[json.loads(l) for l in open(sys.argv[1],encoding='utf-8')]; assert len(r)==2 and all('offer' not in x for x in r), r; print('OK')" "$(dfall)"
+# history says office runs take 10 minutes: the estimate passes defer_after_min 1 (and twice it) at
+# once, so one OFFER line; the job keeps waiting and passes after hold; hub why shows both
+dfseed 600
+dfq offer port '"offer"' why
+OFFRE="^HUB RUN OFFER h-[0-9]*-[0-9]*-[0-9a-f]*: estimated wait [0-9]* min > defer_after_min 1; this job is portable and can run in cloud CI instead\$"
+t df-offer-once 0 "1" -- sh -c "grep -c '$OFFRE' '$T/df-offer.out'"
+t df-offer-order 0 "OK" -- python -I -c "import re,sys; o=open(sys.argv[1],encoding='utf-8').read().splitlines(); q=[i for i,l in enumerate(o) if l.startswith('HUB RUN queued job ')]; f=[i for i,l in enumerate(o) if l.startswith('HUB RUN OFFER ')]; a=[i for i,l in enumerate(o) if l.startswith('HUB RUN admitted job ')]; assert q and f and a and q[0] < f[0] < a[0], o; print('OK')" "$T/df-offer.out"
+t df-offer-waited 0 "GATE PASS" -- tail -1 "$T/df-offer.out"
+t df-offer-entry 0 "OK" -- python -I -c "import json,sys; q=json.load(open(sys.argv[1],encoding='utf-8')); e,o=q['wait_estimate'],q['offer']; assert 540 <= e['wait_s'] <= 600 and e['min'] == -(-e['wait_s']//60) and e['unknown']==[] and e['running']==1, q; assert o['count']==1 and o['defer_after_min']==1 and o['estimate_min']>=9 and o['at'].endswith('Z'), o; print('OK')" "$T/df-offer.q"
+t df-offer-why 0 "" -- grep -q "^estimate   [0-9]* min (1 running, 0 ahead; class medians), defer_after_min 1, [0-9]*s ago\$" "$T/df-offer-why.out"
+t df-offer-why-offer 0 "" -- grep -q "^offer      made [0-9]*s ago (offer 1): estimated wait [0-9]* min > defer_after_min 1\$" "$T/df-offer-why.out"
+t df-offer-why-last 0 "" -- grep -q "^WHY $DFID queued: cpu 2/2 reserved, needs 2\$" "$T/df-offer-why.out"
+t df-offer-why-json 0 "OK" -- python -I -c "import json,sys; r=json.loads(open(sys.argv[1],encoding='utf-8').read().splitlines()[-1]); assert r['state']=='queued' and r['offer']['count']==1 and r['wait_estimate']['defer_after_min']==1, r; print('OK')" "$T/df-offer-why.json"
+t df-offer-hist 0 "OK" -- python -I -c "import json,sys; r=[json.loads(l) for l in open(sys.argv[1],encoding='utf-8')]; p=[x for x in r if x['job_name']=='port'][-1]; h=[x for x in r if x['job_name']=='hold'][-1]; assert p['job']==sys.argv[2] and p['offer']['count']==1 and p['offer']['defer_after_min']==1 and 'offer' not in h, (p, h); print('OK')" "$(dfall)" "$DFID"
+s df-offer-why-ended 0 env LIPOK_HOME="$DFH" "${H[@]}" why "$DFID"
+t df-offer-why-ended-says 0 "" -- grep -q "^offer made while queued (offer 1): estimated wait [0-9]* min > defer_after_min 1\$" "$T/df-offer-why-ended.out"
+s df-offer-why-ended-json 0 env LIPOK_HOME="$DFH" "${H[@]}" why "$DFID" --json
+t df-offer-why-ended-rec 0 "OK" -- python -I -c "import json,sys; r=json.loads(open(sys.argv[1],encoding='utf-8').read().splitlines()[-1]); assert r['state']=='ended' and r['offer']['count']==1, r; print('OK')" "$T/df-offer-why-ended-json.out"
+# defer_after_min 6 against a 10 minute estimate: above it, not above twice it: one line too
+dfseed 600
+dfconf '{"mode": "hybrid", "defer_after_min": 6}'
+dfq six port '"offer"'
+t df-six-once 0 "1" -- sh -c "grep -c '^HUB RUN OFFER .*> defer_after_min 6; ' '$T/df-six.out'"
+# an estimate below defer_after_min: the estimate is written, nothing is offered
+dfconf '{"mode": "hybrid", "defer_after_min": 60}'
+dfseed 600
+dfq below port '"wait_estimate"'
+t df-below-quiet 1 "" -- grep -q "OFFER\|no wait estimate" "$T/df-below.out"
+t df-below-entry 0 "OK" -- python -I -c "import json,sys; q=json.load(open(sys.argv[1],encoding='utf-8')); assert q['wait_estimate']['wait_s'] <= 600 and 'offer' not in q, q; print('OK')" "$T/df-below.q"
+# every other case estimates nothing: no line, no key in the queue entry or the history line
+dfnone() { # dfnone <tag> <ci json or "none"> <job>
+  dfseed 600
+  dfconf "$2"
+  dfq "$1" "$3"
+  t "df-$1-quiet" 1 "" -- grep -q "OFFER\|no wait estimate" "$T/df-$1.out"
+  t "df-$1-entry" 0 "OK" -- python -I -c "import json,sys; q=json.load(open(sys.argv[1],encoding='utf-8')); assert q['reason'] and 'wait_estimate' not in q and 'offer' not in q, q; print('OK')" "$T/df-$1.q"
+  t "df-$1-hist" 0 "OK" -- python -I -c "import json,sys; r=[json.loads(l) for l in open(sys.argv[1],encoding='utf-8')]; p=[x for x in r if x['job_name']==sys.argv[2]][-1]; assert 'offer' not in p, p; print('OK')" "$(dfall)" "$3"
+}
+dfnone plat '{"mode": "hybrid", "defer_after_min": 1}' plat
+dfnone pre '{"mode": "hybrid", "defer_after_min": 1}' pre
+dfnone cloud '{"mode": "cloud-first", "defer_after_min": 1}' port
+dfnone local '{"mode": "local-only", "defer_after_min": 1}' port
+dfnone nomode '{"defer_after_min": 1}' port
+dfnone nokey '{"mode": "hybrid"}' port
+dfnone noci none port
+# record-only (schedule false): no admission, no queue, nothing estimated
+dfconf '{"mode": "hybrid", "defer_after_min": 1}' false
+s df-record 0 inrepo "${DF[@]}" run --repo o/df --job port
+t df-record-quiet 1 "" -- grep -q "OFFER\|no wait estimate\|queued" "$T/df-record.out"
+t df-record-hist 0 "OK" -- python -I -c "import json,sys; r=[json.loads(l) for l in open(sys.argv[1],encoding='utf-8')]; p=r[-1]; assert p['job_name']=='port' and 'offer' not in p, p; print('OK')" "$(dfall)"
+t df-ledger-empty 0 "" -- test -z "$(ls -A "$DFH/hub/ledger" 2>/dev/null)"
 echo "PASS=$PASS FAIL=$FAIL"
