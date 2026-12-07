@@ -8,7 +8,11 @@
 # line, and two processes appending 1000 lines each to one file with no line lost, torn or
 # blank; the module loads alone under -I. The write side (wprobe.py, each check in its own
 # folder under the test dir, never LIPOK_HOME): checklist imports (LF and CRLF, numbered with
-# gaps, nested, marks) against committed snapshots; an import a crash cut short, finished by the
+# gaps, nested, marks) against committed snapshots; numbered sub-items whose parent is missing
+# (stage headings, flat "1.1" lists, deep and version-like numbers) with their parents made up,
+# against committed snapshots, their status derived from their children at every step (replay ==
+# incremental), every item event on one refused, an import of them cut short and finished, and
+# their migration; an import a crash cut short, finished by the
 # next writer; the import a first write makes; add's ids, refusals and plan_version; every item
 # event from every status against the transition table written out; set_status; the vocabulary
 # and field checks; item.edited and cycles; chunks; the snapshot repaired after a writer died
@@ -675,8 +679,8 @@ if check == "import-fixtures":   # <fixtures dir> <work dir>
     H = home
     fresh(home)
     for text in ("# No progress\n- [ ] A\n", "## Progress\n- [ ] 1. A\n- [ ] 1) B\n",
-                 "## Progress\n- [ ] A\n- [ ] 1. B\n", "## Progress\n- [ ] 3.2 Orphan\n",
-                 "## Progress\n- [ ] 1. A\n  - [ ] 2.1 Not under 2\n"):
+                 "## Progress\n- [ ] A\n- [ ] 1. B\n", "## Progress\n- [ ] 3.2 Orphan\n- [ ] 3. Late parent\n",
+                 "## Progress\n- [ ] 1. A\n  - [ ] 2.1 Not under 2\n- [ ] 2. Late parent\n"):
         p = os.path.join(w, "bad.md")
         open(p, "w", encoding="utf-8").write(text)
         refused("bad checklist", m.import_plan, REPO, "t1", p, home=home)
@@ -694,6 +698,256 @@ if check == "import-fixtures":   # <fixtures dir> <work dir>
     assert [(r["event"], r["items"], r["source"]) for r in recs] == [("plan.imported", 0, None)], recs
     m.add(REPO, "t1", None, "Added by hand", home=home)
     refused("id taken", m.import_plan, REPO, "t1", os.path.join(fx, "flat.md"), home=home)
+elif check == "orphans":   # <fixtures dir> <work dir>: numbered sub-items whose parent is missing
+    fx, w = args
+    m.now = lambda: CLOCK
+    S = "synthesized"
+    # the committed fixtures: each import against its snapshot, LF and CRLF alike; the made-up
+    # parents named in plan.imported, their status derived from their children's
+    want = {
+        "orphans-stages": [("1", "0.1 Toolchain (a zero part is not an id: the next free id)", "merged"),
+                           ("1.1", "Fix one, under the item above", "handed_out"), ("1.2", "Fix two", "pending"),
+                           ("2", "Stage 2 — Redesign", "working"), ("2.1", "Layout", "merged"),
+                           ("2.2", "Colours", "ready"), ("2.3", "Icons", "pending"),
+                           ("3", "Group 3", "pending"), ("3.1", "After an empty heading", "pending")],
+        "orphans-flat": [("1", "Group 1", "working"), ("1.1", "Parser core", "merged"),
+                         ("1.2", "Parser errors", "merged"), ("1.3", "Parser docs", "pending"),
+                         ("2", "Group 2", "working"), ("2.1", "Renderer core", "merged"),
+                         ("2.2", "Renderer fonts", "pending"), ("2.3", "Renderer images", "handed_out"),
+                         ("3", "Group 3", "merged"), ("3.1", "Packaging", "merged"), ("3.2", "Signing", "merged"),
+                         ("4", "3.2a A letter after the number: unnumbered, the next free id", "pending")],
+        "orphans-deep": [("2", "Group 2", "working"), ("2.5", "Group 2.5", "merged"),
+                         ("2.5.5", "— First milestone (one line, two parents made up)", "merged"),
+                         ("2.5.5.1", "Step one", "merged"), ("2.5.5.2", "Step two", "merged"),
+                         ("2.6", "Group 2.6", "pending"),
+                         ("2.6.1", "— Next milestone (its parent 2.6 made up too)", "pending"),
+                         ("3", "Release 2.5.5", "merged"), ("4", "2.6.0 — a zero part: a title, not an id", "handed_out"),
+                         ("4.1", "Step three", "merged"), ("4.2", "Step four", "handed_out")],
+    }
+    made = {"orphans-stages": ["2", "3"], "orphans-flat": ["1", "2", "3"], "orphans-deep": ["2", "2.5", "2.6"]}
+    for name, rows in want.items():
+        lf = open(os.path.join(fx, name + ".md"), "rb").read()
+        assert b"\r" not in lf, name
+        for variant, data in (("lf", lf), ("crlf", lf.replace(b"\n", b"\r\n"))):
+            home = os.path.join(w, f"{name}-{variant}")
+            os.makedirs(os.path.join(home, "src"), exist_ok=True)
+            cl = os.path.join(home, "src", name + ".md")
+            open(cl, "wb").write(data)
+            fresh(home)
+            plan = m.import_plan(REPO, "t1", cl, session="local_mgr", role="manager", home=home)
+            got = [(i["id"], i["title"], i["status"]) for i in plan["items"]]
+            assert got == rows, (name, variant, got)
+            assert plan["writer"][S] == made[name], plan["writer"]
+            assert same(home) == plan
+            assert open(m.plan_path(REPO, "t1", home), "rb").read() == \
+                open(os.path.join(fx, name + ".plan.json"), "rb").read(), (name, variant)
+            recs, _ = m.read_events(m.events_path(REPO, "t1", home))
+            assert recs[-1]["event"] == "plan.imported" and recs[-1][S] == made[name], recs[-1]
+            assert recs[-1]["items"] == len(rows)
+            # a made-up parent: its item.added (with the source), never a status event of its own
+            assert [r["event"] for r in recs if r.get("id") in made[name]] == ["item.added"] * len(made[name])
+            ents = m.parse_checklist(data.decode("utf-8"))
+            assert [e["id"] for e in ents if e.get(S)] == made[name]
+            assert all(e["line"] is None and e["mark"] == " " for e in ents if e.get(S))
+            real = [e for e in ents if not e.get(S)]
+            assert all(data.split(b"\n")[e["line"] - 1].rstrip(b"\r").endswith(e["title"].encode()) for e in real)
+            # every made-up parent stands just above the first line that needed it
+            for e in ents:
+                if e.get(S):
+                    nxt = ents[ents.index(e) + 1]
+                    assert nxt["id"].startswith(e["id"] + "."), (e, nxt)
+    # the same lines with their parents written out: ids and titles of the real lines unchanged,
+    # nothing made up, and no "synthesized" in the log or plan.json
+    text = open(os.path.join(fx, "orphans-flat.md"), encoding="utf-8").read()
+    full = (text.replace("- [x] 1.1", "- [ ] 1. Parser\n- [x] 1.1").replace("- [x] 2.1", "- [ ] 2. Renderer\n- [x] 2.1")
+            .replace("- [x] 3.1", "- [ ] 3. Ship\n- [x] 3.1"))
+    a = {e["id"]: e["title"] for e in m.parse_checklist(text) if not e.get(S)}
+    b = {e["id"]: e["title"] for e in m.parse_checklist(full)}
+    assert {k: b[k] for k in a} == a and set(b) - set(a) == {"1", "2", "3"}, (a, b)
+    assert not any(S in e for e in m.parse_checklist(full))
+    home = os.path.join(w, "orphans-full")
+    os.makedirs(home, exist_ok=True)
+    p = os.path.join(home, "full.md")
+    open(p, "w", encoding="utf-8").write(full)
+    fresh(home)
+    plan = m.import_plan(REPO, "t1", p, home=home)
+    assert S not in plan["writer"] and b'"synthesized"' not in log(home)
+    assert b'"synthesized"' not in open(m.plan_path(REPO, "t1", home), "rb").read()
+    assert items(plan)["1"]["status"] == "pending"   # a real parent's status is its own
+    # a repeated number is still refused, and so is a line with the number a parent was made up as
+    refused_text = {
+        open(os.path.join(fx, "orphans-repeat.md"), encoding="utf-8").read(): "line 6: id 2.5.5 twice",
+        "## Progress\n- [ ] 1.1 A\n- [ ] 1. Late parent\n": "line 3: id 1 twice (made up above as the parent of 1.1)",
+        "## Progress\n- [ ] 2.3.1 A\n- [ ] 2.3 Late\n": "line 3: id 2.3 twice (made up above as the parent of 2.3.1)",
+    }
+    for text, detail in refused_text.items():
+        try:
+            m.parse_checklist(text)
+        except m.Refused as e:
+            assert (e.reason, e.detail) == ("bad checklist", detail), str(e)
+        else:
+            raise AssertionError("not refused: " + text)
+    # a deep orphan under a heading: every missing ancestor gets the heading, one present is kept
+    ents = m.parse_checklist("## Progress\n- [ ] 2. Two\n#### Deep   #\n- [ ] 2.3.1 A\n- [ ] 4.1.1 B\n")
+    assert [(e["id"], e["title"], bool(e.get(S))) for e in ents] == [
+        ("2", "Two", False), ("2.3", "Deep", True), ("2.3.1", "A", False), ("4", "Deep", True),
+        ("4.1", "Deep", True), ("4.1.1", "B", False)], ents
+    # headings: only levels 3 to 6 inside the section, never one in a fence, the Progress heading
+    # or a "#tag"; "Group <id>" when none is above
+    ents = m.parse_checklist("## Progress\n```\n### Fenced\n```\n#hashtag\n####### Seven\n- [ ] 5.1 A\n"
+                             "###### Six\n- [ ] 6.1 B\n")
+    assert [(e["id"], e["title"]) for e in ents if e.get(S)] == [("5", "Group 5"), ("6", "Six")], ents
+
+    # derived status: every rule of derived_status, then through the writer
+    D = m.derived_status
+    for kids, st in ((["dropped"], "dropped"), (["dropped", "dropped"], "dropped"),
+                     (["merged", "dropped"], "merged"), (["merged"], "merged"),
+                     (["ready", "merged"], "ready"), (["ready", "dropped"], "ready"), (["ready"], "ready"),
+                     (["ready", "pending"], "working"), (["merged", "pending"], "working"),
+                     (["blocked", "pending"], "working"), (["decision"], "working"),
+                     (["working", "handed_out"], "working"), (["handed_out", "pending"], "handed_out"),
+                     (["handed_out", "dropped"], "handed_out"), (["pending", "dropped"], "pending"),
+                     (["pending"], "pending")):
+        assert D(kids) == st, (kids, D(kids), st)
+    home = os.path.join(w, "orphans-derive")
+    os.makedirs(home, exist_ok=True)
+    p = os.path.join(home, "plan.md")
+    open(p, "w", encoding="utf-8").write("## Progress\n### Stage\n- [ ] 1.1 A\n- [ ] 1.2.1.1 C\n- [ ] 2. Real\n")
+    fresh(home)
+    m.import_plan(REPO, "t1", p, home=home)
+
+    def status(*ids):
+        plan = same(home)   # incremental == a full replay, byte for byte, at every step
+        recs, _ = m.read_events(m.events_path(REPO, "t1", home))
+        assert m.dump_plan(m.replay(recs, "t1")) == m.dump_plan(dict(plan, log=None))
+        it = items(plan)
+        return tuple(it[i]["status"] for i in ids)
+    G = ("1", "1.2", "1.2.1")
+    assert status(*G) == ("pending",) * 3
+    m.set_status(REPO, "t1", "1.2.1.1", "handed_out", chunk="K1", lane=1, home=home)
+    assert status(*G) == ("handed_out",) * 3
+    m.set_status(REPO, "t1", "1.1", "working", home=home)
+    assert status(*G) == ("working", "handed_out", "handed_out")
+    m.set_status(REPO, "t1", "1.2.1.1", "working", home=home)
+    m.set_status(REPO, "t1", "1.2.1.1", "ready", pr=7, sha="abc1234", home=home)
+    assert status(*G) == ("working", "ready", "ready")
+    # add under a made-up parent that is not final: allowed, and the parent goes on from it
+    assert m.add(REPO, "t1", "1.2.1", "D", home=home) == "1.2.1.2"
+    assert status(*G) == ("working", "working", "working")
+    m.set_status(REPO, "t1", "1.2.1.2", "dropped", home=home)
+    assert status(*G) == ("working", "ready", "ready")
+    m.set_status(REPO, "t1", "1.2.1.1", "merged", home=home)
+    assert status(*G) == ("working", "merged", "merged")
+    m.set_status(REPO, "t1", "1.1", "ready", pr=9, sha="def5678", home=home)
+    assert status(*G) == ("ready", "merged", "merged")
+    m.set_status(REPO, "t1", "1.1", "merged", home=home)
+    assert status(*G) == ("merged",) * 3 and status("2") == ("pending",)
+    # every item event on a made-up id is refused (synthesized), whoever writes it
+    for fn, a, kw in ((m.set_status, ("1", "dropped"), {}), (m.set_status, ("1.2.1", "working"), {}),
+                      (m.set_status, ("1", "handed_out"), {"chunk": "K1", "lane": 1}),
+                      (m.emit, ("item.edited",), {"id": "1", "title": "Renamed"}),
+                      (m.emit, ("item.moved",), {"id": "1", "chunk": "K2"}),
+                      (m.emit, ("item.merged",), {"id": "1.2.1", "pr": 3}),
+                      (m.emit, ("pr.merged",), {"id": "1", "pr": 3}),
+                      (m.emit, ("item.added",), {"id": "1", "title": "Again"})):
+        refused("synthesized", fn, REPO, "t1", *a, home=home, **kw)
+    refused("final parent", m.add, REPO, "t1", "1", "E", home=home)   # a final one takes none
+    assert m.add(REPO, "t1", None, "F", deps=["1"], home=home) == "3"   # a dep on one is fine
+    # a log replayed in full from scratch and one gone on from a snapshot agree; a snapshot whose
+    # synthesized names no item is not gone on from
+    m.rebuild(REPO, "t1", home=home)
+    plan = same(home)
+    assert plan["writer"][S] == ["1", "1.2", "1.2.1"]
+    st = m._State.from_plan(dict(plan, writer=dict(plan["writer"], synthesized=["9"])), "t1")
+    assert st is None
+    st = m._State.from_plan(dict(plan, writer=dict(plan["writer"], synthesized="1")), "t1")
+    assert st is None
+    st = m._State.from_plan(plan, "t1")
+    assert st is not None and st.synthesized == {"1", "1.2", "1.2.1"}
+    # replay: a plan.imported naming no item, a bad list or another task's marks nothing; an
+    # event on a made-up id (a hand edit) leaves its status derived
+    recs, _ = m.read_events(m.events_path(REPO, "t1", home))
+    base = [r for r in recs if r["event"] != "plan.imported"]
+    imp = [r for r in recs if r["event"] == "plan.imported"][0]
+    for bad in (["9"], "1", [], [1], ["1", "1"]):
+        p2 = m.replay(base[:4] + [dict(imp, synthesized=bad)], "t1")
+        assert S not in p2["writer"], (bad, p2["writer"])
+    p2 = m.replay(base[:4] + [dict(imp, task="t2")], "t1")
+    assert S not in p2["writer"]
+    hand = dict(recs[-1], event="item.dropped", id="1", key=None)
+    p2 = m.replay(recs + [hand], "t1")
+    assert items(p2)["1"]["status"] == "merged", items(p2)["1"]
+    # a crash after the made-up parent's item.added, before plan.imported: the next writer
+    # finishes the import, the parent made up again with the same id and title
+    home = os.path.join(w, "orphans-crash")
+    os.makedirs(home, exist_ok=True)
+    p = os.path.join(home, "plan.md")
+    open(p, "w", encoding="utf-8").write(open(os.path.join(fx, "orphans-deep.md"), encoding="utf-8").read())
+    fresh(home, plan=p)
+    m.import_plan(REPO, "t1", p, home=home)
+    whole = log(home)
+    lines = whole.split(b"\n")
+    for cut in (1, 2, 3):
+        open(m.events_path(REPO, "t1", home), "wb").write(b"\n".join(lines[:cut]) + b"\n")
+        os.remove(m.plan_path(REPO, "t1", home))
+        plan = m.add(REPO, "t1", None, "After the crash", home=home)
+        plan = same(home)
+        assert [(i["id"], i["status"]) for i in plan["items"] if i["id"] != "5"] == \
+            [(r[0], r[2]) for r in want["orphans-deep"]], plan["items"]
+        assert plan["writer"][S] == made["orphans-deep"]
+    # migrate: the checklist's and a chunk plan's orphans made up, derived, refused by hand
+    def small(plan_text, chunks=()):
+        if os.path.exists(home):
+            shutil.rmtree(home)
+        td = fresh(home, plan=os.path.join(home, "P.md"))
+        open(os.path.join(home, "P.md"), "w", encoding="utf-8").write(plan_text)
+        for k, lane, brief, ptext in chunks:
+            kd = os.path.join(td, "chunks", k)
+            os.makedirs(kd)
+            open(os.path.join(kd, "brief.md"), "w", encoding="utf-8").write(
+                "CHUNK: x\nITEMS:\n" + "".join(b + "\n" for b in brief) + "AREA: x\n")
+            open(os.path.join(kd, "lane-state.md"), "w").write(f"lane: {lane}\nchunk: {k}\n")
+            if ptext is not None:
+                open(os.path.join(kd, "plan.md"), "w", encoding="utf-8").write(ptext)
+        return td
+    home = os.path.join(w, "orphans-mig")
+    for name in want:
+        small(open(os.path.join(fx, name + ".md"), encoding="utf-8").read(),
+              [("K1", "1", [], None)])
+        plan, n = mig(home)
+        assert [(i["id"], i["title"], i["status"]) for i in plan["items"]] == want[name], (name, plan["items"])
+        assert plan["writer"][S] == made[name]
+        recs, _ = m.read_events(m.events_path(REPO, "t1", home))
+        assert recs[-1]["event"] == "plan.imported" and recs[-1][S] == made[name]
+        assert all(r["migrated"] is True for r in recs)
+        assert [r["event"] for r in recs if r.get("id") in made[name]] == ["item.added"] * len(made[name])
+        assert same(home) == plan and mig(home)[1] == 0
+        refused("synthesized", m.set_status, REPO, "t1", made[name][0], "dropped", home=home)
+    # a chunk plan with an orphan, under the one item its brief names; a brief naming a made-up one
+    small("## Progress\n- [~] 1 A\n- [ ] 2.1 B\n",
+          [("K1", "1", ["- [~] 1 A"], "## Progress\n- [x] 2.1 orphan step\n- [ ] 2.2 next\n"),
+           ("K2", "2", ["- [ ] Group 2"], None)])
+    plan, _ = mig(home)
+    it = items(plan)
+    assert [(i, it[i]["status"]) for i in ("1", "1.2", "1.2.1", "1.2.2", "2", "2.1")] == [
+        ("1", "handed_out"), ("1.2", "working"), ("1.2.1", "merged"), ("1.2.2", "pending"), ("2", "pending"), ("2.1", "pending")], it
+    assert plan["writer"][S] == ["1.2", "2"] and it["2"]["chunk"] is None, (plan["writer"], it["2"])
+    recs, _ = m.read_events(m.events_path(REPO, "t1", home))
+    assert [r["event"] for r in recs if r.get("id") in ("1.2", "2")] == ["item.added"] * 2, recs
+    assert same(home) == plan
+    # a brief names a line, never a made-up parent: a heading a line repeats is no second match
+    small("## Progress\n### Alpha\n- [ ] 2.1 B\n- [~] Alpha\n", [("K1", "1", ["- [~] Alpha"], None)])
+    it = items(mig(home)[0])
+    assert (it["2"]["title"], it["3"]["title"], it["3"]["chunk"], it["2"]["chunk"]) == ("Alpha", "Alpha", "K1", None), it
+    # a lane state's slug names a line, never a made-up parent whose title (a heading) holds it
+    for slug, want_st in (("layout", ("pending", "pending", "pending")), ("colors", ("working", "working", "pending"))):
+        td = small("## Progress\n- [~] 1 A\n",
+                   [("K1", "1", ["- [~] 1 A"], "## Progress\n### colors and layout\n- [ ] 1.1 colors pass\n- [ ] 1.2 grid and flow\n")])
+        open(os.path.join(td, "chunks", "K1", "lane-state.md"), "a").write(f"slug: {slug}\nstatus: WORKING\n")
+        it = items(mig(home)[0])
+        assert (it["1.1"]["title"], it["1.1.1"]["title"]) == ("colors and layout", "colors pass"), it
+        assert tuple(it[i]["status"] for i in ("1.1", "1.1.1", "1.1.2")) == want_st, (slug, it)
+        assert same(home)["writer"][S] == ["1.1"]
 elif check == "import-later":   # <fixtures dir> <work dir>: a checklist after an import of nothing
     fx, w = args
     home = os.path.join(w, "later")
@@ -2267,15 +2521,16 @@ elif check == "migrate-rules":   # <fixture dir> <work dir>: refusals, matching 
     def nothing(td):
         assert not os.path.exists(os.path.join(td, "events.jsonl")), "a refusal wrote a log"
         assert not os.path.exists(os.path.join(td, "plan.json")), "a refusal wrote plan.json"
-    td = small("## Progress\n- [~] 1 A\n", [("K1", "1", ["- [~] 1 A"], "## Progress\n- [ ] 2.1 orphan\n")])
+    td = small("## Progress\n- [~] 1 A\n", [("K1", "1", ["- [~] 1 A"],
+                                               "## Progress\n- [ ] 2.1 orphan\n- [ ] 2. late parent\n")])
     try:
         mig(home)
     except m.Refused as e:
-        assert e.reason == "bad checklist" and e.detail.startswith("K1/plan.md: line 2"), str(e)
+        assert e.reason == "bad checklist" and e.detail.startswith("K1/plan.md: line 3: id 2 twice"), str(e)
     else:
         raise AssertionError("a chunk plan the import cannot read was migrated")
     nothing(td)
-    td = small("## Progress\n- [ ] 2.1 orphan\n", [("K1", "1", [], None)])
+    td = small("## Progress\n- [ ] 2.1 orphan\n- [ ] 2. late parent\n", [("K1", "1", [], None)])
     refused("bad checklist", mig, home)
     refused("needs migration", m.add, REPO, "t1", None, "X", home=home)
     nothing(td)
@@ -2441,6 +2696,7 @@ mkdir -p "$T/w"
 t import-fixtures 0 "OK import-fixtures" -- "${W[@]}" import-fixtures "$FX/checklists" "$T/w"
 t import-later 0 "OK import-later" -- "${W[@]}" import-later "$FX/checklists" "$T/w"
 t import-crash 0 "OK import-crash" -- "${W[@]}" import-crash "$FX/checklists" "$T/w"
+t orphans 0 "OK orphans" -- "${W[@]}" orphans "$FX/checklists" "$T/w"
 t auto-import 0 "OK auto-import" -- "${W[@]}" auto-import "$FX/checklists" "$T/w"
 t add-rules 0 "OK add-rules" -- "${W[@]}" add-rules "$T/w"
 t table 0 "OK table" -- "${W[@]}" table "$T/w"

@@ -1,0 +1,158 @@
+{
+  "applied": 14,
+  "chunks": {},
+  "events": 14,
+  "ignored": 0,
+  "imported_at": "2026-12-01T09:00:00Z",
+  "items": [
+    {
+      "added_at": "2026-12-01T09:00:00Z",
+      "added_by": "local_mgr",
+      "chunk": null,
+      "deps": [],
+      "id": "1",
+      "lane": null,
+      "owner": null,
+      "parent": null,
+      "pr": null,
+      "sha": null,
+      "status": "merged",
+      "title": "0.1 Toolchain (a zero part is not an id: the next free id)"
+    },
+    {
+      "added_at": "2026-12-01T09:00:00Z",
+      "added_by": "local_mgr",
+      "chunk": null,
+      "deps": [],
+      "id": "1.1",
+      "lane": null,
+      "owner": null,
+      "parent": "1",
+      "pr": null,
+      "sha": null,
+      "status": "handed_out",
+      "title": "Fix one, under the item above"
+    },
+    {
+      "added_at": "2026-12-01T09:00:00Z",
+      "added_by": "local_mgr",
+      "chunk": null,
+      "deps": [],
+      "id": "1.2",
+      "lane": null,
+      "owner": null,
+      "parent": "1",
+      "pr": null,
+      "sha": null,
+      "status": "pending",
+      "title": "Fix two"
+    },
+    {
+      "added_at": "2026-12-01T09:00:00Z",
+      "added_by": "local_mgr",
+      "chunk": null,
+      "deps": [],
+      "id": "2",
+      "lane": null,
+      "owner": null,
+      "parent": null,
+      "pr": null,
+      "sha": null,
+      "status": "working",
+      "title": "Stage 2 \u2014 Redesign"
+    },
+    {
+      "added_at": "2026-12-01T09:00:00Z",
+      "added_by": "local_mgr",
+      "chunk": null,
+      "deps": [],
+      "id": "2.1",
+      "lane": null,
+      "owner": null,
+      "parent": "2",
+      "pr": null,
+      "sha": null,
+      "status": "merged",
+      "title": "Layout"
+    },
+    {
+      "added_at": "2026-12-01T09:00:00Z",
+      "added_by": "local_mgr",
+      "chunk": null,
+      "deps": [],
+      "id": "2.2",
+      "lane": null,
+      "owner": null,
+      "parent": "2",
+      "pr": null,
+      "sha": null,
+      "status": "ready",
+      "title": "Colours"
+    },
+    {
+      "added_at": "2026-12-01T09:00:00Z",
+      "added_by": "local_mgr",
+      "chunk": null,
+      "deps": [],
+      "id": "2.3",
+      "lane": null,
+      "owner": null,
+      "parent": "2",
+      "pr": null,
+      "sha": null,
+      "status": "pending",
+      "title": "Icons"
+    },
+    {
+      "added_at": "2026-12-01T09:00:00Z",
+      "added_by": "local_mgr",
+      "chunk": null,
+      "deps": [],
+      "id": "3",
+      "lane": null,
+      "owner": null,
+      "parent": null,
+      "pr": null,
+      "sha": null,
+      "status": "pending",
+      "title": "Group 3"
+    },
+    {
+      "added_at": "2026-12-01T09:00:00Z",
+      "added_by": "local_mgr",
+      "chunk": null,
+      "deps": [],
+      "id": "3.1",
+      "lane": null,
+      "owner": null,
+      "parent": "3",
+      "pr": null,
+      "sha": null,
+      "status": "pending",
+      "title": "After an empty heading"
+    }
+  ],
+  "keys": [],
+  "log": {
+    "offset": 2494,
+    "plan": "11c340182dc74c3f60da7ed8d3421c2c2c820832bd3fb6ce9f2285891ab05116",
+    "rules": 1,
+    "segment": 0,
+    "tail": "2798774c03881b7aeb4da88dd13cc80dd008cfa7c85aab7e09a95c9763573106"
+  },
+  "schema": 1,
+  "task": "t1",
+  "unknown": 0,
+  "writer": {
+    "attempts": {},
+    "imported_source": "orphans-stages.md",
+    "started": [
+      "2.2"
+    ],
+    "synthesized": [
+      "2",
+      "3"
+    ],
+    "unfinished_import": []
+  }
+}
