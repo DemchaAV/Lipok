@@ -7,9 +7,10 @@ splits it into chunks that never touch the same files, runs each chunk in its ow
 with a worker session, and brings you only what needs a human: the cut to approve, decisions to
 answer, and pull requests to merge. Nothing is merged without you.
 
-> **Status — 1.0.0.** One lane is proven on a real project (a chunk of six pull requests, all
-> merged by hand). Several lanes in parallel are implemented and tested, but have not run on a real
-> project yet. Developed on Windows with Git Bash; macOS and Linux are untested.
+> **Status — 1.1.0.** One lane is proven on a real project, and two lanes in parallel built this
+> release's resource hub (30 pull requests across two tasks). The resource hub is off for a
+> repository until its `hub.json` turns it on. Developed on Windows with Git Bash; CI runs on
+> Ubuntu and Windows; macOS is untested.
 
 Lipok is a set of Claude Code skills plus a few scripts. There is no server and no daemon: sessions
 talk to each other with one-line messages, and the state lives in plain files under `~/.lipok`.
