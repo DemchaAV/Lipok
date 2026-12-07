@@ -139,6 +139,15 @@ that these phrases go to the Manager session (name it), and stop.
         tree changed during the run) → find what touched it, then run it again;
       - verdict `FAIL`, `TIMEOUT` or `RESULT MISMATCH` → `$A bump`, an executor with the failing
         steps from `gate.txt`, or the verdict and its cause, as its `KNOWN:`.
+
+      The gate is never wrapped in `hub run`: `gate-run` already holds the profile's
+      `gate_resources` and writes the record `verify-pr` reads. When the profile's `gate` itself
+      calls `hub run` (a repository with a hub.json may), that job's `resources` must share no lock
+      with `gate_resources`, and its `--out` must not be `gate-run`'s `<out>` (a job named `gate`
+      writes `<out>/gate.txt`, the file `gate-run` writes): `gate-run` holds those locks, and the
+      job's inner `lock run` would wait on them for ever. Before the chunk's first gate, compare
+      the two lists; a shared lock or a shared folder → `BLOCKED` upward with both (the fix is the
+      profile's or the hub.json's, the user's), never a gate run and never a broken lock.
    2. **CI**, read once (SKILL.md, "CI"): `gh pr checks <n> --repo <repo>`. Write the counts into
       the report's `CI:`.
    3. The item profile needs a CI artifact that is not ready yet → arm the PR watch (step 5),
