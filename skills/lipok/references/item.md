@@ -189,14 +189,15 @@ when it has none), a long build or test run — the owning modules' tests, an it
 anything that takes minutes — goes through `hub run`, as the hub.json job that runs it:
 
 ```bash
-$A hub run --repo <repo> --job <job> --out <work>/<slug>/hub [-- <cmd...>]
+$A hub run --repo <repo> --job <job> --out $ITEM/hub [-- <cmd...>]
 ```
 
 `-- <cmd...>` runs your own command under that job's class, locks and limits. `hub run` waits for
-the machine and for the job's `resources` by itself, writes the output to `<out>/<job>.txt`, and
-exits 0 for `PASS`, 4 for `FAIL`, 5 for `TIMEOUT`, 6 for `KILLED`. A code is not enough: 4 is
-also `CONFIG FAIL`, `REFUSED` or `RESULT MISMATCH`, and 3 is `NO HUB CONFIG` or `NO JOB`, so the
-last line decides what happened. Run it in the background when the wait may be long. A refusal
+the job's `resources` by itself (and for the machine when hub.json has `"schedule": true`), writes
+the output to `<out>/<job>.txt`, and exits 0 for `PASS`, 4 for `FAIL`, 5 for `TIMEOUT`, 6 for
+`KILLED`. A code is not enough: 4 is also `CONFIG FAIL`, `REFUSED` or `RESULT MISMATCH`, and 3 is
+`NO HUB CONFIG` or `NO JOB`, so read the stderr line `HUB RUN <verdict> exit=<code>` (a refusal's
+last line names it). Run it in the background when the wait may be long. A refusal
 (`CONFIG FAIL`, `REFUSED`, `NO JOB`) is not your change's failure: say it in the report and run
 the command as before. Its locks are its own (holder `hub/<job id>`): never call it inside a
 `lock run` or a `lock acquire` hold on any of the job's `resources` — it would wait on your lock

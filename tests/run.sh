@@ -1060,9 +1060,9 @@ for f in gate_resources gate_timeout_min gate_probes gate_vars gate_cleanup gate
   ok "phrase-profile-$f" grep -qF "| \`$f\` |" "$RF/project-profile.md"
 done
 ok phrase-profile-resources has 'executors take them with `lipok.py lock run`' "$RF/project-profile.md"
-# with a hub.json, long builds go through hub run; the last line, not the code, says what happened
-ok phrase-hub-last-line has 'so the last line decides what happened' "$RF/item.md"
-ok phrase-hub-run-cmd has '$A hub run --repo <repo> --job <job> --out <work>/<slug>/hub [-- <cmd...>]' "$RF/item.md"
+# with a hub.json, long builds go through hub run; the stderr verdict line, not the code, says what happened
+ok phrase-hub-last-line has 'so read the stderr line `HUB RUN <verdict> exit=<code>` (a refusal'"'"'s last line names it)' "$RF/item.md"
+ok phrase-hub-run-cmd has '$A hub run --repo <repo> --job <job> --out $ITEM/hub [-- <cmd...>]' "$RF/item.md"
 ok phrase-hub-when has '`$A hub config-check --repo <repo>` exits 3, `NO HUB CONFIG`' "$RF/item.md"
 ok phrase-hub-refusal has 'A refusal (`CONFIG FAIL`, `REFUSED`, `NO JOB`) is not your change'"'"'s failure' "$RF/item.md"
 ok phrase-hub-no-nest has 'never call it inside a `lock run` or a `lock acquire` hold on any of the job'"'"'s `resources`' "$RF/item.md"
@@ -1076,12 +1076,15 @@ gate_hub_overlap() {
 }
 ok phrase-gate-hub-overlap gate_hub_overlap
 ok phrase-skill-hub-run has 'long builds go through `hub run`' "$RF/../SKILL.md"
-# the exit codes, output path and holder the rule quotes are the ones lipok_hub.py documents and uses
+# the exit codes, verdict line, waits, output path and holder the rule quotes are the ones lipok_hub.py documents and uses
 hub_exit_codes() {
   local hub="$RF/../scripts/lipok_hub.py"
   has 'exits 0 for `PASS`, 4 for `FAIL`, 5 for `TIMEOUT`, 6 for `KILLED`' "$RF/item.md" &&
   has '4 is also `CONFIG FAIL`, `REFUSED` or `RESULT MISMATCH`, and 3 is `NO HUB CONFIG` or `NO JOB`' "$RF/item.md" &&
   has '(holder `hub/<job id>`)' "$RF/item.md" && has 'writes the output to `<out>/<job>.txt`' "$RF/item.md" &&
+  has 'waits for the job'"'"'s `resources` by itself (and for the machine when hub.json has `"schedule": true`)' "$RF/item.md" &&
+  has 'hub run'"'"'s own summary on stderr is `HUB RUN <verdict> exit=<code>' "$hub" &&
+  has 'Without `"schedule": true` in hub.json it is record-only: no admission, no budget, no queue - it never waits for the machine (only for the job'"'"'s own locks' "$hub" &&
   has 'Exit code: 0 PASS, 4 FAIL or RESULT MISMATCH, 5 TIMEOUT, 6 KILLED' "$hub" &&
   has 'RUN_EXIT = {"PASS": 0, "FAIL": 4, "RESULT MISMATCH": 4, "TIMEOUT": 5, "KILLED": 6}' "$hub" &&
   has '`NO HUB CONFIG <path>` (exit 3); `NO JOB <job> ...` (exit 3); a hub.json that fails config-check is refused with its reasons, last line `CONFIG FAIL <reasons>` (exit 4); a job whose backend this machine does not run is REFUSED (exit 4)' "$hub" &&
