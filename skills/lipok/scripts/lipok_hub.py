@@ -1,9 +1,8 @@
 """lipok_hub.py - the resource hub's command line. Run with `python -I lipok_hub.py <command> ...`.
 
-Status: every command but `report` is built (`run` without --sha-check and --dirty, which are a
-usage error); `report` prints `NOT IMPLEMENTED hub report` and exits 2 until it is built. The table
-is the contract of docs/resource-hub/architecture.md, "CLI"; it is meant to be reached as
-`lipok.py hub <command>` once that entry exists.
+Status: every command is built (`run` without --sha-check and --dirty, which are a usage error);
+`report` is lipok_hub_report.py beside this file (cmd_report). The table is the contract of
+docs/resource-hub/architecture.md, "CLI"; every command is also `lipok.py hub <command>`.
 
 Commands (a machine-readable result comes with --json; the last line is the one to read):
   run      --repo R --job J [--out DIR] [--priority P] [--sha-check|--dirty] [-- cmd...]
@@ -22,8 +21,10 @@ Commands (a machine-readable result comes with --json; the last line is the one 
                                    job (architecture sections 1 and 2)
   why      <job|reservation>       why a job waits, or who holds what it needs (and <lock>)
   sample   [--processes] [--gpu]   one machine sample
-  report   [--since T] [--html FILE]
-                                   history per job and class
+  report   --html --out FILE [--days N] [--json]
+                                   the hub's report page from the ledger, history and samples
+                                   (lipok_hub_report.py: its arguments, output, last line and
+                                   exit code; at least one of --html and --json)
   mcp      [--json]                agent sessions, their MCP servers, duplicates, orphans
   reap     [--dry-run] [--json]    end ledger entries whose owner is gone, with proof
   config-check --repo R [--json]   check a repository's hub.json, and machine.json when present
@@ -5894,10 +5895,33 @@ def cmd_reap(args):
     return 0
 
 
+def cmd_report(args):
+    """`hub report ...` is `lipok_hub_report.py ...`: the module beside this file, loaded by
+    absolute path (`python -I` leaves this folder off sys.path), gets the arguments unchanged,
+    and its main's result is returned as it is - its output, last line and exit code are the
+    report's own. In process, not a child: nothing to quote and no second interpreter. The report
+    loads its own copy of this file for CLASSES (its load_hub, under the name lipok_hub, never
+    registered), so this file's main does not run again and nothing recurses. No bytecode is
+    written beside it, as the report's load_hub writes none for this file."""
+    import importlib.util
+    path = pathlib.Path(__file__).resolve().parent / "lipok_hub_report.py"
+    keep = sys.dont_write_bytecode
+    try:
+        sys.dont_write_bytecode = True
+        spec = importlib.util.spec_from_file_location("lipok_hub_report", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+    except Exception as e:   # missing, or any failure of its module code: the file is not usable
+        raise Broken(f"ERROR cannot load {path}: {type(e).__name__}: {e}")
+    finally:
+        sys.dont_write_bytecode = keep
+    return mod.main(["lipok_hub_report.py", *args])
+
+
 IMPLEMENTED = {"ci": cmd_ci, "run": cmd_run, "sample": cmd_sample, "mcp": cmd_mcp, "status": cmd_status,
                "why": cmd_why, "config-check": cmd_config_check, "reserve": cmd_reserve,
                "release": cmd_release, "heartbeat": cmd_heartbeat, "reap": cmd_reap,
-               "publish-status": cmd_publish_status}
+               "publish-status": cmd_publish_status, "report": cmd_report}
 
 
 def main(argv):
@@ -5913,12 +5937,8 @@ def main(argv):
         print(__doc__)
         print(f"USAGE unknown hub command: {argv[1]}")
         return 2
-    run = IMPLEMENTED.get(argv[1])
-    if run is None:
-        print(f"NOT IMPLEMENTED hub {argv[1]}")
-        return 2
     try:
-        return run(list(argv[2:]))
+        return IMPLEMENTED[argv[1]](list(argv[2:]))
     except Usage as e:
         print(f"USAGE {e}")
         return 2

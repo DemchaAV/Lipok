@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
-# Tests for lipok_hub.py: the command table, the stubs of the commands not built yet, `hub sample`,
-# `hub mcp` and `hub status --unmanaged/--orphans` (live on the running OS, plus fixtures and a
-# fake docker for the parts CI cannot reach), `hub why <lock>` on lock folders in the temp
-# LIPOK_HOME, `hub config-check` with load_job on hub.json and machine.json files there, `hub run`
+# Tests for lipok_hub.py: the command table, `hub report`'s forward to lipok_hub_report.py,
+# `hub sample`, `hub mcp` and `hub status --unmanaged/--orphans` (live on the running OS, plus
+# fixtures and a fake docker for the parts CI cannot reach), `hub why <lock>` on lock folders
+# in the temp LIPOK_HOME, `hub config-check` with load_job on hub.json and machine.json files there, `hub run`
 # record-only and under admission ("schedule": true): budget, bench, guard, queue, crash recovery,
 # admit.lock takeover, concurrent runs; the line (backfill, starvation, --priority), hub why for
 # jobs and reservations, hub status from the ledger, hub reap, reserve/release/heartbeat; CI
@@ -10,6 +10,7 @@
 # gate-run records with a fake gh; the retry rule of a hub.json with ci (infra_failures, one re-run);
 # queue-aware deferral (ci.defer_after_min: the wait estimate and the cloud offer).
 # Usage: bash tests/hub.sh <path to lipok_hub.py> <empty test dir>
+# (on Windows the test dir in drive-letter form, `cygpath -m`: paths the scripts print compare to it)
 set -u
 PY="$1"; T="$2"
 export LIPOK_HOME="$T/home"; mkdir -p "$LIPOK_HOME" "$T/alone"   # never the real ~/.lipok
@@ -25,15 +26,47 @@ cp "$PY" "$T/alone/lipok_hub.py"
 mkdir -p "$T/a b"; cp "$PY" "$T/a b/lipok_hub.py"
 cp "$(dirname "$PY")/lipok_runner.py" "$T/a b/lipok_runner.py"   # hub why loads it from its own folder
 cp "$(dirname "$PY")/lipok.py" "$T/a b/lipok.py"   # hub run reuses gate-run's helpers and lock run
+cp "$(dirname "$PY")/lipok_hub_report.py" "$T/a b/lipok_hub_report.py"   # hub report forwards to it
 H=(python -I "$T/a b/lipok_hub.py")
 
 # The table of docs/resource-hub/architecture.md, "CLI".
 CMDS="run reserve release heartbeat status why sample report mcp reap config-check ci publish-status"
-STUBS="report"
-for c in $STUBS; do
-  t "stub-$c" 2 "NOT IMPLEMENTED hub $c" -- "${H[@]}" "$c"
-  t "stub-$c-args" 2 "NOT IMPLEMENTED hub $c" -- "${H[@]}" "$c" --repo o/r --json
+# hub report is lipok_hub_report.py beside it: the arguments unchanged, the report's output, last
+# line and exit code (its content is tests/hub_report.sh's). Each case has a LIPOK_HOME of its own;
+# rp reads \ in the last line as / (a Windows path), so REPORT's path compares as written.
+rp() { # rp <name> <expected exit> <expected last line, or a glob when it holds *> <home> -- cmd...
+  local name="$1" ex="$2" want="$3" home="$4" o c l ok=; shift 5
+  o=$(LIPOK_HOME="$home" "$@" 2>&1); c=$?
+  l=$(printf '%s\n' "$o" | tail -1 | tr -d '\r' | tr '\\' '/')
+  case "$want" in *'*'*) [[ "$l" == $want ]] && ok=1;; *) [ "$l" = "$want" ] && ok=1;; esac
+  if [ "$c" = "$ex" ] && [ -n "$ok" ]; then PASS=$((PASS+1)); else FAIL=$((FAIL+1)); echo "FAIL $name: rc=$c out=$o"; fi
+}
+RU="USAGE lipok_hub_report.py --html --out FILE [--days N] [--json]"
+RE="$T/rep-empty"; RH="$T/rep-home"; mkdir -p "$RE" "$RH" "$T/rep"
+LIPOK_HOME="$RH" "${H[@]}" sample >/dev/null 2>&1   # one sample: something to report
+for via in hub lipok; do
+  if [ $via = hub ]; then V=("${H[@]}" report); else V=(python -I "$T/a b/lipok.py" hub report); fi
+  rm -f "$T/rep/$via.html"
+  rp "report-$via-usage" 2 "$RU" "$RH" -- "${V[@]}"
+  rp "report-$via-usage-args" 2 "$RU" "$RH" -- "${V[@]}" --repo o/r --json
+  rp "report-$via-days" 2 "$RU" "$RH" -- "${V[@]}" --json --days 0
+  rp "report-$via-help" 0 "*" "$RH" -- "${V[@]}" --help
+  t "report-$via-help-doc" 0 "" -- sh -c "LIPOK_HOME='$RH' \"\$@\" --help | head -1 | grep -q '^lipok_hub_report.py - '" _ "${V[@]}"
+  rp "report-$via-empty" 3 "NOTHING TO REPORT no ledger entry, history line or sample in the last 30 days under *" "$RE" -- "${V[@]}" --html --out "$T/rep/$via.html"
+  t "report-$via-empty-no-page" 1 "" -- test -e "$T/rep/$via.html"
+  rp "report-$via-page" 0 "REPORT $T/rep/$via.html" "$RH" -- "${V[@]}" --html --out "$T/rep/$via.html" --days 2
+  t "report-$via-page-html" 0 "" -- sh -c "head -c 15 '$T/rep/$via.html' | grep -qi '^<!doctype html>'"
+  rp "report-$via-json" 0 '{"schema":1,*' "$RH" -- "${V[@]}" --json --days=3
+  t "report-$via-json-days" 0 "OK" -- sh -c "LIPOK_HOME='$RH' \"\$@\" --json --days=3 | tail -1 | python -I -c \"import json,sys; r=json.load(sys.stdin); assert r['days'] == 3, r; print('OK')\"" _ "${V[@]}"
+  rp "report-$via-in-hub" 4 "REFUSED --out *" "$RH" -- "${V[@]}" --html --out "$RH/hub/page.html"
+  t "report-$via-in-hub-no-page" 1 "" -- test -e "$RH/hub/page.html"
 done
+t report-no-bytecode 0 "" -- sh -c "! ls -A '$T/a b/__pycache__' 2>/dev/null | grep -q '^lipok_hub_report'"
+# without lipok_hub_report.py beside it ("alone" holds lipok_hub.py only): said, exit 1
+rp report-missing 1 "ERROR cannot load *lipok_hub_report.py: FileNotFoundError: *" "$RH" -- python -I "$T/alone/lipok_hub.py" report --json
+t report-missing-no-module 0 "" -- test ! -e "$T/alone/lipok_hub_report.py"
+# the docstring's table line is the module's own usage, and no command is left a stub
+t report-doc 0 "OK" -- python -I -c "import ast,sys; d=ast.get_docstring(ast.parse(open(sys.argv[1],encoding='utf-8').read())); r=open(sys.argv[2],encoding='utf-8').read(); u='--html --out FILE [--days N] [--json]'; assert '\n  report   '+u+'\n' in d and 'lipok_hub_report.py '+u in r and 'NOT IMPLEMENTED' not in d, d[:400]; print('OK')" "$PY" "$(dirname "$PY")/lipok_hub_report.py"
 t no-command 2 "USAGE lipok_hub.py <command> ..." -- "${H[@]}"
 t unknown 2 "USAGE unknown hub command: frob" -- "${H[@]}" frob
 t prefix-is-unknown 2 "USAGE unknown hub command: config" -- "${H[@]}" config
@@ -75,6 +108,7 @@ if check == "import":
     assert not any(k.startswith("lipok") and k != "lipok_hub" for k in sys.modules), sorted(sys.modules)
 elif check == "table":
     assert list(m.COMMANDS) == expected, (list(m.COMMANDS), expected)
+    assert sorted(m.IMPLEMENTED) == sorted(expected), sorted(m.IMPLEMENTED)   # main has no stub path
     for c in expected:
         assert ("\n  " + c + " ") in m.__doc__, "the docstring does not list " + c
     status = [l for l in m.__doc__.splitlines() if l.startswith("  status ")]
