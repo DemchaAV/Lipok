@@ -94,7 +94,7 @@ any of the five item fields of the rule below may ride on any item event.
 |---|---|---|---|---|
 | `task.created` | a task is created | `title` | — | history |
 | `task.closed` | a task is closed | — | — | history |
-| `plan.imported` | a plan's import is complete (after its items' `item.added` lines) | `source`, `items` | — | sets `imported_at` |
+| `plan.imported` | a plan's import is complete (after its items' `item.added` lines) | `items`, `source` (null when `items` is 0) | — | sets `imported_at` |
 | `item.added` | an item gets its id | **`id`**, **`title`** | `parent`, `deps`, `chunk`, `lane`, `owner` | adds the item, `pending` |
 | `item.moved` | an item changes chunk or lane | **`id`**, `chunk` or `lane` | the other, `owner` | status unchanged |
 | `item.handed_out` | an item is handed to a lane | **`id`**, `chunk`, `lane` | `owner` | `handed_out` |
@@ -121,8 +121,8 @@ each of `chunk`, `lane`, `owner`, `pr` and `sha` the event carries with a value 
 one it does not carry, or carries as null, leaves the item's as it was. `item.started` without
 an `owner` makes the event's `session` the owner — unless it is migrated (`migrated: true`):
 the session that migrates a task is not the owner, and the owner stays as it was. Every one of
-those five fields an event
-carries is type-checked first, and one of the wrong type rejects the whole event.
+those five fields an event carries is type-checked first, and one of the wrong type rejects the
+whole event.
 
 There is no generic event (such as a raw "line received"): the log records changes of the task's
 state, and a message's text (a worker's `PLAN`, a report) stays in the files that hold it today.
@@ -156,18 +156,20 @@ replays, and the last event wins.
 
 - **A merge is a fact**: `item.merged` (or `pr.merged` with the id) is allowed from every status
   that is not final, since a PR can be merged before it was verified (or delivered an item that
-  was still `pending`).
+  was still `pending`). A PR merged for a `dropped` item is booked as `pr.merged` without an
+  `id`: the item stays `dropped`, and the merge is history.
 - The table governs status only. Any of the five item fields may ride on any allowed item event
   (the field rule above); `item.moved` is the event for a change of chunk or lane alone.
 - **A `pending` item is not blocked** or waiting on a decision: nobody works on it yet (an
-  unmerged dep is computed from `deps`, not a status). So every `blocked` or `decision` item a
-  writer made has been handed out and has its chunk and lane.
-- **`item.answered` sets `working`**, whatever the status was before; the writer writes it for a
-  `blocked` or `decision` item that has been **started** — the log holds an `item.started` with
-  its id (migrated or not), or a migrated `item.ready`, `item.blocked` or `item.decision` for it
-  (the migration cannot tell whether such an item started, and it may lack the chunk and lane a
-  hand-out needs). One that has not been started is answered with `item.handed_out` to its
-  current chunk and lane.
+  unmerged dep is computed from `deps`, not a status). So every `blocked` or `decision` item has
+  been handed out or started; its chunk and lane may still be unknown (an item started without
+  a hand-out, a migrated one).
+- **`item.answered` sets `working`**, whatever the status was before. The writer writes it for a
+  `blocked` or `decision` item that is **started** — the log holds an `item.started` with its id
+  (migrated or not) after the item's last `item.handed_out`, or a migrated `item.ready`,
+  `item.blocked` or `item.decision` for it (the migration cannot tell whether such an item
+  started) — and for one whose chunk or lane is unknown. Any other (handed out and not started
+  since) is answered with `item.handed_out` to its current chunk and lane.
 - **No re-open.** `merged` and `dropped` are final. Work that has to happen again (a regression,
   a follow-up, a dropped item brought back) is a new item: `item.added` with the next free id,
   which may name the old one in `deps` when it is merged. There is no return to `pending`.
@@ -186,12 +188,17 @@ replays, and the last event wins.
 
 **An import ends with `plan.imported`.** The writer that creates a task imports its plan under
 the plan's lock: the items' `item.added` lines first, then `plan.imported` with their count
-(`items: 0` when the task has no plan yet), before any other plan-changing event. So a log
+(`items: 0` and `source: null` when the task has no plan yet), before any other plan-changing
+event. A later import (a plan added to a task created without one, or a second checklist) adds
+its items and another `plan.imported`; `imported_at` is the last one's. So a log
 holding a `plan.imported` holds its whole import. A log without one — missing, holding history
 events only (say the `session.*` lines of a session registered first), or holding the first
 `item.added` lines of an import whose writer died — is **not imported yet**: every writer of a
 plan-changing event checks this under the plan's lock and finishes the import first, appending
-the items replay does not have yet and then `plan.imported`. Lines already in the log stay.
+the items replay does not have yet and then `plan.imported`. Lines already in the log stay. It
+finishes from the same source; when that source is gone or no longer holds the items already
+added (their ids and titles), the writer stops with an error and changes nothing, for a person
+to decide.
 
 **Migration** is that import for a task that ran before its log existed: for each item, in id
 order (a parent before its children), its `item.added` and, when it is past `pending`, **one**
@@ -202,9 +209,9 @@ an item replay has is not added again, and one whose status event is missing get
 events are exempt from every writer rule of this section (the table, the next-id rule, the
 refusals) and from the required fields: they carry what the migration read (`chunk`, `lane`,
 `owner`, `pr`, `sha`) and leave out what it cannot know, never an invented value (a migrated
-`item.started` without an `owner` leaves the owner unknown). In the snapshot, `added_at` and `imported_at` of a migrated task are the
-migration's time, not the item's: `plan.json` does not mark migrated items, and a reader that
-needs to tell reads the log.
+`item.started` without an `owner` leaves the owner unknown). In the snapshot, `added_at` and
+`imported_at` of a migrated task are the migration's time, not the item's: `plan.json` does not
+mark migrated items, and a reader that needs to tell reads the log.
 
 ## The plan (`plan.json`)
 
@@ -240,7 +247,8 @@ the same lock.)
   `dropped`.
 - `chunks`: each chunk a `chunk.*` event named, with its `lane` and `status` (`handed_out` or
   `done`).
-- `events`: the records replayed; `applied`: the plan-changing events that changed it;
+- `events`: the records replayed; `applied`: the plan-changing events that applied (one that
+  sets what was already there counts too);
   `ignored`: the plan-changing events that could not apply; `unknown`: the events of a plan
   family (`plan.`, `item.`, `chunk.`) whose name this reader does not know, whatever task it
   names (it is counted before any other check: it says what this reader cannot read). History
@@ -268,11 +276,12 @@ the same lock.)
   transitions (the writer does, above). The last event wins.
 - **An event that cannot apply is skipped and counted in `ignored`, never fatal:** an item event
   (`pr.merged` with an `id` included) whose `id` is not an item id, or names one no `item.added`
-  has added; an `item.added` for an id already added, without a title,
-  for a sub-item whose parent is not there, or whose `parent` field contradicts its id; a field
-  of the wrong type (a `pr` that is not a positive integer, `deps` that is not a list of ids, …),
-  which rejects the whole event; an event without a string `task`, or of another task than the
-  plan's.
+  has added; an `item.added` for an id already added, without a title, for a sub-item whose
+  parent is not there, whose `parent` field contradicts its id, or whose `deps` is not a list of
+  ids; a field of the five-field rule of the wrong type (a `pr` that is not a positive integer,
+  a `lane` that is a negative number, …) on any item event, which rejects the whole event (a
+  field outside those five is checked on no other event: `deps` on `item.ready` is passed
+  over); an event without a string `task`, or of another task than the plan's.
 - Replay does not check that `deps` name items that exist or form no cycle: the writer that adds
   an item checks that.
 - **Deterministic.** The same log gives the same `plan.json`, byte for byte: nothing in it
@@ -366,7 +375,7 @@ Standard library only; it imports nothing from `lipok.py` and loads on its own.
 | `sessions_dir(home=None)`, `session_path(id, home=None)` | `<home>/sessions`, `<home>/sessions/<id>.json`; `ValueError` for an id the Sessions rules refuse |
 | `append_line(path, line)` | `None`; one write as above; `ValueError` for a newline, a carriage return or more than 4096 bytes; `OSError` for a failed or short write |
 | `read_events(path)` | `(records, stats)`: the schema-1 records in file order; `stats` = `{"lines", "records", "blank", "invalid", "other_schema", "torn"}`. `OSError` other than a missing file propagates |
-| `replay(records, task)` | the plan of `task` (required: the log's folder names it) as a dict, as above; `ValueError` for a `task` that is not `t<n>` |
+| `replay(records, task)` | the plan of `task` (required: the log's folder names it) as a dict, as above; `records` are dicts, as `read_events` returns them; `ValueError` for a `task` that is not `t<n>` |
 | `dump_plan(plan)` | its canonical text (a `str`, ASCII, ending in `\n`) |
 | `load_plan(path)` | `(plan, None)` for a schema-1 `plan.json`; `(None, why)` when missing, unreadable, not JSON, another schema, or without an `items` list of objects or a non-negative integer `events` |
 | `read_session(path)` | `(record, None)`, or `(None, why)` as the rules above say (`"missing"` when there is no file) |

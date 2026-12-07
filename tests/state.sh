@@ -191,6 +191,9 @@ elif check == "mapping":
     assert p["items"][0]["owner"] == "w4"
     p = R(BASE + [ev("item.started", id="1", session="mig", migrated="yes")])   # only true counts
     assert p["items"][0]["owner"] == "mig"
+    # deps are checked on item.added only: on any other event the field is passed over
+    p = R(BASE + [ev("item.ready", id="1", pr=2, sha="s", deps="x")])
+    assert (p["applied"], p["ignored"], p["items"][0]["status"], p["items"][0]["deps"]) == (4, 0, "ready", []), p
     # replay does not check that deps exist (the writer does)
     p = R(BASE + [ev("item.added", id="3", title="t", deps=["9", "2.5"])])
     assert p["applied"] == 4 and p["items"][3]["deps"] == ["2.5", "9"], p
