@@ -304,8 +304,11 @@ the same command, and means the same command whatever event carries it.
   whose `key` is not a valid key (a hand edit), takes none.
 - **The writer checks it under the plan's lock**, against the log as read under that lock (the
   snapshot and every record after its offset, so a key a writer appended before it died without
-  a snapshot is seen), **before any other rule**: an event whose key is taken is not appended at
-  all, nothing else is checked, and the writer returns `duplicate`. So the same command run
+  a snapshot is seen), **before any rule that reads the state** (transitions, ids, the import):
+  an event whose key is taken is not appended at all, and the writer returns `duplicate`. (What
+  needs no state is checked first: the vocabulary and the fields, `set_status`'s status, the
+  task's folder.) A retried `add` gets `duplicate`, not the id its first run gave: a caller
+  that needs the id finds the item through the record carrying its key in the log. So the same command run
   twice leaves one event, even when the second run would now be refused (`set merged` twice: the
   item is final the second time). An event that is refused appends nothing and takes no key: the
   command can run again once it is allowed.
@@ -370,12 +373,15 @@ avoid reading the whole log goes on from the snapshot instead (From the offset, 
   a later version may number more files, and a writer that does not know a segment replays in
   full); `offset` the bytes applied, always up to and including a newline (a torn last line is
   not applied, so `offset` stops before it); `rules` the version of the replay rules the plan
-  was built with (`REPLAY_RULES`, raised with any change to the vocabulary replay applies or to
-  how it applies it, so a snapshot an older engine built is replayed in full); `tail` the
+  was built with (`REPLAY_RULES`, raised with any change to the vocabulary replay applies, to
+  how it applies or counts it, or to the reader rules, so a snapshot an older engine built is
+  replayed in full); `tail` the
   SHA-256, in lower-case hex, of the 64 bytes before `offset` (fewer when `offset` is under 64;
   of no bytes when it is 0); `plan` the seal: the SHA-256 of the file's canonical text with
-  `plan` set to 64 zeros (`dump_plan` computes it, so it is in the file only: a plan the API
-  returns has no `plan` key). Null in `replay(records, task)`, which has records and no file.
+  `plan` set to 64 zeros (`dump_plan` computes it, so it is in the file only: a plan `replay`,
+  `replay_log`, `current_plan`, `rebuild` or a writer returns has no `plan` key; `load_plan`
+  returns the file as it is). The seal catches an edit that bypasses `dump_plan` (by hand, by a
+  tool); it is not a signature: code that rewrites the file through `dump_plan` seals it anew. Null in `replay(records, task)`, which has records and no file.
 - `writer`: what the writer's rules read from the log besides the plan, so that a writer going
   on from the snapshot reads no record before the offset: `attempts`, each item id with the count
   of this task's `item.started` records for it (applied or not; the next attempt is one more);

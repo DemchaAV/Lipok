@@ -50,8 +50,9 @@ MAX_LINE = 4096   # bytes of one log line, its newline included
 KEY_MAX = 200     # characters of an idempotency key (docs/state/schema.md, "Idempotency keys")
 LOG_WINDOW = 64   # bytes before a snapshot's offset whose hash it records ("The plan")
 DUPLICATE = "duplicate"   # what emit, add and set_status return for a key already in the log
-# The version of the replay rules (EVENTS, _apply, _State.add) a snapshot was built with: raised
-# with any change to them, so a snapshot an older engine built is replayed in full, not gone on from.
+# The version of the replay rules a snapshot was built with (EVENTS, _step, _apply, _State.add,
+# and the reader rules: _parse_lines, _unglue, GLUE_RE): raised with any change to them, so a
+# snapshot an older engine built is replayed in full, not gone on from.
 REPLAY_RULES = 1
 _HOLE = '"plan": "' + "0" * 64 + '"'   # log.plan while the canonical text is hashed (dump_plan)
 
@@ -1072,7 +1073,8 @@ def _load_state(events_file, plan_file, task, full=False):
             plan = parse_json(raw.decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
             plan = None
-        if isinstance(plan, dict) and is_schema1(plan) and isinstance(plan.get("log"), dict)                 and _sealed(raw, plan["log"].get("plan")):   # not edited since its writer wrote it
+        if (isinstance(plan, dict) and is_schema1(plan) and isinstance(plan.get("log"), dict)
+                and _sealed(raw, plan["log"].get("plan"))):   # not edited since dump_plan wrote it
             st = _State.from_plan(plan, task)
     start = 0
     if st is not None:
