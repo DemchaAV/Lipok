@@ -1,12 +1,16 @@
 # Lipok Resource Hub — architecture
 
-Status: **approved with changes (2026-12-04); v1 built (P0 and phases 1–3).** `hub run` is
-off for a repository until its `hub.json` turns it on, and scheduling until that file says
-`"schedule": true`; `hub reserve` needs only `machine.json`, and the observation commands are
-machine-wide and report only. Nothing else changes how Lipok runs. What this document designs but v1 does
-not build is marked **not built in v1**. The command-line contract in full is the docstring of
-`skills/lipok/scripts/lipok_hub.py` (`lipok.py hub` alone prints it); the runner's is the
-docstring of `lipok_runner.py`. Plan: [plan.md](plan.md). Spike results: [spikes.md](spikes.md).
+Status: **approved with changes (2026-12-04); v1 built (P0 and phases 1–3); phases 4–6 built
+(enforcement, CI routing, the report page), each opt-in.** `hub run` is off for a repository
+until its `hub.json` turns it on, and scheduling until that file says `"schedule": true`; a
+memory limit, a `docker` or `wsl` backend, a gate daemon default and every CI rule are switched
+on by their own keys in that file. `hub reserve` needs only `machine.json`, and the observation
+commands and `hub report` are machine-wide and report only. Nothing else changes how Lipok runs.
+What this document designs but the code does not build is marked **not built**. The
+command-line contract in full is the docstring of `skills/lipok/scripts/lipok_hub.py`
+(`lipok.py hub` alone prints it); the report page's is the docstring of `lipok_hub_report.py`,
+the runner's that of `lipok_runner.py`. Plan: [plan.md](plan.md). Spike results:
+[spikes.md](spikes.md).
 
 ## Why
 
@@ -38,10 +42,10 @@ they may use*, and *what their result is worth*.
 - **Reuse Lipok.** State is files under `~/.lipok`, written atomically under a lock, through
   `lipok.py`. Exclusive resources are Lipok's existing locks. Results reach GitHub as commit
   statuses, which Lipok's `required_checks`, `verify-pr` and `wait-pr.sh` already read.
-- **No daemon in v1.** Every hub process is short-lived or is the parent of the job it runs. A
+- **No daemon.** Every hub process is short-lived or is the parent of the job it runs. A
   waiting job waits in its own process. Nothing has to be running for the hub to be correct.
 - **Python standard library only** (plus `ctypes` on Windows). No new runtime dependency.
-- **Observe before enforcing.** Every rule first runs in record-only mode. Weights come from
+- **Observe before enforcing.** Every rule is opt-in, and measurement comes first: `hub run` is record-only until `"schedule": true`. Weights come from
   measured history, not from guesses.
 - **Never touch what the hub did not start.** The hub kills only processes inside its own job.
   It reports foreign processes, foreign locks and orphan containers. It never stops or deletes
@@ -57,17 +61,20 @@ they may use*, and *what their result is worth*.
                                         ▼
   lipok.py hub  ──────────────────────────────────────────────────────────────────────
    │ run / reserve / release / heartbeat / status / why / sample / mcp / reap / config-check
-   │ (report: not built in v1)
+   │ ci plan / publish-status / report
    │
    ├─ Scheduler ─────── admission under one lock: budget + exclusive locks + live headroom
    │                    queue/ (waiters), ledger/ (running reservations)
    ├─ Lifecycle ─────── the job's process tree (Windows Job Object / process group),
-   │                    PID + start time, heartbeat, timeout, cleanup on any exit
-   ├─ Backends ──────── windows · posix · docker · wsl (gha: not built in v1)
+   │                    PID + start time, heartbeat, timeout, memory limit, cleanup on any exit
+   ├─ Backends ──────── windows · posix · docker · wsl (gha: not built)
    ├─ Result ────────── exit code + expected last line + commit SHA
    │                    → history record (gate-run adds the tree check and gate-result.json;
-   │                      a GitHub commit status is not built in v1)
-   ├─ Observability ─── machine samples, per-job accounting, history/*.jsonl, why-blocked
+   │                      hub publish-status turns a passed gate-run record into a commit status)
+   ├─ CI policy ─────── ci.mode routes each job (preflight / local / cloud); infra-only retry;
+   │                    a cloud offer for a long-queued portable job
+   ├─ Observability ─── machine samples, per-job accounting, history/*.jsonl, why-blocked,
+   │                    the report page (lipok_hub_report.py)
    └─ MCP audit ─────── which sessions run which MCP servers; duplicates; orphans (report only)
 
   existing Lipok: locks/<resource>/ · projects/<o>-<r>/project.json · verify-pr · wait-pr.sh
@@ -138,7 +145,7 @@ can finish or undo:
 |---|---|---|
 | taking some exclusive locks, before the ledger entry | locks whose `meta.json` names the job and its PID | the reaper sees the PID dead (or reused) and releases exactly those locks |
 | writing the ledger entry, before the child started | an entry with the hub's PID and no child | reaped when that PID is dead |
-| the child started; hub killed | on Windows the Job Object kills the tree; on `posix` the group keeps running, and the entry is not reaped while its root lives; entry, locks and labelled containers remain | reaped by PID once owner and root are dead; stopping the containers by label after a crash is not built in v1 (a job stops its own at its exit) |
+| the child started; hub killed | on Windows the Job Object kills the tree; on `posix` the group keeps running, and the entry is not reaped while its root lives; entry, locks and labelled containers remain | reaped by PID once owner and root are dead; stopping the containers by label after a crash is not built (a job stops its own at its exit) |
 | the child finished, before the release | entry and locks with a dead PID | reaped; the history line is written from what the entry knew, marked `recovered` |
 
 The admission lock itself is a lock file that Lipok's `file_lock` takes over when it is older than
@@ -161,9 +168,9 @@ seen and counted:
   membership on Windows), with their parent chain.
 - An exclusive resource used without its lock is detected where it can be: the class declares a
   probe (for example "an emulator process on this port exists") and the hub reports a probe that
-  fires while the lock is free. **Not built in v1.**
-- In phase 4 a profile may require the hub: `verify-pr` then accepts a gate result only from a
-  hub record.
+  fires while the lock is free. **Not built.**
+- A profile that requires the hub (`verify-pr` accepting a gate result only from a hub record)
+  is **not built**: `hub run` writes no gate record, and `verify-pr` reads `gate-run`'s.
 
 **Fairness.** Order is priority first (its place in `machine.json` `priorities`; a run without
 `--priority` comes after every listed one), then the time a job was first queued, then its id.
@@ -205,17 +212,19 @@ reservation is live, and holds the scheduler closed while it runs, so its number
   emulator. When the hub process exits, even when it is killed, Windows closes the last handle and
   kills the tree. Elsewhere the child gets its own session and process group (`setsid`); a
   descendant that calls `setsid()` itself leaves the group, so "no descendant escapes" holds on
-  Windows only. A `systemd-run --user --scope` unit where systemd is available is **not built in
-  v1** (deferred until a memory limit needs it).
+  Windows only, and on Linux for a job in its own cgroup (memory limit, below), which `setsid()`
+  does not leave, where the kernel has `cgroup.kill`. A `wsl` job runs in its own `systemd-run --user --scope` unit where systemd
+  answers inside the distro (backends, §4); a `systemd-run` scope for a `posix` job is **not
+  built**.
 - **What the Job Object does not hold** (measured in spike 0.1). The hub does not assume it
   controls anything outside its own process tree:
 
   | Outside the job | Why | What the hub does |
   |---|---|---|
   | a daemon the job *connected to* but did not start | it runs in another process tree | jobs use an isolated daemon (their own tool home, or incompatible JVM args) or none; `hub status --unmanaged` lists foreign daemons |
-  | containers | `docker run` is only a client; the container lives in the Docker VM and survived the job in both attached and `-d` modes | `--label lipok.job=<id>`; stop by label on exit; reap by label after a crash (not built in v1) |
-  | daemonised processes in WSL (`setsid`, `nohup`, services) | they survive `wsl.exe`'s death | where systemd is on, the job runs in its own `systemd-run --user` scope, stopped by its unit name on exit; elsewhere they outlive it (a process group or PID file inside the VM is not built in v1) |
-  | shared machine services a job may start on first use (a device-bridge server, a language server) | if started inside the job, closing the job kills them for every other user | started by the job's caller *outside* any job before the job runs; the runner never starts or stops them, and a job never owns them (a `machine_services` declaration that starts them is not built in v1) |
+  | containers | `docker run` is only a client; the container lives in the Docker VM and survived the job in both attached and `-d` modes | `--label lipok.job=<id>` (added by the hub to a `docker` job's own `docker run`); stop by label on exit; reap by label after a crash (not built) |
+  | daemonised processes in WSL (`setsid`, `nohup`, services) | they survive `wsl.exe`'s death | where `systemctl --user` answers inside the distro, a `wsl` job runs in its own `systemd-run --user --scope` unit `lipok-<job id>`, stopped by that unit name on exit; elsewhere they outlive it, after a `HUB RUN wsl limit skipped: <reason>` line (a process group or PID file inside the VM is not built) |
+  | shared machine services a job may start on first use (a device-bridge server, a language server) | if started inside the job, closing the job kills them for every other user | started by the job's caller *outside* any job before the job runs; the runner never starts or stops them, and a job never owns them (a `machine_services` declaration that starts them is not built) |
   | a process that demands breakaway | without `BREAKAWAY_OK` its creation fails | the job fails with a named reason; the hub never grants breakaway |
   | everything already running before the job | not its descendants | never touched |
 - **Identity.** A reservation records `pid` and the process **creation time**. "Alive" means both
@@ -224,30 +233,59 @@ reservation is live, and holds the scheduler closed while it runs, so its number
   the job's CPU seconds and the size of its output, and under admission writes the heartbeat to
   its locks' `meta.json` too.
 - **Hung detection.** A job is `HUNG?` when its output has not grown *and* its CPU time has not
-  moved for `hung_min`. The hub reports this. **Not built in v1.** The hub kills only on the
-  job's own `timeout_min`, and only its own job.
+  moved for `hung_min`. The hub reports this. **Not built.** The hub kills only its own job: on
+  the job's own `timeout_min`, on a stop request, and at its memory limit (below).
+- **Memory limit** (opt-in per job). A job with `mem_limit` gets a limit on its whole tree:
+  `"auto"` is the job's `commit_gb` (its own, else its class's) plus hub.json's
+  `mem_limit_margin_gb` (2 when absent), or `mem_limit` is a number of GB. The runner enforces it
+  as each OS measures memory: on Windows the Job Object's job memory limit (commit charge; an
+  allocation past it fails in the process that asked, and the job reports it); on Linux a
+  cgroup v2 child with `memory.max`, only where the runner can create one (in practice a caller in
+  the host's real root cgroup; a delegated user session, a systemd unit or a CI service gives a
+  reason). Where it cannot, the job runs exactly as without the limit after one line,
+  `HUB RUN memory limit skipped: <reason>`. Once the runner reports a refused allocation (an OOM
+  in the cgroup on Linux), `hub run` ends the job's own tree: verdict `KILLED`, reason
+  `memory-limit`, never a guess from the exit code. A root that exits by itself after a
+  violation keeps its own verdict, with reason `memory-limit` unless it passed. The ledger entry
+  and the history line carry `mem_limit` `{bytes, enforced, [hit], [skipped]}`; `hub why` shows it.
+  A `docker` or `wsl` job does not take this route: its limit goes to docker or systemd (§4).
+  A memory limit for a job in a delegated Linux session (a `systemd-run --user --scope` route) is
+  **not built**.
 - **Cleanup on every exit path.** `finally`, a console-control handler, and the Job Object as a
   last resort. Locks and the reservation are released. Containers the job labelled are stopped
-  when its `cleanup.container_label` is true (below). Each cleanup action has 60 seconds. The end
-  is written to history with the reason: `exit`, `timeout`, `killed`, or `parent-died` when found
-  later by reaping.
-- **Daemons.** A gate that must not leave a build-tool daemon behind runs with the repo's
-  `daemon_policy`:
+  when its `cleanup.container_label` is true (below), and always for a `docker` job. Each cleanup
+  action has 60 seconds. The end is written to history with the reason: `exit`, `timeout`,
+  `killed`, `memory-limit`, or `parent-died` when found later by reaping.
+- **Survivors.** When a job's root exits by itself, `hub run` lists the processes still running
+  before it ends the tree: those in the job's own tree (its Job Object, or its process group) are
+  provably the job's and end with it; one an earlier sample saw in the tree that has left it (a
+  POSIX descendant that called `setsid()`) is reported, never signalled (on Linux, a job in its own cgroup ends it with that cgroup, where the kernel has
+  `cgroup.kill`). One `HUB RUN survivor …`
+  line each on stderr, and the history line carries `survivors` `[{pid, name, start, in_job,
+  killed}]`; `hub why` counts them.
+- **Daemons.** A gate that must not leave a build-tool daemon behind runs with a `daemon_policy`:
   - `none` (the default: the hub adds nothing; the job's own command keeps the daemon off, or on
     Windows the daemon dies with the Job Object);
   - `idle:<min>` (an idle timeout passed through the environment: the repository's
     `daemon_idle_env` table names the variables and their text, with `{min}`, `{s}` and `{ms}`
     filled in. The hub knows no tool, so which variable sets which tool's timeout is the
     repository's data);
-  - `keep` (allowed; counting the daemon's memory in the job's class weight is **not built in
-    v1**).
+  - `keep` (allowed; it does not keep the job's own processes, which end with its tree on every
+    OS, and a `keep` job with survivors gets one more line saying so; counting the daemon's
+    memory in the job's class weight is **not built**).
 
+  hub.json's `gate_daemon_default: "idle:<min>"` gives that policy to every job of a gate class
+  (`heavy-emulator`, `build-gate`, `vm-gate`) that declares no `daemon_policy` of its own, and
+  then needs a `daemon_idle_env` table like any idle job; the resolved job says
+  `daemon_default: true`. A job that declares a policy (`none` included) keeps its own;
+  `build-quick`, `office` and `bench` never take the default; without the key nothing changes.
   Daemons the hub did not start are listed by `hub status --orphans`. The hub never stops them.
 - **Containers.** A job that starts containers passes `--label lipok.job=<id>` (the hub sets
-  `LIPOK_JOB` to the job id; it cannot label them itself). On exit the hub stops containers
-  carrying its own label. Long-lived service containers (an office converter) started on demand
-  and stopped when the last job that needs them ends (a reference count in the ledger) are **not
-  built in v1**.
+  `LIPOK_JOB` to the job id). A `docker` job's own `docker run` gets the label from the hub
+  (§4); a container started any other way is labelled only by the job. On exit the hub stops
+  containers carrying its own label, and only those. Long-lived service containers (an office
+  converter) started on demand and stopped when the last job that needs them ends (a reference
+  count in the ledger) are **not built**.
 
 **Reaping.** Before admission, and on demand with `hub reap`, a ledger entry is reaped only with
 proof: its owner (the `hub run` process) and, once spawned, the job's root are both provably
@@ -310,10 +348,13 @@ contract; `tests/runner.sh` holds each rule as a behaviour test on the OS it app
 
 | Call | Returns | Contract |
 |---|---|---|
-| `spawn(cmd, cwd, env, limits, *, job, output)` | `Handle` | `cmd` is an argument list (no shell); `job` and `output` are keyword-only. `env` is laid over the caller's environment, never replaces it (`None` passes it as it is); `LIPOK_JOB` is set to `job`. The child's stdout and stderr go together, interleaved, into the one file `output`. `limits` accepts no key in v1 (any is a `ValueError`). A root that cannot start raises `OSError` and leaves no process. |
+| `spawn(cmd, cwd, env, limits, *, job, output)` | `Handle` | `cmd` is an argument list (no shell); `job` and `output` are keyword-only. `env` is laid over the caller's environment, never replaces it (`None` passes it as it is); `LIPOK_JOB` is set to `job`. The child's stdout and stderr go together, interleaved, into the one file `output`. `limits` accepts one key, `memory_bytes` (the whole tree's memory, enforced by the OS: the Job Object's job memory limit on Windows, a cgroup v2 child's `memory.max` on Linux); any other key is a `ValueError`, and `None` or `{}` is no limit. A root that cannot start raises `OSError` and leaves no process. |
 | `alive(handle)` | `bool` | the root's creation time still equals `handle.pid_start`. Works on a `Handle(job, pid, pid_start)` rebuilt from a ledger, with `native` `None`. |
 | `wait(handle, timeout=None)` | exit code, or `None` when the timeout passed | never kills; only the spawning process can read the code (a rebuilt handle is a `ValueError`). |
 | `usage(handle)` | `{cpu_seconds, peak_commit_bytes, processes}` | exact from the Job Object on Windows; best effort over the live group elsewhere (`peak_commit_bytes` `None`). Working set is sampled by the caller. |
+| `members(handle)` | PIDs | the tree's live processes now (the Job Object's on Windows, the process group's elsewhere): exactly the processes `kill_tree` ends; `[]` after it. |
+| `memory_limit_skip()` | reason, or `None` | `None` where `spawn` can enforce `memory_bytes` on this machine (always on Windows; on Linux only with a writable cgroup v2 parent that hands down `memory`); otherwise the one-line reason the caller prints before it spawns without the limit. |
+| `memory_limit_hit(handle)` | `bool` | true once the tree was held at its `memory_bytes` limit (a refused allocation on Windows, an `oom` in the cgroup on Linux); the caller decides what follows. |
 | `kill_tree(handle)` | — | takes a final usage reading, then ends the tree once (idempotent); never touches a process outside it. |
 | `cleanup(job)` | lines `OK` / `FAILED` / `TIMEOUT <action>` | stops containers labelled `lipok.job=<id>`, then runs the job's cleanup commands; each action is time-boxed (60 s) and a failing one never stops the next, so the caller always reaches its lock release. |
 | `process_start(pid)` | creation time, or `None` | the OS's own unit, compared only on the machine that took it; an exited process counts as gone. |
@@ -324,17 +365,25 @@ outside any job.
 
 | Backend | Runs | Tree control | Accounting | Enforcement |
 |---|---|---|---|---|
-| `windows` | native processes; Git Bash scripts | Job Object | exact per job (CPU, peak commit); working set sampled | Job memory limit (phase 4, opt-in) |
-| `posix` | native processes on Linux and other POSIX systems | new session and process group | best effort over the live group; working set sampled | — |
-| `wsl` | `wsl.exe -d <distro> --exec …` (the job's env named in `WSLENV`) | its scope unit where systemd is on; `wsl.exe` in the host Job Object | counted against the `wsl-vm` pool; per-job only with cgroups | `systemd-run` scope `MemoryMax` where systemd is on |
-| `docker` | `docker run --label lipok.job=<id>` | the label | `docker stats` by label (not built in v1) | `--memory`, `--cpus` |
+| `windows` | native processes; Git Bash scripts | Job Object | exact per job (CPU, peak commit); working set sampled | the job memory limit, with `mem_limit` (§2) |
+| `posix` | native processes on Linux and other POSIX systems | new session and process group (and its own cgroup under a memory limit) | best effort over the live group; working set sampled | a cgroup v2 `memory.max`, with `mem_limit`, only where `memory_limit_skip()` is `None`; otherwise a named skip |
+| `wsl` | `wsl.exe -d <distro> --exec …` (the job's `distro`; its env and `LIPOK_JOB` named in `WSLENV`) | the scope unit `lipok-<job id>` where systemd answers in the distro; `wsl.exe` in the host Job Object | the `wsl.exe` client's tree only; the VM's own use is not read (not built) | `systemd-run --user --scope -p MemoryMax=… -p CPUQuota=…` where `systemctl --user` answers in the distro; else `HUB RUN wsl limit skipped: <reason>` |
+| `docker` | the job's own `docker run …`, with `--label lipok.job=<id>`, `--memory` and `--cpus` inserted after `run` | the label | the client's tree only; `docker stats` by label is not built | `--memory`, `--cpus` |
 | `gha` | nothing local: defers to cloud CI | — | the run's duration from `gh` | — |
 
-`windows`, `posix`, `docker` and `wsl` are built; `gha` is **not built in v1**, and
+`windows`, `posix`, `docker` and `wsl` are built; `gha` is **not built**, and
 `hub config-check` refuses it. A `docker` or `wsl` job opts in by its backend: the hub adds the
-label and the limits to its client's command (`hub run`'s docstring, "backends"); an OOM inside
-them is not read back, and the wsl backend's PID file and `docker stats` accounting are not built
-in v1. Windows runs `windows`, `docker` and `wsl` jobs; elsewhere `posix` and `docker`.
+label and the limits to its client's command (`hub run`'s docstring, "backends"). Their memory
+number is the job's `mem_limit` when it has one, else its `ws_gb`; their CPU number is the
+vector's `cpu`. A `docker` job's `cmd` is a `docker run …` without its own `-m`/`--memory`,
+`--cpus`, `--cpu-period`, `--cpu-quota` or `lipok.job` label (those are the hub's: a hub.json `cmd` with any
+of them fails `config-check`, `CONFIG FAIL`, and an ad-hoc `-- cmd` is `REFUSED`). A `wsl` job needs `distro` (refused for any other backend). The ledger entry and the
+history line of either carry `backend_limit` `{backend, memory_bytes, cpus, enforced, …}`
+(`label` for docker; `distro` and `unit`, or `distro` and `skipped`, for wsl); `enforced` says
+the limits were handed to docker or systemd. An OOM inside them is not read back, docker's swap
+is not capped (a job's own `--memory-swap` stands), and the wsl backend's PID file and
+`docker stats` accounting are not built. Windows runs `windows`, `docker` and `wsl` jobs;
+elsewhere `posix` and `docker`.
 
 **Placement follows the project, not the other way round.** A project runs where its tools
 already live. The hub never moves a project into WSL or Docker on its own.
@@ -346,7 +395,7 @@ already live. The hub never moves a project into WSL or Docker on its own.
 WSL and Docker Desktop share **one VM**. Its memory is a pool of the host budget, and a job in it
 reserves from both.
 
-**`act` is not a backend in v1.** It runs a workflow's Linux jobs in Docker containers. It has no
+**`act` is not a backend (not built).** It runs a workflow's Linux jobs in Docker containers. It has no
 queue and no resource limits, and it does not cover the cases that need a local run at all:
 Windows-only tools, emulators, exact benchmarks. Its default images are knowingly incomplete, and
 several workflow keys are ignored (`concurrency`, `timeout-minutes`, `continue-on-error`). A
@@ -356,30 +405,69 @@ Linux-only and runs cheaply in a container. Even then it runs as a hub job like 
 
 ### 5. CI Policy
 
-**Not built in v1** (phase 5). `hub config-check` already checks `ci.mode` and
-`publish_status`, but nothing routes a check or publishes a status yet.
+Built, opt-in through hub.json's `ci` object: a hub.json without `ci` routes nothing, re-runs
+nothing and offers nothing, and its runs behave as before. The hub routes by *saying* where each
+check belongs; it never cancels, re-routes or switches anything by itself.
 
-Each repository declares one mode:
+Each repository declares one mode, `ci.mode` (a `ci` object without a mode is `local-only`), and
+each job a `ci_role`: `preflight` (fast checks before the push), `platform` (needs this machine:
+office automation, an emulator, exact benchmarks) or `portable` (the default: could run anywhere).
+The route of a job follows from the two:
 
-| Mode | When | Local | Cloud |
-|---|---|---|---|
-| `cloud-first` | the repository has cloud CI that runs | `preflight` only: fast checks, touched modules | the full gate is the required CI checks |
-| `hybrid` | cloud CI runs, but some checks need this machine (office automation, emulator, exact benchmarks) | `preflight` + only the platform-bound jobs, through the queue | everything portable |
-| `local-only` | no cloud CI or no minutes | the full gate, through the queue | — |
+| Mode | When | `preflight` job | `platform` job | `portable` job |
+|---|---|---|---|---|
+| `cloud-first` | the repository has cloud CI that runs | preflight | cloud | cloud |
+| `hybrid` | cloud CI runs, but some checks need this machine | preflight | local | cloud |
+| `local-only` | no cloud CI or no minutes | preflight | local | local |
 
-- A local result that matters is **published as a commit status** (`local/<job>`) on the exact
-  SHA it ran on. Lipok's `required_checks` then make `verify-pr` and `wait-pr.sh` treat it like
-  any other check, with no change to the protocol.
-- **Retries.** A cloud failure that matches the profile's `infra_failures` is re-run once, as
-  Lipok does today. A failure caused by the code is **never** re-run automatically, in the cloud
-  or locally, and never "confirmed" by a second run elsewhere. It goes back to the item as a
-  failure.
-- Moving a repository from a full local gate to `cloud-first` changes Lipok's gate rule for that
-  repository. That is the user's decision, recorded as a decision record. The hub provides the
-  mode; it never switches a repository by itself.
-- **Queue-aware deferral** (phase 5). For a `cloud-first` repository the full gate is cloud CI by
-  definition. For a `hybrid` one, when the local queue for a portable job is longer than
-  `defer_after_min`, the hub says so and offers the cloud run. It never decides silently.
+- **`hub ci plan --repo R [--json]`** prints each job's route, `<job> <local|cloud|preflight>
+  (<ci_role>)`, and last `CI PLAN mode=<mode> local=<n> cloud=<n> preflight=<n>`. It reads hub.json
+  and writes nothing. Without `ci`: `NO CI MODE <path>` (exit 3).
+- **`hub run --repo R --preflight [--out DIR] [--priority P]`** runs every `preflight` job in name
+  order, one `hub run` each (the same admission, locks, ledger and history), and stops at the
+  first that does not pass: last line `PREFLIGHT PASS <n>` (exit 0), `PREFLIGHT FAIL <job>
+  <verdict>` (the verdict may be `NOT RECORDED`) with that run's exit code, or `PREFLIGHT STOPPED <job> <verdict>` (exit 6) after a stop
+  request; a run that exits 0 without a PASS line ends it with exit 1. It reads `ci_role` only, with or without `ci`; no job marked preflight is
+  `NO PREFLIGHT JOBS <path>` (exit 3). A `hub run --job J` whose route is cloud still runs, since
+  the caller chose it, after one stderr line `HUB RUN ci: job J is left to cloud CI in mode M`.
+- **Commit status.** `hub publish-status <job> --repo R --record <gate-result.json or its folder>
+  [--publish] [--json]` sets one commit status for a gate run that passed. It needs hub.json's
+  `ci` and the job's `publish_status: true` (else `REFUSED`, before any record is read). It trusts
+  the record only as `verify-pr` trusts it, through `lipok.py`'s own record check with the
+  record's `sha` as the head: schema 1, verdict `PASS`, both trees clean, `config.sha256` equal to
+  the hash the repository's **Lipok profile** gate gets at that commit (so no profile is a
+  refusal too), the output's hash; and further the record's `job_name` equal to `<job>` and its
+  `repo` equal to R. The status is `success` on the record's exact `sha`, context
+  `ci.status_context_prefix` (`local/` when absent) plus `<job>`, description `<record job id>
+  config <first 12 hex of config.sha256>`. **Dry-run by default**: without `--publish` it prints
+  the `gh api` call and `PUBLISH DRY-RUN <context> <sha12>`; with it, `PUBLISHED <context> <sha12>`
+  or `PUBLISH FAILED …` (exit 1). The status vouches for the Lipok profile's gate at that commit,
+  not for the hub.json job's `cmd`, and the job's ci route is not consulted. Only `gate-run`
+  writes such a record (its `job_name` is `gate`); `hub run` writes none. Adding the context to
+  the profile's `required_checks` makes `verify-pr` and `wait-pr.sh` treat it like any other
+  check; that edit is the profile owner's.
+- **Retries.** Only with `ci` in hub.json. A run that ends `FAIL` or `RESULT MISMATCH` by its own
+  exit (never `TIMEOUT`, `KILLED` or a run at its memory limit) has its output searched for each of
+  the Lipok profile's `infra_failures`, as a plain substring. A match is an infrastructure
+  failure: the job runs once more exactly as the first time (a new job id; with `--out` the
+  first output is kept as `DIR/<job>.attempt1.txt`), and the re-run is never re-run. No profile,
+  no list or no match is a code failure: **never** re-run, locally or in the cloud, and never
+  "confirmed" by a second run elsewhere. The history line's `retry` records it: `"none"`,
+  `{reason: "infra: <pattern>", attempt: 1}`, or `{reason, attempt: 2, of: <first job id>}`;
+  `hub why` links the two runs.
+- **Queue-aware deferral.** Only for a `hybrid` repository with `ci.defer_after_min` set, a
+  `portable` job, and a run under admission. While it is queued, each try estimates its wait from
+  the class medians in history (the last 20 runs of each class, within three month files) of
+  what runs and waits ahead of it (`wait_estimate` in the queue entry). Above `defer_after_min`
+  minutes it says once on stderr `HUB RUN OFFER <job id>: estimated wait <m> min >
+  defer_after_min <n>; this job is portable and can run in cloud CI instead`, and once more past
+  twice that. The job keeps waiting: acting on the offer is the caller's. The queue entry, the
+  ledger entry and the history line carry `offer`; `hub why` shows it. A class with no history
+  gives no estimate and no offer.
+- **Moving a repository to `cloud-first`** changes Lipok's gate rule for that repository. That
+  is its owner's decision, recorded with the template
+  [cloud-first-decision.md](cloud-first-decision.md), one repository at a time. **The hub never
+  switches a mode by itself**: that record and the owner's own edit of hub.json do.
 
 ### 6. Observability
 
@@ -388,26 +476,36 @@ All of it is files. Nothing has to be running.
 | What | Where | Written by |
 |---|---|---|
 | machine samples, `"schema": 1` (CPU, physical memory total and available, commit total, limit and peak, pagefile use and peak, paging rate; top processes by working set and commit with `--processes`; GPU engines, memory and top processes with `--gpu`, Windows only) | `hub/samples/YYYY-MM-DD.jsonl` | `hub sample` (one shot; a scheduled task or a Lipok watch may call it) |
-| per-job accounting, `"schema": 1` (wait, duration, CPU seconds, peak commit, peak working set, exit, verdict, SHA, reason; `adhoc` and `cmd_hash` for an ad-hoc command, `recovered` for a line written by reaping) | `hub/history/YYYY-MM.jsonl` | `hub run` at the end of each job, or the reaper |
-| running and waiting jobs and reservations, with *why* each one waits | `hub/ledger/`, `hub/queue/` | `hub run`, `hub reserve`, admission |
+| per-job accounting, `"schema": 1` (wait, duration, CPU seconds, peak commit, peak working set, exit, verdict, SHA, reason (`exit`, `timeout`, `killed`, `memory-limit`, `parent-died`); `adhoc` and `cmd_hash` for an ad-hoc command, `recovered` for a line written by reaping; `mem_limit`, `backend_limit`, `survivors`, `retry` and `offer` only where they apply (§2, §4, §5)) | `hub/history/YYYY-MM.jsonl` | `hub run` at the end of each job, or the reaper |
+| running and waiting jobs and reservations, with *why* each one waits (a queue entry under deferral adds `wait_estimate` and, once offered, `offer`) | `hub/ledger/`, `hub/queue/` | `hub run`, `hub reserve`, admission |
 | locks, their holder, age, PID liveness | `locks/` + `meta.json` | Lipok + hub |
 | MCP footprint | printed | `hub mcp` |
+| the report page | the `--out` file (never inside `hub/`) | `hub report` |
 
-VM memory (the WSL / Docker VM's share) is not in a sample: **not built in v1**. A section that
+VM memory (the WSL / Docker VM's share) is not in a sample: **not built**. A section that
 cannot be read on this OS is `{"available": false, "reason": …}`, and the command still exits 0.
 
 - `hub status` gives one screen: running jobs (admitted or record-only) with their owner's
   liveness, the reservations, the queue in line order with the reason each waiter last wrote.
   `--unmanaged [--ws-mb N] [--commit-mb N]` lists heavy processes in no hub job's tree, and
   `--orphans` build daemons, watchers, emulators and containers no running job owns. Showing the
-  budget used and free there is not built in v1.
+  budget used and free there is not built.
 - `hub why <job|reservation|lock>` names exactly what a job waits for, for example
   `cpu 7/9 reserved, needs 4` or `lock word held by <holder> for 14m, pid alive`, computed from
   the files as admission would.
-- `hub report [--html <file>]` writes a static page from the history and samples: durations per
-  repo and job, waits, failures by reason, weight drift (measured peak against the class weight).
-  It is a file, not a server, like `plan_status.py --html`. **Not built in v1**: it prints
-  `NOT IMPLEMENTED hub report` and exits 2.
+- `hub report --html --out FILE [--days N] [--json]` (`lipok_hub_report.py`, the arguments
+  handed on unchanged) writes one static, self-contained page from the ledger, the history and
+  the samples of the last N days (30 by default): the jobs running now, runs **by repo and
+  class** and the recent runs; waits and durations **per class** (p50 and p90); failures by
+  verdict and reason; weight drift **per class and job** (the measured peak working set and
+  commit against the job's own ledger vector where one exists, else the class preset; ad-hoc runs
+  left out); the MCP footprint from `--processes` samples; machine pressure over time. Each
+  section says "no data" when its source is empty. It is a file, not a server, and it writes
+  nothing else. `--json` prints the computed record. With `--html` the last line is `REPORT <path>` (exit
+  0); nothing in
+  range is `NOTHING TO REPORT …` (exit 3, no file); an `--out` that is a folder or lies inside the
+  hub folder is `REFUSED` (exit 4). Drift for a job with no ledger entry compares against the
+  class preset, since history lines carry no vector, so a hub.json override can read as drift.
 - GPU use is **measured, not assumed**. `--gpu` samples include per-engine GPU utilisation and
   dedicated/shared GPU memory per process, so it shows whether an emulator renders on the GPU or
   in software on the CPU.
@@ -421,8 +519,10 @@ the optional Lipok profile, so a repository can use the hub without running Lipo
 {
   "repo": "owner/name",
   "checkout": "C:/path/to/main/checkout",
-  "ci": { "mode": "hybrid", "status_context_prefix": "local/" },
+  "ci": { "mode": "hybrid", "status_context_prefix": "local/", "defer_after_min": 30 },
   "schedule": true,
+  "mem_limit_margin_gb": 2,
+  "gate_daemon_default": "idle:10",
   "daemon_idle_env": { "TOOL_DAEMON_OPTS": "-Didle.timeout={ms}" },
   "jobs": {
     "gate": {
@@ -433,10 +533,30 @@ the optional Lipok profile, so a repository can use the hub without running Lipo
       "env": { "MAVEN_OPTS": "-Xmx2g" },
       "timeout_min": 45,
       "result": { "exit_code": true, "last_line": "GATE PASS" },
-      "publish_status": true,
-      "daemon_policy": "none"
+      "ci_role": "platform",
+      "mem_limit": "auto",
+      "publish_status": true
     },
-    "preflight": { "class": "build-quick", "backend": "windows", "cmd": "bash scripts/preflight.sh" }
+    "unit": {
+      "class": "build-quick",
+      "backend": "docker",
+      "cmd": "docker run --rm builder:1 ./run-tests.sh",
+      "mem_limit": 4,
+      "ci_role": "portable"
+    },
+    "linux-gate": {
+      "class": "vm-gate",
+      "backend": "wsl",
+      "distro": "Ubuntu",
+      "cmd": "bash scripts/gate.sh",
+      "ci_role": "portable"
+    },
+    "preflight": {
+      "class": "build-quick",
+      "backend": "windows",
+      "cmd": "bash scripts/preflight.sh",
+      "ci_role": "preflight"
+    }
   }
 }
 ```
@@ -446,17 +566,30 @@ the optional Lipok profile, so a repository can use the hub without running Lipo
   secrets, numbers in range, no unknown or repeated key. `"schedule": true` needs `machine.json`.
   It reads and writes nothing else; a repository without `hub.json` is `NO HUB CONFIG <path>`
   (exit 3), and `hub run` refuses it the same way; only `hub reserve` (which needs `machine.json`)
-  takes locks for a repository without one.
-- A Lipok profile adopts the hub without any change to the protocol: its `gate` runs
-  `lipok.py hub run --repo R --job gate`, and the output's last line is still the gate's own
-  `GATE PASS` / `GATE FAIL`. **Not exercised in v1**, and two things stand in the way as built:
-  the worker runs the gate through `gate-run`, which writes `<out>/gate.txt`, the same file
-  `hub run --out <out>` writes for a job named `gate` (so the hub's `--out` must be another
-  folder); and a lock in both the profile's `gate_resources` and the job's `resources` would make
-  the hub's inner `lock run` wait on `gate-run`'s own lock forever (a `lock run` lock is not
-  shared). `verify-pr` reads `gate-run`'s record either way, never the hub's history.
-- `checkout` and a job's `probes` are checked by `config-check` but not used by `hub run` in v1:
-  it runs in the current folder and runs no probes.
+  takes locks for a repository without one. With `--json` each job comes back resolved (its
+  vector, `daemon_policy` and `daemon_default`, `mem_limit_bytes`, `distro`, `backend_limits`,
+  `ci_role`, `ci_mode`, `defer_after_min`).
+- The example's keys beyond phase 3, each off when absent: `ci` (§5: `mode`,
+  `status_context_prefix`, `defer_after_min` in whole minutes) with each job's `ci_role`
+  (`preflight`, `platform` or `portable`, the default); `mem_limit` (`"auto"` or GB) and the
+  file's `mem_limit_margin_gb` (§2); `gate_daemon_default` (§2, "Daemons"; here the `gate` and
+  `linux-gate` jobs take `idle:10`, the build-quick ones do not); the `docker` and `wsl`
+  backends, the latter with its `distro` (§4).
+- Lipok executors run their long builds through `hub run` when the repository has a hub.json:
+  `references/item.md`, "Long builds through the hub", is that rule (the job that runs the build,
+  `--out` in the item's own work folder, a refusal reported and the command run as before, never
+  inside a `lock run` or `lock acquire` hold on the job's `resources`).
+- The worker's gate is never wrapped in `hub run`: `gate-run` already holds the profile's
+  `gate_resources` and writes the record `verify-pr` reads (`references/worker.md`, step 4.1). A
+  profile's `gate` may itself call `lipok.py hub run --repo R --job <job> --out <folder>`, and the
+  output's last line is still the gate's own `GATE PASS` / `GATE FAIL`, only when that job's
+  `resources` share no lock with `gate_resources` (the hub's inner `lock run` would wait on
+  `gate-run`'s own lock for ever: a `lock run` lock is not shared) and its `--out` is not
+  `gate-run`'s `<out>` (a job named `gate` writes `<out>/gate.txt`, the file `gate-run` writes).
+  The worker compares the two before the chunk's first gate and stops `BLOCKED` on an overlap.
+  `verify-pr` reads `gate-run`'s record either way, never the hub's history.
+- `checkout` and a job's `probes` are checked by `config-check` but not used by `hub run`: it runs
+  in the current folder and runs no probes.
 - Machine-specific numbers (budget, pools) stay in `machine.json`. Repository files hold only
   what the repository needs.
 
@@ -472,15 +605,15 @@ the optional Lipok profile, so a repository can use the hub without running Lipo
 | Starvation | priority + age; backfill stops after `starvation_min` |
 | PID reuse | PID + creation time |
 | Hub killed mid-job | on Windows the Job Object kills the tree; on `posix` the job's group runs on until it ends; the next admission or `hub reap` then reaps the entry |
-| Wrong result accepted | `gate-run`: exit code *and* expected last line *and* SHA *and* an unchanged tree (§9); `hub run` records exit code, last-line verdict and SHA, with no tree check in v1 |
-| Silent policy change | enforcement and CI mode are per repository and off by default; turning them on is the user's choice |
-| Destructive cleanup | the hub deletes no data: no volume prune, no image purge, no cache wipe. Disk cleanup is a report with commands for the user to run (**not built in v1**) |
+| Wrong result accepted | `gate-run`: exit code *and* expected last line *and* SHA *and* an unchanged tree (§9); `hub run` records exit code, last-line verdict and SHA, with no tree check |
+| Silent policy change | enforcement and CI mode are per repository and off by default; turning them on is the user's choice; the hub never switches a CI mode, re-routes a job or publishes a status on its own (`publish-status` is a dry run without `--publish`) |
+| Destructive cleanup | the hub deletes no data: no volume prune, no image purge, no cache wipe. Disk cleanup is a report with commands for the user to run (**not built**) |
 
 ### 9. Quality Gates
 
 The stdout of a gate is evidence, not the verdict. The verdict is a **result record**,
 `<out>/gate-result.json`, written by `lipok.py gate-run` (through the runner), not by the gate.
-Its schema is `GATE_RESULT_FIELDS` in `lipok_runner.py`. `hub run` writes no such record in v1:
+Its schema is `GATE_RESULT_FIELDS` in `lipok_runner.py`. `hub run` writes no such record:
 its result is the history line.
 
 ```json
@@ -516,9 +649,13 @@ A local result is accepted only when all of these hold:
    current gate's hash, and `output_sha256` must match the output file. A profile turns this on
    with `gate_record: required`; until then a record, when present, is checked, and today's rule
    applies when it is absent.
-6. **Published on that SHA.** With `publish_status`, the runner sets the commit status
-   `local/<job>` on the recorded SHA, not on whatever the branch points to by then. The status
-   description carries the job id and the config hash prefix. **Not built in v1** (phase 5).
+6. **Published on that SHA.** `hub publish-status <job> --repo R --record <record> --publish`
+   (§5) sets the commit status `<status_context_prefix><job>` (`local/<job>` by default) on the
+   record's own `sha`, not on whatever the branch points to by then, only for a job with
+   `publish_status: true` and only after `verify-pr`'s own record check (point 5) with that `sha`
+   as the head and the profile gate's hash taken at that commit. The
+   status description carries the job id and the first 12 hex of the config hash. Without
+   `--publish` it is a dry run.
 
 ## CLI
 
@@ -530,6 +667,7 @@ script's docstring), and every built command but `sample` also prints its own pa
 
 ```text
 lipok.py hub run      --repo R --job J [--out DIR] [--priority P] [-- cmd…]
+lipok.py hub run      --repo R --preflight [--out DIR] [--priority P]   # every ci_role preflight job
 lipok.py hub reserve  --repo R --class C [--resources a,b] --holder H   # for runs the hub does not spawn
 lipok.py hub release  --reservation ID
 lipok.py hub heartbeat ID
@@ -539,16 +677,26 @@ lipok.py hub sample   [--processes] [--gpu] [--json]
 lipok.py hub mcp      [--json]
 lipok.py hub reap     [--dry-run] [--json]
 lipok.py hub config-check --repo R [--json]
+lipok.py hub ci plan  --repo R [--json]
+lipok.py hub publish-status <job> --repo R --record <gate-result.json or its folder> [--publish] [--json]
+lipok.py hub report   --html --out FILE [--days N] [--json]   # at least one of --html and --json
 ```
 
-Not built in v1: `hub run --sha-check` and `--dirty` (a usage error, exit 2), and
-`hub report [--since T] [--html FILE]` (`NOT IMPLEMENTED hub report`, exit 2).
+Not built: `hub run --sha-check` and `--dirty` (a usage error, exit 2).
+
+`hub report` is `lipok_hub_report.py` beside `lipok_hub.py`, given the arguments unchanged: its
+output, last line (`REPORT <path>`) and exit code (0 done, 1 the page could not be written, 2
+usage, 3 nothing to report, 4 refused) are the report's own.
 
 Besides the refusals the docstring lists (2 usage, 3 `NO HUB CONFIG` / `NO JOB`, 4 `CONFIG FAIL`
 / `REFUSED` / did not start, 1 an unwritable ledger), `hub run` exits 0 for `PASS`, 4 for `FAIL`
 or `RESULT MISMATCH`, 5 for `TIMEOUT`, 6 for `KILLED`, and 1 when the history line could not be
 written; its own lines go to stderr, so
-`hub run … > f 2>&1` ends with the job's last line. `--priority` names one of `machine.json`'s
+`hub run … > f 2>&1` ends with the job's last line. A code alone is not enough (4 is also a
+refusal, 3 `NO HUB CONFIG` or `NO JOB`): the stderr line `HUB RUN <verdict> exit=<code> …`, or a
+refusal's last line, names what happened. `hub run --preflight` ends `PREFLIGHT PASS <n>` (exit
+0), `PREFLIGHT FAIL <job> <verdict|NOT RECORDED>` (that run's exit code), `PREFLIGHT STOPPED <job> <verdict>`
+(exit 6) or `NO PREFLIGHT JOBS <path>` (exit 3). `--priority` names one of `machine.json`'s
 priorities and matters only under admission (a record-only run ignores it with a warning).
 
 `reserve` / `release` exist for clients that must run a command themselves (an agent that streams
@@ -557,8 +705,10 @@ as `hub run`. A reservation without a hub parent has no Job Object, so it carrie
 the caller refreshes (`hub heartbeat ID`, well within 2 minutes). It is reaped when the
 heartbeat stops.
 
-Codex, Gemini and other agents use the same commands. A small `AGENTS.md`-style snippet tells them
-to wrap long builds in `hub run`. Nothing in the hub depends on Claude Code's session tools.
+Codex, Gemini and other agents use the same commands. For Lipok executors the rule to wrap long
+builds in `hub run` is `references/item.md`, "Long builds through the hub" (§7); for other
+agents an instruction snippet is not shipped: their own instructions name the commands. Nothing
+in the hub depends on Claude Code's session tools.
 
 ## What v1 is
 
@@ -570,11 +720,22 @@ v1 is the P0 package followed by phases 1–3 of the plan:
 - **scheduling with admission and the queue**.
 
 Observation alone does not stop the machine from being overloaded, so admission control is part
-of v1. Enforcement of limits (phase 4), CI routing (phase 5) and the dashboard (phase 6) come
-later. v1 is two new modules beside `lipok.py` — `lipok_runner.py` (the job runner, §4) and
+of v1. v1 is two new modules beside `lipok.py` — `lipok_runner.py` (the job runner, §4) and
 `lipok_hub.py` (the hub's commands) — plus `lipok.py`'s `lock run`, `gate-run` and `hub`
 commands, with no daemon, no server and no new dependency. Every existing gate keeps running
 exactly as before unless a repository opts in.
+
+After v1, phases 4–6 were built. Each hub.json key they add is off when absent, and a hub.json
+without them runs exactly as before:
+- **enforcement** (phase 4): the job memory limit (`mem_limit`), the `docker` and `wsl` backends
+  with their limits and label, `gate_daemon_default` and the survivors report (§2, §4); and the
+  rule that Lipok executors run long builds through `hub run` (§7);
+- **CI routing** (phase 5): `ci.mode` and `ci_role`, `hub ci plan`, `hub run --preflight`,
+  `hub publish-status`, infra-only retries and the deferral offer (§5);
+- **the report page** (phase 6): `lipok_hub_report.py`, reached as `hub report` (§6).
+
+Their exit checks need weeks of real use (phase 4: limits stable for two weeks; phase 5: a
+month of local/cloud agreement for each switched repository) and are open in [plan.md](plan.md).
 
 Open questions recorded, not decided in v1: whether a starved head that waits only for a lock
 should hold back waiters that do not need that lock; and whether the runner should expose a

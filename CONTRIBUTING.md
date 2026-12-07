@@ -6,11 +6,12 @@
 bash tests/run.sh    "$PWD/skills/lipok/scripts/lipok.py"        /tmp/lipok-tests
 bash tests/runner.sh "$PWD/skills/lipok/scripts/lipok_runner.py" /tmp/lipok-runner-tests
 bash tests/hub.sh    "$PWD/skills/lipok/scripts/lipok_hub.py"    /tmp/lipok-hub-tests
+bash tests/hub_report.sh "$PWD/skills/lipok/scripts/lipok_hub_report.py" /tmp/lipok-hub-report-tests
 ```
 
 `run.sh` covers `lipok.py` and the watch scripts, `runner.sh` the job runner, `hub.sh` the
-resource hub. Each one works under a temporary `LIPOK_HOME` inside its test folder and never
-touches `~/.lipok`.
+resource hub, `hub_report.sh` its report page. Each one works under a temporary `LIPOK_HOME`
+inside its test folder and never touches `~/.lipok`.
 
 On Windows (Git Bash) pass Windows-form paths, as CI does:
 
@@ -18,15 +19,15 @@ On Windows (Git Bash) pass Windows-form paths, as CI does:
 bash tests/run.sh "$(cygpath -w "$PWD/skills/lipok/scripts/lipok.py")" "$(cygpath -m "$TEMP/lipok-tests")"
 ```
 
-(and the same for `runner.sh` and `hub.sh`). When Python or PowerShell starts the tests, call Git
-Bash by its full path (`"C:/Program Files/Git/bin/bash.exe"`): a bare `bash` there may start
+(and the same for `runner.sh`, `hub.sh` and `hub_report.sh`). When Python or PowerShell starts
+the tests, call Git Bash by its full path (`"C:/Program Files/Git/bin/bash.exe"`): a bare `bash` there may start
 WSL's instead.
 
 `run.sh` marks its test folder with a `.lipok-tests` file and, on a rerun, clears only the paths
 it creates itself. It refuses a non-empty folder without that marker, so pass an empty or new
 folder; a folder left by a run from before the marker existed needs clearing once by hand.
 
-The last line of each must read `FAIL=0`. CI runs all three on Ubuntu and Windows
+The last line of each must read `FAIL=0`. CI runs all four on Ubuntu and Windows
 ([.github/workflows/test.yml](.github/workflows/test.yml)). The tests need GNU `touch -d`,
 `sed -i` and `timeout`; on macOS install coreutils and gnu-sed first.
 
