@@ -1602,37 +1602,76 @@ elif check == "segments":   # <work dir>: the log rolls into segments past the l
     assert "records=34" in r.stdout.split(), r.stdout
     r = subprocess.run([sys.executable, "-I", path, "replay", ep], capture_output=True)
     assert r.stdout.replace(b"\r\n", b"\n") == open(pp, "rb").read(), r.stdout[-300:]
-    # read_events_from: from 0 it is read_events, with the end and the segments' starts; from an
-    # end it returned, across seals made since, it gives the rest: the two parts are the whole
+    # read_events_from: from 0 it is read_events, with the end, the segments' starts and the hash
+    # before the end; from an end it returned, across seals made since, it gives the rest: the two
+    # parts are the whole, and every check passes (a seal is not a change of what was read)
     whole_recs, whole_stats = m.read_events(ep)
-    recs0, stats0, end0, starts0 = m.read_events_from(ep, 0)
+    recs0, stats0, end0, starts0, tail0 = m.read_events_from(ep, 0)
     assert (recs0, stats0, end0) == (whole_recs, whole_stats, len(whole_log()))
     assert sorted(starts0) == [n for n, _p in m.log_segments(ep)] and starts0[0] == 0
-    assert m.read_events_from(ep, end0)[:3] == ([], m.read_events(os.path.join(w, "none.jsonl"))[1], end0)
+    assert tail0 == __import__("hashlib").sha256(whole_log()[-m.LOG_WINDOW:]).hexdigest()
+    empty = m.read_events(os.path.join(w, "none.jsonl"))[1]
+    assert m.read_events_from(ep, end0, tail0, starts0)[:3] == ([], empty, end0)
     os.environ[m.SEGMENT_ENV] = "300"
     for k in range(8):   # more records, and more seals
         emit(home, "gate.passed", verdict=f"from {k}")
     os.environ[m.SEGMENT_ENV] = "400"
-    assert len(sealed()) > len(starts0) - 1
-    recs1, stats1, end1, starts1 = m.read_events_from(ep, end0)
+    assert max(sealed()) >= max(starts0)   # the earlier live segment is sealed now
+    recs1, stats1, end1, starts1, tail1 = m.read_events_from(ep, end0, tail0, starts0)
     assert [r["verdict"] for r in recs1] == [f"from {k}" for k in range(8)] and stats1["records"] == 8
     assert recs0 + recs1 == m.read_events(ep)[0] and end1 == len(whole_log())
-    assert all(starts1[n] == s for n, s in starts0.items() if n in starts1 and n < max(starts0)), (starts0, starts1)
+    assert all(starts1[n] == st0 for n, st0 in starts0.items()), (starts0, starts1)
     assert m.read_events_from(ep, end1 + 10)[2] is None   # shorter than the start: read it whole again
+    assert m.read_events_from(ep, end1 - 3)[2] is None    # not a line start
+    assert m.read_events_from(ep, end1, "0" * 64)[2] is None   # the bytes before the start changed
+    assert m.read_events_from(ep, end1, tail1, dict(starts1, **{"0": 0}))[2] == end1
+    moved = dict(starts1)
+    moved[max(moved)] += 1
+    assert m.read_events_from(ep, end1, tail1, moved)[2] is None   # a segment starts elsewhere
     for bad in (-1, "0", 1.0, True):
         try:
             m.read_events_from(ep, bad)
             raise AssertionError(bad)
         except ValueError:
             pass
-    with open(ep, "ab") as f:   # a torn last line: counted, not read, and the end stops before it
+    with open(ep, "ab") as f:   # a torn last line: counted in this call only, not read, the end before it
         f.write(b'{"schema":1,"ts":"2026-')
-    r = m.read_events_from(ep, end1)
-    assert r[0] == [] and r[1]["torn"] == 1 and r[2] == end1
+    r = m.read_events_from(ep, end1, tail1, starts1)
+    assert r[0] == [] and r[1]["torn"] == r[1]["lines"] == 1 and r[2] == end1 and r[4] == tail1
     emit(home, "gate.passed", verdict="glued on")
-    r = m.read_events_from(ep, end1)
-    assert [x["verdict"] for x in r[0]] == ["glued on"] and r[1]["glued"] == 1
+    r = m.read_events_from(ep, end1, tail1, starts1)
+    assert [x["verdict"] for x in r[0]] == ["glued on"] and r[1]["glued"] == 1 and r[1]["torn"] == 0
     same(home)
+    # a log replaced by another, longer one: the hash before the start differs, so read it whole
+    cat2 = os.path.join(w, "seg-replaced", "t1")
+    os.makedirs(cat2, exist_ok=True)
+    rp = os.path.join(cat2, "events.jsonl")
+    lines = [json.dumps({"schema": 1, "ts": CLOCK, "event": "gate.passed", "task": "t1", "session": None,
+                         "role": "user", "verdict": f"r{k}"}) for k in range(5)]
+    open(rp, "w", newline="\n").write("\n".join(lines[:2]) + "\n")
+    _r, _s, e, sts, tl = m.read_events_from(rp, 0)
+    open(rp, "w", newline="\n").write("\n".join(reversed(lines)) + "\n")   # longer, other bytes
+    assert m.read_events_from(rp, e, tl, sts)[2] is None
+    assert m.read_events_from(rp, e)[2] is not None   # without the hash it is not seen (documented)
+    # a seal in the middle of a read (a writer renames the live file): read again, never a spurious None
+    real_read, hit = m._read_from, []
+
+    def sealing(p_, start_):
+        if not hit and os.path.basename(p_) == "events.jsonl" and os.path.exists(ep):
+            hit.append(1)
+            os.rename(ep, os.path.join(td, f"events.{m.log_segments(ep)[-1][0]}.jsonl"))
+        return real_read(p_, start_)
+    os.environ[m.SEGMENT_ENV] = "100000"
+    emit(home, "gate.passed", verdict="live before the seal")
+    os.environ[m.SEGMENT_ENV] = "400"
+    full = m.read_events_from(ep, 0)
+    m._read_from = sealing
+    try:
+        r = m.read_events_from(ep, full[2], full[4], full[3])
+    finally:
+        m._read_from = real_read
+    assert hit and r[2] == full[2] and r[0] == [], r[:3]
+    m.rebuild(REPO, "t1", home)
     # a write right after a rotation reads the window before the offset and the new bytes only
     reads = []
     orig = m._read_from
@@ -1819,9 +1858,9 @@ elif check == "late-append":   # <work dir>: a record appended to a file after i
             assert json.loads(open(pp, "rb").read())["log"]["offset"] > m.LOG_WINDOW
         before = m.read_events_from(ep, 0)
         write(late(tag))
-        after = m.read_events_from(ep, before[2])   # a cached reader going on from its end
-        moved = [k for k in before[3] if k > n and k in after[3] and after[3][k] != before[3][k]]
-        assert moved, (tag, before[3], after[3])   # it sees the starts move, and reads it whole again
+        after = m.read_events_from(ep, before[2], before[4], before[3])   # a cached reader going on
+        assert after[2] is None and after[0] == [], (tag, before[3], after[3])   # it reads it whole again
+        assert any(after[3][k] != v for k, v in before[3].items() if k > n), (before[3], after[3])
         assert [r.get("key") for r in m.read_events(ep)[0]].count(f"late:{tag}") == 1
         sealed_bytes = open(os.path.join(td, f"events.{n}.jsonl"), "rb").read()
         assert sealed_bytes.endswith(late(tag)), tag   # it landed in the sealed segment, after its seal

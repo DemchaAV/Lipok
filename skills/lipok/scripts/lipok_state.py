@@ -246,30 +246,43 @@ def read_events(path):
     return records, stats
 
 
-def read_events_from(path, start=0):
+def read_events_from(path, start=0, tail=None, starts=None):
     """Read the log whose live file is `path` (every segment, as one file) from byte `start` of
     that whole, for a reader that keeps what it read and goes on later. Returns
-    (records, stats, end, starts): the records and counts of the lines from `start`, as
-    read_events gives them for that part (a last line without its newline is torn: counted, not
-    read); `end`, the byte of the whole just after the last newline, where the next call starts
-    (None when the log holds fewer than `start` bytes: it was truncated or replaced, and the
-    caller reads it whole again); and `starts`, {segment number: the byte of the whole where it
-    starts}, as log_segments numbers them. `start` must be 0 or a line start (an `end` this
-    function returned). A sealed segment changes neither the bytes nor `end`: the log goes on in
-    the next file. A record appended to a sealed segment after it was sealed (Segments, "A late
-    record") moves the start of every later segment: a caller that compares `starts` with what an
-    earlier call returned, for the segments both list, sees it, and reads the log whole again
-    (read_events). ValueError for a `start` that is not a non-negative integer."""
+    (records, stats, end, starts, tail):
+      records, stats  the records and counts of the lines from `start`, as read_events gives them
+                      for that part. A last line without its newline is torn: counted in `lines`
+                      and `torn` of this call only, not read, and read by a later call once whole
+                      (a caller that adds up the counts of its calls keeps only the latest call's
+                      torn line);
+      end             the byte of the whole just after the last newline, where the next call
+                      starts;
+      starts          {segment number: the byte of the whole where it starts}, as log_segments
+                      numbers them;
+      tail            the SHA-256 (hex) of the LOG_WINDOW bytes of the whole before `end`.
+    The next call passes the `end`, `tail` and `starts` this one returned. It then gives end None
+    (and no records) when the log no longer holds what the earlier call read: it is shorter than
+    `start`, the byte before `start` is not a newline, the LOG_WINDOW bytes before it hash to
+    another `tail` (truncated, rewritten or replaced, even by a longer file), or a segment both
+    calls list starts elsewhere (a record appended to a sealed segment after it was sealed:
+    Segments, "A late record"). The caller then reads the log whole again (read_events, or this
+    function from 0). A seal in between changes none of these: the log goes on in the next file.
+    Without `tail` and `starts` only the length and the newline are checked. An edit further back
+    than LOG_WINDOW bytes before `start` is not looked for (the log is append-only).
+    ValueError for a `start` that is not a non-negative integer."""
     if not _count(start):
         raise ValueError(f"start must be a non-negative integer, got {start!r}")
-    data, starts = _read_log(path, start)
-    if start and not data:
-        last = max(starts)
-        if start > starts[last] + _size(log_segments(path)[-1][1]):
-            _records, stats, _end = _parse_lines(b"")
-            return [], stats, None, starts
-    records, stats, end = _parse_lines(data)
-    return records, stats, start + end, starts
+    rs = max(0, start - LOG_WINDOW)
+    data, now = _read_log(path, rs)
+    head = data[:start - rs]
+    if (len(head) != start - rs or (start and not head.endswith(b"\n"))
+            or (tail is not None and hashlib.sha256(head).hexdigest() != tail)
+            or (starts is not None and any(now.get(n, s) != s for n, s in starts.items()))):
+        _records, stats, _end = _parse_lines(b"")
+        return [], stats, None, now, None
+    records, stats, end = _parse_lines(data[start - rs:])
+    whole = data[:start - rs + end]
+    return records, stats, start + end, now, hashlib.sha256(whole[-LOG_WINDOW:]).hexdigest()
 
 
 def log_segments(path):

@@ -478,10 +478,10 @@ The log does not grow as one file without end. A writer **seals** the live file 
   `item.blocked` the writer put in the new live file). (The commands of this engine append only under the plan's lock, so none of theirs is
   late; tests/state.sh races lock-free appends against two sealing writers and loses none.)
 - **A reader that keeps what it read** (a served page) goes on with `read_events_from(path,
-  end)` from the `end` its last call returned, across seals; it reads the whole log again
-  (`read_events`) when `end` is `None` or a segment both calls list starts elsewhere now (a
-  late record). It does not open `events.jsonl` alone: after a seal that file is the live
-  segment only.
+  end, tail, starts)`, passing what its last call returned, across seals; it reads the whole
+  log again when `end` comes back `None` (the log is shorter, rewritten or replaced, or a late
+  record moved a segment). It does not open `events.jsonl` alone: after a seal that file is
+  the live segment only.
 - **Never deleted.** No writer deletes or rewrites a sealed segment; a sealed segment is part
   of the log for its life, and a log's keys stay taken in them. Pruning old segments is not part
   of this schema.
@@ -626,7 +626,7 @@ Standard library only; it imports nothing from `lipok.py` and loads on its own.
 | `lipok_home()` | `Path` of `LIPOK_HOME`, else `~/.lipok`, read at each call |
 | `task_dir(repo, task, home=None)` | `<home>/projects/<owner>-<repo>/tasks/<task>`; `ValueError` for a repo that is not `owner/name` or a task that is not `t<n>` |
 | `events_path(repo, task, home=None)`, `plan_path(…)` | that folder's `events.jsonl` (the live file of its log), `plan.json` |
-| `read_events_from(path, start=0)` | `(records, stats, end, starts)`: the log (every segment, as one file) read from byte `start` of the whole, 0 or a line start (an `end` it returned): its records and counts as `read_events` gives them for that part (a torn last line counted, not read); `end`, the byte just after the last newline, where the next call starts, or `None` when the log holds fewer than `start` bytes; `starts`, `{segment number: the byte of the whole where it starts}`. A seal changes neither the bytes nor `end`; a late record moves the start of every later segment, which a caller sees by comparing `starts` with its previous call's and then reads the log whole again. `ValueError` for a `start` that is not a non-negative integer |
+| `read_events_from(path, start=0, tail=None, starts=None)` | `(records, stats, end, starts, tail)`: the log (every segment, as one file) read from byte `start` of the whole, 0 or an `end` an earlier call returned: its records and counts as `read_events` gives them for that part (a torn last line is counted in `lines` and `torn` of this call only, and read once whole); `end`, the byte just after the last newline, where the next call starts; `starts`, `{segment number: the byte of the whole where it starts}`; `tail`, the SHA-256 of the 64 bytes before `end`. Given the earlier call's `tail` and `starts`, it returns `end` `None` (no records) when the log no longer holds what that call read: shorter than `start`, no newline before it, other bytes before it (truncated, rewritten or replaced, by a longer file too), or a segment both list starting elsewhere (a late record); a seal changes none of these. The caller then reads the log whole again. `ValueError` for a `start` that is not a non-negative integer |
 | `log_segments(path)` | `[(number, path)]`: the files of the log whose live file is `path`, in the order they are read: its sealed segments `events.<n>.jsonl` by number, then `path`, numbered one past the last (0 when there is none); a file not named `events.jsonl` is a log of one file |
 | `segment_limit()` | the bytes past which a writer seals the live file: `LIPOK_STATE_SEGMENT_BYTES` when it is a positive integer (tests), else `SEGMENT_LIMIT` |
 | `sessions_dir(home=None)`, `session_path(id, home=None)` | `<home>/sessions`, `<home>/sessions/<id>.json`; `ValueError` for an id the Sessions rules refuse |
