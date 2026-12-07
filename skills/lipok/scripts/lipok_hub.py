@@ -436,16 +436,18 @@ sessions: `sessions [--all] [--stale-min N] [--json]` lists the Lipok sessions, 
 under <LIPOK_HOME>/sessions, as lipok_state.py beside this file reads them (list_sessions; loaded
 by path when the command runs, never at import). A session is ended when its file says so, else
 stale when its last_seen is more than N minutes old or not a time (--stale-min, a whole number
-of at least 1, at most nine digits; default SESSION_STALE_MIN, 360), else active (session_state). Without --all the
-ended ones are counted but not listed. One line per session: state, id, role, project, task,
-lane, how long ago it was last seen (`?` when last_seen is not a time; and when it ended); then `SKIPPED <file>: <why>` for each
-file that is not a usable session (another schema, not JSON, an id that is not its file name, a
-missing field), which never stops the listing; any character that is not printable is escaped.
-Report only: it writes nothing. A missing folder is no sessions (exit 0); a folder that cannot
-be read, a lipok_state.py that cannot be loaded or a reader that fails is `ERROR ...` (exit 1). Last line:
-`SESSIONS shown=<n> active=<a> stale=<s> ended=<e> skipped=<k> stale_after=<m>m`, or with --json
-the record (t, all, stale_after_min, sessions [the file's fields and state, last_seen_age_s],
-skipped [{file, why}], counts {shown, active, stale, ended, skipped}).
+of at least 1, at most nine digits; default SESSION_STALE_MIN, 360), else active
+(session_state). Without --all the ended ones are counted but not listed. One line per session:
+state, id, role, project, task, lane, how long ago it was last seen (`?` when last_seen is not a
+time) and the stamp, then `ended <time>` for an ended session; then `SKIPPED <file>: <why>` for
+each file that is not a usable session (another schema, not JSON, an id that is not its file
+name, a missing field), which never stops the listing; any character that is not printable is
+escaped. Report only: it writes nothing. A missing folder is no sessions (exit 0); a folder that
+cannot be read, a lipok_state.py that cannot be loaded or a reader that fails is `ERROR ...`
+(exit 1). Last line: `SESSIONS shown=<n> active=<a> stale=<s> ended=<e> skipped=<k>
+stale_after=<m>m`, or with --json the record (t, all, stale_after_min, sessions [the file's
+fields and state, last_seen_age_s], skipped [{file, why}], counts {shown, active, stale, ended,
+skipped}).
 
 why: `why <lock> [--json]` explains a lock under <LIPOK_HOME>/locks/<lock>/, the folder lipok.py
 writes. Report only: it reads the lock and its queue and writes, reclaims or removes nothing.
