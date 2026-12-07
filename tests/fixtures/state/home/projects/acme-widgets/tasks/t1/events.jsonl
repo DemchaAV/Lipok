@@ -1,0 +1,35 @@
+{"schema":1,"ts":"2026-12-01T09:00:00Z","event":"task.created","task":"t1","session":"local_mgr","role":"manager","title":"Widgets 2.0"}
+{"schema":1,"ts":"2026-12-01T09:00:01Z","event":"session.registered","task":"t1","session":"local_mgr","role":"manager","sid":"local_mgr"}
+{"schema":1,"ts":"2026-12-01T09:00:02Z","event":"item.added","task":"t1","session":"local_mgr","role":"manager","id":"1","title":"Parser"}
+{"schema":1,"ts":"2026-12-01T09:00:02Z","event":"item.added","task":"t1","session":"local_mgr","role":"manager","id":"2","title":"Renderer","deps":["1"]}
+{"schema":1,"ts":"2026-12-01T09:00:02Z","event":"item.added","task":"t1","session":"local_mgr","role":"manager","id":"3","title":"Docs \u2014 guide","deps":["2","1","2"]}
+{"schema":1,"ts":"2026-12-01T09:00:02Z","event":"item.added","task":"t1","session":"local_mgr","role":"manager","id":"3.1","parent":"3","title":"API reference"}
+{"schema":1,"ts":"2026-12-01T09:00:02Z","event":"plan.imported","task":"t1","session":"local_mgr","role":"manager","source":"PLAN.md","items":4}
+{"schema":1,"ts":"2026-12-01T09:00:03Z","event":"item.added","task":"t1","session":"local_mgr","role":"manager","id":"2","title":"Renderer again"}
+{"schema":1,"ts":"2026-12-01T09:00:03Z","event":"item.added","task":"t1","session":"local_mgr","role":"manager","id":"4.1","title":"Orphan"}
+{"schema":1,"ts":"2026-12-01T09:05:00Z","event":"lane.deployed","task":"t1","session":"local_mgr","role":"manager","lane":1}
+{"schema":1,"ts":"2026-12-01T09:06:00Z","event":"chunk.handed_out","task":"t1","session":"local_mgr","role":"manager","chunk":"K1","lane":1}
+{"schema":1,"ts":"2026-12-01T09:06:00Z","event":"item.handed_out","task":"t1","session":"local_mgr","role":"manager","id":"1","chunk":"K1","lane":1,"owner":"local_wk1"}
+{"schema":1,"ts":"2026-12-01T09:10:00Z","event":"item.started","task":"t1","session":"local_wk1","role":"worker","id":"1","attempt":1,"mood":"fine","extra":{"nested":[1,2]}}
+{"schema":2,"ts":"2026-12-01T09:11:00Z","event":"item.dropped","task":"t1","session":"local_wk1","role":"worker","id":"1"}
+{"schema":1,"ts":"2026-12-01T10:00:00Z","event":"item.ready","task":"t1","session":"local_wk1","role":"worker","id":"1","pr":41,"sha":"abc1234"}
+{"schema":1,"ts":"2026-12-01T10:00:05Z","event":"pr.opened","task":"t1","session":"local_wk1","role":"worker","pr":41}
+{"schema":1,"ts":"2026-12-01T10:01:00Z","event":"gate.passed","task":"t1","session":"local_wk1","role":"worker","verdict":"PASS","sha":"abc1234"}
+{not json
+{"schema":1,"ts":"2026-12-01T11:00:00Z","event":"pr.merged","task":"t1","session":"local_mgr","role":"manager","id":"1","pr":41,"sha":"def5678"}
+{"schema":1,"ts":"2026-12-01T11:00:01Z","event":"chunk.done","task":"t1","session":"local_wk1","role":"worker","chunk":"K1"}
+{"schema":1,"ts":"2026-12-01T11:30:00Z","event":"item.blocked","task":"t1","session":"local_mgr","role":"manager","id":"2"}
+{"schema":1,"ts":"2026-12-01T11:40:00Z","event":"item.answered","task":"t1","session":"local_mgr","role":"manager","id":"2"}
+{"schema":1,"ts":"2026-12-01T11:45:00Z","event":"item.decision","task":"t1","session":"local_mgr","role":"manager","id":"3.1"}
+{"schema":1,"ts":"2026-12-01T11:50:00Z","event":"item.moved","task":"t1","session":"local_mgr","role":"manager","id":"3","chunk":"K2","lane":"2"}
+{"schema":1,"ts":"2026-12-01T11:51:00Z","event":"item.started","task":"t1","session":"local_wk2","role":"worker","id":"99"}
+{"schema":1,"ts":"2026-12-01T12:00:00Z","event":"item.added","task":"t1","session":"local_wk2","role":"worker","id":"5","title":"Benchmarks"}
+{"schema":1,"ts":"2026-12-01T12:10:00Z","event":"item.dropped","task":"t1","session":"local_mgr","role":"manager","id":"5"}
+{"schema":1,"ts":"2026-12-01T12:20:00Z","event":"item.ready","task":"t1","session":"local_wk2","role":"worker","id":"2","pr":"42"}
+{"schema":1,"ts":"2026-12-01T12:21:00Z","event":"item.archived","task":"t1","session":"local_mgr","role":"manager","id":"2"}
+{"schema":1,"ts":"2026-12-01T12:22:00Z","event":"item.dropped","task":"t2","session":"local_mgr","role":"manager","id":"3"}
+
+{"schema":1,"ts":"2026-12-01T12:30:00Z","event":"session.seen","task":"t1","session":"local_wk2","role":"worker","sid":"local_wk2"}
+{"ts":"2026-12-01T12:31:00Z","event":"item.dropped","task":"t1","session":"local_mgr","role":"manager","id":"2"}
+{"schema":true,"ts":"2026-12-01T12:32:00Z","event":"item.dropped","task":"t1","session":"local_mgr","role":"manager","id":"2"}
+{"schema":1,"ts":"2026-12-01T13:00:00Z","event":"item.dro

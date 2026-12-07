@@ -1,0 +1,1 @@
+{"schema": 1, "id": "local_mgr", "role": "manager", "project": "acme/widgets", "task": "t1", "lane": null, "folder": "/work/widgets", "registered": "2026-12-01T09:00:01Z", "last_seen": "2026-12-01T12:31:00Z", "ended": null}
