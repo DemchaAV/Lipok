@@ -4209,9 +4209,11 @@ dfconf() { # dfconf <ci json or "none"> [schedule true|false]
  "pre": {"class": "office", "backend": "$BE", "cmd": "$JP pass", "cpu": 2, $Z, "ci_role": "preflight"}}}
 JEOF
 }
-DFM="$DFH/hub/history/$(date -u +%Y-%m).jsonl"
+# dfall: every history line of the deferral home in one file (a run near a month boundary writes
+# to the next month's file), printed as its path
+dfall() { cat "$DFH"/hub/history/*.jsonl > "$T/df-all.jsonl"; echo "$T/df-all.jsonl"; }
 dfseed() { # dfseed <duration s>: 25 office lines of that duration, the newest history
-  python -I -c "import json, sys; open(sys.argv[1], 'a', encoding='utf-8').write(''.join(json.dumps({'schema': 1, 'job': 'h-20260101-000000-%06x' % i, 'repo': 'o/x', 'job_name': 'seed', 'class': 'office', 'duration_s': float(sys.argv[2]), 'verdict': 'PASS'}) + '\n' for i in range(25)))" "$DFM" "$1"
+  python -I -c "import json, sys; open(sys.argv[1], 'a', encoding='utf-8').write(''.join(json.dumps({'schema': 1, 'job': 'h-20260101-000000-%06x' % i, 'repo': 'o/x', 'job_name': 'seed', 'class': 'office', 'duration_s': float(sys.argv[2]), 'verdict': 'PASS'}) + '\n' for i in range(25)))" "$DFH/hub/history/$(date -u +%Y-%m).jsonl" "$1"
 }
 # dfq <tag> <job>: hold runs; <job> queues behind it; its queue entry is copied once it has said its
 # reason (and, when it estimates, once the estimate is in), then both end
@@ -4240,7 +4242,7 @@ t df-nohist-said 0 "1" -- sh -c "grep -c '^HUB RUN no wait estimate for job h-[0
 t df-nohist-quiet 1 "" -- grep -q "OFFER" "$T/df-nohist.out"
 t df-nohist-entry 0 "OK" -- python -I -c "import json,sys; q=json.load(open(sys.argv[1],encoding='utf-8')); e=q['wait_estimate']; assert e['wait_s'] is None and e['min'] is None and e['unknown']==['office'] and e['running']==1 and e['ahead']==0 and e['defer_after_min']==1 and 'offer' not in q, q; print('OK')" "$T/df-nohist.q"
 t df-nohist-last 0 "GATE PASS" -- tail -1 "$T/df-nohist.out"
-t df-nohist-hist 0 "OK" -- python -I -c "import json,sys; r=[json.loads(l) for l in open(sys.argv[1],encoding='utf-8')]; assert len(r)==2 and all('offer' not in x for x in r), r; print('OK')" "$DFM"
+t df-nohist-hist 0 "OK" -- python -I -c "import json,sys; r=[json.loads(l) for l in open(sys.argv[1],encoding='utf-8')]; assert len(r)==2 and all('offer' not in x for x in r), r; print('OK')" "$(dfall)"
 # history says office runs take 10 minutes: the estimate passes defer_after_min 1 (and twice it) at
 # once, so one OFFER line; the job keeps waiting and passes after hold; hub why shows both
 dfseed 600
@@ -4254,7 +4256,7 @@ t df-offer-why 0 "" -- grep -q "^estimate   [0-9]* min (1 running, 0 ahead; clas
 t df-offer-why-offer 0 "" -- grep -q "^offer      made [0-9]*s ago (offer 1): estimated wait [0-9]* min > defer_after_min 1\$" "$T/df-offer-why.out"
 t df-offer-why-last 0 "" -- grep -q "^WHY $DFID queued: cpu 2/2 reserved, needs 2\$" "$T/df-offer-why.out"
 t df-offer-why-json 0 "OK" -- python -I -c "import json,sys; r=json.loads(open(sys.argv[1],encoding='utf-8').read().splitlines()[-1]); assert r['state']=='queued' and r['offer']['count']==1 and r['wait_estimate']['defer_after_min']==1, r; print('OK')" "$T/df-offer-why.json"
-t df-offer-hist 0 "OK" -- python -I -c "import json,sys; r=[json.loads(l) for l in open(sys.argv[1],encoding='utf-8')]; p=[x for x in r if x['job_name']=='port'][-1]; h=[x for x in r if x['job_name']=='hold'][-1]; assert p['job']==sys.argv[2] and p['offer']['count']==1 and p['offer']['defer_after_min']==1 and 'offer' not in h, (p, h); print('OK')" "$DFM" "$DFID"
+t df-offer-hist 0 "OK" -- python -I -c "import json,sys; r=[json.loads(l) for l in open(sys.argv[1],encoding='utf-8')]; p=[x for x in r if x['job_name']=='port'][-1]; h=[x for x in r if x['job_name']=='hold'][-1]; assert p['job']==sys.argv[2] and p['offer']['count']==1 and p['offer']['defer_after_min']==1 and 'offer' not in h, (p, h); print('OK')" "$(dfall)" "$DFID"
 s df-offer-why-ended 0 env LIPOK_HOME="$DFH" "${H[@]}" why "$DFID"
 t df-offer-why-ended-says 0 "" -- grep -q "^offer made while queued (offer 1): estimated wait [0-9]* min > defer_after_min 1\$" "$T/df-offer-why-ended.out"
 s df-offer-why-ended-json 0 env LIPOK_HOME="$DFH" "${H[@]}" why "$DFID" --json
@@ -4277,7 +4279,7 @@ dfnone() { # dfnone <tag> <ci json or "none"> <job>
   dfq "$1" "$3"
   t "df-$1-quiet" 1 "" -- grep -q "OFFER\|no wait estimate" "$T/df-$1.out"
   t "df-$1-entry" 0 "OK" -- python -I -c "import json,sys; q=json.load(open(sys.argv[1],encoding='utf-8')); assert q['reason'] and 'wait_estimate' not in q and 'offer' not in q, q; print('OK')" "$T/df-$1.q"
-  t "df-$1-hist" 0 "OK" -- python -I -c "import json,sys; r=[json.loads(l) for l in open(sys.argv[1],encoding='utf-8')]; p=[x for x in r if x['job_name']==sys.argv[2]][-1]; assert 'offer' not in p, p; print('OK')" "$DFM" "$3"
+  t "df-$1-hist" 0 "OK" -- python -I -c "import json,sys; r=[json.loads(l) for l in open(sys.argv[1],encoding='utf-8')]; p=[x for x in r if x['job_name']==sys.argv[2]][-1]; assert 'offer' not in p, p; print('OK')" "$(dfall)" "$3"
 }
 dfnone plat '{"mode": "hybrid", "defer_after_min": 1}' plat
 dfnone pre '{"mode": "hybrid", "defer_after_min": 1}' pre
@@ -4290,6 +4292,6 @@ dfnone noci none port
 dfconf '{"mode": "hybrid", "defer_after_min": 1}' false
 s df-record 0 inrepo "${DF[@]}" run --repo o/df --job port
 t df-record-quiet 1 "" -- grep -q "OFFER\|no wait estimate\|queued" "$T/df-record.out"
-t df-record-hist 0 "OK" -- python -I -c "import json,sys; r=[json.loads(l) for l in open(sys.argv[1],encoding='utf-8')]; p=r[-1]; assert p['job_name']=='port' and 'offer' not in p, p; print('OK')" "$DFM"
+t df-record-hist 0 "OK" -- python -I -c "import json,sys; r=[json.loads(l) for l in open(sys.argv[1],encoding='utf-8')]; p=r[-1]; assert p['job_name']=='port' and 'offer' not in p, p; print('OK')" "$(dfall)"
 t df-ledger-empty 0 "" -- test -z "$(ls -A "$DFH/hub/ledger" 2>/dev/null)"
 echo "PASS=$PASS FAIL=$FAIL"
