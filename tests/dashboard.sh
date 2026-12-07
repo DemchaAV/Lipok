@@ -9,6 +9,10 @@
 # nowhere under LIPOK_HOME; the machine panel from the hub's ledger and newest sample, and "no
 # hub data" without them; --repo and --task; `lipok_hub.py dashboard` and `lipok.py hub
 # dashboard` forward to it; without lipok_state.py or lipok_hub.py the page still renders.
+# The views: "Needs you" first (decisions, blocks, CI failures, stalls, lost sessions; closed
+# tasks, old reports, READY lanes and fixed gates left out), sessions as active / paused / lost /
+# ended, projects with an active session first, the nested plan tree with sub-item progress and
+# item history, roles; no secret, token or chat text on the static or the served page.
 # --serve (serve.py below drives each server as its own child and kills it by its own handle on
 # every path): bound to 127.0.0.1; the token on every path (403), the Host header (400), GET and
 # HEAD only (405), the headers and the script's hash; the event stream's `changed` after a watched
@@ -51,6 +55,7 @@ USE="USAGE lipok_dashboard.py --html --out FILE [--repo OWNER/NAME] [--task t<n>
 # chk.py <check> <page> [args]: prints "OK" or fails with the reason.
 #   has <page> <text>...     every text is in the page
 #   lacks <page> <text>...   none is
+#   needs-lacks <page> <text>...  none is in the "Needs you" panel
 #   before <page> <a> <b>    a is first found before b
 #   anchors <page>           every href="#x" has an element with id="x", and ids are unique
 #   noscript <page>          no "<script" in any case, and no attribute holds a raw quote break
@@ -64,6 +69,10 @@ if check == "has":
 elif check == "lacks":
     for a in args:
         assert a not in page, "present: " + a
+elif check == "needs-lacks":   # none is in the "Needs you" panel
+    panel = page[page.index('<h2 id="needs">'):page.index("<nav>")]
+    for a in args:
+        assert a not in panel, "in the panel: " + a
 elif check == "before":
     i, j = page.find(args[0]), page.find(args[1])
     assert 0 <= i < j, (i, j)
@@ -140,7 +149,9 @@ before=$(snap "$K/home")
 dp k1 0 "DASHBOARD $T/out/k1.html tasks=1 sessions=3" "$K/home" -- "${D[@]}" --html --out "$T/out/k1.html"
 t k1-home-unchanged 0 "" -- test "$before" = "$(snap "$K/home")"
 t k1-plan 0 "OK" -- "${C[@]}" has "$T/out/k1.html" "plan: plan.json</p>" "<h3>t1 — Widgets 2.0</h3>" "<td>Parser</td>" "merged <b>1</b> of 4 (dropped 1)" "torn 1, glued 0, invalid 1, other_schema 3, blank 1" "<td>#41</td><td>def5678</td><td>K1</td>"
-t k1-tree 0 "OK" -- "${C[@]}" has "$T/out/k1.html" '<td class="d1">  3.1</td><td>API reference</td><td class="warn">decision</td>'
+t k1-tree 0 "OK" -- "${C[@]}" has "$T/out/k1.html" '<details class="item" open=""><summary><b>3</b> Docs — guide <span class="">pending</span> <span class="muted">sub-items merged 0 of 1</span> <span class="muted">chunk K2, lane 2</span></summary>' '<details class="item"><summary><b>3.1</b> API reference <span class="warn">decision</span></summary>'
+t k1-needs 0 "OK" -- "${C[@]}" has "$T/out/k1.html" '<td class="warn">DECISION</td><td><a href="#task-acme.2d.widgets-t1">acme-widgets t1</a></td><td>item 3.1 API reference</td>' '<td>manager local_mgr: no sign of life for more than 360 minutes</td>'
+t k1-item-history 0 "OK" -- "${C[@]}" lacks "$T/out/k1.html" '<td>item.dropped</td><td>local_mgr</td><td>id 3</td>'
 t k1-active 0 "OK" -- "${C[@]}" has "$T/out/k1.html" "<td>2</td><td>Renderer</td><td class=\"c1\">working</td>"
 t k1-attempts 0 "OK" -- "${C[@]}" has "$T/out/k1.html" "<td>report</td><td>K1</td><td>parser</td><td>2</td><td>REVIEWED</td><td>#41</td><td>feat/parser</td><td>abc1234</td><td>2026-12-01T10:30:00Z</td>" "<td>event</td><td>-</td><td>1</td><td>1</td><td>started</td>"
 t k1-attempts-order 0 "OK" -- "${C[@]}" before "$T/out/k1.html" "<td>report</td>" "<td>event</td>"
@@ -196,7 +207,7 @@ import json, sys
 home, folder = sys.argv[1], sys.argv[2]
 t = home + "/projects/" + folder + "/tasks/t1"
 bad = "<script>alert(1)</script> \"q\" & 'a'"
-json.dump({"title": bad, "status": "<b>x</b>", "repo": "<i>r</i>"}, open(t + "/task.json", "w"))
+json.dump({"title": bad, "status": "<b>x</b>", "repo": "<i>r</i>", "manager": "<script>m</script>"}, open(t + "/task.json", "w"))
 ev = [{"event": "item.added", "id": "1", "title": "<script>item</script>"},
       {"event": "item.handed_out", "id": "1", "chunk": "K<b>\"", "lane": "1\"><script>", "owner": "<script>o"},
       {"event": "item.started", "id": "1", "attempt": 1},
@@ -224,6 +235,260 @@ t hostile-noscript 0 "OK" -- "${C[@]}" noscript "$T/out/hostile.html"
 t hostile-escaped 0 "OK" -- "${C[@]}" has "$T/out/hostile.html" "t1 — &lt;script&gt;alert(1)&lt;/script&gt; &quot;q&quot; &amp; &#x27;a&#x27;" "o&amp;x-r&#x27;y" "&lt;script&gt;item&lt;/script&gt;" "&lt;script&gt;s&lt;/script&gt;&quot;&#x27;&amp;" "&lt;/td&gt;&lt;script&gt;v&lt;/script&gt;" "h-&lt;script&gt;"
 t hostile-anchors 0 "OK" -- "${C[@]}" anchors "$T/out/hostile.html"
 t hostile-session-link 0 "OK" -- "${C[@]}" has "$T/out/hostile.html" '<a href="#s-o.26.x.2d.r.27.y-t1-local_h">local_h</a>'
+t hostile-views 0 "OK" -- "${C[@]}" has "$T/out/hostile.html" "gate failed &lt;/td&gt;&lt;script&gt;v&lt;/script&gt;" "<summary><b>1</b> &lt;script&gt;item&lt;/script&gt;" "<td>&lt;script&gt;m&lt;/script&gt;</td>" "chunk &lt;script&gt;c&lt;/script&gt;"
+
+# --- the views: needs you, session states, projects with active sessions first, the plan tree,
+# roles, item history (times relative to now: the fixture is written by views.py) ----------------
+V="$T/views/home"; mkdir -p "$V"
+cat > "$T/views.py" <<'PYEOF'
+import json, os, sys, time
+home = sys.argv[1]
+now = time.time()
+def ts(ago_s):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - ago_s))
+def write(path, text):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+def task(folder, tid, info, events, lanes={}, chunks={}):
+    d = "%s/projects/%s/tasks/%s" % (home, folder, tid)
+    write(d + "/task.json", json.dumps(info))
+    write(d + "/events.jsonl", "".join(json.dumps(dict({"schema": 1, "task": tid, "role": "manager",
+                                                       "session": "local_m"}, **e)) + "\n" for e in events))
+    for n, kv in lanes.items():
+        write("%s/lanes/%s/state.md" % (d, n), "".join("%s: %s\n" % x for x in kv.items()))
+    for k, (ls, reports) in chunks.items():
+        if ls:
+            write("%s/chunks/%s/lane-state.md" % (d, k), "".join("%s: %s\n" % x for x in ls.items()))
+        for name, body in reports.items():
+            write("%s/chunks/%s/reports/%s.md" % (d, k, name), body)
+def session(sid, role, project, tid, lane, seen, ended=None):
+    write("%s/sessions/%s.json" % (home, sid), json.dumps({
+        "schema": 1, "id": sid, "role": role, "project": project, "task": tid, "lane": lane,
+        "folder": "/w", "registered": ts(90000), "last_seen": seen, "ended": ended}))
+H = 3600
+ev = [{"ts": ts(50 * H), "event": "item.added", "id": "1", "title": "Parent"},
+      {"ts": ts(50 * H), "event": "item.added", "id": "1.1", "title": "Child merged"},
+      {"ts": ts(50 * H), "event": "item.added", "id": "1.2", "title": "Child working"},
+      {"ts": ts(50 * H), "event": "item.added", "id": "1.3", "title": "Child dropped"},
+      {"ts": ts(50 * H), "event": "item.added", "id": "2", "title": "Waits on a decision"},
+      {"ts": ts(50 * H), "event": "item.added", "id": "3", "title": "Blocked one"},
+      {"ts": ts(50 * H), "event": "item.added", "id": "4", "title": "Gate failed"},
+      {"ts": ts(50 * H), "event": "item.added", "id": "5", "title": "Gate fixed"},
+      {"ts": ts(49 * H), "event": "item.merged", "id": "1.1", "pr": 8},
+      {"ts": ts(48 * H), "event": "item.dropped", "id": "1.3"},
+      {"ts": ts(47 * H), "event": "item.started", "id": "1.2", "attempt": 1, "session": "local_w1", "role": "worker"},
+      {"ts": ts(46 * H), "event": "item.edited", "id": "1.2", "title": "Child working, renamed"},
+      {"ts": ts(45 * H), "event": "pr.verified", "id": "1.2", "pr": 9, "sha": "abc1234", "verdict": "PASS"},
+      {"ts": ts(44 * H), "event": "item.started", "id": "2", "attempt": 1},
+      {"ts": ts(43 * H), "event": "item.decision", "id": "2"},
+      {"ts": ts(42 * H), "event": "item.handed_out", "id": "3", "chunk": "K9", "lane": "9"},
+      {"ts": ts(41 * H), "event": "item.blocked", "id": "3"},
+      {"ts": ts(40 * H), "event": "item.started", "id": "4", "attempt": 1},
+      {"ts": ts(39 * H), "event": "gate.failed", "id": "4", "verdict": "FAIL"},
+      {"ts": ts(38 * H), "event": "item.started", "id": "5", "attempt": 1},
+      {"ts": ts(37 * H), "event": "gate.failed", "id": "5", "verdict": "FAIL"},
+      {"ts": ts(36 * H), "event": "gate.passed", "id": "5", "verdict": "PASS"},
+      {"ts": ts(60), "event": "lane.paused", "lane": "2"}]
+lanes = {"1": {"chunk": "K1", "chunk-status": "WORKING", "pr": "7", "pr-status": "none", "worker": "local_w1",
+               "paused": "no", "last-line": ts(5 * H), "progress-line": ts(5 * H)},
+         "2": {"chunk": "K2", "chunk-status": "DECISION", "worker": "local_w2", "paused": "yes", "last-line": ts(9 * H)},
+         "3": {"chunk": "K3", "chunk-status": "BLOCKED", "worker": "none", "paused": "no", "last-line": ts(2 * H),
+               "wait-since": ts(2 * H)},
+         "4": {"chunk": "K4", "chunk-status": "WORKING", "worker": "none", "paused": "no", "last-line": ts(60)},
+         "5": {"chunk": "K5", "chunk-status": "WORKING", "worker": "none", "paused": "no", "pr": "11",
+               "pr-status": "READY", "last-line": ts(30 * H)}}
+chunks = {"K1": ({"key": "z/L1/K1/a#2", "status": "WORKING", "attempt": "2", "turn": ts(2 * H)},
+                 {"a": "STATUS: WORKING\nKEY: z/L1/K1/a#2\nTURN: %s\nPR: none\nCI: 1 passed, 2 failed\nGATE: none\nTESTS: run 5, failed 0\n---\nbody\n" % ts(2 * H),
+                  "old": "STATUS: BLOCKED\nKEY: z/L1/K1/old#1\nTURN: %s\nCI: 0 passed, 3 failed\n---\n" % ts(80 * H)}),
+          "K2": ({"key": "z/L2/K2/b#1", "status": "WORKING", "attempt": "1", "turn": ts(9 * H)},
+                 {"b": "STATUS: DECISION\nKEY: z/L2/K2/b#1\nTURN: %s\n---\n" % ts(9 * H)}),
+          "K4": ({"key": "z/L4/K4/d#5", "status": "WORKING", "attempt": "5", "planned-attempts": "2"},
+                 {"d": "STATUS: WORKING\nKEY: z/L4/K4/d#5\nCI: PASS=12 FAIL=0, 0 FAILED\n---\n"}),
+          "K7": ({"key": "z/L7/K7/g#1", "status": "BLOCKED", "attempt": "1", "turn": ts(70 * H)},
+                 {"g": "STATUS: BLOCKED\nKEY: z/L7/K7/g#1\nCI: 1 failed\n---\n"})}
+task("z-busy", "t1", {"title": "Busy", "status": "active", "manager": "local_m"}, ev, lanes, chunks)
+task("z-busy", "t2", {"title": "Closed one", "status": "closed"},
+     [{"ts": ts(50 * H), "event": "item.added", "id": "1", "title": "Closed decision"},
+      {"ts": ts(49 * H), "event": "item.decision", "id": "1"}],
+     {"1": {"chunk": "K1", "chunk-status": "WORKING", "paused": "no", "last-line": ts(30 * H)}})
+task("a-quiet", "t1", {"title": "Quiet"}, [{"ts": ts(50 * H), "event": "item.added", "id": "1", "title": "Idle"}])
+session("local_m", "manager", "z/busy", "t1", None, ts(60))
+session("local_w1", "worker", "z/busy", "t1", "1", ts(120))
+session("local_w2", "worker", "z/busy", "t1", "2", ts(9 * H))
+session("local_w9", "worker", "z/busy", "t1", "9", ts(8 * H))
+session("local_c", "worker", "z/busy", "t2", "1", ts(30 * H))
+session("local_e", "worker", "a/quiet", "t1", "1", ts(30 * H), ts(29 * H))
+PYEOF
+python -I "$T/views.py" "$V"
+before=$(snap "$V")
+dp views 0 "DASHBOARD $T/out/views.html tasks=3 sessions=6" "$V" -- "${D[@]}" --html --out "$T/out/views.html"
+t views-unchanged 0 "" -- test "$before" = "$(snap "$V")"
+t views-needs-first 0 "OK" -- "${C[@]}" before "$T/out/views.html" '<h2 id="needs">' "<nav>"
+t views-needs-order 0 "OK" -- "${C[@]}" before "$T/out/views.html" '<h2 id="sessions">' '<h2 id="projects">'
+t views-needs 0 "OK" -- "${C[@]}" has "$T/out/views.html" \
+  '<td class="warn">DECISION</td><td><a href="#task-z.2d.busy-t1">z-busy t1</a></td><td>item 2 Waits on a decision</td><td>1d19h ago' \
+  '<td class="bad">BLOCKED</td><td><a href="#task-z.2d.busy-t1">z-busy t1</a></td><td>item 3 Blocked one</td>' \
+  '<td>chunk K2, z/L2/K2/b#1 (report)</td>' '<td>lane 3, chunk K3</td><td>2h00m ago' \
+  '<td>chunk K1, z/L1/K1/a#2: CI 1 passed, 2 failed</td>' '<td>item 4: gate failed FAIL</td>' \
+  '<td>lane 1, chunk K1: no progress line for 5h00m' '<td>lane 4, chunk K4: a loop: z/L4/K4/d#5 is at attempt 5, past 4</td>' \
+  '<td>worker local_w9, lane 9: no sign of life for more than 360 minutes</td>'
+t views-needs-not 0 "OK" -- "${C[@]}" needs-lacks "$T/out/views.html" "z/L1/K1/old#1" "item 5: gate" "item 1 Closed decision" "worker local_w2" "chunk K7" "chunk K4, z/L4/K4/d#5: CI" "chunk K1, z/L1/K1/a#2 (report)" "worker local_c" "lane 5, chunk K5" "lane 2, chunk K2"
+t views-needs-count 0 "OK" -- python -I -c "import re,sys; p=open(sys.argv[1],encoding='utf-8').read(); s=p[p.index('<h2 id=\"needs\">'):p.index('<nav>')]; n=s.count('<tr>')-1; assert n == 9, n; print('OK')" "$T/out/views.html"
+t views-sessions 0 "OK" -- "${C[@]}" has "$T/out/views.html" '<details class="group" open=""><summary>Active <b>2</b></summary>' "<summary>Paused (its lane&#x27;s state says paused: yes) <b>1</b></summary>" "<summary>Lost (stale past the threshold) <b>2</b></summary>" '<details class="group"><summary>Ended <b>1</b></summary>' '<b>local_w2</b> <span class="warn">stale</span> <span class="warn">paused</span>'
+t views-paused-group 0 "OK" -- "${C[@]}" before "$T/out/views.html" "<summary>Paused (its lane" '<a href="#s-z.2d.busy-t1-local_w2">local_w2</a>'
+t views-projects-active-first 0 "OK" -- "${C[@]}" before "$T/out/views.html" '<h3 class="project" id="p-z.2d.busy">' '<h3 class="project" id="p-a.2d.quiet">'
+t views-tree 0 "OK" -- "${C[@]}" has "$T/out/views.html" '<details class="item" open=""><summary><b>1</b> Parent <span class="">pending</span> <span class="muted">sub-items merged 1 of 2</span></summary>' '<details class="item"><summary><b>1.2</b> Child working, renamed <span class="c1">working</span> <span class="muted">owner local_w1, PR #9 verified PASS' '<details class="item"><summary><b>4</b> Gate failed <span class="c1">working</span> <span class="muted">owner local_m, gate failed FAIL'
+t views-tree-nested 0 "OK" -- python -I -c "
+import sys; p=open(sys.argv[1],encoding='utf-8').read()
+a, b, c = p.index('<summary><b>1</b> Parent'), p.index('<summary><b>1.2</b>'), p.index('<summary><b>2</b>')
+assert a < b < c and p[a:b].count('<details') == 2 and p[a:b].count('</details>') == 1, 'item 1 still open at 1.2'
+assert p[a:c].count('<details') == p[a:c].count('</details>') == 4, 'its three sub-items, then its close, then item 2'
+print('OK')" "$T/out/views.html"
+t views-item-history 0 "OK" -- "${C[@]}" before "$T/out/views.html" "<td>item.edited</td><td>local_m</td><td>id 1.2, title Child working, renamed</td>" "<td>item.started</td><td>local_w1</td><td>id 1.2, attempt 1</td>"
+t views-roles 0 "OK" -- "${C[@]}" has "$T/out/views.html" '<td>manager</td><td>local_m</td><td class="ok">active</td><td>lane.paused lane 2</td><td>1m ago</td>' '<td>worker, lane 1</td><td>local_w1</td><td class="ok">active</td><td>chunk K1 WORKING; item z/L1/K1/a#2 WORKING</td><td>5h00m ago</td><td>#7 none</td><td>ci 1 passed, 2 failed; gate none; tests run 5, failed 0</td>' '<td>worker, lane 2</td><td>local_w2</td><td class="warn">paused</td>' '<td>executor</td><td>z/L2/K2/b#1</td><td>DECISION</td><td>report DECISION</td><td>9h00m ago</td>' '<td>executor</td><td>item 4 attempt 1</td><td class="c1">working</td><td>started</td>'
+t views-anchors 0 "OK" -- "${C[@]}" anchors "$T/out/views.html"
+t views-rule-default 0 "OK" -- "${C[@]}" has "$T/out/views.html" "stall rule 3 h, 3 attempts (lipok.py&#x27;s defaults)"
+# the stall rule from the project's project.json (progress_window_h, max_attempts, as lipok.py reads
+# them): a 6 h window and 5 attempts take lane 1 (5 h quiet) and lane 4 (attempt 5 of 5 + 2 - 1) out
+VP="$T/views-prof/home"; mkdir -p "$T/views-prof"; cp -r "$V" "$VP"
+printf '{"repo": "z/busy", "progress_window_h": 6, "max_attempts": 5}\n' > "$VP/projects/z-busy/project.json"
+dp views-prof 0 "DASHBOARD $T/out/views-prof.html tasks=3 sessions=6" "$VP" -- "${D[@]}" --html --out "$T/out/views-prof.html"
+t views-prof-rule 0 "OK" -- "${C[@]}" has "$T/out/views-prof.html" "stall rule 6 h, 5 attempts (project.json)" '<td>lane 3, chunk K3</td><td>2h00m ago'
+t views-prof-no-stall 0 "OK" -- "${C[@]}" needs-lacks "$T/out/views-prof.html" "lane 1, chunk K1: no progress line" "lane 4, chunk K4: a loop"
+# the served page's wake follows the profile's window: lane 1 (quiet 5 h) comes due in 1 h, not never
+t views-prof-wake 0 "OK" -- python -I -c "
+import importlib.util, sys, time
+sys.dont_write_bytecode = True
+s = importlib.util.spec_from_file_location('d', sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+now = time.time(); r = m.build(sys.argv[2], now)
+assert r['wake'] is not None and abs(r['wake'] - now - 3600) < 600, r['wake'] and r['wake'] - now
+print('OK')" "$T/a b/lipok_dashboard.py" "$VP"
+# a 4 h window alone: lane 1 stalls again; max_attempts stays lipok.py's 3 (lane 4: past 4)
+printf '{"progress_window_h": 4}\n' > "$VP/projects/z-busy/project.json"
+dp views-prof-w 0 "DASHBOARD $T/out/views-prof-w.html tasks=3 sessions=6" "$VP" -- "${D[@]}" --html --out "$T/out/views-prof-w.html"
+t views-prof-w-rule 0 "OK" -- "${C[@]}" has "$T/out/views-prof-w.html" "stall rule 4 h, 3 attempts (project.json)" '<td>lane 1, chunk K1: no progress line for 5h00m' '<td>lane 4, chunk K4: a loop: z/L4/K4/d#5 is at attempt 5, past 4</td>'
+# a value that is not a positive number: lipok.py's defaults, and a note
+printf '{"progress_window_h": "soon", "max_attempts": 0}\n' > "$VP/projects/z-busy/project.json"
+dp views-prof-bad 0 "DASHBOARD $T/out/views-prof-bad.html tasks=3 sessions=6" "$VP" -- "${D[@]}" --html --out "$T/out/views-prof-bad.html"
+t views-prof-bad-rule 0 "OK" -- "${C[@]}" has "$T/out/views-prof-bad.html" "stall rule 3 h, 3 attempts (lipok.py&#x27;s defaults)" "z-busy/project.json: progress_window_h or max_attempts is not a positive number" '<td>lane 1, chunk K1: no progress line for 5h00m'
+printf '{"progress_window_h": -1, "max_attempts": 0}\n' >"$VP/projects/z-busy/project.json"
+dp views-prof-neg 0 "DASHBOARD $T/out/views-prof-neg.html tasks=3 sessions=6" "$VP" -- "${D[@]}" --html --out "$T/out/views-prof-neg.html"
+t views-prof-neg-rule 0 "OK" -- "${C[@]}" has "$T/out/views-prof-neg.html" "stall rule 3 h, 3 attempts (lipok.py&#x27;s defaults)" "z-busy/project.json: progress_window_h or max_attempts is not a positive number"
+t views-noscript 0 "OK" -- "${C[@]}" noscript "$T/out/views.html"
+# per task, the technical lines (stall rule, plan source, log counts, events applied) are in a
+# folded <details> after the history; the "Needs you" rule text is folded too
+t views-tech-folded 0 "OK" -- python -I -c "
+import re, sys; p = open(sys.argv[1], encoding='utf-8').read()
+for sec in re.findall(r'<section class=\"task\".*?</section>', p, re.S):
+    i = sec.index('<details class=\"tech\"><summary>technical details</summary>')
+    for line in ('stall rule ', 'plan: ', 'log: lines', 'applied '):
+        assert line not in sec[:i], 'on top: ' + line
+    assert sec.index('<h4>Plan</h4>') < sec.index('<h4>Roles</h4>') < i if '<h4>Plan</h4>' in sec else True
+n = p[p.index('<h2 id=\"needs\">'):p.index('<nav>')]
+assert n.index('<details class=\"tech\"><summary>what counts</summary>') < n.index('stall (lipok.py')
+print('OK')" "$T/out/views.html"
+t views-rules 0 "OK" -- python -I -c "
+import importlib.util, sys
+sys.dont_write_bytecode = True
+s = importlib.util.spec_from_file_location('d', sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+fail = ['pass 11, fail 1, pending 0', '1 failing, 4 successful', 'fail - jobs with 0 steps', 'failed 1', '2 failed', 'FAIL=1', 'CI-FAIL', 'failed: 3']
+green = ['PASS=12 FAIL=0, 0 FAILED', 'fail 0', '1 passed, 0 failed', 'pass 3, fail 0, pending 0', 'none', 'not read', '0 failing, 4 successful',
+         'pass 12 fail 0', 'PASS 12 FAIL 0', 'passed 12 failed 0', 'green 4621f2d (retry: attempts 1-2 failed on HTTP 429)']
+for v in ('aws_secret_access_key = TESTONLYnotarealsecret', 'GITHUB_TOKEN=0123456789abcdef0123456789abcdef01234567'):
+    assert m.redact(v) == '[redacted]', m.redact(v)
+assert m.redact('tokens: 5, sessions 3') == 'tokens: 5, sessions 3'
+assert not [x for x in fail if not m.CI_FAIL_RE.search(x)], [x for x in fail if not m.CI_FAIL_RE.search(x)]
+assert not [x for x in green if m.CI_FAIL_RE.search(x)], [x for x in green if m.CI_FAIL_RE.search(x)]
+a, b = (m.anchor('s', 'o-r', 't1', 'local_Ab3defghijklmnopqrstuv' + c) for c in 'wx')
+assert a != b and m.esc(a) == a and m.esc(b) == b and 'Ab3def' not in a + b, (a, b)
+for lane, chunk in (({'chunk-status': 'WORKING'}, {'key': 'k#1', 'attempt': '\u00b2'}),
+                    ({'chunk-status': 'WORKING'}, {'key': 'k#5', 'attempt': '5', 'planned': '\u00b2'}),
+                    ({'chunk-status': 'WORKING', 'loop-ack': 'k#\u00b2'}, {'key': 'k#5', 'attempt': '5'})):
+    m.stall(None, lane, chunk, 0)
+assert m.stall(None, {'chunk-status': 'WORKING'}, {'key': 'k#5', 'attempt': '5', 'planned': '\u00b2'}, 0)
+print('OK')" "$T/a b/lipok_dashboard.py"
+t empty-nothing-needs 0 "OK" -- "${C[@]}" has "$T/out/empty.html" '<p class="ok">nothing needs you</p>'
+
+# --- no secret, token or chat content on the page: planted in report bodies and headers, briefs,
+# notes, lane and chunk states, events, session files, task.json, the ledger; scan.py looks with its
+# own patterns (outside the page's policy and script, whose hash is not a secret) ----------------
+cat > "$T/scan.py" <<'PYEOF'
+import re, sys
+path, planted = sys.argv[1], sys.argv[2:]
+page = open(path, encoding="utf-8").read()
+body = re.sub(r'<meta http-equiv="Content-Security-Policy" content="[^"]*">', "", page)
+body = re.sub(r"<script>.*?</script>", "", body, flags=re.S)
+for p in planted:
+    assert p not in page, "planted value on the page: " + p
+pats = [r"gh[pousr]_[A-Za-z0-9]{10,}", r"github_pat_", r"sk-[A-Za-z0-9_-]{10,}", r"xox[abprs]-",
+        r"AKIA[0-9A-Z]{12,}", r"(?i)bearer\s+\S{6,}", r"PRIVATE KEY", r"(?i)password\s*[:=]", r"CHAT-"]
+for p in pats:
+    m = re.search(p, body)
+    assert not m, "a secret-looking value: " + body[max(0, m.start() - 40):m.end() + 40]
+for run in re.findall(r"[A-Za-z0-9_+=-]{32,}", body):
+    assert not (re.search("[A-Z]", run) and re.search("[a-z]", run) and re.search("[0-9]", run)), "high entropy: " + run
+assert body.count("[redacted]") >= 8, body.count("[redacted]")
+print("OK")
+PYEOF
+S="$T/secrets/home"; ST="$S/projects/o-r/tasks/t1"
+mkdir -p "$ST/lanes/1" "$ST/chunks/K1/reports" "$ST/chunks/K1/briefs" "$ST/chunks/K1/notes" "$S/sessions" "$S/hub/ledger"
+# Every planted value is a clearly fake test value, in no provider's real format, that still has the
+# shape the page's own patterns redact.
+GHP=ghp_TESTONLYnotarealtoken; PAT=github_pat_TESTONLY_not_a_real_token; SK=sk-TESTONLY-not-a-real-key
+XOX=xoxb-test-not-a-token; AKIA=AKIATESTONLYEXAMPLE; BEARER="Bearer TESTONLY.not.a.jwt"
+ENT=Q2xhdWRlU2VjcmV0VG9rZW4xMjM0NTY3ODkwYWJj
+LOW=(password=hunter2hunter2hunter2hunter2hunter2 sk-test-only-lower-0000-not-a-key ghp_testonly0000notarealtoken xoxb-test-only-lower-not-a-token api_key=a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1); PEM="-----BEGIN TEST PRIVATE KEY-----"
+printf '{"title": "deploy token=%s", "manager": "%s", "status": "active"}\n' "$GHP" "$ENT" > "$ST/task.json"
+printf 'chunk: K1\nchunk-status: WORKING\nworker: %s\npaused: no\nitem: CHAT-lane the plan line, %s\nlast-line: 2026-12-01T00:00:00Z\n' "$XOX" "$SK" > "$ST/lanes/1/state.md"
+printf 'key: t1/L1/K1/x#1\nstatus: WORKING\nattempt: 1\nitem: CHAT-ls said %s\n' "$PAT" > "$ST/chunks/K1/lane-state.md"
+printf 'STATUS: WORKING\nKEY: t1/L1/K1/x#1\nTURN: 2026-12-01T00:00:00Z\nPR: none\nCI: %s\nGATE: %s\nNOTE: CHAT-header %s\n---\nCHAT-body the user wrote: %s %s\n%s\nabc\n' "$SK" "$AKIA" "$GHP" "$GHP" "$BEARER" "$PEM" > "$ST/chunks/K1/reports/x.md"
+printf 'CHAT-brief %s\n' "$GHP" > "$ST/chunks/K1/briefs/x.md"
+printf 'CHAT-note %s\n' "$GHP" > "$ST/chunks/K1/notes/n.md"
+python -I -c "
+import json, sys
+st, s, ghp, pat, sk, ent, pem = sys.argv[1:8]
+ev = [{'event': 'item.added', 'id': '1', 'title': 'uses ' + pat},
+      {'event': 'item.edited', 'id': '1', 'title': '-----BEGIN TEST PRIVATE KEY-----\nTESTONLYnotakeybody\n-----END TEST PRIVATE KEY-----'},
+      {'event': 'gate.failed', 'id': '1', 'verdict': 'Authorization: Bearer ' + ent},
+      {'event': 'pr.verified', 'id': '1', 'pr': 3, 'sha': 'abc1234', 'verdict': 'password: hunter2hunter2'},
+      {'event': 'task.created', 'title': sk},
+      {'event': 'gate.passed', 'verdict': 'PASS', 'session': 'local_' + ent}]
+ev += [{'event': 'item.added', 'id': str(n), 'title': 'low ' + v} for n, v in enumerate(sys.argv[8:], 2)]
+with open(st + '/events.jsonl', 'w', newline='\n') as f:
+    for e in ev:
+        f.write(json.dumps(dict({'schema': 1, 'ts': '2026-12-01T00:00:00Z', 'task': 't1', 'session': 'local_s', 'role': 'worker'}, **e)) + '\n')
+json.dump({'schema': 1, 'id': 'local_s', 'role': 'worker', 'project': 'o/r', 'task': 't1', 'lane': '1',
+           'folder': '/home/u/CHAT-folder/' + ghp, 'registered': 'x', 'last_seen': 'x', 'ended': None,
+           'transcript': 'CHAT-transcript ' + ghp}, open(s + '/sessions/local_s.json', 'w'))
+json.dump({'schema': 1, 'id': 'local_' + ent, 'role': 'worker', 'project': 'o/r', 'task': 't1', 'lane': None,
+           'folder': '/w', 'registered': 'x', 'last_seen': 'x', 'ended': None}, open(s + '/sessions/local_' + ent + '.json', 'w'))
+open(s + '/sessions/local_s.jsonl', 'w').write(json.dumps({'role': 'user', 'text': 'CHAT-session ' + ghp}) + '\n')
+json.dump({'schema': 1, 'job': 'h-x', 'repo': 'o/r', 'job_name': sk, 'class': 'c', 'started': 'x',
+           'heartbeat': 'x', 'owner': {'pid': None}}, open(s + '/hub/ledger/h-x.json', 'w'))
+" "$ST" "$S" "$GHP" "$PAT" "$SK" "$ENT" "$PEM" "${LOW[@]}"
+dp secrets 0 "DASHBOARD $T/out/secrets.html tasks=1 sessions=2" "$S" -- "${D[@]}" --html --out "$T/out/secrets.html"
+t secrets-scan 0 "OK" -- python -I "$T/scan.py" "$T/out/secrets.html" "$GHP" "$PAT" "$SK" "$XOX" "$AKIA" "$BEARER" "$ENT" "$PEM" "hunter2hunter2" "TESTONLYnotakeybody" "${LOW[@]}" "hunter2hunter2hunter2" "lower-0000-not-a-key" "testonly0000notarealtoken" "only-lower-not-a-token" "a1a1a1a1a1a1a1a1"
+t secrets-shown-around 0 "OK" -- "${C[@]}" has "$T/out/secrets.html" "deploy [redacted]" "uses [redacted]" "low [redacted]" "<td>executor</td><td>t1/L1/K1/x#1</td>" "ci [redacted]; gate [redacted]" "sha abc1234, verdict [redacted]" '<b>[redacted]</b>'
+t secrets-session-anchor 0 "OK" -- python -I -c "import re,sys; p=open(sys.argv[1],encoding='utf-8').read(); a=re.findall(r'<a href=\"#(s-o.2d.r-t1-R[0-9a-f]{12})\">\[redacted\]</a>', p); assert a and 'id=\"%s\"' % a[0] in p, a; print('OK')" "$T/out/secrets.html"
+t secrets-anchors 0 "OK" -- "${C[@]}" anchors "$T/out/secrets.html"
+# a redacted value's anchor is keyed (HMAC under a key drawn per process): no plain hash of the value
+# on the page (a guessed value could be checked against one), and another run gives another anchor
+cat > "$T/nohash.py" <<'PYEOF'
+import hashlib, re, sys
+page, other, values = open(sys.argv[1], encoding="utf-8").read(), open(sys.argv[2], encoding="utf-8").read(), sys.argv[3:]
+for v in values:
+    for h in (hashlib.sha256, hashlib.sha1, hashlib.md5, hashlib.blake2b):
+        d = h(v.encode()).hexdigest()
+        for n in (12,):
+            assert d[:n] not in page, "a plain hash of a redacted value: %s %s" % (h.__name__, v[:12])
+a = re.findall(r'id="(s-o.2d.r-t1-R[0-9a-f]{12})"', page)
+b = re.findall(r'id="(s-o.2d.r-t1-R[0-9a-f]{12})"', other)
+assert len(a) == len(b) == 1 and a != b, (a, b)
+print("OK")
+PYEOF
+dp secrets-again 0 "DASHBOARD $T/out/secrets2.html tasks=1 sessions=2" "$S" -- "${D[@]}" --html --out "$T/out/secrets2.html"
+t secrets-anchor-keyed 0 "OK" -- python -I "$T/nohash.py" "$T/out/secrets.html" "$T/out/secrets2.html" "local_$ENT" "$ENT"
 
 # --- a large log: within a time bound, the history capped ----------------------------------------
 B="$T/big/home"; BT="$B/projects/o-r/tasks/t1"; mkdir -p "$BT"
@@ -243,7 +508,7 @@ took=$(( $(date +%s) - start ))
 t big-time 0 "" -- test "$took" -le 30
 echo "big log: ${took}s"
 t big-capped 0 "OK" -- "${C[@]}" has "$T/out/big.html" "200 of 20000 events shown, 19800 more not shown" "50 of 3990 events shown, 3940 more not shown" "100 of 19950 attempts shown, 19850 more not shown" "<td>399 started, last attempt 399</td>" "working <b>50</b>"
-t big-rows 0 "OK" -- python -I -c "import sys; p=open(sys.argv[1],encoding='utf-8').read(); n=p.count('<td>item.started</td>'); assert n == 200 + 5 * 50, n; print('OK')" "$T/out/big.html"
+t big-rows 0 "OK" -- python -I -c "import sys; p=open(sys.argv[1],encoding='utf-8').read(); n=p.count('<td>item.started</td>'); assert n == 200 + 5 * 50 + 50 * 20, n; print('OK')" "$T/out/big.html"
 t big-no-plan 1 "" -- test -e "$BT/plan.json"
 
 # --- torn and glued lines: counted, never fatal ---------------------------------------------------
@@ -254,8 +519,8 @@ printf '%s\n%s%s\n%s' \
   '{"schema":1,"ts":"2026-12-01T00:00:02Z","event":"item.added","task":"t1","session":null,"role":"user","id":"2","title":"Glued back"}' \
   '{"schema":1,"ts":"2026-12-01T00:00:03Z","event":"item.added","task":"t1","id":"3","ti' > "$GT/events.jsonl"
 dp glued 0 "DASHBOARD $T/out/glued.html tasks=1 sessions=0" "$G" -- "${D[@]}" --html --out "$T/out/glued.html"
-t glued-counted 0 "OK" -- "${C[@]}" has "$T/out/glued.html" "log: lines 3, records 2, torn 1, glued 1, invalid 0" "<td>Glued back</td>" "plan: replayed from events.jsonl in memory (plan.json missing)"
-t glued-no-third 0 "OK" -- "${C[@]}" lacks "$T/out/glued.html" "<td>3</td>"
+t glued-counted 0 "OK" -- "${C[@]}" has "$T/out/glued.html" "log: lines 3, records 2, torn 1, glued 1, invalid 0" "<summary><b>2</b> Glued back" "plan: replayed from events.jsonl in memory (plan.json missing)"
+t glued-no-third 0 "OK" -- "${C[@]}" lacks "$T/out/glued.html" "<td>3</td>" "<b>3</b>"
 
 # --- the page is written atomically, and never under LIPOK_HOME ---------------------------------
 cat > "$T/atomic.py" <<'PYEOF'
@@ -791,7 +1056,10 @@ try:
         with open(ev, "ab") as f:   # a large log
             f.write("".join(rec(i) + "\n" for i in range(20000)).encode())
         same("large log")
-        # unchanged: no file opened by the cache, nor by the watcher's polls
+        # unchanged: no file opened by the cache, nor by the watcher's polls (project.json included)
+        pj = os.path.join(os.path.dirname(os.path.dirname(t1)), "project.json")
+        with open(pj, "w") as f:
+            f.write('{"progress_window_h": 6, "max_attempts": 5}\n')
         w = m.Watcher(HOME, cache=cache)
         assert w.poll() is False   # the first look
         del opened[:]
@@ -808,15 +1076,26 @@ try:
         b0 = cache.bytes_read
         del opened[:]
         cache.read_events(ev)
-        assert cache.bytes_read - b0 == len(line.encode()) + m.GUARD, (cache.bytes_read - b0, len(line))
+        assert cache.bytes_read - b0 == len(line.encode()) + m.LOG_WINDOW, (cache.bytes_read - b0, len(line))
+        assert m.LOG_WINDOW == st.LOG_WINDOW
         assert opened == [os.path.normcase(os.path.abspath(ev))], opened
         same("one append")
         page = m.render(HOME, time.time(), cache=cache)
         assert "title fresh-append-7f3" in page, "the page lacks the appended event"
         del opened[:]
         m.render(HOME, time.time(), cache=cache)
-        again = [q for q in opened if q.endswith(("events.jsonl", "plan.json")) or os.sep + "sessions" + os.sep in q]
+        again = [q for q in opened if q.endswith(("events.jsonl", "plan.json", "project.json")) or os.sep + "sessions" + os.sep in q]
         assert again == [], "a second render read %r" % again
+        assert "stall rule 6 h, 5 attempts (project.json)" in page, "the profile's stall rule"
+        # project.json changed: the watcher sees it, the next render reads it once
+        assert w.poll() is False
+        with open(pj, "w") as f:
+            f.write('{"progress_window_h": 2, "max_attempts": 4}\n')
+        assert w.poll() is True, "the watcher did not see project.json change"
+        del opened[:]
+        page = m.render(HOME, time.time(), cache=cache)
+        assert "stall rule 2 h, 4 attempts (project.json)" in page, "the changed stall rule"
+        assert [q for q in opened if q.endswith("project.json")] == [os.path.normcase(os.path.abspath(pj))], opened
         records = cache.read_events(ev)[0]
         assert cache.replay(records, "t1") is cache.replay(records, "t1"), "replay not kept"
         # torn, then completed; a fragment with a record glued onto it; blank and invalid lines
@@ -848,15 +1127,21 @@ try:
             f.write(data[:data.index(b"\n", 1000) + 1])
         b0 = cache.bytes_read
         same("shrunk")
-        assert cache.bytes_read - b0 == os.path.getsize(ev)
-        # replaced by a longer file (another inode): read whole
+        assert cache.bytes_read - b0 >= os.path.getsize(ev), "not read whole"
+        # replaced by a longer file (another inode) that still begins with what was read: read on
+        # from there (read_events_from checks the bytes before it), the same records as a whole read
         tmp = ev + ".new"
         with open(tmp, "wb") as f:
             f.write(data + rec(20005).encode() + b"\n")
         os.replace(tmp, ev)
-        b0 = cache.bytes_read
         same("replaced")
-        assert cache.bytes_read - b0 == os.path.getsize(ev)
+        # replaced by one that differs just before the end read up to: read whole
+        with open(tmp, "wb") as f:
+            f.write(data[:-30] + b"Y" * 29 + b"\n" + rec(20006).encode() + b"\n")
+        os.replace(tmp, ev)
+        b0 = cache.bytes_read
+        same("replaced, other bytes")
+        assert cache.bytes_read - b0 >= os.path.getsize(ev), "not read whole"
         # the bounded watched set: a quiet task (old files, no open session) is looked at on every
         # COLD_EVERY-th poll only; a busy one (t1, just written) on every poll, as above
         t2 = os.path.join(HOME, "projects", "o-r", "tasks", "t2")
@@ -889,6 +1174,101 @@ try:
         quiet_append()
         assert w.poll() is True, "a task an open session names is looked at every poll"
         print("cache: stats per poll %s" % [n for _, _, n in seen], file=sys.stderr)
+
+    elif check == "page":   # the served page of HOME, saved for scan.py; the token not in its body
+        p, url, port, tok = start(HOME)
+        st_, h, b = req(port, "GET", "/?t=" + tok)
+        page = b.decode("utf-8")
+        assert st_ == 200 and "<h2 id=\"needs\">" in page, st_
+        body = re.sub(r"<script>.*?</script>", "", page, flags=re.S)
+        assert tok not in page and tok[:16] not in body, "the token on the page"
+        assert "location.search" in page, "the script takes the token from the address"
+        open(os.path.join(WORK, "served.html"), "w", encoding="utf-8").write(page)
+        finish(p)
+
+    elif check == "segments":   # HOME is this check's own (empty) home; a log sealed in segments
+        os.environ["LIPOK_STATE_SEGMENT_BYTES"] = "4096"
+        m = load()
+        spec = importlib.util.spec_from_file_location("lipok_state_t", os.path.join(SRC, "lipok_state.py"))
+        st = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(st)
+        td = os.path.join(HOME, "projects", "o-r", "tasks", "t1")
+        os.makedirs(td)
+        os.makedirs(os.path.join(HOME, "sessions"))
+        with open(os.path.join(td, "task.json"), "w") as f:
+            f.write('{"title": "Sealed", "status": "active", "plan_version": 1}\n')
+        for i in range(80):
+            st.add("o/r", "t1", None, "sealed item %d with some words to fill the log" % i, home=HOME)
+        ev = os.path.join(td, "events.jsonl")
+        assert len(st.log_segments(ev)) >= 3 and all(os.path.exists(f) for _, f in st.log_segments(ev)[:-1]), \
+            st.log_segments(ev)
+        cache = m.Cache(st)
+        def view(rec):
+            t = rec["projects"][0]["tasks"][0]
+            return [(i["id"], i["status"]) for i in t["plan"]["items"]], t["stats"]
+        now = time.time()
+        static, served = view(m.build(HOME, now)), view(m.build(HOME, now, cache=cache))
+        assert static == served and len(static[0]) == 80, (len(static[0]), len(served[0]))
+        assert cache.read_events(ev) == st.read_events(ev)
+        root = os.path.normcase(os.path.abspath(HOME))
+        opened = []
+        def audit(event, args):
+            if event == "open" and isinstance(args[0], (str, os.PathLike)):
+                q = os.path.normcase(os.path.abspath(os.fspath(args[0])))
+                if q.startswith(root):
+                    opened.append(q)
+        sys.addaudithook(audit)
+        w = m.Watcher(HOME, cache=cache)
+        assert w.poll() is False
+        del opened[:]
+        b0 = cache.bytes_read
+        for _ in range(3):
+            assert w.poll() is False, "a change without one"
+        cache.read_events(ev)
+        assert opened == [] and cache.bytes_read == b0, (opened, cache.bytes_read - b0)
+        size = sum(os.path.getsize(f) for _, f in st.log_segments(ev) if os.path.exists(f))
+        st.add("o/r", "t1", None, "sealed fresh-7f3", home=HOME)
+        grown = sum(os.path.getsize(f) for _, f in st.log_segments(ev) if os.path.exists(f))
+        assert w.poll() is True, "the watcher did not see the append"
+        b0 = cache.bytes_read
+        assert cache.read_events(ev) == st.read_events(ev)
+        assert cache.bytes_read - b0 == grown - size + st.LOG_WINDOW, (cache.bytes_read - b0, grown - size)
+        now = time.time()
+        static, served = view(m.build(HOME, now)), view(m.build(HOME, now, cache=cache))
+        assert static == served and len(static[0]) == 81
+        page = m.render(HOME, now, cache=cache)
+        assert "sealed fresh-7f3" in page and "merged <b>0</b> of 81" in page, "the page lacks the append"
+        # a late record: appended to a sealed segment after its seal; read where it is, like read_events
+        sealed = st.log_segments(ev)[0][1]
+        late = json.dumps({"schema": 1, "ts": "2026-12-03T00:00:00Z", "event": "item.added", "task": "t1",
+                           "session": "local_late", "role": "worker", "id": "900", "title": "late-7f3"})
+        st.append_line(str(sealed), late)
+        assert w.poll() is True, "the watcher did not see the late record"
+        got = cache.read_events(ev)
+        assert got == st.read_events(ev) and any(r.get("title") == "late-7f3" for r in got[0]), "the late record"
+        print("segments: %d files, append read %d bytes" % (len(st.log_segments(ev)), grown - size), file=sys.stderr)
+
+    elif check == "wake":   # HOME is this check's own (empty) home
+        os.makedirs(os.path.join(HOME, "sessions"))
+        os.makedirs(os.path.join(HOME, "projects", "o-r", "tasks", "t1"))
+        seen = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 360 * 60 + 4))
+        open(os.path.join(HOME, "sessions", "local_w.json"), "w").write(json.dumps({
+            "schema": 1, "id": "local_w", "role": "worker", "project": "o/r", "task": "t1", "lane": None,
+            "folder": "/w", "registered": seen, "last_seen": seen, "ended": None}))
+        before = files(HOME)
+        p, url, port, tok = start(HOME)
+        page = req(port, "GET", "/?t=" + tok)[2].decode()
+        assert "nothing needs you" in page, "lost too early"
+        s = Stream(port, tok, re.search(r'data-g="([0-9]+)"', page).group(1))
+        assert s.wait(lambda b: CHANGED in b, 15), "no changed when the session turned lost: %r" % s.buf
+        s.close()
+        page = req(port, "GET", "/?t=" + tok)[2].decode()
+        assert "worker local_w: no sign of life" in page, "the reloaded page lacks the lost session"
+        q = Stream(port, tok, re.search(r'data-g="([0-9]+)"', page).group(1))
+        assert not q.wait(lambda b: CHANGED in b, 3), "changed again with nothing due: %r" % q.buf
+        q.close()
+        finish(p)
+        assert files(HOME) == before, "a file changed"
 
     elif check == "via-hub":
         hub = os.path.join(SRC, "lipok_hub.py")
@@ -970,6 +1350,12 @@ t serve-home-unchanged 0 "" -- test "$before" = "$(snap "$SH/home")"
 t serve-sse 0 "OK" -- "${SV[@]}" sse "$SD" "$SH/sse/home" "$SH/work"
 mkdir -p "$SH/cache"; cp -R "$FX" "$SH/cache/home"
 t serve-cache 0 "OK" -- "${SV[@]}" cache "$SD" "$SH/cache/home" "$SH/work"
+mkdir -p "$SH/wake"
+t serve-wake 0 "OK" -- "${SV[@]}" wake "$SD" "$SH/wake/home" "$SH/work"
+mkdir -p "$SH/segments/home"
+t serve-segments 0 "OK" -- "${SV[@]}" segments "$SD" "$SH/segments/home" "$SH/work"
+t serve-secrets 0 "OK" -- "${SV[@]}" page "$SD" "$S" "$SH/work"
+t serve-secrets-scan 0 "OK" -- python -I "$T/scan.py" "$SH/work/served.html" "$GHP" "$PAT" "$SK" "$XOX" "$AKIA" "$BEARER" "$ENT" "$PEM" "hunter2hunter2" "TESTONLYnotakeybody" "${LOW[@]}"
 t serve-unaffected 0 "OK" -- "${SV[@]}" unaffected "$SD" "$SH/home" "$SH/unaffected"
 dp serve-port-in-home 4 "REFUSED --port-file $SH/home/p.txt is inside $SH/home: the dashboard writes nothing there" "$SH/home" -- "${D[@]}" --serve --port-file "$SH/home/p.txt"
 dp serve-port-folder 4 "REFUSED --port-file $SH/work is a folder" "$SH/home" -- "${D[@]}" --serve --port-file "$SH/work"

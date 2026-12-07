@@ -14,8 +14,24 @@ file under <LIPOK_HOME>.
             the records read_events gives for events.jsonl; otherwise the log is replayed in
             memory (replay), and plan.json is never written. A task with neither file (one from
             before the state engine) shows only its lanes and chunks
-  plan      the items in id order as a tree, with the count per status; active items (handed
-            out, working, ready, blocked, decision) and merged ones with their PR and sha
+  needs     first on the page, "Needs you": plan items in decision or blocked; a chunk whose
+            lane-state.md, or the report of its current key, says DECISION or BLOCKED; a lane
+            whose chunk-status says so; a CI failure (the CI line of a current key's report with
+            failures, or the last gate run of an item or of the task failed); a stalled lane
+            (lipok.py stall-check's rule from the files: not paused, idle or waiting on a READY
+            PR, and no progress-line, else last-line, for the window, or its item past the
+            attempts plus its planned ones; the window and the attempts are the project's
+            project.json progress_window_h and max_attempts, else lipok.py's defaults STALL_H
+            and MAX_ATTEMPTS); a lost session. A closed task adds nothing; with nothing,
+            "nothing needs you"
+  plan      the items as a tree of <details> (an item with open sub-items opens by itself), each
+            with its sub-items' progress (merged of the live ones below it), PR, sha, last gate
+            run and pr.verified, and its own events (item.*, pr.*, gate.* naming it, newest
+            first, at most ITEM_EVENTS); the count per status; active items (handed out, working,
+            ready, blocked, decision) and merged ones with their PR and sha
+  roles     the Manager (task.json manager), each lane's worker and the executors (the chunk
+            reports, then active items started with no report): state, current action, time
+            since it, PR and checks (a report's CI, GATE and TESTS lines; gate.* and pr.verified)
   attempts  executor attempts: the report header of each chunks/<K>/reports/<slug>.md (STATUS,
             KEY <ck>/<slug>#<attempt>, PR, BRANCH, HEAD, TURN) first, then the item.started events
   lanes     lanes/<N>/state.md (key: value lines); chunks/<K>/plan.md with its marks counted
@@ -25,16 +41,25 @@ file under <LIPOK_HOME>.
             session id the log names) its own events, at most SESSION_ROWS
   sessions  sessions/<id>.json through lipok_state.list_sessions; a session is ended, stale (its
             last_seen more than lipok_hub.SESSION_STALE_MIN minutes old, or not a time) or
-            active (session_state). Each row links to its task's section, where that session is
-            highlighted (the :target of its anchor) above its own history
+            active (session_state), and is shown in four groups: active, paused (not ended, and
+            its lane's state.md says paused: yes), lost (stale) and ended (folded). Projects with
+            an active session come first. Each row links to its task's section, where that
+            session is highlighted (the :target of its anchor) above its own history
   machine   from lipok_hub.py beside this file (loaded by path unless the hub hands itself
             over): the running jobs, reservations and queue of ledger_view (owner liveness is
             not judged: no process is started), and the newest machine sample in
             hub/samples/ (physical memory, commit against its limit, CPU). Without the hub's
             files, or without lipok_hub.py, the panel says "no hub data"
 A log's torn, glued, invalid and other-schema lines are counted on the page and never stop it;
-a file that cannot be read is named in the page's notes. Every value taken from a file is
-HTML-escaped; the page is self-contained (inline CSS; with --html no script, font or network
+a file that cannot be read is named in the page's notes. Of a report only its header's STATUS,
+KEY, TURN, PR, BRANCH/HEAD, CI, GATE and TESTS are shown, of a lane state the fields named above:
+never a report body, a brief, a note, a session's folder or a transcript. Every value taken from
+a file is HTML-escaped, and what looks like a secret in it (a private key, a GitHub, sk-, Slack
+or AWS key, a Bearer value, a token=/password: assignment, a long random run) is shown as
+[redacted]; the served page's token is never in its body. An anchor (an id) built from such a
+value is R<12 hex of an HMAC-SHA256 under a key drawn at random when the module loads
+(ANCHOR_KEY): stable within one process, never on the page, so no anchor can be checked against
+a guessed value. The page is self-contained (inline CSS; with --html no script, font or network
 request: its Content-Security-Policy forbids them; the served page adds one script, below) and
 readable in light and dark.
 
@@ -59,8 +84,9 @@ compares the sizes and modification times of the files the page reads about ever
 poll for the tasks with recent changes or an open session, once a minute for the rest - and each
 stream sends `changed` when they differ, and a keep-alive comment every KEEPALIVE_SEC. The page is
 rebuilt from a cache (Cache) that reads a file again only when it changed, and of a task log only
-the bytes appended since the last read. The page reloads on file changes only: ages on it ("seen
-... ago", a session turning stale) move on the next change or a manual reload. Responses carry
+the bytes appended since the last read. The page reloads on file changes, and once when an alert of the "Needs
+you" panel comes due with no file changing (a session turning lost, a lane turning stalled: the
+page's build gives that time, "wake"); other ages on it ("seen ... ago") move on the next reload. Responses carry
 Cache-Control: no-store and Referrer-Policy: no-referrer. The port file is created owner-only
 (0600 on POSIX) and removed on stop. Agents never talk to the server, and tasks run the same with
 it running, stopped or killed. --idle-sec N (for tests) is the idle limit in seconds instead of
@@ -75,6 +101,7 @@ session files on the page); --serve's `DASHBOARD STOPPED interrupt` (Ctrl-C) or
 """
 import base64
 import hashlib
+import hmac
 import html
 import http.server
 import importlib.util
@@ -109,6 +136,23 @@ KV_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*):[ \t]*(.*?)[ \t]*$")
 ACTIVE = ("handed_out", "working", "ready", "blocked", "decision")
 MARKS = (" ", "~", ">", "x")
 LANE_KEYS = ("chunk", "chunk-status", "pr", "pr-status", "worker", "paused", "last-line")
+LANE_MORE = ("progress-line", "wait-since", "loop-ack")   # read for the views, not shown as columns
+ITEM_EVENTS = 20        # events shown per plan item, newest first
+STALL_H = 3             # lipok.py stall-check's default window (hours without a progress line)
+MAX_ATTEMPTS = 3        # lipok.py stall-check's default attempts before an item counts as a loop
+DEFAULT_RULE = (STALL_H, MAX_ATTEMPTS, "lipok.py's defaults")
+ANCHOR_KEY = secrets.token_bytes(32)   # the key of a redacted anchor's HMAC: never on the page
+LANE_IDLE = ("none", "DONE", "DROPPED", "PLAN", "DECISION", "BLOCKED", "PAUSED")   # not stalled
+WAITS = ("DECISION", "BLOCKED")
+# A CI line with failures: "2 failed", "1 failing", "fail 1", "failed: 3", "FAIL=1", "CI-FAIL", or
+# one that starts with the word itself ("fail - jobs with 0 steps"); never "0 failed", "fail 0",
+# "FAIL=0", "PASS=12 FAIL=0", "pass 12 fail 0", or a range's end ("attempts 1-2 failed").
+CI_FAIL_RE = re.compile(r"(?<![-.])\b[1-9][0-9]*[ \t]+(?:failed|failing|failures?|fail)\b(?![ \t]*[=:]?[ \t]*[0-9])"
+                        r"|\b(?:failed|failing|failures?|fail)\b[ \t]*[=:]?[ \t]*[1-9]"
+                        r"|\bCI-FAIL\b|^[ \t]*(?:failed|failing|failure|fail)\b(?![ \t]*[=:]?[ \t]*[0-9])",
+                        re.I)
+NEEDS = ("DECISION", "BLOCKED", "CI failure", "stall", "lost session")
+DIGITS = re.compile(r"[0-9]+")   # ASCII digits only: str.isdigit() takes "²", which int() refuses
 
 
 class Usage(Exception):
@@ -208,7 +252,16 @@ def text(v):
 
 
 def parse_ts(st, v):
-    return st.parse_ts(v) if st is not None else None
+    """Seconds since the epoch of a YYYY-MM-DDTHH:MM:SSZ string (lipok_state.parse_ts; the same
+    format read here when it cannot be loaded), or None."""
+    if st is not None:
+        return st.parse_ts(v)
+    if not isinstance(v, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", v):
+        return None
+    try:
+        return datetime.strptime(v, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
+    except (TypeError, ValueError):
+        return None
 
 
 def ago(seconds):
@@ -224,13 +277,57 @@ def ago(seconds):
     return f"{s // 86400}d{s % 86400 // 3600:02d}h"
 
 
+# What looks like a secret: a private key block, the token formats of GitHub, OpenAI/Anthropic
+# style `sk-` keys, Slack, AWS access key ids, an Authorization value, a `token=`/`password:`
+# assignment, and any run of 32 or more [A-Za-z0-9_+=-] holding an upper case letter, a lower
+# case letter and a digit (a random token: the served page's own one included). Hex (a sha, a
+# session id) has no upper case letter and is kept; a long mixed-case name with digits (a branch
+# such as feat/Fix-Py311-...) is redacted too: a false alarm is the safe side.
+SECRET_RE = re.compile(
+    r"-----BEGIN[A-Z0-9 ]*PRIVATE KEY-----(?:.*?-----END[A-Z0-9 ]*PRIVATE KEY-----)?"
+    r"|\b(?:gh[pousr]_[A-Za-z0-9]{16,}|github_pat_[A-Za-z0-9_]{16,})"
+    r"|\bsk-[A-Za-z0-9_-]{16,}"
+    r"|\bxox[abeprs]-[A-Za-z0-9-]{8,}"
+    r"|\b(?:AKIA|ASIA)[0-9A-Z]{12,}"
+    r"|\b(?:[Bb]earer|[Bb]asic)[ \t]+[A-Za-z0-9._~+/=-]{8,}"
+    r"|(?i:(?<![A-Za-z0-9])[A-Za-z0-9_]*(?:token|secret|password|passwd|api[_-]?key|access[_-]?key)[ \t]*[=:][ \t]*[^\s,;&\"'<>]{6,})"
+    r"|(?P<run>[A-Za-z0-9_+=-]{32,})", re.S)
+REDACTED = "[redacted]"
+
+
+def redact(s):
+    """`s` with every run SECRET_RE finds replaced by REDACTED (the last alternative only when it
+    mixes upper case, lower case and digits)."""
+    def one(m):
+        v = m["run"]
+        if v is not None and not (re.search(r"[A-Z]", v) and re.search(r"[a-z]", v) and re.search(r"[0-9]", v)):
+            return v
+        return REDACTED
+    return SECRET_RE.sub(one, s)
+
+
 def anchor(*parts):
     """An id attribute built from file names and ids, joined by '-': each character outside
     [A-Za-z0-9_] ('-' included) written as .xx. (its code point in hex), so the parts of two
-    different anchors never run together into one."""
+    different anchors never run together into one. A part that holds what looks like a secret
+    (redact) is written as R<12 hex of its HMAC-SHA256 under ANCHOR_KEY> instead: the same part
+    gives the same anchor within one process, and neither the value nor a plain hash of it (which
+    a guessed value could be checked against) reaches the page. When the joined anchor still
+    holds what looks like a secret (a run formed across its parts: '-' joins them), all after
+    its first part is written that way, as one."""
+    def keyed(v):
+        return "R" + hmac.new(ANCHOR_KEY, v.encode("utf-8", "replace"), hashlib.sha256).hexdigest()[:12]
+
     def one(p):
-        return re.sub(r"[^A-Za-z0-9_]", lambda m: f".{ord(m[0]):x}.", str(p))
-    return "-".join(one(p) for p in parts)
+        p = str(p)
+        if redact(p) != p:
+            return keyed(p)
+        return re.sub(r"[^A-Za-z0-9_]", lambda m: f".{ord(m[0]):x}.", p)
+    out = [one(p) for p in parts]
+    whole = "-".join(out)
+    if redact(whole) != whole:
+        return f"{out[0]}-{keyed(whole)}" if redact(out[0]) == out[0] else keyed(whole)
+    return whole
 
 
 # --- the model -------------------------------------------------------------------------------
@@ -279,7 +376,8 @@ def report_rows(d, notes):
                          "attempt": int(a[1]) if a else None, "status": kv.get("STATUS"),
                          "pr": int(pr[1]) if pr else None, "branch": branch or None,
                          "head": m[1] if m else None, "when": kv.get("TURN"), "key": key,
-                         "session": None})
+                         "session": None, "ci": kv.get("CI"), "gate": kv.get("GATE"),
+                         "tests": kv.get("TESTS")})
     return rows
 
 
@@ -288,7 +386,7 @@ def lanes_model(d, notes):
     for n in sorted(listdir(d / "lanes", notes), key=natural):
         kv = key_values(read_head(d / "lanes" / n / "state.md"))
         if kv or (d / "lanes" / n).is_dir():
-            lanes.append({"lane": n, **{k: kv.get(k) for k in LANE_KEYS}})
+            lanes.append({"lane": n, **{k: kv.get(k) for k in LANE_KEYS + LANE_MORE}})
     chunks = []
     for k in sorted(listdir(d / "chunks", notes), key=natural):
         if not (d / "chunks" / k).is_dir():
@@ -300,7 +398,8 @@ def lanes_model(d, notes):
         ls = key_values(read_head(d / "chunks" / k / "lane-state.md"))
         chunks.append({"chunk": k, "plan": plan is not None, "marks": counts,
                        "status": ls.get("status"), "key": ls.get("key"),
-                       "attempt": ls.get("attempt"), "pr": ls.get("pr")})
+                       "attempt": ls.get("attempt"), "pr": ls.get("pr"), "turn": ls.get("turn"),
+                       "planned": ls.get("planned-attempts")})
     return lanes, chunks
 
 
@@ -329,7 +428,38 @@ def plan_model(st, d, tid, notes):
         return None, f"no plan: replay failed ({reason})", stats, records
 
 
-def task_model(st, home, folder, tid, sessions, notes, every=()):
+def stall_rule(home, folder, notes, cache=None):
+    """(window hours, attempts, where from) of lipok.py stall-check for the project in `folder`:
+    its project.json progress_window_h and max_attempts (float and int, as stall-check takes
+    them) where present, else lipok.py's defaults (DEFAULT_RULE). Unlike stall-check, which
+    stops with a usage error on a value it cannot read and takes zero or a negative as given, a
+    page goes on: a profile that cannot be read, or a value that is not a positive number, gives
+    the defaults and a note. With `cache` (the server's Cache) the file is read again only when
+    it changed."""
+    path = home / "projects" / folder / "project.json"
+    prof, why = cache.memo("profile", path, read_json) if cache is not None else read_json(path)
+    if prof is None:
+        if why != "missing":
+            notes.append(f"{folder}/project.json: {why}: the stall rule uses lipok.py's defaults")
+        return DEFAULT_RULE
+    if "progress_window_h" not in prof and "max_attempts" not in prof:
+        return DEFAULT_RULE
+    try:
+        w = prof.get("progress_window_h", STALL_H)
+        m = prof.get("max_attempts", MAX_ATTEMPTS)
+        if isinstance(w, bool) or isinstance(m, bool):
+            raise ValueError
+        w, m = float(w), int(m)
+        if not (0 < w < 1e6) or m < 1:
+            raise ValueError
+    except (TypeError, ValueError, OverflowError):
+        notes.append(f"{folder}/project.json: progress_window_h or max_attempts is not a positive"
+                     " number: the stall rule uses lipok.py's defaults")
+        return DEFAULT_RULE
+    return (int(w) if w == int(w) else w, m, "project.json")
+
+
+def task_model(st, home, folder, tid, sessions, notes, every=(), now=0, rule=DEFAULT_RULE):
     d = home / "projects" / folder / "tasks" / tid
     info, why = read_json(d / "task.json")
     if info is None and why != "missing":
@@ -338,23 +468,34 @@ def task_model(st, home, folder, tid, sessions, notes, every=()):
     t = {"folder": folder, "id": tid, "anchor": anchor("task", folder, tid),
          "title": text(info.get("title")), "status": text(info.get("status")),
          "created": text(info.get("created")), "repo": text(info.get("repo")),
+         "manager": text(info.get("manager")),
          "has_state": (d / "events.jsonl").exists() or (d / "plan.json").exists(),
          "plan": None, "source": None, "stats": None, "history": [], "history_total": 0,
-         "attempts": [], "attempts_total": 0, "started": {}, "sessions": []}
+         "attempts": [], "attempts_total": 0, "started": {}, "sessions": [], "rule": rule}
     records = []
     if t["has_state"] and st is not None:
         t["plan"], t["source"], t["stats"], records = plan_model(st, d, tid, notes)
     elif t["has_state"]:
         t["source"] = "no plan: lipok_state.py cannot be loaded"
     t["lanes"], t["chunks"] = lanes_model(d, notes)
-    # one pass over the log: history, per-session history, item.started attempts
-    per, started = {}, []
+    # one pass over the log: history, per-session and per-item history, item.started attempts,
+    # the last gate run and pr.verified of each item (and of the task, for those without an id)
+    per, started, by_item, gates, verified = {}, [], {}, {}, {}
     for i, r in enumerate(records):
         sid = r.get("session")
         if isinstance(sid, str) and sid:
             per.setdefault(sid, []).append(i)
-        if r.get("event") == "item.started" and isinstance(r.get("id"), str):
+        ev, iid = r.get("event"), r.get("id")
+        if ev == "item.started" and isinstance(iid, str):
             started.append(i)
+        if not isinstance(ev, str) or r.get("task") != tid:   # replay reads only this task's
+            continue
+        if isinstance(iid, str) and ev.startswith(("item.", "pr.", "gate.")):
+            by_item.setdefault(iid, []).append(i)
+        if ev in ("gate.passed", "gate.failed"):
+            gates[iid if isinstance(iid, str) else None] = i
+        elif ev == "pr.verified":
+            verified[iid if isinstance(iid, str) else None] = i
     if not t["title"]:   # a task.json without a title: the log's task.created names it
         for r in records:
             if r.get("event") == "task.created" and isinstance(r.get("title"), str) and r["title"]:
@@ -400,7 +541,209 @@ def task_model(st, home, folder, tid, sessions, notes, every=()):
         s["events_total"] = len(idx)
         s["events"] = [event_row(records[i]) for i in idx[:-SESSION_ROWS - 1:-1]]
     t["sessions_total"], t["sessions"] = total, rows
+    t["item_events"] = {iid: (len(idx), [event_row(records[i]) for i in idx[:-ITEM_EVENTS - 1:-1]])
+                        for iid, idx in by_item.items()}
+    t["checks"] = {k: checks_text(records, gates.get(k), verified.get(k)) for k in set(gates) | set(verified)}
+    t["gate_failed"] = sorted((k, records[i]) for k, i in gates.items() if k is not None
+                              and records[i].get("event") == "gate.failed")
+    if gates.get(None) is not None and records[gates[None]].get("event") == "gate.failed":
+        t["gate_failed"].insert(0, (None, records[gates[None]]))
+    paused = {ln["lane"] for ln in t["lanes"] if ln.get("paused") == "yes"}
+    for s in rows:
+        s["view"] = view_of(s["state"], s.get("lane") in paused and s.get("task") == tid)
+        s["last"] = event_row(records[per[s["id"]][-1]]) if per.get(s["id"]) else None
+    t["roles"] = roles_model(st, t, rows, now)
+    t["needs"] = needs_model(st, t, now)
     return t
+
+
+def checks_text(records, gate, verified):
+    """The last gate run and pr.verified of an item (or of the task), as one short text."""
+    out = []
+    if gate is not None:
+        r = records[gate]
+        out.append(f"gate {r['event'][5:]}" + (f" {text(r.get('verdict'))}" if text(r.get("verdict")) else "")
+                   + f" ({text(r.get('ts'))})")
+    if verified is not None:
+        r = records[verified]
+        out.append(f"PR #{text(r.get('pr'))} verified {text(r.get('verdict')) or ''}".rstrip()
+                   + f" ({text(r.get('ts'))})")
+    return "; ".join(out)
+
+
+def view_of(state, paused):
+    """A session's state on the page: ended; paused (its lane's state.md says paused: yes); lost
+    (stale: lipok_state.session_state past the threshold); active. Any other state (a log id
+    without a file) as it is."""
+    if state == "ended":
+        return "ended"
+    if paused and state in ("active", "stale"):
+        return "paused"
+    return {"stale": "lost"}.get(state, state)
+
+
+def since(st, now, *stamps):
+    """(the first stamp that is a time, its age in seconds) or (the first stamp given, None)."""
+    for v in stamps:
+        ts = parse_ts(st, v)
+        if ts is not None:
+            return v, now - ts
+    return next((v for v in stamps if v not in (None, "", "none")), None), None
+
+
+def stall(st, lane, chunk, now, rule=DEFAULT_RULE):
+    """Why a lane counts as stalled, or None: lipok.py stall-check's rule with the window (hours)
+    and attempts of `rule` (stall_rule: the project's, else lipok.py's defaults), from the files
+    at `now`. Not a lane that is paused, idle (chunk-status none, DONE, DROPPED, PLAN, DECISION,
+    BLOCKED, PAUSED) or waiting on the merge of a READY PR; a loop when its item's attempt in the
+    chunk's lane-state.md is past the attempts plus its planned attempts less one (past
+    loop-ack's attempt plus the attempts when that names the item); else quiet when its
+    progress-line (else last-line) is more than the window old. Where stall-check differs: with
+    neither line it looks at the lane-state file's modification time, which the page does not
+    (no stall then); and a progress-line that is not a time is reported here as such, not
+    passed over for last-line; a stamp is read as the state engine writes it (parse_ts:
+    YYYY-MM-DDTHH:MM:SSZ), where stall-check takes any ISO time."""
+    window_h, max_attempts = rule[0], rule[1]
+    status = lane.get("chunk-status")
+    status = "none" if status is None else status
+    if lane.get("paused") == "yes" or status in LANE_IDLE or lane.get("pr-status") == "READY":
+        return None
+    if chunk is not None and DIGITS.fullmatch(chunk.get("attempt") or ""):
+        key, a = chunk.get("key") or "none", int(chunk["attempt"])
+        planned = int(chunk["planned"]) if DIGITS.fullmatch(chunk.get("planned") or "") and int(chunk["planned"]) > 0 else 1
+        ack, la = 0, lane.get("loop-ack") or "none"
+        if la != "none" and key != "none" and la.rsplit("#", 1)[0] == key.rsplit("#", 1)[0]:
+            tail = la.rsplit("#", 1)[-1]
+            ack = int(tail) if DIGITS.fullmatch(tail) else 0
+        limit = ack + max_attempts if ack else max_attempts + planned - 1
+        if a > limit:
+            return f"a loop: {key} is at attempt {a}, past {limit}"
+    last = lane.get("progress-line")
+    if last in (None, "", "none"):
+        last = lane.get("last-line")
+    if last in (None, "", "none"):
+        return None
+    ts = parse_ts(st, last)
+    if ts is None:
+        return f"no progress: its stamp {last} is not a time"
+    if now - ts > window_h * 3600:
+        return f"no progress line for {ago(now - ts)} (since {last}, chunk-status {status})"
+    return None
+
+
+def roles_model(st, t, sessions, now):
+    """The task's Manager (task.json manager), its workers (each lane's state.md) and executors
+    (the chunk reports, then items started with no report): who, state, current action, since
+    when, PR and checks."""
+    by_id = {s["id"]: s for s in sessions}
+    rows = []
+    def session_bits(sid):
+        s = by_id.get(sid)
+        return (s["view"] if s else "no session file"), s
+    if t["manager"]:
+        view, s = session_bits(t["manager"])
+        last = s and s.get("last")
+        at, age = since(st, now, last and last["ts"], s and s.get("last_seen"))
+        rows.append({"role": "manager", "who": t["manager"], "state": view,
+                     "action": f"{last['event']} {last['what']}".strip() if last else "no event in the log",
+                     "at": at, "age": age, "pr": None, "checks": t["checks"].get(None)})
+    chunks = {c["chunk"]: c for c in t["chunks"]}
+    reports = {a["key"]: a for a in t["attempts"] if a["source"] == "report" and a["key"]}
+    for ln in t["lanes"]:
+        w = ln.get("worker")
+        view, s = session_bits(w) if w not in (None, "", "none") else ("no worker", None)
+        c = chunks.get(ln.get("chunk") or "")
+        action = f"chunk {ln.get('chunk') or 'none'} {ln.get('chunk-status') or 'none'}"
+        if c and c["key"] not in (None, "", "none"):
+            action += f"; item {c['key']} {c['status'] or '?'}"
+        at, age = since(st, now, ln.get("progress-line"), ln.get("last-line"))
+        r = reports.get(c["key"]) if c else None
+        pr = ln.get("pr") if ln.get("pr") not in (None, "", "none") else None
+        rows.append({"role": f"worker, lane {ln['lane']}", "who": w or "-", "state": view,
+                     "action": action, "at": at, "age": age,
+                     "pr": f"#{pr} {ln.get('pr-status') or ''}".strip() if pr else None,
+                     "checks": report_checks(r) if r else None})
+    with_report = set()
+    for a in t["attempts"]:
+        if a["source"] != "report":
+            continue
+        with_report.add((a["chunk"], a["item"]))
+        at, age = since(st, now, a["when"])
+        rows.append({"role": "executor", "who": a["key"] or f"{a['chunk']}/{a['item']}",
+                     "state": a["status"] or "?", "action": f"report {a['status'] or '?'}",
+                     "at": at, "age": age, "pr": f"#{a['pr']}" if a["pr"] else None,
+                     "checks": report_checks(a)})
+    items = {text(i.get("id")): i for i in (t["plan"] or {}).get("items", []) if isinstance(i, dict)}
+    seen = set()
+    for a in t["attempts"]:   # newest first: the last started attempt of each active item
+        i = items.get(a["item"])
+        if a["source"] != "event" or a["item"] in seen or i is None or text(i.get("status")) not in ACTIVE:
+            continue
+        seen.add(a["item"])
+        at, age = since(st, now, a["when"])
+        rows.append({"role": "executor", "who": f"item {a['item']}" + (f" attempt {a['attempt']}" if a["attempt"] else ""),
+                     "state": text(i.get("status")), "action": a["status"], "at": at, "age": age,
+                     "pr": f"#{i['pr']}" if type(i.get("pr")) is int else None,
+                     "checks": t["checks"].get(a["item"])})
+    return rows
+
+
+def report_checks(a):
+    return "; ".join(f"{k} {a[k]}" for k in ("ci", "gate", "tests") if a.get(k)) or None
+
+
+def needs_model(st, t, now):
+    """What needs the user in this task (none when task.json says closed): plan items in decision
+    or blocked; a chunk whose lane-state.md, or the report of its current key, says DECISION or
+    BLOCKED (a chunk a lane holds, its chunk-status not none, DONE or DROPPED); a lane whose
+    chunk-status says so (its chunk not counted already); a CI failure (a
+    current key's report CI with failures, or an item's or the task's last gate run failed); a
+    stalled lane (stall)."""
+    if t["status"] == "closed":
+        return []
+    out = []
+    def add(kind, what, at, age=None):
+        if age is None and at is not None:
+            age = since(st, now, at)[1]
+        out.append({"kind": kind, "what": what, "at": at, "age": age})
+    items = [i for i in (t["plan"] or {}).get("items", []) if isinstance(i, dict)]
+    for i in items:
+        s = text(i.get("status"))
+        if s in ("decision", "blocked"):
+            ev = [e for e in t["item_events"].get(text(i.get("id")), (0, []))[1] if e["event"] == "item." + s]
+            add(s.upper(), f"item {text(i.get('id'))} {text(i.get('title')) or ''}".strip(),
+                ev[0]["ts"] if ev else None)
+    reports = {a["key"]: a for a in t["attempts"] if a["source"] == "report" and a["key"]}
+    held = {ln.get("chunk") for ln in t["lanes"] if ln.get("chunk-status") not in (None, "", "none", "DONE", "DROPPED")}
+    waiting = set()
+    for c in t["chunks"]:
+        if c["chunk"] not in held:   # a finished or dropped chunk keeps its last state: not counted
+            continue
+        r = reports.get(c["key"]) if c["key"] not in (None, "", "none") else None
+        for status, src, at in ((c["status"], "lane-state.md", c["turn"]),
+                                (r and r["status"], "report", r and r["when"])):
+            if status in WAITS:
+                add(status, f"chunk {c['chunk']}, {c['key']} ({src})", at)
+                waiting.add(c["chunk"])
+                break
+        if r and r["ci"] and CI_FAIL_RE.search(r["ci"]):
+            add("CI failure", f"chunk {c['chunk']}, {c['key']}: CI {r['ci']}", r["when"])
+    chunks = {c["chunk"]: c for c in t["chunks"]}
+    for ln in t["lanes"]:
+        if ln.get("chunk-status") in WAITS and ln.get("chunk") not in waiting:
+            add(ln["chunk-status"], f"lane {ln['lane']}, chunk {ln.get('chunk') or '-'}",
+                ln.get("wait-since") if ln.get("wait-since") not in (None, "none") else ln.get("last-line"))
+        why = stall(st, ln, chunks.get(ln.get("chunk") or ""), now, t["rule"])
+        if why:
+            at, age = since(st, now, ln.get("progress-line"), ln.get("last-line"))
+            add("stall", f"lane {ln['lane']}, chunk {ln.get('chunk') or '-'}: {why}", at, age)
+    status = {text(i.get("id")): text(i.get("status")) for i in items}
+    for k, r in t["gate_failed"]:
+        if status.get(k) in ("merged", "dropped"):
+            continue
+        add("CI failure", (f"item {k}: " if k else "") + f"gate failed {text(r.get('verdict')) or ''}".rstrip(),
+            text(r.get("ts")))
+    return out
 
 
 def event_row(r):
@@ -492,25 +835,53 @@ def build(home, now, repo=None, task=None, hub=None, cache=None):
                        and (task is None or n == task) and (tdir / n).is_dir()),
                       key=lambda n: int(n[1:]))
         if tids or want is not None:
-            projects.append({"folder": folder, "anchor": anchor("p", folder),
-                             "tasks": [task_model(st, home, folder, n, sessions, notes, every)
+            rule = stall_rule(home, folder, notes, cache) if tids else DEFAULT_RULE
+            projects.append({"folder": folder, "anchor": anchor("p", folder), "rule": rule,
+                             "tasks": [task_model(st, home, folder, n, sessions, notes, every, now, rule)
                                        for n in tids]})
     places = {(p["folder"], t["id"]): t for p in projects for t in p["tasks"]}
+    needs = []
     for s in sessions:
         t = places.get(((s["project"] or "").replace("/", "-"), s["task"]))
         s["href"] = anchor("s", t["folder"], t["id"], s["id"]) if t else None
+        paused = t is not None and any(ln["lane"] == s["lane"] and ln.get("paused") == "yes"
+                                       for ln in t["lanes"])
+        s["view"] = view_of(s["state"], paused)
+        if s["view"] == "lost" and not (t is not None and t["status"] == "closed"):
+            needs.append({"kind": "lost session", "href": s["href"], "where": f"{t['folder'] if t else (s['project'] or '-')} {s['task'] or '-'}",
+                          "what": f"{s['role'] or 'session'} {s['id']}" + (f", lane {s['lane']}" if s["lane"] else "")
+                          + f": no sign of life for more than {stale_min} minutes",
+                          "at": s["last_seen"], "age": s["age"]})
+    for p in projects:
+        for t in p["tasks"]:
+            needs += [dict(n, href=t["anchor"], where=f"{p['folder']} {t['id']}") for n in t["needs"]]
+    needs.sort(key=lambda n: (NEEDS.index(n["kind"]), -(n["age"] or 0)))
+    # when an alert appears with no file changing: a session turning lost, a lane turning stalled
+    turns = [now + stale_min * 60 - s["age"] for s in sessions if s["view"] == "active" and s["age"] is not None]
+    for p in projects:
+        for t in p["tasks"]:
+            for ln in t["lanes"]:
+                if t["status"] == "closed" or stall(st, ln, None, now + 10 ** 9, t["rule"]) is None:
+                    continue   # a lane that can never stall by time (paused, idle, READY)
+                at = since(st, now, ln.get("progress-line"), ln.get("last-line"))[1]
+                if at is not None:
+                    turns.append(now + t["rule"][0] * 3600 - at)
+    active = {(s["project"] or "").replace("/", "-") for s in sessions if s["view"] == "active"}
+    projects.sort(key=lambda p: (p["folder"] not in active, p["folder"]))
     return {"t": datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "now": now, "home": str(home), "repo": repo, "task": task, "notes": notes,
-            "sessions": sessions, "skipped": skipped, "stale_min": stale_min,
+            "sessions": sessions, "skipped": skipped, "stale_min": stale_min, "needs": needs,
+            "wake": min((x for x in turns if x > now), default=None),
             "machine": machine_model(home, now, hub, hub_why, notes), "projects": projects}
 
 
 # --- the page --------------------------------------------------------------------------------
 
 def esc(v):
-    """HTML-escaped text; a lone surrogate (a non-UTF-8 name on POSIX) becomes "?"."""
+    """HTML-escaped text with what looks like a secret redacted (redact); a lone surrogate (a
+    non-UTF-8 name on POSIX) becomes "?". Every value the page shows passes here."""
     s = "" if v is None else str(v)
-    return html.escape(s.encode("utf-8", "replace").decode("utf-8"), quote=True)
+    return html.escape(redact(s.encode("utf-8", "replace").decode("utf-8")), quote=True)
 
 
 def table(headers, rows):
@@ -540,7 +911,7 @@ def more(shown, total, what):
 
 STATUS_CSS = {"merged": "ok", "ready": "ok", "working": "c1", "handed_out": "c1",
               "blocked": "bad", "decision": "warn", "dropped": "muted", "active": "ok",
-              "stale": "warn", "ended": "muted"}
+              "stale": "warn", "ended": "muted", "lost": "bad", "paused": "warn"}
 
 
 def gb(v):
@@ -598,25 +969,135 @@ def machine_html(m):
     return out
 
 
+SESSION_GROUPS = (("active", "Active"), ("paused", "Paused (its lane's state says paused: yes)"),
+                  ("lost", "Lost (stale past the threshold)"), ("ended", "Ended"))
+
+
 def sessions_html(rec):
     out = ['<h2 id="sessions">Sessions</h2>',
            f'<p class="muted">stale after {esc(rec["stale_min"])} minutes without a sign of life;'
            " a link opens the session in its task</p>"]
     ss = rec["sessions"]
-    if ss:
-        out.append(table(["state", "session", "role", "project", "task", "lane", "last seen"],
-                         [((s["state"], STATUS_CSS.get(s["state"], "")), ("<a>", s["id"], s["href"]),
-                           s["role"], s["project"], s["task"] or "-", s["lane"] or "-",
-                           f"{ago(s['age'])} ago ({s['last_seen']})" if s["age"] is not None
-                           else f"? ({s['last_seen']})")
-                          for s in ss[:ROWS]]) + more(min(len(ss), ROWS), len(ss), "sessions"))
-    else:
+    if not ss:
         out.append(nodata("no session"))
+    for view, title in SESSION_GROUPS:
+        group = [s for s in ss if s["view"] == view]
+        if not group:
+            continue
+        rows = table(["state", "session", "role", "project", "task", "lane", "last seen"],
+                     [((s["state"], STATUS_CSS.get(s["state"], "")), ("<a>", s["id"], s["href"]),
+                       s["role"], s["project"], s["task"] or "-", s["lane"] or "-",
+                       f"{ago(s['age'])} ago ({s['last_seen']})" if s["age"] is not None
+                       else f"? ({s['last_seen']})")
+                      for s in group[:ROWS]]) + more(min(len(group), ROWS), len(group), "sessions")
+        head = f'{esc(title)} <b>{esc(len(group))}</b>'
+        out.append(f'<details class="group" open=""><summary>{head}</summary>{rows}</details>'
+                   if view != "ended" else f'<details class="group"><summary>{head}</summary>{rows}</details>')
     if rec["skipped"]:
         out.append('<ul class="notes">' + "".join(
             f"<li>skipped {esc(s['file'])}: {esc(s['why'])}</li>" for s in rec["skipped"][:ROWS])
             + "</ul>")
     return out
+
+
+def needs_html(rec):
+    out = ['<h2 id="needs">Needs you</h2>',
+           '<details class="tech"><summary>what counts</summary>'
+           f'<p class="muted">DECISION and BLOCKED (plan items, lane and chunk states, current'
+           f" reports), CI failure (a current report's CI with failures, a failed last gate run),"
+           f" stall (lipok.py stall-check's rule: no progress line for the window, or an item past the"
+           f" attempts; each project's progress_window_h and max_attempts from its project.json, else"
+           f" {esc(STALL_H)} h and {esc(MAX_ATTEMPTS)}), lost session (stale past"
+           f" {esc(rec['stale_min'])} minutes); closed tasks left out</p></details>"]
+    n = rec["needs"]
+    if not n:
+        return out + ['<p class="ok">nothing needs you</p>']
+    out.append(table(["what", "where", "detail", "since"],
+                     [((x["kind"], "bad" if x["kind"] in ("BLOCKED", "CI failure", "lost session") else "warn"),
+                       ("<a>", x["where"], x["href"]), x["what"],
+                       f"{ago(x['age'])} ago ({x['at']})" if x["age"] is not None else (x["at"] or "-"))
+                      for x in n[:ROWS]]) + more(min(len(n), ROWS), len(n), "entries"))
+    return out
+
+
+def roles_html(t):
+    if not t["roles"]:
+        return [nodata("no Manager in task.json, no lane and no executor report")]
+    return [table(["role", "who", "state", "current action", "since", "PR", "checks"],
+                  [(r["role"], r["who"], (r["state"], STATUS_CSS.get(r["state"], "")), r["action"],
+                    f"{ago(r['age'])} ago" if r["age"] is not None else (r["at"] or "-"),
+                    r["pr"] or "-", r["checks"] or "-") for r in t["roles"][:ROWS]])
+            + more(min(len(t["roles"]), ROWS), len(t["roles"]), "rows")]
+
+
+OPEN = ' open=""'
+
+
+def tree_html(t, items):
+    """The plan as nested <details>: an item's summary holds its id, title, status, its
+    sub-items' progress (merged of the live ones below it, at any depth), chunk, lane, owner, PR,
+    sha and last checks; its body its deps and its own events (ITEM_EVENTS, newest first), then
+    its sub-items. An item opens by itself when it has sub-items and one of them is not merged or
+    dropped. Built without recursion (ids may nest deep); an item whose parent is not in the plan
+    is shown at the top."""
+    ids = {text(i.get("id")) for i in items}
+    kids, top = {}, []
+    for i in items:
+        par = text(i.get("parent"))
+        (kids.setdefault(par, []) if par in ids and par != text(i.get("id")) else top).append(i)
+    below = {}   # id -> (merged, live) over every item below it
+    def count(i):
+        stack, done = [(i, False)], {}
+        while stack:
+            x, back = stack.pop()
+            k = text(x.get("id"))
+            if k in done:
+                continue
+            if not back:
+                stack.append((x, True))
+                stack += [(c, False) for c in kids.get(k, []) if text(c.get("id")) not in done]
+                continue
+            m = n = 0
+            for c in kids.get(k, []):
+                cm, cn = done.get(text(c.get("id")), (0, 0))
+                st_ = text(c.get("status"))
+                m += cm + (st_ == "merged")
+                n += cn + (st_ != "dropped")
+            done[k] = (m, n)
+        return done
+    for i in top:
+        below.update(count(i))
+    out, stack = ['<div class="tree">'], [(i, 0) for i in reversed(top)]
+    while stack:
+        i, close = stack.pop()
+        if close:
+            out.append("</details>")
+            continue
+        k, st_ = text(i.get("id")) or "?", text(i.get("status"))
+        m, n = below.get(k, (0, 0))
+        sub = kids.get(k, [])
+        pr = f"#{i['pr']}" if type(i.get("pr")) is int else None
+        bits = [x for x in (text(i.get("chunk")) and f"chunk {text(i.get('chunk'))}",
+                            text(i.get("lane")) and f"lane {text(i.get('lane'))}",
+                            text(i.get("owner")) and f"owner {text(i.get('owner'))}",
+                            pr and f"PR {pr}", text(i.get("sha")) and f"sha {text(i.get('sha'))}",
+                            t["checks"].get(k)) if x]
+        opened = bool(sub) and any(text(c.get("status")) not in ("merged", "dropped") for c in sub)
+        out.append(f'<details class="item"{OPEN if opened else ""}><summary><b>{esc(k)}</b> {esc(text(i.get("title")))}'
+                   f' <span class="{esc(STATUS_CSS.get(st_, ""))}">{esc(st_)}</span>'
+                   + (f' <span class="muted">sub-items merged {esc(m)} of {esc(n)}</span>' if sub else "")
+                   + (f' <span class="muted">{esc(", ".join(bits))}</span>' if bits else "") + "</summary>")
+        deps = [x for x in (i.get("deps") if isinstance(i.get("deps"), list) else []) if isinstance(x, str)]
+        if deps:
+            out.append(f'<p class="muted">deps {esc(", ".join(deps))}</p>')
+        total, evs = t["item_events"].get(k, (0, []))
+        if evs:
+            out.append(table(["when", "event", "session", "what"],
+                             [(e["ts"], e["event"], e["session"] or "-", e["what"]) for e in evs])
+                       + more(len(evs), total, "events"))
+        stack.append((i, 1))
+        stack += [(c, 0) for c in reversed(sub)]
+    return out + ["</div>"]
 
 
 def task_html(t):
@@ -625,13 +1106,17 @@ def task_html(t):
            f'<p class="muted">status {esc(t["status"] or "-")}, created {esc(t["created"] or "-")}'
            + (f', repo {esc(t["repo"])}' if t["repo"] else "") + "</p>"]
     p, s = t["plan"], t["stats"]
+    # the technical lines, folded at the end of the section: where the plan came from, the log's
+    # counts, the events applied, the stall rule
+    tech = [f'<p class="muted">stall rule {esc(t["rule"][0])} h, {esc(t["rule"][1])} attempts'
+            f' ({esc(t["rule"][2])})</p>']
     if not t["has_state"]:
         out.append(nodata("no plan.json and no events.jsonl: a task from before the state engine;"
                           " its lanes and chunks are below"))
     else:
-        out.append(f'<p class="muted">plan: {esc(t["source"])}</p>')
+        tech.append(f'<p class="muted">plan: {esc(t["source"])}</p>')
         if s is not None:
-            out.append('<p class="muted">log: ' + ", ".join(
+            tech.append('<p class="muted">log: ' + ", ".join(
                 f"{k} {esc(s.get(k))}" for k in ("lines", "records", "torn", "glued", "invalid",
                                                  "other_schema", "blank")) + "</p>")
     if p is not None:
@@ -646,25 +1131,17 @@ def task_html(t):
                    + "".join(f'<span class="{esc(STATUS_CSS.get(k, ""))}">{esc(k)} <b>{esc(n)}</b></span>'
                              for k, n in sorted(counts.items())) + "</div>")
         if isinstance(p.get("applied"), int):
-            out.append(f'<p class="muted">events {esc(p.get("events"))}: applied {esc(p.get("applied"))},'
-                       f' ignored {esc(p.get("ignored"))}, unknown {esc(p.get("unknown"))}</p>')
+            tech.append(f'<p class="muted">events {esc(p.get("events"))}: applied {esc(p.get("applied"))},'
+                        f' ignored {esc(p.get("ignored"))}, unknown {esc(p.get("unknown"))}</p>')
         out.append("<h4>Plan</h4>")
         if items:
-            def tree_id(i):
-                ident = text(i.get("id")) or "?"
-                return (f"{'  ' * ident.count('.')}{ident}", f"d{min(ident.count('.'), 6)}")
-            out.append(table(["id", "title", "status", "chunk", "lane", "owner", "PR", "sha", "deps"],
-                             [(tree_id(i), text(i.get("title")),
-                               (text(i.get("status")), STATUS_CSS.get(text(i.get("status")), "")),
-                               text(i.get("chunk")) or "-", text(i.get("lane")) or "-",
-                               text(i.get("owner")) or "-",
-                               f"#{i['pr']}" if type(i.get("pr")) is int else "-",
-                               text(i.get("sha")) or "-",
-                               ", ".join(x for x in (i.get("deps") if isinstance(i.get("deps"), list) else [])
-                                         if isinstance(x, str)) or "-")
-                              for i in items[:ITEM_ROWS]]) + more(min(len(items), ITEM_ROWS), len(items), "items"))
+            out += tree_html(t, items[:ITEM_ROWS])
+            out.append(more(min(len(items), ITEM_ROWS), len(items), "items"))
         else:
             out.append(nodata("no items"))
+    out.append("<h4>Roles</h4>")
+    out += roles_html(t)
+    if p is not None:
         active = [i for i in items if text(i.get("status")) in ACTIVE]
         out.append("<h4>Active items</h4>")
         if active:
@@ -692,10 +1169,11 @@ def task_html(t):
     out.append("<h4>Executor attempts</h4>")
     if t["attempts"]:
         out.append(table(["source", "chunk", "item", "attempt", "status", "PR", "branch", "head",
-                          "when", "session"],
+                          "when", "session", "checks"],
                          [(a["source"], a["chunk"] or "-", a["item"], a["attempt"] or "?",
                            a["status"] or "?", f"#{a['pr']}" if a["pr"] else "-", a["branch"] or "-",
-                           a["head"] or "-", a["when"] or "-", a["session"] or "-")
+                           a["head"] or "-", a["when"] or "-", a["session"] or "-",
+                           report_checks(a) or "-")
                           for a in t["attempts"]]) + more(len(t["attempts"]), t["attempts_total"], "attempts"))
     else:
         out.append(nodata("no chunk report and no item.started event"))
@@ -719,7 +1197,9 @@ def task_html(t):
             st = s["state"]
             out.append(f'<li class="session" id="{esc(s["anchor"])}"><b>{esc(s["id"])}</b>'
                        f' <span class="{esc(STATUS_CSS.get(st, ""))}">{esc(st)}</span>'
-                       f' {esc(s["role"] or "")}' + (f' lane {esc(s["lane"])}' if s["lane"] else "")
+                       + (f' <span class="{esc(STATUS_CSS.get(s["view"], ""))}">{esc(s["view"])}</span>'
+                          if s["view"] != st else "")
+                       + f' {esc(s["role"] or "")}' + (f' lane {esc(s["lane"])}' if s["lane"] else "")
                        + (f' seen {esc(ago(s["age"]))} ago' if s["age"] is not None else "")
                        + f' — {esc(s["events_total"])} events')
             if s["events"]:
@@ -737,6 +1217,7 @@ def task_html(t):
                           for e in t["history"]]) + more(len(t["history"]), t["history_total"], "events"))
     else:
         out.append(nodata("no event"))
+    out.append('<details class="tech"><summary>technical details</summary>' + "".join(tech) + "</details>")
     out.append("</section>")
     return out
 
@@ -760,7 +1241,6 @@ table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
 th,td{text-align:left;padding:4px 8px;border-bottom:1px solid var(--line);vertical-align:top}
 th{background:var(--head);font-weight:600;white-space:nowrap}
 .bad{color:var(--bad);font-weight:600}.warn{color:var(--warn)}.ok{color:var(--ok)}.c1{color:var(--c1)}
-td.d0,td.d1,td.d2,td.d3,td.d4,td.d5,td.d6{white-space:pre;font-family:ui-monospace,monospace}
 .stats{display:flex;flex-wrap:wrap;gap:6px 20px;margin:6px 0}.stats b{font-weight:600}
 section.task{border:1px solid var(--line);border-radius:6px;padding:4px 12px 12px;margin:12px 0}
 ul.sessions{list-style:none;padding:0;margin:0}
@@ -768,6 +1248,10 @@ li.session{padding:6px 8px;border-left:3px solid transparent;margin:4px 0}
 li.session:target{background:var(--hl);border-left-color:var(--c1)}
 section.task:target{border-color:var(--c1)}
 ul.notes{color:var(--muted);margin:4px 0;padding-left:20px}
+details.item{margin:2px 0 2px 0}details.item details.item{margin-left:18px}
+details.item>summary,details.group>summary,details.tech>summary{cursor:pointer;padding:2px 0}
+details.tech>summary{color:var(--muted)}
+details.item>table,details.item>p,details.item>.scroll{margin-left:18px}
 nav ul{margin:4px 0;padding-left:20px}
 """
 
@@ -806,20 +1290,25 @@ def page(rec, live=False, gen=0):
     if rec["notes"]:
         out.append('<ul class="notes">' + "".join(f"<li>{esc(n)}</li>" for n in rec["notes"][:ROWS])
                    + "</ul>" + more(min(len(rec["notes"]), ROWS), len(rec["notes"]), "notes"))
-    out.append('<nav><ul><li><a href="#machine">Machine</a></li><li><a href="#sessions">Sessions'
-               '</a></li><li><a href="#projects">Projects</a><ul>'
+    try:
+        out += needs_html(rec)
+    except Exception as e:   # a file of a shape no check foresaw: this panel only
+        out.append('<h2 id="needs">Needs you</h2>' + nodata(f"cannot be shown: {type(e).__name__}: {e}"))
+    out.append('<nav><ul><li><a href="#needs">Needs you</a></li><li><a href="#sessions">Sessions'
+               '</a></li><li><a href="#machine">Machine</a></li><li><a href="#projects">Projects</a><ul>'
                + "".join(f'<li><a href="#{esc(p["anchor"])}">{esc(p["folder"])}</a>: '
                          + ", ".join(f'<a href="#{esc(t["anchor"])}">{esc(t["id"])}</a>'
                                      for t in p["tasks"]) + "</li>" for p in rec["projects"])
                + "</ul></li></ul></nav>")
-    for part, title, anchor_ in ((machine_html, "Machine", "machine"),
-                                 (sessions_html, "Sessions", "sessions")):
+    for part, title, anchor_ in ((sessions_html, "Sessions", "sessions"),
+                                 (machine_html, "Machine", "machine")):
         try:
             out += part(rec["machine"] if part is machine_html else rec)
         except Exception as e:   # a file of a shape no check foresaw: this panel only
             out.append(f'<h2 id="{anchor_}">{title}</h2>'
                        + nodata(f"cannot be shown: {type(e).__name__}: {e}"))
-    out.append('<h2 id="projects">Projects</h2>')
+    out.append('<h2 id="projects">Projects</h2><p class="muted">projects with an active session'
+               ' first</p>')
     if not rec["projects"]:
         out.append(nodata("no project with a task"))
     for p in rec["projects"]:
@@ -841,10 +1330,14 @@ def page(rec, live=False, gen=0):
             + "</body></html>\n")
 
 
-def render(home, now, repo=None, task=None, hub=None, live=False, cache=None, gen=0):
+def render(home, now, repo=None, task=None, hub=None, live=False, cache=None, gen=0, rec=None):
     """The page for `home` at `now` (seconds since the epoch), as a string; `live` and `gen` are
-    the served page's (page), `cache` the server's Cache (build)."""
-    return page(build(home, now, repo, task, hub, cache), live, gen)
+    the served page's (page), `cache` the server's Cache (build); `rec`, when given a dict, gets
+    the build record's "wake" (the time an alert turns up with no file changing, or None)."""
+    r = build(home, now, repo, task, hub, cache)
+    if rec is not None:
+        rec["wake"] = r["wake"]
+    return page(r, live, gen)
 
 
 # --- serving ---------------------------------------------------------------------------------
@@ -859,9 +1352,7 @@ COLD_EVERY = 60         # every other task on every COLD_EVERY-th poll (about on
 
 # --- the server's cache: files read again only when they change -------------------------------
 
-GUARD = 64           # bytes before a log's read offset checked again on an append
-GLUE_START = re.compile(rb'\{[ \t]*"')   # where a glued record can start (docs/state/schema.md)
-MAX_GLUED = 8192     # a glued line is tried only up to two records long (schema.md, MAX_LINE 4096)
+LOG_WINDOW = 64      # lipok_state.LOG_WINDOW: the bytes before a read offset it reads again
 
 
 def stat_key(path):
@@ -877,22 +1368,24 @@ class Cache:
     """What the served page reads through lipok_state, kept between requests (the page's other
     small files - task.json, lane states, chunk plans, report heads, the hub's ledger - are read
     on each page load, which happens only on a change or a reload): a task log's
-    records and counts with the offset read up to, each plan.json and session file parsed, and
-    each replay. It stands in for lipok_state in build(): read_events, load_plan, replay and
-    list_sessions keep lipok_state's signatures and results; every other name is lipok_state's
-    own (__getattr__). A file is read again only when its (size, mtime, inode) changes; a log
-    that only grew is read from its offset (with GUARD bytes before it, which must be unchanged),
-    and only its whole new lines are parsed, each by lipok_state.parse_json and is_schema1 under
-    the reader rules of docs/state/schema.md (blank, invalid, other schema, glued; a last line
-    without its newline is torn and is read again with the next append). A log that shrank, was
-    replaced, or changed within GUARD bytes before its offset, is read whole again (the log is
-    append-only: an edit further back is not looked for). `bytes_read` counts the log bytes
-    read (for tests). One lock: requests read it one at a time."""
+    records and counts with where it was read up to, each plan.json, session file and
+    project.json (memo) parsed, and each replay. It stands in for lipok_state in build():
+    read_events, load_plan, replay and list_sessions keep lipok_state's signatures and results;
+    every other name is lipok_state's own (__getattr__). A file is read again only when its
+    (size, mtime, inode) changes. A task log is every file log_segments lists (its sealed
+    segments, then events.jsonl), read as one through read_events_from: while none of them
+    changed it is not read at all; then it goes on from the end the last read returned, so a
+    sealed segment is read once and an append costs its own bytes (and the LOG_WINDOW bytes
+    before them, which read_events_from checks); when read_events_from says the log no longer
+    holds what was read (shorter, rewritten, replaced, a late record in a sealed segment) it is
+    read whole again. The counts add up across reads, a torn last line counted from the latest
+    read only, as read_events counts it. `bytes_read` counts the log bytes read (for tests). One
+    lock: requests read it one at a time."""
 
     def __init__(self, st):
         self.st = st
         self.lock = threading.RLock()
-        self.logs = {}       # path -> {key, offset, guard, records, stats}
+        self.logs = {}       # path -> {key, end, tail, starts, records, stats, torn}
         self.parsed = {}     # (kind, path) -> (key, value)
         self.replays = {}    # (task, id of a records list) -> (records list, plan)
         self.bytes_read = 0
@@ -900,107 +1393,47 @@ class Cache:
     def __getattr__(self, name):
         return getattr(self.st, name)
 
-    def lines(self, data, records, stats):
-        """Parse the whole lines in `data` (it ends with a newline, or is empty) into `records`
-        and `stats`, as read_events does for each line."""
-        st = self.st
-
-        def keep(rec):
-            if not isinstance(rec, dict):
-                stats["invalid"] += 1
-            elif not st.is_schema1(rec):
-                stats["other_schema"] += 1
-            elif not isinstance(rec.get("event"), str) or not isinstance(rec.get("ts"), str):
-                stats["invalid"] += 1
-            else:
-                records.append(rec)
-
-        for raw in data.split(b"\n")[:-1]:
-            stats["lines"] += 1
-            if not raw.strip():
-                stats["blank"] += 1
-                continue
-            try:
-                rec = st.parse_json(raw.decode("utf-8"))
-            except (UnicodeDecodeError, ValueError):
-                split = self.unglue(raw)
-                if split is None:
-                    stats["invalid"] += 1
-                else:
-                    stats["glued"] += 1
-                    for rec in split:
-                        keep(rec)
-                continue
-            keep(rec)
-
-    def unglue(self, raw):
-        """schema.md's glued line: from the first '{"' after the start whose rest parses, that
-        object, and the fragment before it when it is a whole object too; None when none. (The
-        same rule as lipok_state's private _unglue, which its public API does not offer for a
-        byte range; the tests compare the results with read_events.)"""
-        if len(raw) > 2 * getattr(self.st, "MAX_LINE", MAX_GLUED // 2):
-            return None
-        for m in getattr(self.st, "GLUE_RE", GLUE_START).finditer(raw, 1):
-            try:
-                last = self.st.parse_json(raw[m.start():].decode("utf-8"))
-            except (UnicodeDecodeError, ValueError):
-                continue
-            try:
-                first = self.st.parse_json(raw[:m.start()].decode("utf-8"))
-            except (UnicodeDecodeError, ValueError):
-                return [last]
-            return [first, last] if isinstance(first, dict) else [last]
-        return None
-
     def read_events(self, path):
         with self.lock:
             path = str(path)
-            key = stat_key(path)
+            key = tuple((str(f), stat_key(f)) for _, f in self.st.log_segments(path))
             c = self.logs.get(path)
-            if key is None:
+            if all(k is None for _, k in key):
                 self.logs.pop(path, None)
                 return self.st.read_events(path)   # missing: no records; unreadable: its OSError
             if c is not None and c["key"] == key:
                 return c["records"], self.counted(c)
-            grown = (c is not None and key[2] == c["key"][2] and key[0] >= c["offset"])
-            start = c["offset"] - len(c["guard"]) if grown else 0
-            with open(path, "rb") as f:
-                f.seek(start)
-                data = f.read()
-            self.bytes_read += len(data)
-            if grown and data[:len(c["guard"])] != c["guard"]:   # changed before the offset
-                return self.reread(path)
-            if grown:
-                data = data[len(c["guard"]):]
-                records, stats = list(c["records"]), {k: v for k, v in c["stats"].items()}
-                offset = c["offset"]
-            else:
-                records, offset = [], 0
-                stats = {"lines": 0, "records": 0, "blank": 0, "invalid": 0, "other_schema": 0,
-                         "torn": 0, "glued": 0}
-            whole = data[:data.rfind(b"\n") + 1]
-            self.lines(whole, records, stats)
-            offset += len(whole)
-            stats["records"] = len(records)
-            prior = (c["guard"] if grown else b"") + whole
-            c = {"key": (offset + len(data) - len(whole), key[1], key[2]), "offset": offset,
-                 "guard": prior[-GUARD:], "records": records, "stats": stats,
-                 "torn": len(data) > len(whole)}
+            size = sum(k[0] for _, k in key if k is not None)
+            r = None
+            if c is not None:
+                r = self.st.read_events_from(path, c["end"], c["tail"], c["starts"])
+                self.bytes_read += max(0, size - max(0, c["end"] - LOG_WINDOW))
+                if r[2] is None:   # the log no longer holds what was read: whole again
+                    c, r = None, None
+            if r is None:
+                r = self.st.read_events_from(path)
+                self.bytes_read += size
+            got, stats, end, starts, tail = r
+            records = (list(c["records"]) if c is not None else []) + got
+            torn = stats["torn"]
+            total = dict(c["stats"]) if c is not None else {k: 0 for k in stats}
+            for k, v in stats.items():
+                total[k] = total.get(k, 0) + v
+            total["lines"] -= torn   # a torn line counts in the latest read only (counted)
+            total["torn"] -= torn
+            total["records"] = len(records)
+            c = {"key": key, "end": end, "tail": tail, "starts": starts, "records": records,
+                 "stats": total, "torn": torn}
             self.logs[path] = c
             return records, self.counted(c)
 
     @staticmethod
     def counted(c):
-        """A log's counts, with its last line counted torn while it has no newline yet."""
+        """A log's counts, with the latest read's torn last line counted."""
         out = dict(c["stats"])
-        if c["torn"]:
-            out["lines"] += 1
-            out["torn"] += 1
+        out["lines"] += c["torn"]
+        out["torn"] += c["torn"]
         return out
-
-    def reread(self, path):
-        self.logs.pop(path, None)
-        return self.read_events(path)
 
     def memo(self, kind, path, read):
         with self.lock:
@@ -1047,8 +1480,8 @@ class Cache:
 class Watcher:
     """The watched files, one stat pass per poll: every entry of every file in sessions/ (ended
     ones included), hub/ledger, hub/queue and hub/machine.json, the newest two day files of
-    hub/samples (the ones the page reads), projects/ and each project's tasks/ (--repo's only) on every
-    poll; and of each task folder (t<n>, --task's only) with its lanes/<N>/, chunks/<K>/ and
+    hub/samples (the ones the page reads), projects/ and each project's project.json and tasks/
+    (--repo's only) on every poll; and of each task folder (t<n>, --task's only) with its lanes/<N>/, chunks/<K>/ and
     chunks/<K>/reports/ - on every poll for a hot task (a file of it changed within HOT_SEC, or
     an open session file names it), on every COLD_EVERY-th poll for the others. A folder counts
     by its name only: a write inside one the page does not read (a chunk's work/ or notes/)
@@ -1139,6 +1572,13 @@ class Watcher:
         for folder in self.entries(self.home / "projects", top):
             if want is not None and folder != want:
                 continue
+            pj = os.path.join(self.home / "projects" / folder, "project.json")   # the stall rule
+            self.stats += 1
+            try:
+                s = os.stat(pj)
+                top.append((pj, s.st_size, s.st_mtime_ns))
+            except OSError:
+                pass
             tdir = self.home / "projects" / folder / "tasks"
             for tid in self.entries(tdir, top):
                 if not TASK_RE.fullmatch(tid) or (self.task is not None and tid != self.task):
@@ -1171,6 +1611,7 @@ class Server(http.server.ThreadingHTTPServer):
         self.wlock = threading.Lock()   # the watcher's: the watch thread and a new stream
         self.cond = threading.Condition()
         self.gen = 0
+        self.wake = None       # the earliest "wake" of a page served since the last change
         self.streams = 0
         self.stopping = threading.Event()
         self.lock = threading.Lock()
@@ -1209,7 +1650,10 @@ class Server(http.server.ThreadingHTTPServer):
         with self.wlock:
             changed = self.watcher.poll()
             with self.cond:
-                if changed:
+                if self.wake is not None and time.time() >= self.wake:   # an alert is due
+                    changed = True
+                if changed:   # the reloaded page sets the next one
+                    self.wake = None
                     self.gen += 1
                     self.cond.notify_all()
                 return self.gen
@@ -1302,8 +1746,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             if path == "/":
                 try:
                     gen = srv.look()   # before reading: what changes after it, the stream sends
+                    r = {}
                     body = render(srv.home, time.time(), srv.repo, srv.task, srv.hub,
-                                  live=True, cache=srv.cache, gen=gen).encode("utf-8")
+                                  live=True, cache=srv.cache, gen=gen, rec=r).encode("utf-8")
+                    if r["wake"] is not None:
+                        with srv.cond:
+                            srv.wake = r["wake"] if srv.wake is None else min(srv.wake, r["wake"])
                 except Exception as e:   # a reader that fails: say so, the server goes on
                     self.respond(500, f"cannot render: {type(e).__name__}\n".encode("utf-8"))
                     return

@@ -32,7 +32,9 @@ Commands (a machine-readable result comes with --json; the last line is the one 
   dashboard --html --out FILE [--repo R] [--task T]
            --serve [--idle-min N] [--port-file FILE] [--repo R] [--task T]
                                    one page of the Lipok projects, tasks, plans, sessions and
-                                   the machine, written to FILE or served on 127.0.0.1 with a
+                                   the machine, with what needs you first (decisions, blocks,
+                                   CI failures, stalls, lost sessions) and no secret or chat
+                                   text, written to FILE or served on 127.0.0.1 with a
                                    token, reloading when the state files change, until Ctrl-C
                                    or N idle minutes (lipok_dashboard.py: its arguments, output,
                                    last line and exit code)
