@@ -3869,4 +3869,128 @@ for jid, mark in (("h-20260102-000000-aaaaaa", {"reason": "infra: 429", "attempt
 print("OK rtprobe")
 PYEOF
 t rt-pieces 0 "OK rtprobe" -- python -I "$T/rtprobe.py" "$T/a b/lipok_hub.py"
+# run --preflight ends at a stop request, with or without ci: one caught during a job that then
+# passes (here: while its output is echoed), one between two runs (the next run is stopped
+# before it spawns), and one that stops the re-run of an infra failure; last line PREFLIGHT
+# STOPPED, exit 6, no further job, never a traceback
+cat > "$T/rtpf.py" <<'PYEOF'
+import importlib.util, os, shutil, signal, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(sys.argv[1])))
+spec = importlib.util.spec_from_file_location("lipok_hub", sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+when = sys.argv[2]
+if when == "echo":   # the first echo of a job's output: that job has ended
+    real, said = shutil.copyfileobj, []
+    def echo(*a, **k):
+        if not said:
+            said.append(1); signal.raise_signal(signal.SIGINT)
+        return real(*a, **k)
+    shutil.copyfileobj = echo
+else:                # between: as the second preflight run starts, before it does anything
+    real, calls = m._run_one, []
+    def one(*a, **k):
+        calls.append(1)
+        if len(calls) == 2:
+            signal.raise_signal(signal.SIGINT)
+        return real(*a, **k)
+    m._run_one = one
+rc = m.cmd_run(["--repo", "o/rt", "--preflight"])
+print("RC", rc)
+PYEOF
+pfconf() { # pfconf <ci json or "none"> <jobs json>
+  local ci=""
+  [ "$1" != none ] && ci="\"ci\": $1,"
+  printf '{"repo": "o/rt", %s "jobs": {%s}}\n' "$ci" "$2" > "$RTJ/hub.json"
+}
+PF2="\"p1\": {\"class\": \"office\", \"backend\": \"$BE\", \"cmd\": \"$RP pass '$RTD/p1.n'\", $R2, \"ci_role\": \"preflight\"}, \"p2\": {\"class\": \"office\", \"backend\": \"$BE\", \"cmd\": \"$RP pass '$RTD/p2.n'\", $R2, \"ci_role\": \"preflight\"}"
+rtprof "[\"$INFRA\"]"
+for ci in none '{"mode": "hybrid"}'; do
+  k=$([ "$ci" = none ] && echo noci || echo ci)
+  pfconf "$ci" "$PF2"
+  rtreset
+  s "rt-pf-echo-$k" 0 inrepo python -I "$T/rtpf.py" "$T/a b/lipok_hub.py" echo
+  t "rt-pf-echo-$k-rc" 0 "RC 6" -- tail -1 "$T/rt-pf-echo-$k.out"
+  t "rt-pf-echo-$k-says" 0 "" -- grep -qxF "PREFLIGHT STOPPED p1 PASS" "$T/rt-pf-echo-$k.out"
+  t "rt-pf-echo-$k-runs" 0 "1 0" -- echo "$(runs p1) $(runs p2)"
+  t "rt-pf-echo-$k-clean" 1 "" -- grep -q "Traceback" "$T/rt-pf-echo-$k.out"
+  rtreset
+  s "rt-pf-between-$k" 0 inrepo python -I "$T/rtpf.py" "$T/a b/lipok_hub.py" between
+  t "rt-pf-between-$k-rc" 0 "RC 6" -- tail -1 "$T/rt-pf-between-$k.out"
+  t "rt-pf-between-$k-says" 0 "" -- grep -qxF "PREFLIGHT STOPPED p2 KILLED" "$T/rt-pf-between-$k.out"
+  t "rt-pf-between-$k-runs" 0 "1 0" -- echo "$(runs p1) $(runs p2)"
+  t "rt-pf-between-$k-clean" 1 "" -- grep -q "Traceback" "$T/rt-pf-between-$k.out"
+done
+pfconf '{"mode": "hybrid"}' "\"a0\": {\"class\": \"office\", \"backend\": \"$BE\", \"cmd\": \"$RP always '$RTD/a0.n'\", $R2, \"ci_role\": \"preflight\"}, $PF2"
+rtreset
+s rt-pf-retry 0 inrepo python -I "$T/rtpf.py" "$T/a b/lipok_hub.py" echo
+t rt-pf-retry-rc 0 "RC 6" -- tail -1 "$T/rt-pf-retry.out"
+t rt-pf-retry-says 0 "" -- grep -qxF "PREFLIGHT STOPPED a0 FAIL" "$T/rt-pf-retry.out"
+t rt-pf-retry-said 0 "" -- grep -q "^HUB RUN retry a0: stopped before the re-run of job h-" "$T/rt-pf-retry.out"
+t rt-pf-retry-runs 0 "1 0 0" -- echo "$(runs a0) $(runs p1) $(runs p2)"
+# with --out the re-run keeps the first run's output as DIR/<job>.attempt1.txt (an older one is
+# replaced) and writes DIR/<job>.txt itself; plain and under lock run
+rtconf '{"mode": "hybrid"}'
+for j in once lonce; do
+  OD="$RTD/out-$j"; mkdir -p "$OD"; echo "older" > "$OD/$j.attempt1.txt"
+  rtreset
+  s "rt-out-$j" 0 inrepo "${H[@]}" run --repo o/rt --job "$j" --out "$OD"
+  t "rt-out-$j-hist" 0 "OK" -- RC "$(RH_ "$j")" "$(($(python -I -c "import json,sys; print(len(json.loads(sys.argv[1])))" "$(RH_ "$j")") - 2))" "1:$INFRA=FAIL" "2:$INFRA=PASS"
+  t "rt-out-$j-first" 0 "GATE FAIL" -- tail -1 "$OD/$j.attempt1.txt"
+  t "rt-out-$j-first-sign" 0 "" -- grep -qxF "Error: $INFRA" "$OD/$j.attempt1.txt"
+  t "rt-out-$j-replaced" 1 "" -- grep -q "older" "$OD/$j.attempt1.txt"
+  t "rt-out-$j-second" 0 "GATE PASS" -- tail -1 "$OD/$j.txt"
+  t "rt-out-$j-said" 0 "" -- grep -q "^HUB RUN retry $j: the output of job h-[0-9a-f-]* is kept as .*/out-$j/$j.attempt1.txt\$" "$T/rt-out-$j.out"
+done
+# a first output that cannot be kept (the name is a folder that is not empty): no re-run, the
+# first run's exit code and output
+OD="$RTD/out-busy"; mkdir -p "$OD/once.attempt1.txt/x"
+rtreset
+s rt-out-busy 4 inrepo "${H[@]}" run --repo o/rt --job once --out "$OD"
+t rt-out-busy-runs 0 "1" -- runs once
+t rt-out-busy-said 0 "" -- grep -q "^HUB RUN retry once: cannot keep the output of job h-[0-9a-f-]* (.*/out-busy/once.txt: .*); no re-run\$" "$T/rt-out-busy.out"
+t rt-out-busy-quiet 1 "" -- grep -q "(attempt 2)" "$T/rt-out-busy.out"
+t rt-out-busy-first 0 "GATE FAIL" -- tail -1 "$OD/once.txt"
+# hub why on the first run names a re-run that is still running (its ledger entry carries the link)
+cat > "$T/rtwhy.py" <<'PYEOF'
+import importlib.util, json, os, pathlib, sys, tempfile
+sys.path.insert(0, os.path.dirname(os.path.abspath(sys.argv[1])))
+spec = importlib.util.spec_from_file_location("lipok_hub", sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+home = pathlib.Path(tempfile.mkdtemp())
+(home / "hub" / "history").mkdir(parents=True); (home / "hub" / "ledger").mkdir()
+a, b = "h-20260101-000001-aaaaaa", "h-20260101-000002-bbbbbb"
+(home / "hub" / "history" / "2026-01.jsonl").write_text(json.dumps({"job": a, "repo": "o/p", "job_name": "j", "verdict": "FAIL", "retry": {"reason": "infra: x", "attempt": 1}}) + "\n", encoding="utf-8")
+assert m.why_job(home, a)["rerun"] is None
+(home / "hub" / "ledger" / "junk.json").write_text("{not json", encoding="utf-8")
+(home / "hub" / "ledger" / (b + ".json")).write_text(json.dumps({"job": b, "retry": {"reason": "infra: x", "attempt": 2, "of": a}}), encoding="utf-8")
+r = m.why_job(home, a)
+assert r["rerun"] == b, r
+assert ("retry attempt 1: infra: x; re-run as job " + b) in m._why_job_lines(r), m._why_job_lines(r)
+print("OK rtwhy")
+PYEOF
+t rt-why-ledger 0 "OK rtwhy" -- python -I "$T/rtwhy.py" "$T/a b/lipok_hub.py"
+# live: the re-run (record-only, plain and under lock run) asks hub why about the first run while
+# it still runs; its own ledger entry names it as the re-run
+cat > "$J/rtself.py" <<'PYEOF'
+import glob, json, os, subprocess, sys
+hub, count, name = sys.argv[1], sys.argv[2], sys.argv[3]
+with open(count, "a", encoding="utf-8") as f:
+    f.write("x\n")
+if len(open(count, encoding="utf-8").read().splitlines()) == 1:
+    print("Error: lost communication with the server", flush=True); print("GATE FAIL"); sys.exit(1)
+files = sorted(glob.glob(os.path.join(os.environ["LIPOK_HOME"], "hub", "history", "*.jsonl")))
+recs = [json.loads(l) for f in files for l in open(f, encoding="utf-8").read().splitlines()]
+first = [r for r in recs if r.get("repo") == "o/rt" and r.get("job_name") == name][-1]["job"]
+out = subprocess.run([sys.executable, "-I", hub, "why", first], capture_output=True, text=True).stdout
+print(out, flush=True)
+print("GATE PASS")
+PYEOF
+SELF="python -I '$J/rtself.py' '$T/a b/lipok_hub.py'"
+pfconf '{"mode": "hybrid"}' "\"self\": {\"class\": \"office\", \"backend\": \"$BE\", \"cmd\": \"$SELF '$RTD/self.n' self\", $R2}, \"lself\": {\"class\": \"office\", \"backend\": \"$BE\", \"cmd\": \"$SELF '$RTD/lself.n' lself\", $R2, \"resources\": [\"hubtest\"]}"
+for j in self lself; do
+  rtreset
+  s "rt-why-live-$j" 0 inrepo "${H[@]}" run --repo o/rt --job "$j"
+  RJ=$(python -I -c "import json,sys; print(json.loads(sys.argv[1])[-1]['job'])" "$(RH_ "$j")")
+  t "rt-why-live-$j-says" 0 "" -- grep -q "^retry attempt 1: infra: $INFRA; re-run as job $RJ\$" "$T/rt-why-live-$j.out"
+done
 echo "PASS=$PASS FAIL=$FAIL"

@@ -96,8 +96,9 @@ WARNING on stderr.
            by lock run on every exit; lock run's lines go to stderr. On Windows a run stopped
            while lock run was still waiting leaves its temporary control folder behind, as
            gate-run does (an inner run starting at that moment may still read it).
-  output   the job's stdout and stderr together go to DIR/<job>.txt with --out, else to a
-           temporary file removed afterwards; when the job ends the whole file is copied to
+  output   the job's stdout and stderr together go to DIR/<job>.txt with --out (an
+           infrastructure failure's first run is kept as DIR/<job>.attempt1.txt: retry, below),
+           else to a temporary file removed afterwards; when the job ends the whole file is copied to
            stdout, after hub run's own lines (stderr), so `hub run ... > f 2>&1` ends with the
            job's last line.
   ledger   <LIPOK_HOME>/hub/ledger/<job id>.json while the job runs, written atomically before
@@ -276,6 +277,12 @@ WARNING on stderr.
            as it started, an unwritable history, lock run failing after the run; its own lines
            above say which). A run that exits 0 without a PASS line ends the preflight with
            exit 1. Name order is sorted by code point. No job marked preflight: `NO PREFLIGHT JOBS <path>` (exit 3).
+           A stop request (SIGINT, SIGTERM, SIGHUP, Ctrl-Break) during a job's run, after its
+           job ended or between two runs ends the preflight there, whatever that run ended as:
+           no further job starts, and the last line is `PREFLIGHT STOPPED <job> <verdict>` (exit
+           6) for the job whose run it reached (one that came between two runs stops the next
+           run before it spawns, so names it, KILLED or NOT RECORDED); the verdict is named as
+           above.
            --preflight with --job, with `-- cmd...` or with an inner-run option, or given twice,
            is a usage error.
   ci       a run of one job (--job) whose route under hub.json's ci.mode is cloud (ci, below)
@@ -290,18 +297,24 @@ WARNING on stderr.
            list, or no match: a code failure, history `"retry": "none"`, never re-run (and never
            run again to "confirm" it). A match is an infrastructure failure: history `"retry":
            {"reason": "infra: <pattern>", "attempt": 1}` (the first pattern that matched), and
-           after one stderr line `HUB RUN retry <job>: infrastructure failure "<pattern>"
-           (attempt 2)` the job runs once more exactly as the first time (a new job id, the same
-           admission, locks, ledger and output path; with --out DIR/<job>.txt is rewritten), and
+           after the stderr line `HUB RUN retry <job>: infrastructure failure "<pattern>"
+           (attempt 2)` (with --out, after the kept line below) the job runs once more exactly as the first time (a new job id, the same
+           admission, locks, ledger and output path; with --out the first run's DIR/<job>.txt is
+           first moved to DIR/<job>.attempt1.txt, replacing an older one, after one stderr line
+           `HUB RUN retry <job>: the output of job <id> is kept as <path>`, and the re-run writes
+           DIR/<job>.txt; when it cannot be moved, `HUB RUN retry <job>: cannot keep the output
+           of job <id> (<path>: <error>); no re-run` and the first run's exit code), and
            its history line carries `"retry": {"reason": "infra: <pattern>", "attempt": 2, "of":
-           <the first job id>}` whatever it ends as (an admitted entry carries it too, so a
-           recovered line keeps it; a record-only entry is never recovered). The re-run is never re-run, even after a second infra
+           <the first job id>}` whatever it ends as (its ledger entry carries it too, so hub why
+           finds a re-run that still runs and an admitted run's recovered line keeps it; a
+           record-only entry is never recovered). The re-run is never re-run, even after a second infra
            failure. The last line and the exit code are the re-run's; run --preflight reads its
            history line for the verdict. A stop request while the first job runs ends it KILLED
            (no re-run); one after its job ended (while hub run records it or echoes its output)
            or between the two runs ends hub run with the first run's exit code after `HUB RUN
-           retry <job>: stopped before the re-run of job <id>`. Any other end (and every
-           run without ci in hub.json) carries no retry key and is not re-run.
+           retry <job>: stopped before the re-run of job <id>` (under run --preflight the
+           preflight then stops: preflight, above). Any other end (and every run without ci in
+           hub.json) carries no retry key and is not re-run.
   Exit code: 0 PASS, 4 FAIL or RESULT MISMATCH, 5 TIMEOUT, 6 KILLED, 1 when the history line
   could not be written. hub run's own summary on stderr is `HUB RUN <verdict> exit=<code>
   reason=<reason> job=<id> history=<file>` (lock run's RELEASED may follow it). A run stopped
@@ -422,7 +435,9 @@ writes. Report only: it reads the lock and its queue and writes, reclaims or rem
            and their label or unit, or why they were skipped; for a run that left survivors,
            how many, in and outside its tree, and how many were killed; for a run with a retry
            key (run, retry), `retry none: a code failure, never re-run`, `retry attempt 1:
-           infra: <pattern>; re-run as job <id>` (or `no re-run recorded (yet)`: none ended so far), or `retry attempt 2:
+           infra: <pattern>; re-run as job <id>` (the re-run's history line, or its ledger entry
+           while it runs; `no re-run recorded (yet)` when neither exists, which stays so when
+           the re-run was stopped or the first output could not be kept), or `retry attempt 2:
            the re-run of job <id> (infra: <pattern>)`; --json adds retry and, for attempt 1,
            rerun (the re-run's job id or null).
   An id that none of them knows, and that is no lock folder, is `NOT FOUND <id>` (exit 3).
@@ -2425,7 +2440,8 @@ def _history_of(hub, jid):
 
 
 def _rerun_of(hub, jid):
-    """The job id of the history line that is the re-run of job `jid` (retry.of), or None."""
+    """The job id of the re-run of job `jid` (retry.of): its history line's, or while it has none
+    its ledger entry's (a re-run still running); None when neither has one."""
     found = None
     for f in sorted((hub / "history").glob("*.jsonl")):
         try:
@@ -2441,6 +2457,12 @@ def _rerun_of(hub, jid):
                 if (isinstance(r, dict) and isinstance(r.get("retry"), dict)
                         and r["retry"].get("of") == jid and isinstance(r.get("job"), str)):
                     found = r["job"]
+    if found is None:
+        for f in sorted((hub / "ledger").glob("*.json")):
+            _, r = _record(f)
+            if (isinstance(r, dict) and isinstance(r.get("retry"), dict)
+                    and r["retry"].get("of") == jid and isinstance(r.get("job"), str)):
+                found = r["job"]
     return found
 
 
@@ -3583,7 +3605,7 @@ RUN_LATER = ("--sha-check", "--dirty")   # not built yet
 RUN_INNER = ("--job-id", "--control", "--output", "--since")
 RUN_RETRY = ("--retry-of", "--retry-reason")   # inner only: the re-run of an infra failure
 RETRY_VERDICTS = ("FAIL", "RESULT MISMATCH")   # the verdicts an infra failure is looked for in
-_retry_stop = None   # run_with_retry's stop flag while it runs; each run's handlers pass a stop on
+_loop_stop = None   # a loop's stop flag (_stop_loop) while it runs; each run's handlers pass a stop on
 RUN_JOB_ID = re.compile(r"h-[0-9]{8}-[0-9]{6}-[0-9a-f]{6}")
 RES_ID = re.compile(r"r-[0-9]{8}-[0-9]{6}-[0-9a-f]{6}")   # a reservation (reserve)
 
@@ -3835,7 +3857,13 @@ def cmd_run(args):
 
 def run_preflight(opts):
     """`hub run --repo R --preflight`: each preflight job in name order through _run_one, as
-    `--job <job>` with the same --out and --priority; stops at the first run that is not PASS."""
+    `--job <job>` with the same --out and --priority; stops at the first run that is not PASS, or
+    at the first stop request (during a run or between two), exit 6."""
+    with _stop_loop() as stop:
+        return _preflight(opts, stop)
+
+
+def _preflight(opts, stop):
     repo = opts["--repo"]
     try:
         path, names = preflight_jobs(repo)
@@ -3867,10 +3895,13 @@ def run_preflight(opts):
         sys.stdout.flush()
         rec = _history_of(lipok_home() / "hub", ids[-1]) if ids else None
         verdict = rec.get("verdict") if rec else None
+        # a verdict is named only when the exit code says the same (lock run can fail after an
+        # inner run wrote PASS); a run that exits 0 without a PASS line exits 1
+        agrees = verdict is not None and RUN_EXIT.get(verdict) == rc
+        if stop[0]:   # caught during this run (or by it, after its job ended): no next job
+            print(f"PREFLIGHT STOPPED {name} {verdict if agrees else 'NOT RECORDED'}")
+            return 6
         if rc != 0 or verdict != "PASS":
-            # a verdict is named only when the exit code says the same (lock run can fail after
-            # an inner run wrote PASS); a run that exits 0 without a PASS line exits 1
-            agrees = verdict is not None and RUN_EXIT.get(verdict) == rc
             print(f"PREFLIGHT FAIL {name} {verdict if agrees else 'NOT RECORDED'}")
             return rc if rc != 0 else 1
     print(f"PREFLIGHT PASS {len(names)}")
@@ -3977,38 +4008,69 @@ def _run_one(opts, inner, cmd, ids=None):
                             retry)
         if job["ci_mode"] is None:   # no ci: no classification and no re-run
             return attempt()
-        return run_with_retry(name, ids, attempt)
+        return run_with_retry(name, ids, attempt, os.path.join(out, f"{name}.txt") if out else None)
     except OSError as e:
         raise Broken(f"ERROR {type(e).__name__}: {e}")
 
 
 def _pass_stop(stop):
     """Hand a stop request that `stop` (a run's own flag, from its own signal handlers) caught on
-    to run_with_retry's flag, when one runs: a request that came after the run had ended its job
-    (while it wrote its history line or echoed its output) still prevents the re-run."""
-    if _retry_stop is not None and stop and stop[0]:
-        _retry_stop[0] = _retry_stop[0] or stop[0]
+    to the loop's flag (_stop_loop), when a loop runs: a request that came after the run had ended
+    its job (while it wrote its history line or echoed its output) still prevents the re-run, and
+    ends run --preflight."""
+    if _loop_stop is not None and stop and stop[0]:
+        _loop_stop[0] = _loop_stop[0] or stop[0]
 
 
 def _seed_stop():
-    """A run's first stop flag: what run_with_retry's flag caught before the run set its own
-    handlers (0 outside run_with_retry), so that run is stopped before it spawns."""
-    return _retry_stop[0] if _retry_stop is not None else 0
+    """A run's first stop flag: what the loop's flag caught before the run set its own handlers
+    (0 outside a loop), so that run is stopped before it spawns."""
+    return _loop_stop[0] if _loop_stop is not None else 0
 
 
-def run_with_retry(name, ids, attempt):
+class _stop_loop:
+    """`with _stop_loop() as stop:` the stop flag of a loop of runs (run --preflight,
+    run_with_retry): SIGINT, SIGTERM, SIGHUP and Ctrl-Break set it instead of raising, between the
+    runs too, and each run passes on what its own handlers caught (_pass_stop). Nested, the inner
+    loop shares the outer one's flag and handlers."""
+
+    def __enter__(self):
+        global _loop_stop
+        self.owner = _loop_stop is None
+        if self.owner:
+            self.L = _lipok()
+            _loop_stop = [0]
+            self.old = self.L.gate_stop_signals(_loop_stop)
+        return _loop_stop
+
+    def __exit__(self, *exc):
+        global _loop_stop
+        if self.owner:
+            _loop_stop = None
+            self.L.gate_restore_signals(self.old)
+        return False
+
+
+def keep_first_output(output):
+    """Before the re-run of a run whose output is `output` (DIR/<job>.txt with --out): move it to
+    DIR/<job>.attempt1.txt (replacing an older one), so the re-run does not overwrite it. Returns
+    the kept path, or raises OSError."""
+    root, ext = os.path.splitext(output)
+    kept = f"{root}.attempt1{ext}"
+    os.replace(output, kept)
+    return kept
+
+
+def run_with_retry(name, ids, attempt, output=None):
     """The retry rule of a hub.json with ci: `attempt(retry=None)` runs the job once (a new job id
     in `ids`); when that run's history line says {attempt: 1} (an infra failure, retry_mark), it
     runs once more as attempt({reason, of: the first job id}) after one stderr line, and the
-    second run's exit code is the result. A code failure, any other verdict, a run with no
-    history line, or a stop request (SIGINT, SIGTERM, SIGHUP, Ctrl-Break) that reached this
-    process between the two runs: no re-run. A second infra failure is not run again."""
-    global _retry_stop
-    L = _lipok()
-    stop = [0]
-    old = L.gate_stop_signals(stop)   # each run sets its own handlers while it runs, and
-    _retry_stop = stop                # passes what they caught on (_pass_stop)
-    try:
+    second run's exit code is the result. `output`, when given (--out), is the first run's
+    output file: kept (keep_first_output) before the re-run; when it cannot be kept, no re-run.
+    A code failure, any other verdict, a run with no history line, or a stop request (SIGINT,
+    SIGTERM, SIGHUP, Ctrl-Break) that reached this process during or between the two runs: no
+    re-run. A second infra failure is not run again."""
+    with _stop_loop() as stop:
         rc = attempt()
         first = ids[-1] if ids else None
         rec = _history_of(lipok_home() / "hub", first) if first else None
@@ -4019,12 +4081,18 @@ def run_with_retry(name, ids, attempt):
         if stop[0]:
             _say(f"HUB RUN retry {name}: stopped before the re-run of job {first}")
             return rc
+        if output is not None and os.path.exists(output):
+            try:
+                kept = keep_first_output(output)
+            except OSError as e:
+                _say(f"HUB RUN retry {name}: cannot keep the output of job {first} "
+                     f"({pathlib.Path(output).as_posix()}: {type(e).__name__}: {e}); no re-run")
+                return rc
+            _say(f"HUB RUN retry {name}: the output of job {first} is kept as "
+                 f"{pathlib.Path(kept).as_posix()}")
         _say(f'HUB RUN retry {name}: infrastructure failure "{mark["reason"][len("infra: "):]}" '
              f'(attempt 2)')
         return attempt({"reason": mark["reason"], "of": first})
-    finally:
-        _retry_stop = None
-        L.gate_restore_signals(old)
 
 
 def hashlib_sha256(text):
@@ -4078,6 +4146,7 @@ def _run_locked(repo, name, out, cmd, job_id, res, retry=None):
             ",".join(res), "--holder", f"hub/{job_id}", "--repo", repo, "--"] + inner
     stop = [_seed_stop()]
     old = L.gate_stop_signals(stop)
+    stop[0] = stop[0] or _seed_stop()   # one that reached the loop's handler meanwhile
     told = terminated = False
     try:
         with open(os.path.join(control, "stdout"), "wb") as so:
@@ -4867,6 +4936,7 @@ def _run_scheduled(job, name, out, argv, timeout_s, heartbeat_s, machine, priori
         os.makedirs(out, exist_ok=True)
     stop = [_seed_stop()]
     old = L.gate_stop_signals(stop)
+    stop[0] = stop[0] or _seed_stop()   # one that reached the loop's handler meanwhile
     control = tempfile.mkdtemp(prefix="lipok-hub-run-")
     output = os.path.join(out, f"{name}.txt") if out else os.path.join(control, "output.txt")
     entry = None
@@ -5064,6 +5134,7 @@ def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s, a
     if own_signals:
         stop = [_seed_stop()]
         old = L.gate_stop_signals(stop)
+        stop[0] = stop[0] or _seed_stop()   # one that reached the loop's handler meanwhile
     held = list(admission.get("locks") or []) if admission else []
     stop_file = os.path.join(control, "stop") if control else None
     seen = {}   # pid -> start of every process a working-set sample saw in the tree
@@ -5147,7 +5218,8 @@ def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s, a
                      "owner": {"pid": os.getpid(), "pid_start": runner.process_start(os.getpid())},
                      "pid": None, "pid_start": None, "started": _iso(began),
                      "heartbeat": _iso(began), "output": pathlib.Path(output).as_posix(),
-                     "output_size": 0, "cpu_s": 0.0, **mem}
+                     "output_size": 0, "cpu_s": 0.0, **mem,
+                     **retry_mark(job, None, None, None, retry)}   # a re-run's link only
         else:   # what a recovered history line needs, should this process die
             entry = dict(admission, started=_iso(began), heartbeat=_iso(began), sha=sha,
                          wait_s=max(0, int(began - since)), **marks, **mem,
