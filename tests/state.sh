@@ -2171,6 +2171,54 @@ elif check == "migrate-rules":   # <fixture dir> <work dir>: refusals, matching 
         (None, "abc1234"), (5, None), (6, None), (7, None), (8, None),
         (None, "a1b2c3d4e5f6a7b8c9d0e1f2a3b4c5d6e7f8a9b0"), (11, None), (None, None),
         (None, None)], [(it[i]["pr"], it[i]["sha"]) for i in "123456789"]   # I: handed out, no PR yet
+    # the hash after MERGED when a merged line names the head too; a number two titles start
+    # with names neither (nor the item whose file-order id it is)
+    small("## Progress\n- [x] 1 A = #11 `aaa1111` MERGED 2026-12-01 `bbb2222`\n- [~] 3 C\n- [~] 3 D\n- [ ] x\n",
+          [("K1", "1", ["- [~] 3 Z"], None)])
+    it = items(mig(home)[0])
+    assert (it["1"]["pr"], it["1"]["sha"]) == (11, "bbb2222"), it["1"]
+    assert [it[i]["chunk"] for i in ("2", "3", "4")] == [None, None, None], it
+    # the lane's current item whose slug a later line's deps name: its own line, not that one
+    td = small("## Progress\n- [~] 1 A\n", [("K1", "1", ["- [~] 1 A"],
+               "## Progress\n- [x] parser — #3 abc1234 · deps: none\n- [ ] (#30) json — output · deps: parser\n"
+               "- [ ] csv — output · deps: json\n")],
+               [("1", "worker: local_w\nchunk: K1\npr: 30\npr-status: READY\nbooked: 3\n")])
+    open(os.path.join(td, "chunks", "K1", "lane-state.md"), "a").write("slug: json\nstatus: REVIEWED\npr: 30\n")
+    os.makedirs(os.path.join(td, "chunks", "K1", "reports"))
+    for slug, pr, head in (("parser", 3, "def5678"), ("json", 30, "abc9999")):
+        open(os.path.join(td, "chunks", "K1", "reports", f"{slug}.md"), "w").write(
+            f"STATUS: REVIEWED\nPR: #{pr} u\nBRANCH: b   HEAD: {head}\n---\n")
+    it = items(mig(home)[0])
+    assert [(i, it[i]["status"], it[i]["pr"], it[i]["sha"]) for i in ("1.1", "1.2", "1.3")] == [
+        ("1.1", "merged", 3, "abc1234"), ("1.2", "ready", 30, "abc9999"), ("1.3", "pending", None, None)], it
+    # task.json naming its plan by a relative path: refused, and migrated from the plan given
+    td = small("## Progress\n- [x] 1 A\n", [("K1", "1", ["- [x] 1 A"], None)])
+    data = json.loads(open(os.path.join(td, "task.json")).read())
+    data["plan"] = "P.md"
+    open(os.path.join(td, "task.json"), "w").write(json.dumps(data))
+    refused("no plan", mig, home)
+    plan, n = m.migrate(REPO, "t1", home=home, checklist=os.path.join(home, "P.md"))
+    assert [(i["id"], i["status"], i["chunk"]) for i in plan["items"]] == [("1", "merged", "K1")]
+    assert m.read_events(m.events_path(REPO, "t1", home))[0][-1]["source"] == "P.md"
+    td = small("## Progress\n- [x] 1 A\n", [("K1", "1", ["- [x] 1 A"], None)])
+    data["plan"] = "P.md"
+    open(os.path.join(td, "task.json"), "w").write(json.dumps(data))
+    r = subprocess.run([sys.executable, "-I", path, "migrate", REPO, "t1", os.path.join(home, "P.md")],
+                       capture_output=True, text=True, env=dict(os.environ, LIPOK_HOME=home))
+    assert (r.returncode, r.stdout.strip()) == (0, "MIGRATED items=1 appended=5"), r
+    # a file that is not UTF-8: refused, naming it, nothing written
+    td = small("## Progress\n- [x] 1 A\n", [("K1", "1", ["- [x] 1 A"], None)])
+    open(os.path.join(home, "P.md"), "wb").write(b"## Progress\n- [ ] caf\xe9\n")
+    refused("no plan", mig, home)
+    td = small("## Progress\n- [x] 1 A\n", [("K1", "1", ["- [x] 1 A"], None)])
+    open(os.path.join(td, "chunks", "K1", "brief.md"), "wb").write(b"ITEMS:\n- [~] 1 caf\xe9\n")
+    try:
+        mig(home)
+    except m.Refused as e:
+        assert e.reason == "bad checklist" and e.detail == "K1/brief.md: UnicodeDecodeError", str(e)
+    else:
+        raise AssertionError("a brief that is not UTF-8 was migrated")
+    assert not os.path.exists(os.path.join(td, "plan.json")) and log(home) == b""
     # a lane state's item: matched to the one line naming its slug as a word; DROPPED and MERGED
     # final; a line two slugs could name, or none, keeps its mark
     td = small("## Progress\n- [~] 1 A\n", [("K1", "1", ["- [~] 1 A"],
@@ -2434,8 +2482,8 @@ t cli-plan-nonascii 1 "ERROR $T/\\xe9.json: missing" -- "${S[@]}" plan "$T/é.js
 t cli-sessions-empty 0 "SESSIONS 0 skipped=0" -- env LIPOK_HOME="$T/empty" "${S[@]}" sessions
 t cli-sessions 0 "SESSIONS 3 skipped=4" -- env LIPOK_HOME="$FX/home" "${S[@]}" sessions
 t cli-sessions-skipped 0 "SKIPPED local_future.json: schema 2, not 1" -- sh -c 'LIPOK_HOME="$1" python -I "$2" sessions | grep "^SKIPPED local_future"' _ "$FX/home" "$T/alone/lipok_state.py"
-t cli-usage 2 "USAGE lipok_state.py replay EVENTS [--task T] | events EVENTS | plan PLAN | sessions | import R T FILE | add R T PARENT TITLE [DEPS] [key=K] | set R T ID STATUS [k=v ...] | emit R T EVENT [k=v ...] | rebuild R T | migrate R T" -- "${S[@]}"
-t cli-usage-args 2 "USAGE lipok_state.py replay EVENTS [--task T] | events EVENTS | plan PLAN | sessions | import R T FILE | add R T PARENT TITLE [DEPS] [key=K] | set R T ID STATUS [k=v ...] | emit R T EVENT [k=v ...] | rebuild R T | migrate R T" -- "${S[@]}" replay
+t cli-usage 2 "USAGE lipok_state.py replay EVENTS [--task T] | events EVENTS | plan PLAN | sessions | import R T FILE | add R T PARENT TITLE [DEPS] [key=K] | set R T ID STATUS [k=v ...] | emit R T EVENT [k=v ...] | rebuild R T | migrate R T [FILE]" -- "${S[@]}"
+t cli-usage-args 2 "USAGE lipok_state.py replay EVENTS [--task T] | events EVENTS | plan PLAN | sessions | import R T FILE | add R T PARENT TITLE [DEPS] [key=K] | set R T ID STATUS [k=v ...] | emit R T EVENT [k=v ...] | rebuild R T | migrate R T [FILE]" -- "${S[@]}" replay
 t fixtures-untouched 0 "" -- test "$(sums)" = "$FXSUM"
 t home-untouched 0 "" -- test -z "$(ls -A "$LIPOK_HOME" 2>/dev/null | grep -v '^sessions$')"
 [ -f "$T/timing.txt" ] && cat "$T/timing.txt"

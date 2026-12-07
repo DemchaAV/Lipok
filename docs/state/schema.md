@@ -300,10 +300,10 @@ mark migrated items, and a reader that needs to tell reads the log.
 | File, field | Record |
 |---|---|
 | `task.json` `title` | `task.created` (`title`) |
-| the checklist of the plan `task.json` names (`plan`, an absolute path), read by `parse_checklist` | per item `item.added` (`id`, `title`, `source` the plan's base name), and its mark's status event: `[~]` `item.handed_out`, `[>]` `item.ready`, `[x]` `item.merged`; a ready or merged one with `pr` and `sha` when its line names exactly one `#<n>` and one commit hash (7 to 40 hex digits, at least one digit and one letter) |
-| `chunks/<K>/brief.md`, the `- [m] …` lines under `ITEMS:` | the item each names gets `chunk` `K` and the chunk's `lane` on its status event (a later chunk naming it again wins), and `owner` the lane's `worker` while `K` is the lane's chunk and the item not final; a `pending` item named so gets `item.moved` instead. A line names the item whose title is its text, else the one whose title starts with its text and a space (a line annotated since, `Title = #21 OPEN`), else the one whose title starts with its leading number (`2 Title`: such a line has a file-order id, `parse_checklist` reads no number without `.`, `)` or `:`), else the item with that number as its id; a line naming no item, or two, is passed over |
+| the checklist of the plan `task.json` names (`plan`, an absolute path; or the plan `migrate` is given), read by `parse_checklist` | per item `item.added` (`id`, `title`, `source` the plan's base name), and its mark's status event: `[~]` `item.handed_out`, `[>]` `item.ready`, `[x]` `item.merged`; a ready or merged one with `pr` and `sha` when its line names exactly one `#<n>` and one commit hash (7 to 40 hex digits, at least one digit and one letter; with several, the one hash after the line's last `MERGED`, as the 1.1.0 Manager writes `MERGED <date> <merge sha>` after the head) |
+| `chunks/<K>/brief.md`, the `- [m] …` lines under `ITEMS:` | the item each names gets `chunk` `K` and the chunk's `lane` on its status event (a later chunk naming it again wins), and `owner` the lane's `worker` while `K` is the lane's chunk and the item not final; a `pending` item named so gets `item.moved` instead. A line names the item whose title is its text, else the one whose title starts with its text and a space (a line annotated since, `Title = #21 OPEN`), else the one whose title starts with its leading number (`2 Title`: such a line has a file-order id, `parse_checklist` reads no number without `.`, `)` or `:`), else (when no title starts with that number) the item with that number as its id; a line naming no item, or two, is passed over |
 | `chunks/<K>/plan.md` (its Progress checklist, by `parse_checklist`), when the brief names exactly one item | its lines as sub-items of that item (`source` `plan.md`), ids next free under it after its own children in the checklist (and earlier chunks'), in chunk and file order: `[x]` merged (`pr` and `sha` from the line; else the `PR:` of its report, or the lane state's `pr`, when that PR is booked), `[>]` ready (`pr` from the line, its report or the lane state; `sha` the report's `HEAD` when its `PR:` is that PR, else the line's), `[~]` handed out, `[ ]` pending (`item.moved` with the chunk and lane) |
-| `chunks/<K>/lane-state.md` (`lane`, `slug`, `status`, `attempt`, `pr`) | the chunk's `lane` (else the lane whose state names `K`); its item — the one plan.md line naming `slug` as a word — `WORKING`, `REVIEWED` or `PAUSED`: `item.started` (`attempt`); `DECISION` / `BLOCKED`: `item.decision` / `item.blocked`; `MERGED` / `DROPPED`: `item.merged` / `item.dropped`; a `[x]` mark stays merged, and `[>]` (or the lane's READY PR) wins over working, decision and blocked |
+| `chunks/<K>/lane-state.md` (`lane`, `slug`, `status`, `attempt`, `pr`) | the chunk's `lane` (else the lane whose state names `K`); its item — the one plan.md line naming `slug` as a word before any `deps:` (or, of several, the one that starts with it) — `WORKING`, `REVIEWED` or `PAUSED`: `item.started` (`attempt`); `DECISION` / `BLOCKED`: `item.decision` / `item.blocked`; `MERGED` / `DROPPED`: `item.merged` / `item.dropped`; a `[x]` mark stays merged, and `[>]` (or the lane's READY PR) wins over working, decision and blocked |
 | `chunks/<K>/reports/<slug>.md` header (`PR`, `HEAD`, above its first `---`) | `pr` and `sha` as above, for the one plan.md line naming `<slug>` |
 | `lanes/<N>/state.md` `pr`, `pr-status: READY` | the chunk's item with that PR is ready |
 | `chunks/<K>/` itself; `done.md`, or the lane state's `chunk-status: DONE` for its chunk | `chunk.handed_out` (`chunk`, `lane`); `chunk.done` |
@@ -320,8 +320,9 @@ time. **What it cannot know**, it leaves out or approximates, and says so here: 
 (one status event per item, so `writer.attempts` counts one `item.started`, not the lane
 state's `attempt`), who added an item (`added_by` null), deps (written as prose in 1.1.0), the
 owner of a finished item or of an item of a chunk that is not its lane's current one, the PR or
-commit of a line that names none or several, and a chunk dropped (its `chunk.handed_out` only: there is no
-event for a dropped chunk). Sub-items of a chunk whose brief names several items (or none) are
+commit of a line that names none or several, an item dropped that is not its lane's current
+one (1.1.0 marks it in prose; its checkbox mark is read), and a chunk dropped (its
+`chunk.handed_out` only: there is no event for a dropped chunk). Sub-items of a chunk whose brief names several items (or none) are
 not written: such a chunk has no one parent for them; their merged PRs are its `pr.merged`
 history. A chunk's lines do not belong to a checklist the plan renders (their `source` is
 `plan.md`).
@@ -341,8 +342,9 @@ other writer is refused it (`bad field`). Two migrations, or a
 migration and a live command, at once: the lock orders them, keys keep each record once, and
 a live command's own records stay (tested with two processes migrating beside a third
 writing). A refusal of the checklist or of a chunk's `plan.md` (`bad checklist`, naming the
-file), a plan that is gone or named by a relative path (`no plan`) or a `task.json` that is not
-an object (`bad task.json`) migrates nothing, for a person to settle. **Keys**: every record is
+file; also a chunk file that is not UTF-8), a plan that is gone, not UTF-8 or named by a
+relative path (`no plan`: `migrate` is then given the plan, `migrate(…, checklist=FILE)`) or a
+`task.json` that is not an object (`bad task.json`) migrates nothing, for a person to settle. **Keys**: every record is
 keyed, so the plan holds one key per migrated record (the fixture of `tests/fixtures/state/migrate`:
 20 items, 5 chunks, 3 lanes and 2 PRs no item carries make 55 records, 55 keys), and keys do not
 expire.
@@ -766,7 +768,7 @@ state is wired in.
 | `import_plan(repo, task, checklist_path, session=None, role="user", home=None)` | imports the checklist (What an import reads); finishes an unfinished import of the same file and refuses to start while one of another file is unfinished; returns the plan |
 | `add(repo, task, parent, title, deps=(), session=None, role="user", home=None, key=None)` | `item.added` with the next free id under `parent` (`None` or `""`: the top level) and `bump_plan_version` before the append; returns the new id, or `DUPLICATE` (nothing added, `plan_version` not raised) when `key` is taken |
 | `set_status(repo, task, id, status, session=None, role="user", home=None, **fields)` | the event that takes the item to `status`: `handed_out` `item.handed_out`, `working` `item.started` (from `blocked` or `decision`: `item.answered`), `ready` `item.ready`, `merged` `item.merged`, `blocked`, `decision`, `dropped` their events; `handed_out` takes `chunk` and `lane`, `ready` `pr` and `sha`, `merged` `pr` from the item when not given, `item.started` the next `attempt`; `pending` is refused (no return to pending); returns the record, or `DUPLICATE` when a `key` among `fields` is taken |
-| `migrate(repo, task, session=None, role="user", home=None)` | the migration (Migration, above) under the plan's lock: `(plan, the number of records appended)`, 0 when the task is migrated already; refusals as above |
+| `migrate(repo, task, session=None, role="user", home=None, checklist=None)` | the migration (Migration, above) under the plan's lock, of the plan `checklist` when given, else the one `task.json` names: `(plan, the number of records appended)`, 0 when the task is migrated already; refusals as above |
 | `rebuild(repo, task, home=None)` | step 5 alone, from a full replay whatever `plan.json` holds (the repair after a hand edit of the log); returns the plan |
 | `current_plan(repo, task, home=None)` | `(plan, "snapshot")` when `plan.json` is current (nothing after its offset but a torn line), else `(plan, "replayed")`: the records after the offset applied in memory, or the whole log replayed (From the offset); takes no lock, writes nothing |
 | `bump_plan_version(repo, task, home=None)` | `task.json`'s `plan_version` + 1 under its lock, every other key and their order kept; `None` when there is no `task.json`; `bad task.json` when it is not a JSON object |
@@ -801,7 +803,7 @@ lock. Every refusal is a `Refused` with one of these reasons, and nothing is app
 | `locked` | the lock was not free within 30 s |
 
 `python -I lipok_state.py import R T FILE | add R T PARENT TITLE [DEPS] | set R T ID STATUS
-[k=v ...] | emit R T EVENT [k=v ...] | rebuild R T | migrate R T` runs these from a shell, under
+[k=v ...] | emit R T EVENT [k=v ...] | rebuild R T | migrate R T [FILE]` runs these from a shell, under
 `LIPOK_HOME`, for tests (the commands people and agents use are `lipok.py`'s): it prints
 `IMPORTED items=<n>`, `ADDED <id>`, `SET <id> <status> (<event>)`, `EMITTED <event>`,
 `REBUILT events=<n>` or `MIGRATED items=<n> appended=<n>`, and

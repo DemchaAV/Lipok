@@ -32,7 +32,8 @@ Usage (writes, for tests; the user's commands are lipok.py's):
   python -I lipok_state.py emit R T EVENT [k=v ...]
                                                 k=v: the event's fields; session= and role= too
   python -I lipok_state.py rebuild R T          replay the log, rewrite plan.json if it differs
-  python -I lipok_state.py migrate R T          build the log and plan.json of a 1.1.0 task
+  python -I lipok_state.py migrate R T [FILE]   build the log and plan.json of a 1.1.0 task
+                                                (FILE: its plan, when task.json's is relative)
   (R the repository owner/name, T the task t<n>, under LIPOK_HOME)
 Exit codes: 0 done, 1 a file cannot be read or is not schema 1, 2 usage, 4 refused
 (REFUSED <reason>: <detail>).
@@ -1700,6 +1701,8 @@ PR_REF_RE = re.compile(r"(?<![0-9A-Za-z_#&])#([1-9][0-9]*)(?![0-9A-Za-z_])")
 # or a word of a-f alone is not taken for one)
 SHA_REF_RE = re.compile(r"(?<![0-9A-Za-z_])((?=[0-9a-f]*[0-9])(?=[0-9a-f]*[a-f])[0-9a-f]{7,40})(?![0-9A-Za-z_])")
 LEAD_NUMBER_RE = re.compile(r"([1-9][0-9]*(?:\.[1-9][0-9]*)*)[.):]?(?:[ \t]|$)")
+DEPS_RE = re.compile(r"(?i)\bdeps:")
+MERGED_SHA_RE = re.compile(r"\bMERGED\b(.*)")
 REPORT_PR_RE = re.compile(r"PR:[ \t]*#([1-9][0-9]*)(?![0-9])")
 REPORT_HEAD_RE = re.compile(r"(?<![A-Za-z])HEAD:[ \t]*([0-9a-f]{7,40})(?![0-9A-Za-z])")
 # the worker's item status in lane-state.md -> the item's (MERGED and DROPPED are final)
@@ -1725,9 +1728,28 @@ def _fields(text):
     return out
 
 
-def _file_text(path):
-    """The text of a file, or None when there is no file there."""
-    return _read_text(path) if pathlib.Path(path).is_file() else None
+def _file_text(path, reason="bad checklist"):
+    """The text of a file, or None when there is no file there; Refused(reason), naming it, for
+    one that cannot be read or is not UTF-8."""
+    if not pathlib.Path(path).is_file():
+        return None
+    try:
+        return _read_text(path)
+    except (OSError, UnicodeDecodeError) as e:
+        p = pathlib.Path(path)
+        raise Refused(reason, f"{p.parent.name}/{p.name}: {type(e).__name__}")
+
+
+def _sha_of(title):
+    """The one commit hash a merged line names; with several, the one after its last MERGED
+    (the 1.1.0 Manager writes `MERGED <date> <merge sha>` after the PR's head)."""
+    sha = _only(SHA_REF_RE, title)
+    if sha is None:
+        m = MERGED_SHA_RE.search(title)
+        while m and MERGED_SHA_RE.search(m.group(1)):
+            m = MERGED_SHA_RE.search(m.group(1))
+        sha = _only(SHA_REF_RE, m.group(1)) if m else None
+    return sha
 
 
 def _only(regex, text):
@@ -1772,7 +1794,8 @@ def _brief_ids(text, entries):
             num = LEAD_NUMBER_RE.match(body)
             num = num.group(1) if num else None
             starts = [e["id"] for e in entries if body and e["title"].startswith(body + " ")]
-            for found in (by_title.get(body, []), starts, lead.get(num, []), [num] if num in known else []):
+            ids_n = [num] if num in known and num not in lead else []
+            for found in (by_title.get(body, []), starts, lead.get(num, []), ids_n):
                 if len(found) == 1:
                     ids.append(found[0])
                     break
@@ -1787,15 +1810,19 @@ def _report(text):
 
 
 def _slug_line(slug, entries):
-    """The index of the one entry whose title names `slug` as a word, or None."""
+    """The index of the entry of chunk plan `entries` that is the item `slug`: the one line
+    whose title names it as a word before any "deps:" (a line whose deps name the slug is
+    another item), or, when several do, the one whose title starts with it; else None."""
     if not slug or slug == "none":
         return None
     word = re.compile(r"(?<![A-Za-z0-9_-])" + re.escape(slug) + r"(?![A-Za-z0-9_-])")
-    hits = [n for n, e in enumerate(entries) if word.search(e["title"])]
+    hits = [n for n, e in enumerate(entries) if word.search(DEPS_RE.split(e["title"], 1)[0])]
+    if len(hits) > 1:
+        hits = [n for n in hits if word.match(entries[n]["title"])]
     return hits[0] if len(hits) == 1 else None
 
 
-def _migration(ctx, session, role):
+def _migration(ctx, session, role, checklist=None):
     """The records a migration writes for the 1.1.0 files of ctx's task, in their order
     (docs/state/schema.md, "Migration"): task.created; per item, in id order, item.added and its
     one status event (or item.moved for a pending item a chunk names); per chunk,
@@ -1812,10 +1839,12 @@ def _migration(ctx, session, role):
             raise Refused("bad task.json", f"{tj.as_posix()}: {type(e).__name__}")
         if not isinstance(data, dict):
             raise Refused("bad task.json", f"{tj.as_posix()} is not an object")
-    plan_file = ctx.named_plan(None)
+    plan_file = checklist if checklist is not None else ctx.named_plan(None)
     entries, source = [], None
     if plan_file is not None:
-        text = _read_text(plan_file)
+        text = _file_text(plan_file, "no plan")
+        if text is None:
+            raise Refused("no plan", f"{pathlib.Path(plan_file).as_posix()} is not a file")
         if _progress_start(text.split("\n")) is not None:
             entries, source = parse_checklist(text), pathlib.Path(plan_file).name
             if not _source(source):
@@ -1826,7 +1855,7 @@ def _migration(ctx, session, role):
     for it in items.values():
         if it["status"] in ("ready", "merged"):
             pr = _only(PR_REF_RE, it["title"])
-            it["pr"], it["sha"] = int(pr) if pr else None, _only(SHA_REF_RE, it["title"])
+            it["pr"], it["sha"] = int(pr) if pr else None, _sha_of(it["title"])
 
     ldir = tdir / "lanes"
     lanes = {d.name: _fields(_file_text(d / "state.md") or "")
@@ -1881,13 +1910,13 @@ def _sub_items(items, parent, kd, chunk, lane, worker, lane_f, ls, booked):
         if rp.is_file() and rp.suffix == ".md":
             n = _slug_line(rp.stem, entries)
             if n is not None:
-                reports[n] = _report(_read_text(rp))
+                reports[n] = _report(_file_text(rp))
     cur = _slug_line(ls.get("slug"), entries)
     ready_pr = _num(lane_f.get("pr")) if lane_f.get("pr-status") == "READY" else None
     for n, e in enumerate(entries):
         head, _, rest = e["id"].partition(".")
         new_id = f"{parent}.{n0 + int(head)}" + (f".{rest}" if rest else "")
-        pr_line, sha_line = _only(PR_REF_RE, e["title"]), _only(SHA_REF_RE, e["title"])
+        pr_line, sha_line = _only(PR_REF_RE, e["title"]), _sha_of(e["title"])
         pr_line = int(pr_line) if pr_line else None
         rep_pr, rep_head = reports.get(n, (None, None))
         lane_status = LANE_ITEM_STATUS.get(ls.get("status")) if n == cur else None
@@ -1950,7 +1979,7 @@ def _records(task, session, role, data, items, chunks, lanes, booked, source):
     return out
 
 
-def migrate(repo, task, session=None, role="user", home=None):
+def migrate(repo, task, session=None, role="user", home=None, checklist=None):
     """Build the log of a task that ran before its log existed (Lipok 1.1.0) from its files, and
     plan.json from the log, under the plan's lock (docs/state/schema.md, "Migration"): the
     plan's checklist and its marks, chunks/<K>/ (brief.md's ITEMS, plan.md and its marks,
@@ -1961,7 +1990,9 @@ def migrate(repo, task, session=None, role="user", home=None):
     is in the log) is not run again: nothing is appended. Refused("already imported") for a
     task whose log has a plan of its own (an import, items or chunks not written by a
     migration); history events (a session's) do not count. Reads nothing it then changes: the
-    1.1.0 files stay as they are. Returns (plan, the number of records appended)."""
+    1.1.0 files stay as they are. `checklist`: the plan to read instead of the one task.json
+    names (a task whose task.json names it by a relative path, or one that moved). Returns
+    (plan, the number of records appended)."""
     def decide(ctx):
         st = ctx.state
         if f"migrate:plan.imported:{task}" in st.keys:
@@ -1969,7 +2000,7 @@ def migrate(repo, task, session=None, role="user", home=None):
         if st.plan["imported_at"] is not None or (
                 (st.items or st.plan["chunks"]) and not _migrating(st.keys)):
             raise Refused("already imported", f"{task} has a plan of its own in its log")
-        recs = _migration(ctx, session, role)
+        recs = _migration(ctx, session, role, checklist)
         for rec in recs:   # a died migration's items are the files' items still
             item = st.items.get(rec.get("id"))
             if rec["event"] == "item.added" and rec["key"] in st.keys and (
@@ -1991,7 +2022,7 @@ def _out(text):
 
 USAGE = ("USAGE lipok_state.py replay EVENTS [--task T] | events EVENTS | plan PLAN | sessions"
          " | import R T FILE | add R T PARENT TITLE [DEPS] [key=K] | set R T ID STATUS [k=v ...]"
-         " | emit R T EVENT [k=v ...] | rebuild R T | migrate R T")
+         " | emit R T EVENT [k=v ...] | rebuild R T | migrate R T [FILE]")
 _INT_FIELDS = ("pr", "attempt", "items")
 
 
@@ -2044,8 +2075,8 @@ def _write_cmd(cmd, rest):
                   else f"EMITTED {rec['event']}")
     elif cmd == "rebuild" and not rest:
         print(f"REBUILT events={rebuild(repo, task)['events']}")
-    elif cmd == "migrate" and not rest:
-        plan, n = migrate(repo, task)
+    elif cmd == "migrate" and len(rest) <= 1:
+        plan, n = migrate(repo, task, checklist=rest[0] if rest else None)
         print(f"MIGRATED items={len(plan['items'])} appended={n}")
     else:
         print(USAGE)
