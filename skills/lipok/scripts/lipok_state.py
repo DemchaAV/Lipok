@@ -246,6 +246,32 @@ def read_events(path):
     return records, stats
 
 
+def read_events_from(path, start=0):
+    """Read the log whose live file is `path` (every segment, as one file) from byte `start` of
+    that whole, for a reader that keeps what it read and goes on later. Returns
+    (records, stats, end, starts): the records and counts of the lines from `start`, as
+    read_events gives them for that part (a last line without its newline is torn: counted, not
+    read); `end`, the byte of the whole just after the last newline, where the next call starts
+    (None when the log holds fewer than `start` bytes: it was truncated or replaced, and the
+    caller reads it whole again); and `starts`, {segment number: the byte of the whole where it
+    starts}, as log_segments numbers them. `start` must be 0 or a line start (an `end` this
+    function returned). A sealed segment changes neither the bytes nor `end`: the log goes on in
+    the next file. A record appended to a sealed segment after it was sealed (Segments, "A late
+    record") moves the start of every later segment: a caller that compares `starts` with what an
+    earlier call returned, for the segments both list, sees it, and reads the log whole again
+    (read_events). ValueError for a `start` that is not a non-negative integer."""
+    if not _count(start):
+        raise ValueError(f"start must be a non-negative integer, got {start!r}")
+    data, starts = _read_log(path, start)
+    if start and not data:
+        last = max(starts)
+        if start > starts[last] + _size(log_segments(path)[-1][1]):
+            _records, stats, _end = _parse_lines(b"")
+            return [], stats, None, starts
+    records, stats, end = _parse_lines(data)
+    return records, stats, start + end, starts
+
+
 def log_segments(path):
     """[(number, path)] of the files of the log whose live file is `path`, in the order they are
     read: its sealed segments events.<n>.jsonl in the same folder, by number, and then the live
