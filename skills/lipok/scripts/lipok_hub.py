@@ -422,7 +422,7 @@ writes. Report only: it reads the lock and its queue and writes, reclaims or rem
            and their label or unit, or why they were skipped; for a run that left survivors,
            how many, in and outside its tree, and how many were killed; for a run with a retry
            key (run, retry), `retry none: a code failure, never re-run`, `retry attempt 1:
-           infra: <pattern>; re-run as job <id>` (or `no re-run recorded`), or `retry attempt 2:
+           infra: <pattern>; re-run as job <id>` (or `no re-run recorded (yet)`: none ended so far), or `retry attempt 2:
            the re-run of job <id> (infra: <pattern>)`; --json adds retry and, for attempt 1,
            rerun (the re-run's job id or null).
   An id that none of them knows, and that is no lock folder, is `NOT FOUND <id>` (exit 3).
@@ -2533,7 +2533,7 @@ def _why_job_lines(r):
         elif isinstance(rt, dict) and rt.get("attempt") == 2:
             lines.append(f"retry attempt 2: the re-run of job {rt.get('of')} ({rt.get('reason')})")
         elif isinstance(rt, dict):
-            again = f"re-run as job {r['rerun']}" if r.get("rerun") else "no re-run recorded"
+            again = f"re-run as job {r['rerun']}" if r.get("rerun") else "no re-run recorded (yet)"
             lines.append(f"retry attempt 1: {rt.get('reason')}; {again}")
         return lines + [f"WHY {jid} ended {r['verdict']}"]
     e = r["entry"]
@@ -3990,6 +3990,12 @@ def _pass_stop(stop):
         _retry_stop[0] = _retry_stop[0] or stop[0]
 
 
+def _seed_stop():
+    """A run's first stop flag: what run_with_retry's flag caught before the run set its own
+    handlers (0 outside run_with_retry), so that run is stopped before it spawns."""
+    return _retry_stop[0] if _retry_stop is not None else 0
+
+
 def run_with_retry(name, ids, attempt):
     """The retry rule of a hub.json with ci: `attempt(retry=None)` runs the job once (a new job id
     in `ids`); when that run's history line says {attempt: 1} (an infra failure, retry_mark), it
@@ -4070,7 +4076,7 @@ def _run_locked(repo, name, out, cmd, job_id, res, retry=None):
              + (["--", *cmd] if cmd is not None else []))
     lock = [sys.executable, "-I", str(pathlib.Path(L.__file__).resolve()), "lock", "run",
             ",".join(res), "--holder", f"hub/{job_id}", "--repo", repo, "--"] + inner
-    stop = [0]
+    stop = [_seed_stop()]
     old = L.gate_stop_signals(stop)
     told = terminated = False
     try:
@@ -4101,8 +4107,8 @@ def _run_locked(repo, name, out, cmd, job_id, res, retry=None):
                 shutil.copyfileobj(f, sys.stdout.buffer)
             sys.stdout.flush()
     finally:
-        _pass_stop(stop)
         L.gate_restore_signals(old)
+        _pass_stop(stop)
         if not (terminated and os.name == "nt"):   # gate-run's rule: an inner run may read it
             shutil.rmtree(control, ignore_errors=True)
     if not ran:
@@ -4859,7 +4865,7 @@ def _run_scheduled(job, name, out, argv, timeout_s, heartbeat_s, machine, priori
     home = lipok_home()
     if out:
         os.makedirs(out, exist_ok=True)
-    stop = [0]
+    stop = [_seed_stop()]
     old = L.gate_stop_signals(stop)
     control = tempfile.mkdtemp(prefix="lipok-hub-run-")
     output = os.path.join(out, f"{name}.txt") if out else os.path.join(control, "output.txt")
@@ -4880,8 +4886,8 @@ def _run_scheduled(job, name, out, argv, timeout_s, heartbeat_s, machine, priori
             except OSError:
                 pass
             release_hub_locks(L, home / "locks", entry.get("locks") or [], job_id, os.getpid())
-        _pass_stop(stop)
         L.gate_restore_signals(old)
+        _pass_stop(stop)
         shutil.rmtree(control, ignore_errors=True)
 
 
@@ -5056,7 +5062,7 @@ def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s, a
     ledger = hub / "ledger" / f"{job_id}.json"
     own_signals = stop is None
     if own_signals:
-        stop = [0]
+        stop = [_seed_stop()]
         old = L.gate_stop_signals(stop)
     held = list(admission.get("locks") or []) if admission else []
     stop_file = os.path.join(control, "stop") if control else None
@@ -5311,8 +5317,8 @@ def run_job(job, argv, output, job_id, control, since, timeout_s, heartbeat_s, a
                 _say(f"ERROR cannot remove {ledger.as_posix()}: {e}")
                 break
         if own_signals:
-            _pass_stop(stop)
             L.gate_restore_signals(old)
+            _pass_stop(stop)
 
 
 # --- reserve, release, heartbeat, reap ----------------------------------------------------------

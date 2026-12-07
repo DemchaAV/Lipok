@@ -3689,6 +3689,25 @@ s rt-stop 0 inrepo python -I "$T/rtstop.py" "$T/a b/lipok_hub.py"
 t rt-stop-rc 0 "RC 4" -- tail -1 "$T/rt-stop.out"
 t rt-stop-runs 0 "1" -- runs always
 t rt-stop-said 0 "" -- grep -q "^HUB RUN retry always: stopped before the re-run of job h-" "$T/rt-stop.out"
+# a stop request before a run set its own handlers (caught by the retry loop's) stops that run
+# before it spawns: KILLED, the job never ran, no re-run
+cat > "$T/rtseed.py" <<'PYEOF'
+import importlib.util, os, signal, sys
+sys.path.insert(0, os.path.dirname(os.path.abspath(sys.argv[1])))
+spec = importlib.util.spec_from_file_location("lipok_hub", sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+real = m._run_new
+def early(*a, **k):   # inside run_with_retry, before run_job installs its handlers
+    signal.raise_signal(signal.SIGINT)
+    return real(*a, **k)
+m._run_new = early
+rc = m.cmd_run(["--repo", "o/rt", "--job", "always"])
+print("RC", rc)
+PYEOF
+rtreset
+s rt-seed 0 inrepo python -I "$T/rtseed.py" "$T/a b/lipok_hub.py"
+t rt-seed-rc 0 "RC 6" -- tail -1 "$T/rt-seed.out"
+t rt-seed-runs 0 "0" -- runs always
 # a code failure is never re-run: retry "none", one run, no retry line; hub why says so
 rtreset
 s rt-code 4 inrepo "${H[@]}" run --repo o/rt --job code
