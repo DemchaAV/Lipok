@@ -22,13 +22,36 @@
 # Usage: bash tests/dashboard.sh <path to lipok_dashboard.py> <empty test dir>
 # (on Windows the test dir in drive-letter form, `cygpath -m`: paths the scripts print compare to it)
 set -u
-PY="$1"; T="$2"
+PASS=0; FAIL=0; FAILED=; DONE=
+# The summary is the last line on every path the shell sees (not a SIGKILL): a harness that stops
+# early (a missing argument, an unset variable under set -u, an exit from a helper) says so on
+# stderr and counts as one more failure. A CI step that captures the output and stops on the
+# exit code before printing it still shows the failed names: they also go to $GITHUB_STEP_SUMMARY
+# when it is set.
+summary() { # summary <fail count>: the stderr reason, the step summary, then the last line
+  if [ "$1" != 0 ]; then
+    [ -n "$FAILED" ] && echo "dashboard tests: $FAIL failed:$FAILED" >&2
+    if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
+      { echo "dashboard tests: PASS=$PASS FAIL=$1"; [ -n "$FAILED" ] && echo "failed:$FAILED"; [ "$1" != "$FAIL" ] && echo "the harness stopped early"; } >> "$GITHUB_STEP_SUMMARY" 2>/dev/null
+    fi
+  fi
+  echo "dashboard tests: PASS=$PASS FAIL=$1"
+}
+finish() {
+  local rc=$?
+  [ -n "$DONE" ] && return
+  echo "dashboard tests: the harness stopped early (exit $rc) after PASS=$PASS FAIL=$FAIL" >&2
+  summary $((FAIL+1))
+  exit 1
+}
+trap finish EXIT
+PY="${1:?usage: bash tests/dashboard.sh <lipok_dashboard.py> <empty test dir>}"
+T="${2:?usage: bash tests/dashboard.sh <lipok_dashboard.py> <empty test dir>}"
 export LIPOK_HOME="$T/home"; mkdir -p "$T"   # never the real ~/.lipok
-PASS=0; FAIL=0
 t() { # t <name> <expected exit> <expected last line> -- cmd...
   local name="$1" ex="$2" last="$3"; shift 4
   out=$("$@" 2>&1); rc=$?
-  if [ "$rc" = "$ex" ] && [ "$(printf '%s\n' "$out" | tail -1 | tr -d '\r')" = "$last" ]; then PASS=$((PASS+1)); else FAIL=$((FAIL+1)); echo "FAIL $name: rc=$rc out=$out"; fi
+  if [ "$rc" = "$ex" ] && [ "$(printf '%s\n' "$out" | tail -1 | tr -d '\r')" = "$last" ]; then PASS=$((PASS+1)); else FAIL=$((FAIL+1)); FAILED="$FAILED $name"; echo "FAIL $name: rc=$rc out=$out"; fi
 }
 # dp <name> <expected exit> <expected last line, or a glob when it holds *> <home> -- cmd...: as t,
 # with LIPOK_HOME set to <home>; \ in the last line reads as / (a Windows path)
@@ -37,7 +60,7 @@ dp() {
   o=$(LIPOK_HOME="$home" "$@" 2>&1); c=$?
   l=$(printf '%s\n' "$o" | tail -1 | tr -d '\r' | tr '\\' '/')
   case "$want" in *'*'*) [[ "$l" == $want ]] && ok=1;; *) [ "$l" = "$want" ] && ok=1;; esac
-  if [ "$c" = "$ex" ] && [ -n "$ok" ]; then PASS=$((PASS+1)); else FAIL=$((FAIL+1)); echo "FAIL $name: rc=$c out=$o"; fi
+  if [ "$c" = "$ex" ] && [ -n "$ok" ]; then PASS=$((PASS+1)); else FAIL=$((FAIL+1)); FAILED="$FAILED $name"; echo "FAIL $name: rc=$c out=$o"; fi
 }
 SRC="$(dirname "$PY")"
 FX="$(cd "$(dirname "$0")/fixtures/state/home" && pwd)"
@@ -165,7 +188,7 @@ t k1-noscript 0 "OK" -- "${C[@]}" noscript "$T/out/k1.html"
 
 # --- plan.json stale, missing, broken: replayed in memory, never written ----------------------
 for case in stale missing broken; do
-  H="$T/$case"; mkdir -p "$H"; cp -R "$FX" "$H/home"
+  H="$T/$case"; rm -rf "$H"; mkdir -p "$H"; cp -R "$FX" "$H/home"   # these three cases start from a clean folder
   P="$H/home/projects/acme-widgets/tasks/t1/plan.json"
   case $case in
     stale) python -I -c "import sys; p=sys.argv[1]; s=open(p,encoding='utf-8').read(); assert '\"events\": 29,' in s; open(p,'w',encoding='utf-8',newline='\n').write(s.replace('\"events\": 29,','\"events\": 28,'))" "$P"
@@ -677,8 +700,11 @@ def start(home, *args, via=None):
     end = time.monotonic() + WAIT
     while True:
         if os.path.exists(pf):   # written atomically: there means whole
-            url = open(pf, encoding="utf-8").read()
-            break
+            try:
+                url = open(pf, encoding="utf-8").read()
+                break
+            except PermissionError:   # seen on Windows right after the file appears: try again
+                pass
         assert p.poll() is None, "the server ended: %r" % p.communicate()[0]
         assert time.monotonic() < end, "no port file in %ds" % WAIT
         time.sleep(0.05)
@@ -1381,5 +1407,6 @@ print("OK")
 PYEOF
 t module 0 "OK" -- python -I "$T/mod.py" "$T/a b/lipok_dashboard.py" "$K/home"
 
-echo "dashboard tests: PASS=$PASS FAIL=$FAIL"
+DONE=1
+summary "$FAIL"
 [ "$FAIL" = 0 ]

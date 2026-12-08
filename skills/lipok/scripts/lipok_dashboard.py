@@ -1957,7 +1957,12 @@ def main(argv, hub=None):
     except (AttributeError, OSError):
         pass
     if argv[1:] in (["-h"], ["--help"]):
-        print(__doc__)
+        # The help is longer than a pipe's write buffer: a reader that stops early (`| head -1`)
+        # closes the pipe, and the rest is dropped instead of a BrokenPipeError at exit.
+        try:
+            print(__doc__, flush=True)
+        except BrokenPipeError:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
         return 0
     try:
         o = parse(argv[1:])
