@@ -12,7 +12,9 @@ goes on from plan.json, which records the log offset it was replayed to, and rea
 bytes after it (a full replay when the snapshot no longer describes the log); an event may carry
 an idempotency key, and one whose key the log already holds is not written again. The log
 rolls into segments: past SEGMENT_LIMIT bytes a writer seals events.jsonl as events.<n>.jsonl,
-and every reader reads the segments in order as one file. Session files are not written yet.
+and every reader reads the segments in order as one file. A session's file is written by
+session_register, session_seen and session_ended, under its own lock, with its session.* events
+appended to its task's log.
 
 Standard library only; importable on its own (it imports nothing from lipok.py).
 
@@ -1583,6 +1585,200 @@ def current_plan(repo, task, home=None):
     st, _raw = _load_state(tdir / "events.jsonl", tdir / "plan.json", task)
     current = st.from_snapshot and st.read_end == st.snapshot_offset   # nothing after it
     return st.to_plan(), "snapshot" if current else "replayed"
+
+
+# ---------------------------------------------------------------- write: sessions
+
+SEEN_SILENCE = 3600   # seconds of silence after which a sign of life is logged (session.seen)
+SESSION_ROLES = ("manager", "worker")
+
+
+def _session_key(sid, what):
+    """The idempotency key of a session event: "session:<id>:<what>", or, when that is not a
+    valid key (an id near 200 characters, a last_seen that is not printable ASCII), "session:" and
+    the SHA-256 of "<id>:<what>" — still one key per session and event."""
+    key = f"session:{sid}:{what}"
+    if KEY_RE.fullmatch(key):
+        return key
+    return "session:" + hashlib.sha256(f"{sid}:{what}".encode("utf-8", "surrogatepass")).hexdigest()
+
+
+def _session_file(session_id, home):
+    """The path of a session's file; Refused("bad session id") for an id session_path refuses."""
+    try:
+        return session_path(session_id, home)
+    except ValueError as e:
+        raise Refused("bad session id", str(e))
+
+
+def _session_read(path):
+    """The record of an existing session file; Refused("no such session" | "bad session")."""
+    rec, why = read_session(path)
+    if why == "missing":
+        raise Refused("no such session", path.as_posix())
+    if rec is None:
+        raise Refused("bad session", f"{path.as_posix()}: {why}")
+    return rec
+
+
+def _session_write(path, rec):
+    """The session file, whole and atomically: one line of JSON (ASCII), the keys of
+    SESSION_KEYS first and in that order, then any field a reader does not know, kept as read."""
+    out = {k: rec[k] for k in SESSION_KEYS}
+    out.update((k, v) for k, v in rec.items() if k not in out)
+    write_atomic(path, json.dumps(out, ensure_ascii=True) + "\n")
+
+
+def _session_emit(rec, event, key, home, gone_ok=False, **fields):
+    """`event` about session `rec` into the log of its task (none when its task is null), keyed:
+    a retry after a crash between the append and the file's write appends nothing again. True
+    when a record was appended. `gone_ok` (a session already in that task: seen, ended): a task
+    whose folder is gone has no log to write to, as a null task, and the file alone records it —
+    so a session whose task was deleted can still be heard from and ended; so does a file whose
+    task is not t<n> or whose project is not owner/name (written by hand: readers take any
+    non-empty string), which names no log."""
+    if rec["task"] is None:
+        return False
+    if gone_ok and not (TASK_RE.fullmatch(rec["task"]) and REPO_RE.fullmatch(rec["project"])):
+        return False
+    try:
+        out = emit(rec["project"], rec["task"], event, session=rec["id"], role=rec["role"],
+                   home=home, sid=rec["id"], key=key, **fields)
+    except Refused as e:
+        if gone_ok and e.reason == "no such task":
+            return False
+        raise
+    return out != DUPLICATE
+
+
+def _session_seen_in(rec, t, home):
+    """The sign-of-life rule on `rec` at time `t` (a stamp): session.seen into its task's log
+    when its last_seen is SEEN_SILENCE seconds or more before `t`, or is not a time; last_seen
+    set to `t` either way. Returns the events appended."""
+    prev, when = parse_ts(rec["last_seen"]), parse_ts(t)
+    logged = []
+    if prev is None or when - prev >= SEEN_SILENCE:
+        if _session_emit(rec, "session.seen", _session_key(rec["id"], f"seen:{rec['last_seen']}"),
+                         home, gone_ok=True):
+            logged.append("session.seen")
+    rec["last_seen"] = t
+    return logged
+
+
+def session_register(session_id, role, project, folder, task=None, lane=None, home=None):
+    """Register a session (docs/state/schema.md, "Sessions"): create sessions/<id>.json and
+    append session.registered (key "session:<id>:registered") to its task's log; a session with
+    a null task has its file alone, and gets its session.registered when it is registered again
+    with a task (the first task it is set to). Registering a session that exists and has not
+    ended is idempotent: its role and project must be the same, its task and lane are set when
+    they are null in the file and given (a set one given otherwise is refused), its folder stays
+    as first registered, and it counts as a sign of life (session_seen's rule) — unless it now
+    joins a task, when session.registered is what it logs. An ended session is not registered
+    again (its id stays ended). The read-modify-write runs under the file's lock
+    (<id>.json.lock); the event is appended inside it (the plan's lock taken after the
+    session's), before the file is written. Returns (record as written, [events appended]).
+    Refused: "bad session id", "id case" (an existing session's id differs only in case),
+    "bad field" (role not manager or worker, project not owner/name, folder not a one-line
+    string, task not t<n>, lane not a non-empty string or a non-negative integer), "bad session"
+    (the file is there and not a schema-1 session), "session ended", "session conflict" (role,
+    project, task or lane differ from the file's), and emit's own ("no such task", "locked" …);
+    nothing written then."""
+    path = _session_file(session_id, home)
+    if role not in SESSION_ROLES:
+        raise Refused("bad field", f"role {role!r}: a session is a manager or a worker")
+    if not isinstance(project, str) or not REPO_RE.fullmatch(project):
+        raise Refused("bad field", f"project {project!r}")
+    if not _title(folder):
+        raise Refused("bad field", f"folder {folder!r}")
+    if task is not None and (not isinstance(task, str) or not TASK_RE.fullmatch(task)):
+        raise Refused("bad field", f"task {task!r}")
+    if lane is not None:
+        if _lane(lane) is None:
+            raise Refused("bad field", f"lane {lane!r}")
+        lane = _lane(lane)
+    with file_lock(path):
+        t = now()
+        try:
+            names = [p.name for p in path.parent.iterdir() if p.name.endswith(".json")]
+        except FileNotFoundError:
+            names = []
+        if path.name not in names:   # not here under this exact name: a new session
+            twin = [n for n in names if n.lower() == path.name.lower()]
+            if twin:
+                raise Refused("id case", f"{session_id!r} differs only in case from {twin[0][:-5]!r}")
+            rec = {"schema": SCHEMA, "id": session_id, "role": role, "project": project,
+                   "task": task, "lane": lane, "folder": folder, "registered": t,
+                   "last_seen": t, "ended": None}
+            logged = []
+            if _session_emit(rec, "session.registered", _session_key(session_id, "registered"),
+                             home, lane=lane):
+                logged.append("session.registered")
+            _session_write(path, rec)
+            return rec, logged
+        rec = _session_read(path)
+        if rec["ended"] is not None:
+            raise Refused("session ended", f"{session_id} ended at {rec['ended']}")
+        for k, v in (("role", role), ("project", project), ("task", task), ("lane", lane)):
+            if v is not None and rec[k] is not None and rec[k] != v:
+                raise Refused("session conflict", f"{session_id}: {k} is {rec[k]!r}, not {v!r}")
+        joins = rec["task"] is None and task is not None
+        if task is not None:
+            rec["task"] = task
+        if lane is not None:
+            rec["lane"] = lane
+        if joins:
+            logged = []
+            if _session_emit(rec, "session.registered", _session_key(session_id, "registered"),
+                             home, lane=rec["lane"]):
+                logged.append("session.registered")
+            rec["last_seen"] = t
+        else:
+            logged = _session_seen_in(rec, t, home)
+        _session_write(path, rec)
+        return rec, logged
+
+
+def session_seen(session_id, home=None):
+    """A sign of life (a line stamped, an ALIVE): the session file's last_seen rewritten to now,
+    and session.seen appended to its task's log only when the session comes back after a
+    silence of SEEN_SILENCE seconds or more (its previous last_seen that long ago, or not a
+    time) — so at most one session.seen per session per hour, never one per call. Its key is
+    "session:<id>:seen:<the previous last_seen>", so a retry after a crash between the append
+    and the file's write appends nothing again. Under the file's lock, the event inside it, as
+    session_register. Returns (record as written, [events appended]). Refused: "bad session id",
+    "no such session", "bad session", "session ended" (an ended session stays ended: nothing is
+    written), and emit's own (but "no such task": a task whose folder is gone gets no event, and
+    last_seen is still written)."""
+    path = _session_file(session_id, home)
+    with file_lock(path):
+        rec = _session_read(path)
+        if rec["ended"] is not None:
+            raise Refused("session ended", f"{session_id} ended at {rec['ended']}")
+        logged = _session_seen_in(rec, now(), home)
+        _session_write(path, rec)
+        return rec, logged
+
+
+def session_ended(session_id, home=None):
+    """The session stops: its file's `ended` set to now and session.ended (key
+    "session:<id>:ended") appended to its task's log. Ending an ended session is idempotent: the
+    file is left as it is and nothing appended. Under the file's lock, the event inside it, as
+    session_register. Returns (record, [events appended]). A task whose folder is gone (deleted
+    by hand) is written no event, and the file is still ended. Refused: "bad session id",
+    "no such session", "bad session", and emit's own."""
+    path = _session_file(session_id, home)
+    with file_lock(path):
+        rec = _session_read(path)
+        if rec["ended"] is not None:
+            return rec, []
+        t = now()
+        logged = []
+        if _session_emit(rec, "session.ended", _session_key(session_id, "ended"), home,
+                         gone_ok=True):
+            logged.append("session.ended")
+        rec["ended"] = t
+        _session_write(path, rec)
+        return rec, logged
 
 
 MARK_EVENT = {" ": None, "~": "item.handed_out", ">": "item.ready", "x": "item.merged",

@@ -46,6 +46,12 @@
 # (tests/fixtures/state/migrate-briefs) migrated from its chunks' briefs, against its committed log
 # and snapshot; run again, on a second copy, with the plan file back after it finished and after a
 # migration that died; the brief readers; no plan and no briefs, or a relative plan: refused.
+# Session writes (session_register, session_seen, session_ended, the clock fixed): the file as a
+# reader reads it and its session.* events, session.seen only after an hour's silence (one each
+# side of 3600 s), a crash between the append and the file's write retried without a second
+# event, ended stays ended, a null task joined later, conflicts, case twins, bad and reserved
+# ids and every other refusal writing nothing, unknown fields kept, hashed keys; two processes
+# registering, signalling and ending one session at once: no field lost, no event twice.
 # The fixture log also holds events a writer refuses but replay applies (id `5` added after `3`,
 # not the next free id; `item.blocked` on item 2 and `item.decision` on item 3.1 while they are
 # `pending`): replay checks no writer rule, and these are not examples of legal transitions.
@@ -1563,7 +1569,10 @@ elif check == "watch":   # <fixtures dir> <work dir>: watch.notified and watch.a
         refused("unknown field", emit, home, e, **dict(base, **f))
     refused("bad field", emit, home, "watch.acked", seq=1, watcher="watch-1", migrated=True)
     # no plan effect: the same item and chunk events with and without watch events between them
-    # give the same plan but for the event count; incremental == full replay at every step (same)
+    # give the same plan but for the event count; incremental == full replay at every step (same).
+    # The clock is fixed: the two plans hold the times their records were stamped with
+    # (imported_at, added_at), which a real clock can put on either side of a second.
+    m.now = lambda: CLOCK
     a, b = os.path.join(w, "watch-a"), os.path.join(w, "watch-b")
     for hm in (a, b):
         fresh(hm)
@@ -3032,6 +3041,275 @@ elif check == "migrate-briefs":   # <fixture dir> <work dir>: a 1.1.0 task whose
     open(tj, "w", encoding="utf-8").write(json.dumps(data))
     refused("no plan", mig, home)
     assert not os.path.exists(os.path.join(td, "events.jsonl"))
+elif check == "sessions-write":   # <work dir>: session_register, session_seen, session_ended
+    home = os.path.join(args[0], "sessions-write")
+    H = home
+    if os.path.exists(home):
+        shutil.rmtree(home)
+    fresh(home)
+    fresh(home, task="t2")
+    clock = [CLOCK]
+    m.now = lambda: clock[0]
+
+    def at(ts):
+        clock[0] = ts
+
+    def sp(sid):
+        return m.session_path(sid, home)
+
+    def raw(sid):
+        return open(sp(sid), "rb").read()
+
+    def sev(task="t1"):   # the session.* records of a task's log
+        p = m.events_path(REPO, task, home)
+        if not os.path.exists(p):
+            return []
+        return [r for r in m.read_events(p)[0] if r["event"].startswith("session.")]
+
+    def reg(sid, role="worker", task="t1", lane=None, project=REPO, folder="/work/w"):
+        return m.session_register(sid, role, project, folder, task=task, lane=lane, home=home)
+    # registered: the file, as a reader reads it, and session.registered in the task's log
+    rec, logged = reg("local_w1", lane=2)
+    want = {"schema": 1, "id": "local_w1", "role": "worker", "project": REPO, "task": "t1", "lane": "2",
+            "folder": "/work/w", "registered": CLOCK, "last_seen": CLOCK, "ended": None}
+    assert logged == ["session.registered"] and rec == want, (logged, rec)
+    assert raw("local_w1") == (json.dumps(want) + "\n").encode("ascii"), raw("local_w1")
+    got, why = m.read_session(sp("local_w1"))
+    assert why is None and got == want, why
+    assert m.session_state(got, m.parse_ts(CLOCK), 60) == "active"
+    ev = sev()
+    assert len(ev) == 1, ev
+    e = ev[0]
+    assert (e["event"], e["sid"], e["lane"], e["session"], e["role"], e["key"], e["ts"]) == (
+        "session.registered", "local_w1", "2", "local_w1", "worker", "session:local_w1:registered", CLOCK), e
+    plan = same(home)
+    assert plan["items"] == [] and plan["imported_at"] is None and plan["events"] == 1, plan   # history only
+    # registered again, within the hour: idempotent, last_seen moved, nothing logged
+    at("2026-12-01T09:30:00Z")
+    rec, logged = reg("local_w1", lane="2")
+    assert logged == [] and rec == dict(want, last_seen="2026-12-01T09:30:00Z"), rec
+    rec, logged = reg("local_w1", task=None, folder="/elsewhere")   # task and lane kept, folder too
+    assert logged == [] and (rec["task"], rec["lane"], rec["folder"]) == ("t1", "2", "/work/w"), rec
+    assert len(sev()) == 1
+    # seen: last_seen rewritten each time; session.seen only after a silence of an hour or more
+    at("2026-12-01T10:29:59Z")
+    rec, logged = m.session_seen("local_w1", home=home)   # 59:59 after 09:30:00
+    assert logged == [] and rec["last_seen"] == "2026-12-01T10:29:59Z", rec
+    for _ in range(50):   # one per ALIVE is never logged
+        assert m.session_seen("local_w1", home=home)[1] == []
+    at("2026-12-01T11:29:58Z")   # 3599 s after 10:29:59
+    assert m.session_seen("local_w1", home=home)[1] == []
+    at("2026-12-01T12:29:58Z")   # 3600 s after 11:29:58: logged, once
+    rec, logged = m.session_seen("local_w1", home=home)
+    assert logged == ["session.seen"] and rec["last_seen"] == "2026-12-01T12:29:58Z", (logged, rec)
+    assert m.session_seen("local_w1", home=home)[1] == []
+    ev = sev()
+    assert [r["event"] for r in ev] == ["session.registered", "session.seen"], ev
+    assert ev[1]["key"] == "session:local_w1:seen:2026-12-01T11:29:58Z" and ev[1]["sid"] == "local_w1", ev[1]
+    # register again after an hour's silence counts as a sign of life
+    at("2026-12-01T14:00:00Z")
+    assert reg("local_w1")[1] == ["session.seen"]
+    # a crash between the append and the file's write: the retry appends nothing again
+    at("2026-12-01T16:00:00Z")
+    orig = m._session_write
+
+    def boom(path, rec):
+        raise OSError("crash")
+    m._session_write = boom
+    try:
+        m.session_seen("local_w1", home=home)
+    except OSError:
+        pass
+    else:
+        raise AssertionError("no crash")
+    m._session_write = orig
+    assert [r["event"] for r in sev()][-1] == "session.seen" and len(sev()) == 4
+    assert m.read_session(sp("local_w1"))[0]["last_seen"] == "2026-12-01T14:00:00Z"   # not written
+    at("2026-12-01T16:00:05Z")
+    rec, logged = m.session_seen("local_w1", home=home)   # the same silence: its key is taken
+    assert logged == [] and rec["last_seen"] == "2026-12-01T16:00:05Z" and len(sev()) == 4, sev()
+    # ended: the file's ended and session.ended, once; ended stays ended
+    at("2026-12-01T17:00:00Z")
+    rec, logged = m.session_ended("local_w1", home=home)
+    assert logged == ["session.ended"] and rec["ended"] == "2026-12-01T17:00:00Z", rec
+    assert m.session_state(rec, m.parse_ts("2026-12-01T17:00:00Z"), 60) == "ended"
+    ev = sev()
+    assert ev[-1]["event"] == "session.ended" and ev[-1]["key"] == "session:local_w1:ended", ev[-1]
+    before = raw("local_w1")
+    at("2026-12-01T18:00:00Z")
+    assert m.session_ended("local_w1", home=home) == (rec, [])   # idempotent
+    refused("session ended", m.session_seen, "local_w1", home=home)
+    refused("session ended", reg, "local_w1")
+    assert raw("local_w1") == before and len(sev()) == len(ev)
+    # a crash after session.ended was appended: the retry appends nothing again
+    reg("local_w3")
+    m._session_write = boom
+    try:
+        m.session_ended("local_w3", home=home)
+    except OSError:
+        pass
+    m._session_write = orig
+    n = len(sev())
+    rec, logged = m.session_ended("local_w3", home=home)
+    assert logged == [] and rec["ended"] == "2026-12-01T18:00:00Z" and len(sev()) == n
+    # a null task: the file alone; session.registered in the first task it is set to
+    t1_log = log(home)
+    at("2026-12-01T19:00:00Z")
+    rec, logged = reg("local_m1", role="manager", task=None, folder="/work/m")
+    assert logged == [] and rec["task"] is None and rec["lane"] is None and log(home) == t1_log
+    assert not os.path.exists(m.events_path(REPO, "t2", home))
+    at("2026-12-01T21:00:00Z")
+    assert m.session_seen("local_m1", home=home)[1] == []   # an hour's silence, but no log to write to
+    rec, logged = reg("local_m1", role="manager", task="t2", folder="/work/m")
+    assert logged == ["session.registered"] and rec["task"] == "t2", (logged, rec)
+    assert [r["event"] for r in sev("t2")] == ["session.registered"] and log(home) == t1_log
+    same(home, "t2")
+    assert reg("local_m1", role="manager", task="t2")[1] == []   # once
+    # conflicts with the file: nothing written
+    before = raw("local_m1")
+    refused("session conflict", reg, "local_m1", role="manager", task="t1")
+    refused("session conflict", reg, "local_m1", role="worker", task="t2")
+    refused("session conflict", reg, "local_m1", role="manager", task="t2", project="acme/other")
+    reg("local_w2", lane=1)
+    refused("session conflict", reg, "local_w2", lane=3)
+    assert raw("local_m1") == before
+    # an id that differs from an existing one only in case
+    refused("id case", reg, "LOCAL_W2")
+    assert sorted(os.listdir(m.sessions_dir(home))) == [
+        "local_m1.json", "local_w1.json", "local_w2.json", "local_w3.json"]
+    # bad and reserved ids, bad fields, a task that is not there: nothing written anywhere
+    for bad in ("", "a b", ".x", "x.", "con", "NUL.txt", "lpt1", "a" * 201, "../x", "x/y", 5, None):
+        for fn, a in ((reg, (bad,)), (m.session_seen, (bad,)), (m.session_ended, (bad,))):
+            kw = {} if fn is reg else {"home": home}
+            refused("bad session id", fn, *a, **kw)
+    for kw in ({"role": "executor"}, {"role": "user"}, {"project": "nope"}, {"folder": ""},
+               {"folder": "a\nb"}, {"folder": None}, {"task": "x1"}, {"lane": ""}, {"lane": -1},
+               {"lane": True}):
+        refused("bad field", reg, "local_new", **kw)
+    refused("no such task", reg, "local_new", task="t9")
+    refused("no such session", m.session_seen, "local_none", home=home)
+    refused("no such session", m.session_ended, "local_none", home=home)
+    assert not os.path.exists(sp("local_new")) and not os.path.exists(sp("local_none"))
+    assert not os.path.exists(m.task_dir(REPO, "t9", home))
+    # a file that is not a schema-1 session: refused, left as it is
+    open(sp("local_bad"), "wb").write(b'{"schema": 1, "id": "local_bad"}\n')
+    for fn, a, kw in ((m.session_seen, ("local_bad",), {"home": home}),
+                      (m.session_ended, ("local_bad",), {"home": home}), (reg, ("local_bad",), {})):
+        refused("bad session", fn, *a, **kw)
+    assert raw("local_bad") == b'{"schema": 1, "id": "local_bad"}\n'
+    # a field a reader does not know is kept, after the table's
+    p = sp("local_w2")
+    d = json.loads(open(p, encoding="utf-8").read())
+    d["zz_future"] = {"x": 1}
+    open(p, "w", encoding="utf-8").write(json.dumps(d))
+    rec, _ = m.session_seen("local_w2", home=home)
+    d2 = json.loads(open(p, encoding="utf-8").read())
+    assert list(d2) == list(m.SESSION_KEYS) + ["zz_future"] and d2["zz_future"] == {"x": 1}, d2
+    # a key that would not be valid (an id near 200 characters, a last_seen that is not printable
+    # ASCII) is hashed, still one per session and event
+    k = m._session_key("s" * 200, "registered")
+    assert k.startswith("session:") and len(k) <= m.KEY_MAX and "s" * 50 not in k, k
+    assert k == m._session_key("s" * 200, "registered") != m._session_key("s" * 200, "ended")
+    assert m._session_key("local_w1", "ended") == "session:local_w1:ended"
+    d = json.loads(open(p, encoding="utf-8").read())
+    d["last_seen"] = "not a time é"
+    open(p, "w", encoding="utf-8").write(json.dumps(d))
+    n = len(sev())
+    rec, logged = m.session_seen("local_w2", home=home)   # not a time: logged
+    assert logged == ["session.seen"] and len(sev()) == n + 1, logged
+    k = sev()[-1]["key"]
+    assert k == m._session_key("local_w2", "seen:not a time é") and len(k) == 8 + 64, k
+    # the readers on these files: shapes unchanged (the bad one reported, the rest read)
+    recs, skipped = m.list_sessions(home)
+    assert [r["id"] for r in recs] == ["local_m1", "local_w1", "local_w2", "local_w3"]
+    assert skipped == [("local_bad.json", "missing field role")], skipped
+    for r in recs:
+        assert list(r)[:len(m.SESSION_KEYS)] == list(m.SESSION_KEYS)
+        assert m.session_state(r, m.parse_ts("2026-12-01T21:00:00Z"), 10 ** 9) in ("active", "ended")
+    # a task whose folder was deleted: the session is still heard from and ended, no event
+    fresh(home, task="t3")
+    assert reg("local_g", task="t3")[1] == ["session.registered"]
+    shutil.rmtree(m.task_dir(REPO, "t3", home))
+    at("2026-12-01T23:00:00Z")
+    rec, logged = m.session_seen("local_g", home=home)
+    assert logged == [] and rec["last_seen"] == "2026-12-01T23:00:00Z", rec
+    assert reg("local_g", task="t3")[1] == []
+    rec, logged = m.session_ended("local_g", home=home)
+    assert logged == [] and rec["ended"] == "2026-12-01T23:00:00Z", rec
+    assert m.read_session(sp("local_g"))[0] == rec and not os.path.exists(m.task_dir(REPO, "t3", home))
+    # a file whose task or project names no log (edited by hand): still heard from and ended
+    for sid, field, value in (("local_h1", "task", "T1"), ("local_h2", "project", "nope")):
+        reg(sid)
+        q = sp(sid)
+        d = json.loads(open(q, encoding="utf-8").read())
+        d[field] = value
+        d["last_seen"] = "2026-12-01T00:00:00Z"
+        open(q, "w", encoding="utf-8").write(json.dumps(d))
+        n = len(sev())
+        assert m.session_seen(sid, home=home)[1] == []
+        rec, logged = m.session_ended(sid, home=home)
+        assert logged == [] and rec["ended"] == "2026-12-01T23:00:00Z" and rec[field] == value, rec
+        assert len(sev()) == n
+    same(home)
+    assert not [f for f in os.listdir(m.sessions_dir(home)) if f.endswith((".lock", ".tmp"))]
+elif check == "session-worker":   # <home> <sid> <n> <what>: n session calls; a refused seen ends the loop
+    home, sid, n, what = args[0], args[1], int(args[2]), args[3]
+    for i in range(n):
+        try:
+            if what == "seen":
+                m.session_seen(sid, home=home)
+            elif what == "register":
+                m.session_register(sid, "worker", REPO, "/work/w", task="t1", lane=1, home=home)
+            elif what == "ended":
+                if i == n // 2:
+                    m.session_ended(sid, home=home)
+                else:
+                    m.session_seen(sid, home=home)
+        except m.Refused as e:
+            assert e.reason == "session ended", e
+            if what != "register":
+                break
+elif check == "sessions-race":   # <work dir>: two processes on one session file
+    home = os.path.join(args[0], "sessions-race")
+    H = home
+    if os.path.exists(home):
+        shutil.rmtree(home)
+    fresh(home)
+    me = [sys.executable, "-I", os.path.abspath(__file__), path]
+
+    def run(*jobs):
+        procs = [subprocess.Popen(me + ["session-worker", home] + list(j)) for j in jobs]
+        assert [p.wait() for p in procs] == [0] * len(procs)
+
+    def sev():
+        recs, st = m.read_events(m.events_path(REPO, "t1", home))
+        assert st["records"] == st["lines"] and st["glued"] == st["torn"] == 0, st
+        return [r for r in recs if r["event"].startswith("session.")]
+    # two processes registering one new session: one file, one session.registered
+    run(("local_r", "30", "register"), ("local_r", "30", "register"))
+    assert [r["event"] for r in sev()] == ["session.registered"]
+    # after an hour's silence two processes signal life 40 times each: one session.seen
+    p = m.session_path("local_r", home)
+    d = json.loads(open(p, encoding="utf-8").read())
+    d["last_seen"] = "2000-01-01T00:00:00Z"
+    open(p, "w", encoding="utf-8").write(json.dumps(d))
+    run(("local_r", "40", "seen"), ("local_r", "40", "seen"))
+    assert [r["event"] for r in sev()] == ["session.registered", "session.seen"], sev()
+    rec, why = m.read_session(p)
+    assert why is None and rec["last_seen"] != "2000-01-01T00:00:00Z" and rec["ended"] is None, (why, rec)
+    # both end it halfway through their signs of life: ended is not lost, logged once
+    run(("local_r", "40", "ended"), ("local_r", "40", "ended"))
+    rec, why = m.read_session(p)
+    assert why is None and rec["ended"] is not None and rec["task"] == "t1" and rec["lane"] == "1", rec
+    assert [r["event"] for r in sev()] == ["session.registered", "session.seen", "session.ended"], sev()
+    # one ends it while the other keeps signalling: the seen after it is refused, ended stays
+    m.session_register("local_q", "worker", REPO, "/work/q", task="t1", home=home)
+    run(("local_q", "200", "seen"), ("local_q", "2", "ended"))
+    rec, _ = m.read_session(m.session_path("local_q", home))
+    assert rec["ended"] is not None
+    assert [r["event"] for r in sev() if r["sid"] == "local_q"] == ["session.registered", "session.ended"]
+    same(home)
+    assert not [f for f in os.listdir(m.sessions_dir(home)) if f.endswith((".lock", ".tmp"))]
 else:
     print(f"unknown check {check}")
     sys.exit(1)
@@ -3069,6 +3347,8 @@ t migrate-crash 0 "OK migrate-crash" -- "${W[@]}" migrate-crash "$FX/migrate" "$
 t migrate-race 0 "OK migrate-race" -- "${W[@]}" migrate-race "$FX/migrate" "$T/w"
 t file-order-ids 0 "OK file-order-ids" -- "${W[@]}" file-order-ids "$FX/checklists" "$T/w"
 t migrate-briefs 0 "OK migrate-briefs" -- "${W[@]}" migrate-briefs "$FX/migrate-briefs" "$T/w"
+t sessions-write 0 "OK sessions-write" -- "${W[@]}" sessions-write "$T/w"
+t sessions-race 0 "OK sessions-race" -- "${W[@]}" sessions-race "$T/w"
 t write-unknown 1 "unknown check nothing" -- "${W[@]}" nothing
 
 # The CLI, run on the module alone in a folder and on a copy in a folder whose name has a space:
