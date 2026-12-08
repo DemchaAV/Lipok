@@ -2973,6 +2973,25 @@ elif check == "migrate-briefs":   # <fixture dir> <work dir>: a 1.1.0 task whose
         (" ", "1 Inline"), ("~", "A"), (" ", "B"), ("x", "D")]
     assert m._brief_lines("no items here\n- [ ] A\n") == []
     assert m._brief_lines("ITEMS: none\nNone\nA\nAREA:x\nB\n") == [(" ", "A")]
+    # an item line in capitals with a colon is no field: only the brief's own fields end the list
+    assert m._brief_lines("ITEMS:\nCI: fix the gate\n- plain bullet\n- [ ] after\nPREVIOUS PR: #3\nX\n") == [
+        (" ", "CI: fix the gate"), (" ", "plain bullet"), (" ", "after")]
+    # a plan under a folder of mount points (here a stand-in for /Volumes) whose volume is not
+    # there: not gone, refused; the same folder's own file gone is gone
+    mounts = os.path.join(w, "mounts")
+    os.makedirs(mounts, exist_ok=True)
+    saved_mp = m.MOUNT_PARENTS
+    m.MOUNT_PARENTS = saved_mp + (os.path.abspath(mounts).replace("\\", "/"),)
+    try:
+        td = briefs_copy(home)
+        tj = os.path.join(td, "task.json")
+        data = json.loads(open(tj, encoding="utf-8").read())
+        data["plan"] = os.path.abspath(os.path.join(mounts, "Disk", "plans", "PLAN.md")).replace("\\", "/")
+        open(tj, "w", encoding="utf-8").write(json.dumps(data))
+        refused("no plan", mig, home)
+        assert m._volume_missing(data["plan"]) and not m._volume_missing(os.path.join(home, "GONE.md"))
+    finally:
+        m.MOUNT_PARENTS = saved_mp
     # a plan named with a trailing separator: its base name is the last part that is not empty
     td = briefs_copy(home)
     tj = os.path.join(td, "task.json")

@@ -343,8 +343,11 @@ so such an import has no `synthesized`. Its `plan.imported` carries `ids: "file-
 value; absent from the numbered reading, so a checklist that reads as numbered imports byte for
 byte as before this rule). The mapping is the import's `item.added` lines, each id with its line's
 title, as in the numbered reading; the reading is a function of the file alone, so a renderer that
-parses the unchanged file again gets the same ids (`parse_checklist`). A file edited since so
-that it now reads as numbered gives other ids: the renderer's to settle, as for any edited title.
+parses the unchanged file again gets the same ids (`parse_checklist`). An edit can switch the
+reading either way and so renumber every line, those above it included (a line added that
+repeats a number turns a numbered checklist into a file-order one; the last repeat removed turns
+it back): a renderer compares each line's title with its item's (the `item.added` mapping) before
+it writes a mark, as for any edited title.
 A chunk's `plan.md` is read the same way (its sub-items are numbered under the brief's item
 anyway); `ids` names the reading of the checklist the `source` names, not a chunk's. A migration
 matches a brief's line to an item of such a checklist by its title only (the title, or the title
@@ -439,13 +442,14 @@ too: they are sub-items under the brief's one item, like its lines. A chunk's li
 `plan.md`).
 
 **A plan file that is gone.** When the plan `task.json` names is an absolute path and nothing is
-there any more, on a drive or root that is there (an unplugged drive or share is not "gone":
-`no plan`), and `migrate` is given no plan, the items come from the chunks' briefs instead,
+there any more, on a volume that is there (a missing drive root or share, or a path whose
+nearest existing folder is `/Volumes`, `/media`, `/mnt` or `/run/media` or a folder in one of
+them, is a volume not mounted now, not a plan gone: `no plan`), and `migrate` is given no plan, the items come from the chunks' briefs instead,
 and everything else from the same files as above:
 
 | File, field | Record |
 |---|---|
-| `chunks/<K>/brief.md`, the lines under `ITEMS:` up to the next field line (`AREA: …`: a line that starts with a capital name and a colon) | one item per distinct text (a line `none` is none; the same item annotated differently in two briefs, `Title` and `Title = #21 OPEN`, is two items: the text is the only identity a brief gives), in chunk order (`K1`, `K2`, …) and line order: ids `1`, `2`, `3` (file order, no number read: `5 Fonts` is a title), the text its title; a `- [m] text` line gives its mark, an unindented line without a box (`4 Renderer`, as some briefs list them) the mark `[ ]`; an indented line without a box is the item's continuation (`  findings: …`) and passed over. An item listed by several chunks is one item: its chunk and lane are the last chunk's, and so is its mark. Its `item.added` carries `source` `briefs (plan file missing: <base name>)` — the plan's base name only, never its path |
+| `chunks/<K>/brief.md`, the lines under `ITEMS:` up to the brief's next field (`AREA:`, or any other field of the worker brief: `CHUNK`, `TITLE`, `CONTRACTS`, `LANE-STATE`, `MANAGER`, `PROFILE`, `RULES`, `ITEM PROFILE`, `ENV`, `PLAN`, `MEMORY`, `REPO`, `BASE`, `MAIN CHECKOUT`, `PREVIOUS PR`, `KNOWN`, `DONE WHEN`, `SCOPE`, then a colon) | one item per distinct text (a line `none` is none; the same item annotated differently in two briefs, `Title` and `Title = #21 OPEN`, is two items: the text is the only identity a brief gives), in chunk order (`K1`, `K2`, …) and line order: ids `1`, `2`, `3` (file order, no number read: `5 Fonts` is a title), the text its title; a `- [m] text` line gives its mark, an unindented line without a box (`4 Renderer`, as some briefs list them; a plain `- ` before it left out) the mark `[ ]`; an indented line without a box is the item's continuation (`  findings: …`) and passed over. An item listed by several chunks is one item: its chunk and lane are the last chunk's, and so is its mark. Its `item.added` carries `source` `briefs (plan file missing: <base name>)` — the plan's base name only, never its path |
 | the mark | as a checklist's: `[~]` handed out, `[>]` ready, `[x]` merged, `[ ]` pending (`item.moved` with the chunk and lane); a ready or merged one with the `pr` and `sha` its text names, as above |
 | `chunks/<K>/done.md` (or `chunk-status: DONE`) of the item's chunk | the item is `merged` when its mark left it short of that: a brief's marks are its hand-out's and 1.1.0 never updated them, so a done chunk is the record that its items were finished. Its `pr` and `sha` only when its text names them |
 | `chunks/<K>/plan.md`, lane state, reports, lanes, booked PRs | as above: the sub-items of a chunk whose brief lists exactly one item, under it |

@@ -1938,15 +1938,37 @@ def _brief_ids(text, entries, numbered=True):
     return ids
 
 
-BRIEF_FIELD_RE = re.compile(r"[A-Z][A-Z0-9 _-]*:")   # "AREA: …": a brief's next field
+# a chunk brief's fields (the worker brief of references/lane.md): one ends the ITEMS list
+BRIEF_FIELD_RE = re.compile(r"(?:CHUNK|TITLE|AREA|CONTRACTS|LANE-STATE|MANAGER|PROFILE|RULES|"
+                            r"ITEM PROFILE|ENV|PLAN|MEMORY|REPO|BASE|MAIN CHECKOUT|PREVIOUS PR|"
+                            r"KNOWN|DONE WHEN|SCOPE):")
+BULLET_RE = re.compile(r"[-*+][ \t]+")   # a plain bullet before an item's text
+# folders whose entries are mount points (macOS, Linux): a plan under one that is not there is on
+# a volume not mounted now, not gone
+MOUNT_PARENTS = ("/Volumes", "/media", "/mnt", "/run/media")
+
+
+def _volume_missing(path):
+    """True when absolute `path` may sit on a volume that is not there now: its root is missing (an
+    unplugged drive, a share offline), or the nearest folder above it that exists is one of
+    MOUNT_PARENTS or a folder in one of them (/media/<user>), so the missing part starts at a mount
+    point. Then a missing file is not known to be gone."""
+    p = pathlib.Path(path)
+    if not pathlib.Path(p.anchor).is_dir():
+        return True
+    up = p.parent
+    while not up.is_dir() and up != up.parent:
+        up = up.parent
+    near = up.as_posix().rstrip("/")
+    return any(near == m or up.parent.as_posix().rstrip("/") == m for m in MOUNT_PARENTS)
 
 
 def _brief_lines(text):
     """[(mark, text)] of the lines under a chunk brief's ITEMS: (a task whose plan file is gone
     takes its items from them): "- [m] text" with its mark, and an unindented line with no box
-    (" " its mark), up to the next field line ("AREA: …", a capital name and a colon); an
-    indented line with no box (an item's continuation, "  findings: …"), a blank line, an empty
-    text and "none" are passed over."""
+    (" " its mark, a plain "- " before it left out), up to the next field of the brief
+    (BRIEF_FIELD_RE: "AREA: …"); an indented line with no box (an item's continuation,
+    "  findings: …"), a blank line, an empty text and "none" are passed over."""
     out, on = [], False
     for line in text.splitlines():
         if line.startswith("ITEMS:"):
@@ -1956,7 +1978,8 @@ def _brief_lines(text):
         elif BRIEF_FIELD_RE.match(line):
             break
         m = ITEM_LINE_RE.fullmatch(line)
-        mark, body = (m.group(2), m.group(3)) if m else (" ", "" if line[:1] in " \t" else line.strip())
+        mark, body = (m.group(2), m.group(3)) if m else (
+            " ", "" if line[:1] in " \t" else BULLET_RE.sub("", line.strip(), count=1))
         if body and body.lower() != "none":
             out.append((mark, body))
     return out
@@ -2028,7 +2051,7 @@ def _migration(ctx, session, role, checklist=None):
         named = data.get("plan")
         base = re.split(r"[\\/]", named.rstrip("\\/"))[-1] if isinstance(named, str) else ""
         if not (base and pathlib.Path(named).is_absolute() and not pathlib.Path(named).exists()
-                and pathlib.Path(pathlib.Path(named).anchor).is_dir()):
+                and not _volume_missing(named)):
             raise Refused("no plan", f"task.json names {named!r}, not an absolute path to a "
                                      f"file: pass the plan to migrate (migrate R T FILE)")
         plan_file, gone = None, base
