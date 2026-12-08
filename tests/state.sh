@@ -853,6 +853,22 @@ elif check == "orphans":   # <fixtures dir> <work dir>: numbered sub-items whose
         refused("synthesized", fn, REPO, "t1", *a, home=home, **kw)
     refused("final parent", m.add, REPO, "t1", "1", "E", home=home)   # a final one takes none
     assert m.add(REPO, "t1", None, "F", deps=["1"], home=home) == "3"   # a dep on one is fine
+    # a drop that would take a made-up parent (and the one above it) to dropped while a live item
+    # depends on it is refused, as dropping it would be
+    home2 = os.path.join(w, "orphans-dropdep")
+    os.makedirs(home2, exist_ok=True)
+    p2 = os.path.join(home2, "plan.md")
+    open(p2, "w", encoding="utf-8").write("## Progress\n- [ ] 1.1.1 A\n- [ ] 1.1.2 B\n- [ ] 2. Real\n")
+    fresh(home2)
+    m.import_plan(REPO, "t1", p2, home=home2)
+    m.emit(REPO, "t1", "item.edited", id="2", deps=["1"], home=home2)
+    m.set_status(REPO, "t1", "1.1.1", "dropped", home=home2)
+    refused("has dependents", m.set_status, REPO, "t1", "1.1.2", "dropped", home=home2)
+    m.emit(REPO, "t1", "item.edited", id="2", deps=["1.1"], home=home2)
+    refused("has dependents", m.set_status, REPO, "t1", "1.1.2", "dropped", home=home2)
+    m.emit(REPO, "t1", "item.edited", id="2", deps=[], home=home2)
+    m.set_status(REPO, "t1", "1.1.2", "dropped", home=home2)
+    assert [items(same(home2))[i]["status"] for i in ("1", "1.1")] == ["dropped", "dropped"]
     # a log replayed in full from scratch and one gone on from a snapshot agree; a snapshot whose
     # synthesized names no item is not gone on from
     m.rebuild(REPO, "t1", home=home)

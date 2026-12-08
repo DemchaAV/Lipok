@@ -1198,6 +1198,18 @@ def _check(state, rec, imported=False):
                       key=id_key)
         if live:
             raise Refused("has dependents", f"{item_id} is the parent or a dep of {live[0]}")
+        # a made-up parent this drop would take to dropped is held to the same rule
+        status, cur = {item_id: "dropped"}, items[item_id]["parent"]
+        while cur in state.synthesized:
+            kids = [status.get(i["id"], i["status"]) for i in items.values() if i["parent"] == cur]
+            status[cur] = derived_status(kids)
+            if status[cur] != "dropped":
+                break
+            deps = sorted((i["id"] for i in items.values() if i["status"] not in FINAL
+                           and i["id"] not in status and cur in i["deps"]), key=id_key)
+            if deps:
+                raise Refused("has dependents", f"dropping {item_id} drops {cur}, a dep of {deps[0]}")
+            cur = items[cur]["parent"]
     elif name == "item.edited" and "deps" in rec:
         _check_deps(state, item_id, rec["deps"])
 

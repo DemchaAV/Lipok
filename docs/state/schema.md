@@ -262,7 +262,7 @@ with three differences:
 - **Its title** is the text of the nearest heading of level 3 to 6 above the line that needed it
   inside the Progress section (trimmed, a closing run of `#` left out; not one in a fenced code
   block), else `Group <id>` (`Group 2.5`). Every ancestor made up for one line gets the same
-  title.
+  heading (`Group 2` and `Group 2.5` when there is none).
 - **It is named in the import's `plan.imported`**: `synthesized`, the made-up ids in file order
   (a non-empty list of distinct ids; absent when the import made none up, so a checklist that
   has every parent imports byte for byte as it did before this rule). It gets no status event of
@@ -284,7 +284,10 @@ with three differences:
   `item.*` or `pr.merged` with its id, `item.edited` and `item.moved` included. `add` under it is
   allowed while it is not final (its children decide its status, so a new pending child takes a
   `ready` or `merged`-bound parent back to `working`), and refused once it is (`final parent`); a
-  `deps` naming it is allowed (a derived `merged` satisfies it). The set is kept in the
+  `deps` naming it is allowed (a derived `merged` satisfies it), and an `item.dropped` of a child
+  that would take it to `dropped` while a live item has it in `deps` is refused
+  (`has dependents`), as dropping it would be. Its title and deps are not edited either
+  (`item.edited` is refused like the rest). The set is kept in the
   snapshot's `writer.synthesized`, so a writer going on from the offset knows it.
 
 The rule adds a field (`synthesized`) and changes no replay of a log that lacks it, so
