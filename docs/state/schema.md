@@ -922,7 +922,7 @@ state is wired in.
 | `rebuild(repo, task, home=None)` | step 5 alone, from a full replay whatever `plan.json` holds (the repair after a hand edit of the log); returns the plan |
 | `current_plan(repo, task, home=None)` | `(plan, "snapshot")` when `plan.json` is current (nothing after its offset but a torn line), else `(plan, "replayed")`: the records after the offset applied in memory, or the whole log replayed (From the offset); takes no lock, writes nothing |
 | `bump_plan_version(repo, task, home=None)` | `task.json`'s `plan_version` + 1 under its lock, every other key and their order kept; `None` when there is no `task.json`; `bad task.json` when it is not a JSON object |
-| `session_register(id, role, project, folder, task=None, lane=None, home=None)` | creates `sessions/<id>.json` (`registered` and `last_seen` now, `ended` null) and appends `session.registered` (with `lane` when given) to the log of `task`; a null `task` writes no log. On a session that exists and has not ended it is idempotent: `role` and `project` must be the file's, `task` and `lane` are set where the file has null (a set one given otherwise is refused), `folder` stays as first registered; joining a task (null to a task) appends that task's `session.registered`, else it is `session_seen`'s sign of life (a `lane` set then goes into the file only: no event records it). Returns `(record as written, [events appended])` |
+| `session_register(id, role, project, folder, task=None, lane=None, home=None)` | creates `sessions/<id>.json` (`registered` and `last_seen` now, `ended` null) and appends `session.registered` (with the session's `lane`, when set) to the log of `task`; a null `task` writes no log. On a session that exists and has not ended it is idempotent: `role` and `project` must be the file's, `task` and `lane` are set where the file has null (a set one given otherwise is refused), `folder` stays as first registered; joining a task (null to a task) appends that task's `session.registered`, else it is `session_seen`'s sign of life (a `lane` set then goes into the file only: no event records it). Returns `(record as written, [events appended])` |
 | `session_seen(id, home=None)` | a sign of life: `last_seen` set to now; `session.seen` appended to the session's task's log only when the previous `last_seen` is an hour (`SEEN_SILENCE`, 3600 s) or more before now, or is not a time (Liveness). Returns `(record as written, [events appended])` |
 | `session_ended(id, home=None)` | `ended` set to now and `session.ended` appended; a session already ended is left as it is (`(record, [])`, nothing appended). Returns `(record, [events appended])` |
 | `make_record(task, event, session=None, role="user", **fields)` | the record, checked against the vocabulary only (no state) |
@@ -942,7 +942,9 @@ of `<id>:<the rest>` in hex when that is not a valid key: an id near 200 charact
 `last_seen` that is not printable ASCII); a refusal of the event writes no file, except that
 `session_seen`, `session_ended` (and a re-registration that is a sign of life) treat a task whose
 folder is gone as a null task: no event, the file written, so a session whose task was deleted
-can still be ended. The event's `ts` and the file's stamp are each read when written, so they
+can still be ended (so does a file whose `task` is not `t<n>` or `project` not `owner/name`:
+it names no log). A file created again under an id its task's log already registered (deleted
+by hand) appends nothing: the key is taken. The event's `ts` and the file's stamp are each read when written, so they
 may differ by the time the write takes. An ended
 session stays ended: `session_seen` and `session_register` refuse it (`session ended`), and its
 id is not registered again. **Lock order**: the session's lock, then the plan's (inside `emit`),

@@ -1634,8 +1634,12 @@ def _session_emit(rec, event, key, home, gone_ok=False, **fields):
     a retry after a crash between the append and the file's write appends nothing again. True
     when a record was appended. `gone_ok` (a session already in that task: seen, ended): a task
     whose folder is gone has no log to write to, as a null task, and the file alone records it —
-    so a session whose task was deleted can still be heard from and ended."""
+    so a session whose task was deleted can still be heard from and ended; so does a file whose
+    task is not t<n> or whose project is not owner/name (written by hand: readers take any
+    non-empty string), which names no log."""
     if rec["task"] is None:
+        return False
+    if gone_ok and not (TASK_RE.fullmatch(rec["task"]) and REPO_RE.fullmatch(rec["project"])):
         return False
     try:
         out = emit(rec["project"], rec["task"], event, session=rec["id"], role=rec["role"],

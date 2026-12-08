@@ -3237,6 +3237,19 @@ elif check == "sessions-write":   # <work dir>: session_register, session_seen, 
     rec, logged = m.session_ended("local_g", home=home)
     assert logged == [] and rec["ended"] == "2026-12-01T23:00:00Z", rec
     assert m.read_session(sp("local_g"))[0] == rec and not os.path.exists(m.task_dir(REPO, "t3", home))
+    # a file whose task or project names no log (edited by hand): still heard from and ended
+    for sid, field, value in (("local_h1", "task", "T1"), ("local_h2", "project", "nope")):
+        reg(sid)
+        q = sp(sid)
+        d = json.loads(open(q, encoding="utf-8").read())
+        d[field] = value
+        d["last_seen"] = "2026-12-01T00:00:00Z"
+        open(q, "w", encoding="utf-8").write(json.dumps(d))
+        n = len(sev())
+        assert m.session_seen(sid, home=home)[1] == []
+        rec, logged = m.session_ended(sid, home=home)
+        assert logged == [] and rec["ended"] == "2026-12-01T23:00:00Z" and rec[field] == value, rec
+        assert len(sev()) == n
     same(home)
     assert not [f for f in os.listdir(m.sessions_dir(home)) if f.endswith((".lock", ".tmp"))]
 elif check == "session-worker":   # <home> <sid> <n> <what>: n session calls; a refused seen ends the loop
