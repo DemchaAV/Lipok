@@ -30,6 +30,7 @@ jobs:
         run: |
           python -I -m py_compile skills/lipok/scripts/lipok.py skills/lipok/scripts/crlf-replace.py skills/lipok/scripts/lipok_runner.py skills/lipok/scripts/lipok_hub.py skills/lipok/scripts/lipok_hub_report.py skills/lipok/scripts/lipok_state.py
           if [ -f skills/lipok/scripts/lipok_dashboard.py ]; then python -I -m py_compile skills/lipok/scripts/lipok_dashboard.py; fi
+          if [ -f skills/lipok/scripts/lipok_watch.py ]; then python -I -m py_compile skills/lipok/scripts/lipok_watch.py; fi
           bash -n skills/lipok/scripts/wait-pr.sh skills/lipok/scripts/watch-session.sh install.sh
           node --check bin/lipok.js
       - name: Script tests
@@ -42,8 +43,8 @@ jobs:
             PY="$PWD/skills/lipok/scripts/lipok.py"
             T="$RUNNER_TEMP/lipok-tests"
           fi
-          out=$(bash tests/run.sh "$PY" "$T" 2>&1); echo "$out"
-          echo "$out" | tail -1 | grep -q ' FAIL=0$'
+          rc=0; out=$(bash tests/run.sh "$PY" "$T" 2>&1) || rc=$?; echo "$out"
+          [ "$rc" = 0 ] && echo "$out" | tail -1 | grep -q ' FAIL=0$'
       - name: Runner tests
         run: |
           if command -v cygpath >/dev/null 2>&1; then
@@ -53,8 +54,8 @@ jobs:
             PY="$PWD/skills/lipok/scripts/lipok_runner.py"
             T="$RUNNER_TEMP/lipok-runner-tests"
           fi
-          out=$(bash tests/runner.sh "$PY" "$T" 2>&1); echo "$out"
-          echo "$out" | tail -1 | grep -q ' FAIL=0$'
+          rc=0; out=$(bash tests/runner.sh "$PY" "$T" 2>&1) || rc=$?; echo "$out"
+          [ "$rc" = 0 ] && echo "$out" | tail -1 | grep -q ' FAIL=0$'
       - name: Hub tests
         run: |
           if command -v cygpath >/dev/null 2>&1; then
@@ -64,8 +65,8 @@ jobs:
             PY="$PWD/skills/lipok/scripts/lipok_hub.py"
             T="$RUNNER_TEMP/lipok-hub-tests"
           fi
-          out=$(bash tests/hub.sh "$PY" "$T" 2>&1); echo "$out"
-          echo "$out" | tail -1 | grep -q ' FAIL=0$'
+          rc=0; out=$(bash tests/hub.sh "$PY" "$T" 2>&1) || rc=$?; echo "$out"
+          [ "$rc" = 0 ] && echo "$out" | tail -1 | grep -q ' FAIL=0$'
       - name: Hub report tests
         run: |
           if command -v cygpath >/dev/null 2>&1; then
@@ -75,8 +76,8 @@ jobs:
             PY="$PWD/skills/lipok/scripts/lipok_hub_report.py"
             T="$RUNNER_TEMP/lipok-hub-report-tests"
           fi
-          out=$(bash tests/hub_report.sh "$PY" "$T" 2>&1); echo "$out"
-          echo "$out" | tail -1 | grep -q ' FAIL=0$'
+          rc=0; out=$(bash tests/hub_report.sh "$PY" "$T" 2>&1) || rc=$?; echo "$out"
+          [ "$rc" = 0 ] && echo "$out" | tail -1 | grep -q ' FAIL=0$'
       - name: State tests
         run: |
           if command -v cygpath >/dev/null 2>&1; then
@@ -86,8 +87,8 @@ jobs:
             PY="$PWD/skills/lipok/scripts/lipok_state.py"
             T="$RUNNER_TEMP/lipok-state-tests"
           fi
-          out=$(bash tests/state.sh "$PY" "$T" 2>&1); echo "$out"
-          echo "$out" | tail -1 | grep -q ' FAIL=0$'
+          rc=0; out=$(bash tests/state.sh "$PY" "$T" 2>&1) || rc=$?; echo "$out"
+          [ "$rc" = 0 ] && echo "$out" | tail -1 | grep -q ' FAIL=0$'
       - name: Dashboard tests
         run: |
           # the dashboard and its tests come later: with neither, nothing to run; one without
@@ -104,5 +105,23 @@ jobs:
             PY="$PWD/skills/lipok/scripts/lipok_dashboard.py"
             T="$RUNNER_TEMP/lipok-dashboard-tests"
           fi
-          out=$(bash tests/dashboard.sh "$PY" "$T" 2>&1); echo "$out"
-          echo "$out" | tail -1 | grep -q ' FAIL=0$'
+          rc=0; out=$(bash tests/dashboard.sh "$PY" "$T" 2>&1) || rc=$?; echo "$out"
+          [ "$rc" = 0 ] && echo "$out" | tail -1 | grep -q ' FAIL=0$'
+      - name: Watch tests
+        run: |
+          # the watcher and its tests come together: with neither, nothing to run; one without
+          # the other fails
+          M=skills/lipok/scripts/lipok_watch.py
+          if [ ! -f tests/watch.sh ] && [ ! -f "$M" ]; then echo "no watcher yet: skipped"; exit 0; fi
+          if [ ! -f tests/watch.sh ] || [ ! -f "$M" ]; then
+            echo "lipok_watch.py and tests/watch.sh come together; one is missing"; exit 1
+          fi
+          if command -v cygpath >/dev/null 2>&1; then
+            PY=$(cygpath -w "$PWD/skills/lipok/scripts/lipok_watch.py")
+            T=$(cygpath -m "$RUNNER_TEMP/lipok-watch-tests")
+          else
+            PY="$PWD/skills/lipok/scripts/lipok_watch.py"
+            T="$RUNNER_TEMP/lipok-watch-tests"
+          fi
+          rc=0; out=$(bash tests/watch.sh "$PY" "$T" 2>&1) || rc=$?; echo "$out"
+          [ "$rc" = 0 ] && echo "$out" | tail -1 | grep -q ' FAIL=0$'
