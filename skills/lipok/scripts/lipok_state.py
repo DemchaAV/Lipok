@@ -52,11 +52,14 @@ import time
 SCHEMA = 1
 MAX_LINE = 4096   # bytes of one log line, its newline included
 KEY_MAX = 200     # characters of an idempotency key (docs/state/schema.md, "Idempotency keys")
+WATCHER_MAX = 128   # characters of a watcher id (watch.notified, watch.acked)
+BATCH_MAX = 3072    # characters of watch.notified's batch; the whole line still within MAX_LINE
 LOG_WINDOW = 64   # bytes before a snapshot's offset whose hash it records ("The plan")
 DUPLICATE = "duplicate"   # what emit, add and set_status return for a key already in the log
 # The version of the replay rules a snapshot was built with (EVENTS, _step, _apply, _State.add,
 # and the reader rules: _parse_lines, _unglue, GLUE_RE): raised with any change to them, so a
-# snapshot an older engine built is replayed in full, not gone on from.
+# snapshot an older engine built is replayed in full, not gone on from. A name added outside the
+# plan families (watch.*) is history to every engine, replays the same, and leaves it as it is.
 REPLAY_RULES = 1
 # The log rolls into segments (docs/state/schema.md, "Segments"): a writer seals the live file,
 # events.jsonl, as events.<n>.jsonl once it holds SEGMENT_LIMIT bytes or more. The variable
@@ -79,6 +82,7 @@ EVENTS = frozenset({
     "pr.opened", "pr.verified", "pr.merged",
     "session.registered", "session.seen", "session.ended",
     "lane.deployed", "lane.paused", "lane.resumed",
+    "watch.notified", "watch.acked",
 })
 STATUSES = ("pending", "handed_out", "working", "ready", "merged", "blocked", "decision", "dropped")
 # The status an item event leaves its item in.
@@ -1017,6 +1021,17 @@ def _count(v):
     return type(v) is int and v >= 0
 
 
+def _watcher(v):
+    """A watcher's id: a session-id-shaped name (NAME_RE), 1 to WATCHER_MAX characters."""
+    return isinstance(v, str) and len(v) <= WATCHER_MAX and NAME_RE.fullmatch(v) is not None
+
+
+def _batch(v):
+    """watch.notified's batch: a non-empty string of at most BATCH_MAX characters. The line it
+    goes in is still checked against MAX_LINE (_line: "too long"), which escaping can reach."""
+    return isinstance(v, str) and 0 < len(v) <= BATCH_MAX
+
+
 def _synth(v):
     """plan.imported's `synthesized`: a non-empty list of distinct ids."""
     return isinstance(v, list) and bool(v) and all(_id(i) for i in v) and len(set(v)) == len(v)
@@ -1029,6 +1044,7 @@ FIELDS = {
     "lane": lambda v: _lane(v) is not None, "owner": _str, "pr": _pr, "sha": _str,
     "verdict": _str, "attempt": _pr, "source": _source, "items": _count, "sid": _str,
     "migrated": lambda v: v is True, "key": _key, "synthesized": _synth,
+    "seq": _count, "batch": _batch, "watcher": _watcher,
 }
 # The writer's required fields per event (the vocabulary's Required column); ONE_OF: at least one.
 REQUIRED = {
@@ -1042,6 +1058,7 @@ REQUIRED = {
     "pr.verified": ("pr", "sha", "verdict"), "pr.merged": ("pr",),
     "session.registered": ("sid",), "session.seen": ("sid",), "session.ended": ("sid",),
     "lane.deployed": ("lane",), "lane.paused": ("lane",), "lane.resumed": ("lane",),
+    "watch.notified": ("seq", "batch", "watcher"), "watch.acked": ("seq", "watcher"),
 }
 ONE_OF = {"item.moved": ("chunk", "lane"), "item.edited": ("title", "deps")}
 # The fields each event may carry (its Required and Optional columns; any item event also the
@@ -2125,11 +2142,11 @@ def _out(text):
 USAGE = ("USAGE lipok_state.py replay EVENTS [--task T] | events EVENTS | plan PLAN | sessions"
          " | import R T FILE | add R T PARENT TITLE [DEPS] [key=K] | set R T ID STATUS [k=v ...]"
          " | emit R T EVENT [k=v ...] | rebuild R T | migrate R T [FILE]")
-_INT_FIELDS = ("pr", "attempt", "items")
+_INT_FIELDS = ("pr", "attempt", "items", "seq")
 
 
 def _pairs(args):
-    """k=v arguments as fields: pr, attempt and items as integers when they are digits, deps a
+    """k=v arguments as fields: pr, attempt, items and seq as integers when they are digits, deps a
     comma-separated list, migrated=true as true, the rest strings (None for a bad pair)."""
     out = {}
     for a in args:
