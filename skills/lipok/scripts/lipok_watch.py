@@ -2,7 +2,8 @@
 Run with `python -I`.
 
   python -I lipok_watch.py watch --repo R --task T --session S [--lanes 1,2] [--adopt]
-                                 [--every S] [--hours H] [--record-every S] [--once]
+                                 [--resume [--ack N]] [--every S] [--hours H]
+                                 [--record-every S] [--once]
   python -I lipok_watch.py list
   python -I lipok_watch.py stop --repo R --task T [--grace S]
 
@@ -14,12 +15,14 @@ exits on the first poll that finds something the Manager must act on, printing O
 
   WATCH <seq> <subject>:<EVENT> <ref> · <subject>:<EVENT> <ref> ...      exit 0
 
-`<seq>` is a whole number above the seq of the record the watcher replaced (`--adopt`, or a dead
-record of the same session and task); a watcher that started on an empty registry counts from 1,
-so seq alone does not yet tell two runs apart (a durable per-session cursor is not part of this
-module yet). `<subject>` and `<EVENT>` are letters, digits, `_` and `-`; `<subject>` names what
-changed (`lane<N>`, `pr<N>`), `<EVENT>` what happened, `<ref>` (no space, no "·") an item key or a
-PR number. It also exits, with nothing to act on, as
+`<seq>` is the notification's number in the watcher's cursor (below): 0 for the first one of a
+Manager session and task, then one more for each, across every watcher process of that session
+and task. `<subject>` and `<EVENT>` are letters, digits, `_` and `-` (at most 64 each);
+`<subject>` names what changed (`lane<N>`, `pr<N>`), `<EVENT>` what happened, `<ref>` (no space,
+no "·", at most 256 characters) an item key or a PR number. A batch too long for one task-log
+record keeps its first parts and ends in `· +<K> more`; the K parts left out are notified in a
+later batch (a standing state is reported again by the next poll; an occurrence waits in the
+cursor's carry). It also exits, with nothing to act on, as
 
   WATCH END stopped | WATCH END hours <H> | WATCH END once              exit 0
 
@@ -49,8 +52,54 @@ folder), `broken` when the file cannot be read as a record.
 
 Duplicate guard: `watch` refuses to start while a live watcher holds the same project, task and
 Manager session (`ERROR duplicate ...`, exit 2); with `--adopt` it stops that watcher (by
-identity, as `stop` does) and starts in its place, carrying its seq on. A dead record is
-reclaimed: removed, nothing killed, its seq carried on.
+identity, as `stop` does) and starts in its place. A dead record is reclaimed: removed, nothing
+killed. The record's `seq` is the seq the watcher's next batch gets (from the cursor).
+
+The cursor - nothing is lost between a watcher's exit, the Manager's wake and the re-arm. Each
+Manager session and task has one cursor, <LIPOK_HOME>/watchers/<owner>-<repo>.<watcher>.cursor
+(`<watcher>` is `<task>.<session>`, or `<task>.h<hash>` for a session id that is not a file name
+or is too long), written whole with write_atomic, never removed by a watcher, and written only
+by the watcher the duplicate guard registered for that session and task - the registration,
+judged by process identity, is the cursor's lock, so a watcher killed mid-write leaves no lock
+to wait out: next_seq, acked (the last acknowledged seq), pending (the notification not
+acknowledged yet: seq and batch), notified (the last notified state of each subject: its
+[event, ref] pairs), carry (parts a truncated batch left out), sources (each named source's own
+state, e.g. a file source's {path: {size, offset}}) and log (where the watcher stopped reading
+the task log: lipok_state.read_events_from's end, tail and segment starts, so it goes on across
+segments). Every watcher process of that session and task resumes it:
+
+- On start the watcher reads the task log from that point and takes in its own `watch.notified`
+  and `watch.acked` records (a record the cursor missed because the process died before writing
+  it). A pending notification is then printed again, the same seq and text, instead of watching.
+- Level-triggered: every poll, the first one at start included, compares what the sources report
+  now with `notified`, pair by pair: an [event, ref] a subject reports that is not among its
+  notified pairs is in the batch; a pair reported as before is never notified again; a pair (or
+  a subject) no longer reported is forgotten, so it is notified when it comes back. A change
+  made while no watcher ran is found by the next start. A cursor write made by a poll carries
+  the sources' state with it: what they read up to then is delivered or already notified.
+- A batch is (1) appended to the task log as `watch.notified` {seq, batch, watcher} with the
+  idempotency key `watch:<watcher>:<seq>`, (2) written to the cursor as pending, (3) printed,
+  (4) followed by exit 0. A process killed after (1) leaves the record, which the next start
+  takes as pending; one killed after (2) leaves pending; one killed after (3) was never
+  acknowledged. Each way the next start prints the same notification again, and the log keeps
+  one record per seq (emit returns `duplicate` for a key it holds). A source that reads again
+  from an older point after such a kill reports what the batch showed once more; those pairs are
+  notified already, so only what is new is notified.
+- `--resume --ack <seq>` acknowledges and re-arms in one call: after the duplicate guard it
+  appends `watch.acked` {seq, watcher} with the key `watch:<watcher>:ack:<seq>`, clears pending,
+  then watches. The seq acknowledged last again is a no-op (nothing appended); any other seq is
+  `ERROR ack-old <seq>: ...` (below the last acknowledged) or `ERROR ack-unknown <seq>: ...`,
+  exit 2, nothing appended. `--resume` alone re-arms without acknowledging (any `watch` resumes
+  the cursor; the flag states the intent).
+- A broken cursor stops the watcher (`ERROR cursor-broken ...`); removing the file rebuilds it
+  from the task log on the next start: seq, acked, pending and every pair any batch showed (the
+  first poll forgets those no longer reported); the sources' own state and the carry start over.
+  A record carrying the key `watch:<watcher>:<seq>` that is not this watcher's notification (a
+  hand edit) stops it as `ERROR seq-taken <seq>: ...`.
+
+Test-only: LIPOK_WATCH_CRASH=<point> ends the process with os._exit(70) at one point of the steps
+above - before-emit, after-emit, after-cursor, after-print (the line flushed) or after-ack-emit -
+to prove that each crash leads to exactly one delivery. Nothing else reads it.
 
 `stop` stops the task's watchers: for each record of the project and task, a live one is asked to
 stop (the file <id>.stop beside its record, and SIGTERM where there is one), given `--grace`
@@ -62,9 +111,14 @@ or 4 when one could not be stopped. `list` prints one line per record, then
 `WATCHERS <n> live=<a> dead=<d>`.
 
 For other modules: list_watchers(home=None) and stop_task_watchers(repo, task, home=None,
-grace=STOP_GRACE_S). The seams for what later work adds: a source is any object with
-`poll(now) -> list of (subject, event, ref)`, polled once per poll (watch(..., sources=[...])); a
-non-empty poll becomes one batch, and notify(record, seq, line) runs before the line is printed.
+grace=STOP_GRACE_S). The seam for what later work adds: a source is any object with
+`poll(now) -> list of (subject, event, ref)` (what it reports now), polled once per poll
+(watch(..., sources=[...])). A source that reports occurrences rather than a standing state (each
+one once, on the poll that finds it) says so with `occurrences = True`, so that what a truncated
+batch leaves out of it waits in the carry, and gives each occurrence its own ref, since a pair
+reported as before is not notified again. One with a `name` (letters, digits, `_`, `-`) and `restore(state)` /
+`save() -> state` keeps a JSON state in the cursor: restore gets the saved state (or None) before
+the first poll, and save's result is written with each batch and each clean end.
 
 Importing this module is safe on every OS and under `python -I`: it imports only the standard
 library modules every platform has. lipok_state.py and lipok_runner.py are loaded by absolute path
@@ -94,6 +148,12 @@ TASK_RE = re.compile(r"t[0-9]+")
 SESSION_RE = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 NAME_RE = re.compile(r"[A-Za-z0-9_-]+")   # a batch's subject and event
 TOKEN_RE = re.compile(r"[^\s·]+")         # a batch's ref
+NAME_MAX, REF_MAX = 64, 256   # the longest subject or event, and the longest ref
+PART_RE = re.compile(r"([A-Za-z0-9_-]+):([A-Za-z0-9_-]+) ([^\s·]+)")   # one part of a batch
+SEP = " · "
+CRASH_ENV = "LIPOK_WATCH_CRASH"   # test-only: the point where the process ends itself
+CRASH_EXIT = 70
+CRASH_POINTS = ("before-emit", "after-emit", "after-cursor", "after-print", "after-ack-emit")
 MIN_EVERY_S = 0.1           # the floor of --every
 MIN_RECORD_EVERY_S = 1.0    # the floor of --record-every
 NA = "n/a"
@@ -442,24 +502,258 @@ def stop_task_watchers(repo, task, home=None, grace=STOP_GRACE_S):
 
 # --- one watch -----------------------------------------------------------------------------------
 
+def _part(subject, event, ref):
+    """`<subject>:<EVENT> <ref>`; a subject or event other than 1 to NAME_MAX letters, digits, _
+    and -, or a ref with a space or a "·" or longer than REF_MAX, is refused (ValueError): the
+    line is parsed by splitting, and every part fits one task-log record."""
+    for tok, rule, most in ((subject, NAME_RE, NAME_MAX), (event, NAME_RE, NAME_MAX),
+                            (ref, TOKEN_RE, REF_MAX)):
+        if not isinstance(tok, str) or not rule.fullmatch(tok) or len(tok) > most:
+            raise ValueError(f"bad batch token {tok!r}")
+    return f"{subject}:{event} {ref}"
+
+
 def format_batch(seq, events):
-    """`WATCH <seq> <subject>:<EVENT> <ref> · ...`; a subject or event other than letters, digits,
-    _ and -, or a ref with a space or a "·", is refused (ValueError): the line is parsed by
-    splitting."""
-    parts = []
-    for subject, event, ref in events:
-        for tok, rule in ((subject, NAME_RE), (event, NAME_RE), (ref, TOKEN_RE)):
-            if not isinstance(tok, str) or not rule.fullmatch(tok):
-                raise ValueError(f"bad batch token {tok!r}")
-        parts.append(f"{subject}:{event} {ref}")
+    """`WATCH <seq> <subject>:<EVENT> <ref> · ...` (each part checked as _part checks it)."""
+    parts = [_part(*e) for e in events]
     if not parts:
         raise ValueError("an empty batch")
-    return f"WATCH {seq} " + " · ".join(parts)
+    return f"WATCH {seq} " + SEP.join(parts)
 
 
-def notify(rec, seq, line):
-    """The step between a batch and its line: nothing yet. Later it records the batch durably
-    before the line is printed and the watcher exits."""
+def parse_batch(batch):
+    """The (subject, event, ref) parts of a batch's text, in order; a part of another shape (the
+    `+<K> more` of a truncated batch) is left out."""
+    out = []
+    for part in batch.split(SEP):
+        mt = PART_RE.fullmatch(part)
+        if mt:
+            out.append(mt.groups())
+    return out
+
+
+def watcher_id(task, session):
+    """The watcher's name in the task log and the cursor's file name: `<task>.<session>`, or
+    `<task>.h<24 hex of the session's SHA-256>` when the session id is not a file name of
+    lipok_state's shape or the name would pass WATCHER_MAX."""
+    import hashlib
+    st = _state()
+    name = f"{task}.{session}"
+    if len(name) <= st.WATCHER_MAX and st.NAME_RE.fullmatch(name):
+        return name
+    return f"{task}.h" + hashlib.sha256(session.encode("utf-8")).hexdigest()[:24]
+
+
+def _crash(point):
+    """Test-only: end the process here when CRASH_ENV names this point (the module text)."""
+    if os.environ.get(CRASH_ENV) == point:
+        try:
+            sys.stdout.flush()
+        finally:
+            os._exit(CRASH_EXIT)
+
+
+def _escaped(text):
+    return len(json.dumps(text, ensure_ascii=True))
+
+
+class Cursor:
+    """One Manager session's cursor on one task (the module text, "The cursor"), written whole
+    (write_atomic) and only by the watcher the duplicate guard registered for that session and
+    task: that registration, checked by process identity, is its lock."""
+
+    def __init__(self, home, repo, task, session):
+        self.home, self.repo, self.task, self.session = home, repo, task, session
+        self.watcher = watcher_id(task, session)
+        self.path = registry_dir(home) / f"{repo.replace('/', '-')}.{self.watcher}.cursor"
+        self.data = None
+
+    def _fresh(self):
+        return {"schema": SCHEMA, "project": self.repo, "task": self.task, "session": self.session,
+                "watcher": self.watcher, "next_seq": 0, "acked": None, "pending": None,
+                "notified": {}, "carry": [], "sources": {},
+                "log": {"end": 0, "tail": None, "starts": None}, "updated": _now_iso()}
+
+    def load(self):
+        """Read the cursor (a fresh one when there is none); Broken for one that is not a cursor
+        of this session and task."""
+        try:
+            text = _retry(lambda: self.path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            self.data = self._fresh()
+            return self.data
+        except OSError as e:
+            raise Broken(f"cursor-broken {self.path.as_posix()}: {e}")
+        try:
+            d = json.loads(text)
+            ok = (isinstance(d, dict) and d.get("schema") == SCHEMA
+                  and (d.get("project"), d.get("task"), d.get("session"), d.get("watcher"))
+                  == (self.repo, self.task, self.session, self.watcher)
+                  and type(d.get("next_seq")) is int and d["next_seq"] >= 0
+                  and (d.get("acked") is None or type(d.get("acked")) is int)
+                  and (d.get("pending") is None or (
+                      isinstance(d["pending"], dict) and type(d["pending"].get("seq")) is int
+                      and isinstance(d["pending"].get("batch"), str)))
+                  and isinstance(d.get("notified"), dict) and isinstance(d.get("carry"), list)
+                  and isinstance(d.get("sources"), dict) and isinstance(d.get("log"), dict)
+                  and type(d["log"].get("end")) is int)
+        except ValueError:
+            ok = False
+        if not ok:
+            raise Broken(f"cursor-broken {self.path.as_posix()}: not a cursor of session "
+                         f"{self.session} task {self.task} (remove it to rebuild from the task log)")
+        self.data = d
+        return d
+
+    def save(self):
+        self.data["updated"] = _now_iso()
+        _state().write_atomic(self.path, json.dumps(self.data, indent=1, sort_keys=True) + "\n")
+
+    def reconcile(self):
+        """Take in this watcher's own watch.notified / watch.acked records appended to the task
+        log since the cursor last read it (read_events_from, across segments); a log that no
+        longer holds what was read is read from its start. True when the cursor changed."""
+        st, d = _state(), self.data
+        path = st.events_path(self.repo, self.task, self.home)
+        log = d["log"]
+        starts = log.get("starts")
+        starts = {int(k): v for k, v in starts.items()} if isinstance(starts, dict) else None
+        recs, _stats, end, now_starts, tail = st.read_events_from(path, log["end"], log.get("tail"), starts)
+        if end is None:
+            recs, _stats, end, now_starts, tail = st.read_events_from(path, 0)
+        before = json.dumps(d, sort_keys=True)
+        for r in recs:
+            if r.get("task") != self.task or r.get("watcher") != self.watcher:
+                continue
+            seq = r.get("seq")
+            if type(seq) is not int or seq < 0:
+                continue
+            if r.get("event") == "watch.notified" and isinstance(r.get("batch"), str):
+                if seq >= d["next_seq"]:
+                    d["next_seq"] = seq + 1
+                    if d["acked"] is None or seq > d["acked"]:
+                        d["pending"] = {"seq": seq, "batch": r["batch"]}
+                        self._mark(r["batch"])
+            elif r.get("event") == "watch.acked":
+                if d["acked"] is None or seq > d["acked"]:
+                    d["acked"] = seq
+                    d["next_seq"] = max(d["next_seq"], seq + 1)
+                if d["pending"] is not None and d["pending"]["seq"] <= seq:
+                    d["pending"] = None
+        d["log"] = {"end": end, "tail": tail, "starts": {str(k): v for k, v in now_starts.items()}}
+        return json.dumps(d, sort_keys=True) != before
+
+    def _mark(self, batch):
+        """Every pair the batch shows joins its subject's notified pairs."""
+        for subject, event, ref in parse_batch(batch):
+            pairs = self.data["notified"].setdefault(subject, [])
+            if [event, ref] not in pairs:
+                pairs.append([event, ref])
+
+    def changes(self, events):
+        """(new parts, notified): the (subject, event, ref) the sources report now (with the carry
+        merged in) that are not among their subject's notified pairs, in report order; and the
+        notified pairs that are still reported, by subject - a pair or a subject no longer
+        reported is forgotten, so it is notified again when it comes back."""
+        d = self.data
+        now = {}
+        for subject, event, ref in list(events) + [tuple(c) for c in d["carry"]
+                                                   if isinstance(c, list) and len(c) == 3]:
+            _part(subject, event, ref)
+            pairs = now.setdefault(subject, [])
+            if [event, ref] not in pairs:
+                pairs.append([event, ref])
+        new, kept = [], {}
+        for subject, pairs in now.items():
+            old = d["notified"].get(subject) or []
+            new += [(subject, e, r) for e, r in pairs if [e, r] not in old]
+            still = [p for p in old if p in pairs]
+            if still:
+                kept[subject] = still
+        return new, kept
+
+    def bound(self, seq, parts):
+        """(batch, shown): the parts' text, cut to its first parts and `+<K> more` when the
+        watch.notified record would pass BATCH_MAX characters or MAX_LINE bytes."""
+        st = _state()
+        key = f"watch:{self.watcher}:{seq}"
+        probe = st.make_record(self.task, "watch.notified", self.session, "manager", seq=seq,
+                               batch="x", watcher=self.watcher, key=key)
+        room = st.MAX_LINE - 1 - (len(json.dumps(probe, ensure_ascii=True, separators=(",", ":"))) - 3)
+        texts = [_part(*p) for p in parts]
+        for k in range(len(texts), 0, -1):
+            batch = SEP.join(texts[:k]) + (f"{SEP}+{len(texts) - k} more" if k < len(texts) else "")
+            if len(batch) <= st.BATCH_MAX and _escaped(batch) <= room:
+                return batch, k
+        raise Broken(f"batch-too-long: {texts[0][:80]}")
+
+    def commit(self, events_parts, sources, occurrences=()):
+        """Notify one batch: (1) watch.notified in the task log, (2) the cursor, then the caller
+        prints. Returns the line to print (the log's own record of that seq when the key was
+        taken already). Parts left out of the batch that are in `occurrences` (reported once)
+        wait in the carry; a standing state's parts are reported again by the next poll."""
+        st, d = _state(), self.data
+        seq = d["next_seq"]
+        batch, k = self.bound(seq, events_parts)
+        _crash("before-emit")
+        got = st.emit(self.repo, self.task, "watch.notified", self.session, "manager",
+                      self.home, seq=seq, batch=batch, watcher=self.watcher,
+                      key=f"watch:{self.watcher}:{seq}")
+        _crash("after-emit")
+        if got == st.DUPLICATE:   # a record of this seq is in the log already: it is the batch
+            self.reconcile()
+            if d["pending"] is None:
+                raise Broken(f"seq-taken {seq}: watch:{self.watcher}:{seq} is in the task log "
+                             "but no pending notification follows from it")
+            shown = set(parse_batch(d["pending"]["batch"]))
+            left = [p for p in events_parts if tuple(p) not in shown]
+        else:
+            d["next_seq"] = seq + 1
+            d["pending"] = {"seq": seq, "batch": batch}
+            self._mark(batch)
+            left = events_parts[k:]
+        occ = {tuple(p) for p in occurrences}
+        d["carry"] = [list(p) for p in left if tuple(p) in occ]
+        self.keep_sources(sources)
+        self.save()
+        _crash("after-cursor")
+        return self.line()
+
+    def line(self):
+        p = self.data["pending"]
+        return f"WATCH {p['seq']} {p['batch']}"
+
+    def ack(self, seq):
+        """Acknowledge `seq` (the module text, `--resume --ack`); Broken for a seq that is neither
+        the pending one nor the one acknowledged last."""
+        st, d = _state(), self.data
+        p = d["pending"]
+        if p is not None and seq == p["seq"]:
+            st.emit(self.repo, self.task, "watch.acked", self.session, "manager", self.home,
+                    seq=seq, watcher=self.watcher, key=f"watch:{self.watcher}:ack:{seq}")
+            _crash("after-ack-emit")
+            d["acked"], d["pending"] = seq, None
+            self.save()
+            return
+        if d["acked"] is not None and seq == d["acked"]:
+            return   # acknowledged already: nothing appended
+        if d["acked"] is not None and seq < d["acked"]:
+            raise Broken(f"ack-old {seq}: {d['acked']} is acknowledged already")
+        pend = f"the pending notification is {p['seq']}" if p is not None else \
+            "nothing is pending" + (f" (last acknowledged {d['acked']})" if d["acked"] is not None else "")
+        raise Broken(f"ack-unknown {seq}: {pend}")
+
+    def keep_sources(self, sources):
+        for s in sources:
+            name = getattr(s, "name", None)
+            if isinstance(name, str) and NAME_RE.fullmatch(name) and hasattr(s, "save"):
+                self.data["sources"][name] = s.save()
+
+    def give_sources(self, sources):
+        for s in sources:
+            name = getattr(s, "name", None)
+            if isinstance(name, str) and NAME_RE.fullmatch(name) and hasattr(s, "restore"):
+                s.restore(self.data["sources"].get(name))
 
 
 class _Watch:
@@ -498,14 +792,15 @@ def _new_id(now):
     return time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now)) + f"-{os.getpid()}"
 
 
-def register(home, repo, task, session, lanes, every, hours, adopt, runner=None):
-    """Write this process's record after the duplicate guard; the record, or Broken."""
+def register(home, repo, task, session, lanes, every, hours, adopt, runner=None, seq=0):
+    """Write this process's record after the duplicate guard; the record, or Broken. `seq` is
+    the seq its next batch gets (the cursor's next_seq), shown in the record."""
     st, runner = _state(), runner or _runner()
     space, me = pid_space(), os.getpid()
     start = runner.process_start(me)
     if type(start) is not int:
         raise Broken("no-identity: the OS gives no start time for this process")
-    took, seq = [], 0
+    took = []
     for _ in range(3):
         rivals = []
         with _lock(home):
@@ -517,7 +812,6 @@ def register(home, repo, task, session, lanes, every, hours, adopt, runner=None)
                 if state == "dead":
                     _remove(path, rec)
                     took.append(rec.get("id"))
-                    seq = max(seq, rec.get("seq") if type(rec.get("seq")) is int else 0)
                     print(f"WATCH reclaimed {rec.get('id')} pid={rec.get('pid')} (not running)",
                           file=sys.stderr)
                 elif state == "live":
@@ -542,7 +836,6 @@ def register(home, repo, task, session, lanes, every, hours, adopt, runner=None)
             if _stop_one(path, rival, STOP_GRACE_S, runner) != "stopped":
                 raise Broken(f"adopt-failed {rival.get('id')} pid={rival.get('pid')}: still running")
             took.append(rival.get("id"))
-            seq = max(seq, rival.get("seq") if type(rival.get("seq")) is int else 0)
             print(f"WATCH adopted {rival.get('id')} pid={rival.get('pid')}", file=sys.stderr)
     raise Broken("duplicate: another watcher keeps starting for this session and task")
 
@@ -563,19 +856,35 @@ def _stop_signals(flag):
 
 
 def watch(home, repo, task, session, lanes=(), every=DEFAULT_EVERY_S, hours=DEFAULT_HOURS,
-          adopt=False, once=False, record_every=RECORD_EVERY_S, sources=None, emit=None):
-    """One watch, as `watch` runs it: (exit code, the one line). `sources` are polled each poll.
-    The stop signals are caught from before the record exists until after `emit(line)` ran (when
-    given), so a stop that crosses the watcher's own exit neither leaves its record nor kills it
-    before its line is out."""
+          adopt=False, once=False, record_every=RECORD_EVERY_S, sources=None, emit=None,
+          ack=None):
+    """One watch, as `watch` runs it: (exit code, the one line). `sources` are polled each poll;
+    `ack` is the seq `--resume --ack` acknowledges. After the duplicate guard the cursor is read
+    and brought up to date from the task log, the ack (if any) is appended, and a pending
+    notification is the line at once; otherwise the sources are watched. The stop signals are
+    caught from before the record exists until after `emit(line)` ran (when given), so a stop that
+    crosses the watcher's own exit neither leaves its record nor kills it before its line is out."""
     runner = _runner()
     stop = [0]
     old = _stop_signals(stop)
+    sources = list(sources or [])
     try:
         rec = register(home, repo, task, session, list(lanes), every, hours, adopt, runner)
         w = _Watch(home, rec, runner, record_every, stop)
         try:
-            code, line = _loop(w, rec, sources, every, hours, once, record_every)
+            cur = Cursor(home, repo, task, session)
+            cur.load()
+            if cur.reconcile():
+                cur.save()
+            if ack is not None:
+                cur.ack(ack)
+            rec["seq"] = cur.data["next_seq"]
+            w.write()
+            if cur.data["pending"] is not None:
+                code, line = 0, cur.line()
+            else:
+                cur.give_sources(sources)
+                code, line = _loop(w, rec, cur, sources, every, hours, once, record_every)
         finally:
             try:
                 w.remove()
@@ -583,6 +892,8 @@ def watch(home, repo, task, session, lanes=(), every=DEFAULT_EVERY_S, hours=DEFA
                 print(f"WATCH cannot remove {w.path.as_posix()}: {e}", file=sys.stderr)
         if emit is not None:
             emit(line)
+            if line.split(" ", 2)[1].isdigit():
+                _crash("after-print")
         return code, line
     finally:
         for sig, handler in old.items():
@@ -592,34 +903,53 @@ def watch(home, repo, task, session, lanes=(), every=DEFAULT_EVERY_S, hours=DEFA
                 pass
 
 
-def _loop(w, rec, sources, every, hours, once, record_every):
-    sources = list(sources or [])
+def _end(cur, sources, line):
+    """A clean end without a batch: the sources' state is kept in the cursor; a cursor that
+    cannot be written is said on stderr (the sources then read again from where they were)."""
+    try:
+        cur.keep_sources(sources)
+        cur.save()
+    except OSError as e:
+        print(f"WATCH cannot write {cur.path.as_posix()}: {e}", file=sys.stderr)
+    return 0, line
+
+
+def _loop(w, rec, cur, sources, every, hours, once, record_every):
     t0 = time.monotonic()
     next_poll, next_write = t0, t0 + record_every
     while True:
         now = time.monotonic()
         if w.stop_requested():
-            return 0, "WATCH END stopped"
+            return _end(cur, sources, "WATCH END stopped")
         if now - t0 >= hours * 3600:
-            return 0, f"WATCH END hours {hours:g}"
+            return _end(cur, sources, f"WATCH END hours {hours:g}")
         if now >= next_poll:
             rec["counters"]["polls"] += 1
-            events = []
+            events, occurrences = [], [tuple(c) for c in cur.data["carry"]]
             for s in sources:
-                events.extend(s.poll(time.time()))
-            if events:
-                rec["seq"] += 1
-                rec["counters"]["events"] += len(events)
+                got = list(s.poll(time.time()))
+                events.extend(got)
+                if getattr(s, "occurrences", False) is True:
+                    occurrences.extend(got)
+            new, kept = cur.changes(events)
+            dirty = kept != cur.data["notified"] or bool(cur.data["carry"])
+            cur.data["notified"] = kept
+            if new:
+                rec["counters"]["events"] += len(new)
                 rec["counters"]["batches"] += 1
-                line = format_batch(rec["seq"], events)
-                notify(rec, rec["seq"], line)
+                line = cur.commit(new, sources, occurrences)
+                rec["seq"] = cur.data["next_seq"]
                 return 0, line
+            if dirty:   # what the sources read is delivered: their state goes with the change
+                cur.data["carry"] = []
+                cur.keep_sources(sources)
+                cur.save()
             if once:
-                return 0, "WATCH END once"
+                return _end(cur, sources, "WATCH END once")
             next_poll = now + every
         rec["counters"]["ticks"] += 1
         if now >= next_write:
-            if not w.write():
+            if not w.write():   # the record is gone (stopped or reclaimed): the cursor is not ours
                 return 0, "WATCH END stopped"
             next_write = now + record_every
         time.sleep(max(0.0, min(SLICE_S, next_poll - time.monotonic(),
@@ -659,6 +989,12 @@ def _lanes(text):
     return lanes
 
 
+def _seq(text):
+    if not (text.isascii() and text.isdigit()):
+        raise argparse.ArgumentTypeError(f"a seq is a whole number from 0: {text}")
+    return int(text)
+
+
 def _parser():
     p = _Parser(prog="lipok_watch.py", description=__doc__.split("\n\n")[0],
                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -675,6 +1011,9 @@ def _parser():
     w.add_argument("--record-every", type=_at_least(MIN_RECORD_EVERY_S), default=RECORD_EVERY_S,
                    help="seconds between record writes (at least this long apart)")
     w.add_argument("--once", action="store_true", help="poll once, then end")
+    w.add_argument("--resume", action="store_true", help="re-arm after a notification")
+    w.add_argument("--ack", type=_seq, default=None,
+                   help="with --resume: the seq of the notification read (appends watch.acked)")
     sub.add_parser("list", help="the registered watchers")
     s = sub.add_parser("stop", help="stop a task's watchers, by identity")
     s.add_argument("--repo", required=True)
@@ -698,13 +1037,19 @@ def _fmt(v):
 
 
 def main(argv=None, sources=None):
+    try:   # the line holds "·" and a ref may hold any character: UTF-8 whatever the console's code page
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, OSError):
+        pass
     try:
         a = _parser().parse_args(argv)
         if a.cmd == "watch":
             _check_ids(a)
+            if a.ack is not None and not a.resume:
+                raise Broken("usage: --ack needs --resume")
             code, _ = watch(lipok_home(), a.repo, a.task, a.session, a.lanes, a.every, a.hours,
                             a.adopt, a.once, a.record_every, sources,
-                            emit=lambda line: print(line, flush=True))
+                            emit=lambda line: print(line, flush=True), ack=a.ack)
             return code
         if a.cmd == "list":
             items = list_watchers()

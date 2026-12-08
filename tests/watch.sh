@@ -327,24 +327,24 @@ def run(argv, sources):
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
         code = m.main(argv, sources=sources)
     return code, out.getvalue().strip().splitlines()[-1]
-base = ["watch", "--repo", "o/r", "--task", "t1", "--session", "s9", "--every", "0.2", "--hours", "0.01"]
+def base(session):   # each scenario its own Manager session: its own cursor, seq from 0
+    return ["watch", "--repo", "o/r", "--task", "t1", "--session", session, "--every", "0.2",
+            "--hours", "0.01"]
+(home / "projects" / "o-r" / "tasks" / "t1").mkdir(parents=True)   # the task log a batch goes to
 # a batch on the third poll, after two empty ones; the record is gone afterwards
-code, line = run(base, [Src([[], [], [("lane2", "BLOCKED", "t1/L2/K1/y#2")]])])
-assert (code, line) == (0, "WATCH 1 lane2:BLOCKED t1/L2/K1/y#2"), (code, line)
+code, line = run(base("s9a"), [Src([[], [], [("lane2", "BLOCKED", "t1/L2/K1/y#2")]])])
+assert (code, line) == (0, "WATCH 0 lane2:BLOCKED t1/L2/K1/y#2"), (code, line)
 assert not list((home / "watchers").glob("*.json"))
 # several sources in one poll are one batch, in source order
-code, line = run(base, [Src([[("lane1", "READY", "k1")]]), Src([[("pr7", "MERGED", "7")]])])
-assert line == "WATCH 1 lane1:READY k1 · pr7:MERGED 7", line
-# notify runs before the line, with the record and the seq
-seen = []
-m.notify = lambda rec, seq, line: seen.append((rec["seq"], seq, line, rec["session"]))
-# a dead record of the same session and task carries its seq on: the next batch is 5
+code, line = run(base("s9b"), [Src([[("lane1", "READY", "k1")]]), Src([[("pr7", "MERGED", "7")]])])
+assert line == "WATCH 0 lane1:READY k1 · pr7:MERGED 7", line
+# a dead record of the same session and task is reclaimed; the seq is the cursor's, not the record's
 st = m._state(); R = m._runner()
 dead = {"schema": 1, "id": "w-dead", "pid": 2 ** 22 + 7, "pid_start": 1, "pid_space": m.pid_space(),
         "session": "s9", "project": "o/r", "task": "t1", "seq": 4}
 st.write_atomic(home / "watchers" / "w-dead.json", json.dumps(dead))
-code, line = run(base, [Src([[("lane1", "DECISION", "k2")]])])
-assert line == "WATCH 5 lane1:DECISION k2" and seen == [(5, 5, line, "s9")], (line, seen)
+code, line = run(base("s9"), [Src([[("lane1", "DECISION", "k2")]])])
+assert line == "WATCH 0 lane1:DECISION k2" and not (home / "watchers" / "w-dead.json").exists(), line
 # a live rival of the same session and task (a process of this test that ignores stop requests,
 # under its true identity): refused by name; --adopt ends it by identity and carries its seq on
 import subprocess
@@ -353,15 +353,15 @@ ign = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.
 sl = subprocess.Popen([sys.executable, "-I", "-c", ign], stdin=subprocess.DEVNULL, **kw)
 try:
     sl_start = R.process_start(sl.pid)
-    live = dict(dead, id="w-live", pid=sl.pid, pid_start=sl_start, seq=9)
+    live = dict(dead, id="w-live", session="s9d", pid=sl.pid, pid_start=sl_start, seq=9)
     st.write_atomic(home / "watchers" / "w-live.json", json.dumps(live))
-    code, line = run(base, [Src([[("lane1", "READY", "k3")]])])
+    code, line = run(base("s9d"), [Src([[("lane1", "READY", "k3")]])])
     assert (code, line) == (2, f"ERROR duplicate w-live pid={sl.pid} (a live watcher holds session "
-                                "s9 task t1; --adopt takes it over)"), (code, line)
+                                "s9d task t1; --adopt takes it over)"), (code, line)
     assert R.process_start(sl.pid) == sl_start
     m.STOP_GRACE_S = 0.5
-    code, line = run(base + ["--adopt"], [Src([[("lane1", "READY", "k3")]])])
-    assert (code, line) == (0, "WATCH 10 lane1:READY k3"), (code, line)
+    code, line = run(base("s9d") + ["--adopt"], [Src([[("lane1", "READY", "k3")]])])
+    assert (code, line) == (0, "WATCH 0 lane1:READY k3"), (code, line)
     assert R.process_start(sl.pid) != sl_start and not (home / "watchers" / "w-live.json").exists()
 finally:
     if R.process_start(sl.pid) == sl_start:
@@ -375,17 +375,17 @@ class Holder:
         f = open(next((home / "watchers").glob("*.json")), "rb")
         threading.Timer(1.0, f.close).start()
         return [("lane3", "READY", "k4")]
-code, line = run(base, [Holder()])
-assert (code, line) == (0, "WATCH 1 lane3:READY k4"), (code, line)
+code, line = run(base("s9e"), [Holder()])
+assert (code, line) == (0, "WATCH 0 lane3:READY k4"), (code, line)
 assert not list((home / "watchers").glob("*.json"))
 # a failing source: a named error, exit 2, the record removed
 class Bad:
     def poll(self, now): raise RuntimeError("source broke")
-code, line = run(base, [Bad()])
+code, line = run(base("s9f"), [Bad()])
 assert code == 2 and line == "ERROR runtimeerror: source broke", (code, line)
 assert not list((home / "watchers").glob("*.json"))
 # a bad event from a source: a named error too
-code, line = run(base, [Src([[("lane1", "READY", "two words")]])])
+code, line = run(base("s9g"), [Src([[("lane1", "READY", "two words")]])])
 assert code == 2 and line.startswith("ERROR valueerror: bad batch token"), line
 # the API: list_watchers and stop_task_watchers with an explicit home, LIPOK_HOME elsewhere
 os.environ["LIPOK_HOME"] = str(home / "nowhere")
@@ -399,6 +399,282 @@ assert m.list_watchers(home) == [] and not (home / "nowhere").exists()
 print("OK")
 PYEOF
 t module 0 "OK" -- python -I "$T/mod.py" "$M" "$T/modhome"
+
+# --- the cursor: durable seq, notify before exit, resume and ack, level-triggered ----------------
+# tests/fixtures/watch/runner.py runs the module with a level source (a JSON file of what each
+# subject reports now) and a tail source (each new line of a file reported once, its offset kept
+# in the cursor); `log` sums up the task log's watch events.
+RUN="$(cd "$(dirname "$0")" && pwd)/fixtures/watch/runner.py"
+if command -v cygpath >/dev/null 2>&1; then RUN=$(cygpath -m "$RUN"); fi
+RN=(python -I "$RUN")
+"${RN[@]}" mktask "$LIPOK_HOME" o/r t1 >/dev/null
+export WATCH_LEVEL="$T/level.json" WATCH_TAIL="$T/tail.txt"
+lvl() { printf '%s\n' "$1" > "$WATCH_LEVEL"; }
+CW=(watch --repo o/r --task t1 --every 0.2 --hours 0.0005)   # each run polls ~9 times, then ends
+cw() { local s="$1"; shift; "${RN[@]}" run "$M" "${CW[@]}" --session "$s" "$@"; }
+lg() { "${RN[@]}" log "$M" o/r t1 "t1.$1"; }
+: > "$WATCH_TAIL"
+lvl '{"lane1": [["READY", "a"]]}'
+t c-first 0 "WATCH 0 lane1:READY a" -- cw c1
+t c-first-log 0 "N=0 A=- K=1/1" -- lg c1
+t c-first-norec 0 "0" -- nrec
+# not acknowledged: the same notification again, nothing appended
+t c-reprint 0 "WATCH 0 lane1:READY a" -- cw c1
+t c-reprint-resume 0 "WATCH 0 lane1:READY a" -- cw c1 --resume
+t c-reprint-log 0 "N=0 A=- K=1/1" -- lg c1
+# acknowledged and unchanged: never notified again
+t c-ack 0 "WATCH END hours 0.0005" -- cw c1 --resume --ack 0
+t c-ack-log 0 "N=0 A=0 K=2/2" -- lg c1
+t c-unchanged 0 "WATCH END hours 0.0005" -- cw c1
+# the ack again: a no-op; an old or unknown seq: a named error, nothing appended
+t c-ack-again 0 "WATCH END hours 0.0005" -- cw c1 --resume --ack 0
+t c-ack-unknown 2 "ERROR ack-unknown 3: nothing is pending (last acknowledged 0)" -- cw c1 --resume --ack 3
+t c-ack-unknown-norec 0 "0" -- nrec
+t c-ack-again-log 0 "N=0 A=0 K=2/2" -- lg c1
+t c-ack-needs-resume 2 "ERROR usage: --ack needs --resume" -- cw c1 --ack 0
+t c-ack-bad 2 "ERROR usage: argument --ack: a seq is a whole number from 0: -1" -- cw c1 --resume --ack=-1
+# a changed state is notified (level); an event while no watcher ran is found by the re-arm
+lvl '{"lane1": [["READY", "b"]]}'
+t c-changed 0 "WATCH 1 lane1:READY b" -- cw c1
+echo "lane2 BLOCKED k2" >> "$WATCH_TAIL"
+t c-gap 0 "WATCH 2 lane2:BLOCKED k2" -- cw c1 --resume --ack 1
+t c-gap-once 0 "WATCH END hours 0.0005" -- cw c1 --resume --ack 2
+t c-ack-old 2 "ERROR ack-old 1: 2 is acknowledged already" -- cw c1 --resume --ack 1
+t c-gap-log 0 "N=0,1,2 A=0,1,2 K=6/6" -- lg c1
+# an acknowledged seq again while a newer one is pending: no-op, the pending one is printed
+lvl '{"lane1": [["READY", "c"]]}'
+t c-pend 0 "WATCH 3 lane1:READY c" -- cw c1
+t c-pend-oldack 0 "WATCH 3 lane1:READY c" -- cw c1 --resume --ack 2
+t c-pend-unknown 2 "ERROR ack-unknown 4: the pending notification is 3" -- cw c1 --resume --ack 4
+# a subject no longer reported is forgotten, so it is notified when it comes back
+lvl '{}'
+t c-gone 0 "WATCH END hours 0.0005" -- cw c1 --resume --ack 3
+lvl '{"lane1": [["READY", "c"]]}'
+t c-back 0 "WATCH 4 lane1:READY c" -- cw c1
+t c-back-log 0 "N=0,1,2,3,4 A=0,1,2,3 K=9/9" -- lg c1
+# another session on the same task: its own cursor, its own seq
+: > "$WATCH_TAIL"   # every later session reads the tail from its start: an empty one
+t c-other-session 0 "WATCH 0 lane1:READY c" -- cw c2
+t c-other-log 0 "N=0 A=- K=1/1" -- lg c2
+
+# a kill at each step of a batch, then the re-arm: one record per seq in the log, the
+# notification printed by the next start (and by the killed one only after it printed), the
+# tail line read once
+for KP in before-emit after-emit after-cursor after-print; do
+  S="k-$KP"; : > "$T/tail-$KP.txt"; echo "lane3 ERROR e1" >> "$T/tail-$KP.txt"
+  lvl '{"lane1": [["READY", "a"]]}'
+  o=$(WATCH_TAIL="$T/tail-$KP.txt" LIPOK_WATCH_CRASH=$KP "${RN[@]}" run "$M" "${CW[@]}" --session "$S" 2>/dev/null); c=$?
+  want=; [ "$KP" = after-print ] && want="WATCH 0 lane1:READY a · lane3:ERROR e1"
+  if [ "$c" = 70 ] && [ "$(printf '%s' "$o" | tr -d '\r')" = "$want" ]; then ok; else no "kill-$KP" "rc=$c out=$o"; fi
+  t "kill-$KP-again" 0 "WATCH 0 lane1:READY a · lane3:ERROR e1" -- env WATCH_TAIL="$T/tail-$KP.txt" "${RN[@]}" run "$M" "${CW[@]}" --session "$S"
+  t "kill-$KP-rearm" 0 "WATCH END hours 0.0005" -- env WATCH_TAIL="$T/tail-$KP.txt" "${RN[@]}" run "$M" "${CW[@]}" --session "$S" --resume --ack 0
+  t "kill-$KP-log" 0 "N=0 A=0 K=2/2" -- lg "$S"
+done
+# after a kill past the emit the tail reads again from its old offset: a new line of the same
+# subject is notified alone, the old one is not delivered twice
+: > "$T/tail-m2.txt"; echo "lane3 ERROR e1" >> "$T/tail-m2.txt"; lvl '{}'
+t m2-kill 70 "" -- env WATCH_TAIL="$T/tail-m2.txt" LIPOK_WATCH_CRASH=after-emit "${RN[@]}" run "$M" "${CW[@]}" --session m2
+t m2-again 0 "WATCH 0 lane3:ERROR e1" -- env WATCH_TAIL="$T/tail-m2.txt" "${RN[@]}" run "$M" "${CW[@]}" --session m2
+echo "lane3 ERROR e2" >> "$T/tail-m2.txt"
+t m2-new-only 0 "WATCH 1 lane3:ERROR e2" -- env WATCH_TAIL="$T/tail-m2.txt" "${RN[@]}" run "$M" "${CW[@]}" --session m2 --resume --ack 0
+t m2-log 0 "N=0,1 A=0 K=3/3" -- lg m2
+# a watcher that forgets a delivered occurrence writes the tail's offset with it: killed after
+# that, the next start does not deliver the line again
+: > "$T/tail-m1.txt"; echo "lane3 ERROR e1" >> "$T/tail-m1.txt"
+t m1-kill 70 "" -- env WATCH_TAIL="$T/tail-m1.txt" LIPOK_WATCH_CRASH=after-emit "${RN[@]}" run "$M" "${CW[@]}" --session m1
+t m1-again 0 "WATCH 0 lane3:ERROR e1" -- env WATCH_TAIL="$T/tail-m1.txt" "${RN[@]}" run "$M" "${CW[@]}" --session m1
+read -r M1PID M1START < <(WATCH_TAIL="$T/tail-m1.txt" pp start "$T/m1.out" -- "${RN[@]}" run "$M" watch --repo o/r --task t1 --session m1 --resume --ack 0 --every 0.2 --hours 0.05)
+sleep 3
+t m1-killed 0 "ended" -- "${P[@]}" end "$M1PID" "$M1START"
+t m1-not-again 0 "WATCH END hours 0.0005" -- env WATCH_TAIL="$T/tail-m1.txt" "${RN[@]}" run "$M" "${CW[@]}" --session m1
+t m1-log 0 "N=0 A=0 K=2/2" -- lg m1
+
+# a kill between the ack's record and the cursor: the record is taken in, the ack again a no-op
+lvl '{"lane1": [["READY", "a"]]}'
+t kack-batch 0 "WATCH 0 lane1:READY a" -- cw ka
+t kack-kill 70 "" -- env LIPOK_WATCH_CRASH=after-ack-emit "${RN[@]}" run "$M" "${CW[@]}" --session ka --resume --ack 0
+t kack-plain 0 "WATCH END hours 0.0005" -- cw ka
+t kack-again 0 "WATCH END hours 0.0005" -- cw ka --resume --ack 0
+t kack-log 0 "N=0 A=0 K=2/2" -- lg ka
+t kack-norec 0 "0" -- nrec
+
+# two re-arms of one session at once: the duplicate guard lets one through, one ack is appended
+lvl '{"lane1": [["READY", "a"]]}'
+t race-batch 0 "WATCH 0 lane1:READY a" -- cw rc
+RA=(--every 0.5 --record-every 1 --hours 0.003)
+read -r R1PID R1START < <(pp start "$T/r1.out" -- "${RN[@]}" run "$M" watch --repo o/r --task t1 --session rc --resume --ack 0 "${RA[@]}")
+read -r R2PID R2START < <(pp start "$T/r2.out" -- "${RN[@]}" run "$M" watch --repo o/r --task t1 --session rc --resume --ack 0 "${RA[@]}")
+t race-1-done 0 "yes" -- "${P[@]}" wait-gone "$R1PID" "$R1START" 40
+t race-2-done 0 "yes" -- "${P[@]}" wait-gone "$R2PID" "$R2START" 40
+RL=$(tail -qn1 "$T/r1.out" "$T/r2.out" | tr -d '\r' | sed 's/ pid=.*//; s/^ERROR duplicate .*/ERROR duplicate/' | sort | tr '\n' '|')
+if [ "$RL" = "ERROR duplicate|WATCH END hours 0.003|" ]; then ok; else no race-one-through "$RL"; fi
+t race-log 0 "N=0 A=0 K=2/2" -- lg rc
+
+# a log sealed into segments: the cursor reads on across them, a kill is still taken in, and a
+# lost cursor is rebuilt from the whole log (the seq goes on; lane5, notified only in the first
+# batch, which lies in a sealed segment, is not notified again)
+export LIPOK_STATE_SEGMENT_BYTES=1024
+for i in 0 1 2 3 4 5 6 7; do
+  lvl "{\"lane5\": [[\"READY\", \"z\"]], \"lane1\": [[\"READY\", \"s$i\"]]}"
+  cw sg >/dev/null 2>&1; cw sg --resume --ack $i >/dev/null 2>&1
+done
+t seg-sealed 0 "yes" -- sh -c 'test -e "$0/projects/o-r/tasks/t1/events.0.jsonl" && test -e "$0/projects/o-r/tasks/t1/events.1.jsonl" && echo yes' "$LIPOK_HOME"
+t seg-log 0 "N=0,1,2,3,4,5,6,7 A=0,1,2,3,4,5,6,7 K=16/16" -- lg sg
+lvl '{"lane5": [["READY", "z"]], "lane1": [["READY", "s8"]]}'
+t seg-first-in-sealed 0 "yes" -- sh -c 'grep -q "lane5:READY z" "$0/projects/o-r/tasks/t1/events.0.jsonl" && ! grep -q "lane5" "$0/projects/o-r/tasks/t1/events.jsonl" && echo yes' "$LIPOK_HOME"
+t seg-kill 70 "" -- env LIPOK_WATCH_CRASH=after-emit "${RN[@]}" run "$M" "${CW[@]}" --session sg
+t seg-kill-again 0 "WATCH 8 lane1:READY s8" -- cw sg
+t seg-kill-rearm 0 "WATCH END hours 0.0005" -- cw sg --resume --ack 8
+rm -f "$LIPOK_HOME/watchers/o-r.t1.sg.cursor"
+t seg-rebuilt-unchanged 0 "WATCH END hours 0.0005" -- cw sg
+lvl '{"lane5": [["READY", "z"]], "lane1": [["READY", "s9"]]}'
+t seg-rebuilt-seq 0 "WATCH 9 lane1:READY s9" -- cw sg
+t seg-final-log 0 "N=0,1,2,3,4,5,6,7,8,9 A=0,1,2,3,4,5,6,7,8 K=19/19" -- lg sg
+unset LIPOK_STATE_SEGMENT_BYTES
+
+# a broken cursor stops the watcher by name; a task with no folder is a named error, no seq used
+printf '{not json' > "$LIPOK_HOME/watchers/o-r.t1.bk.cursor"
+t cursor-broken 2 "ERROR cursor-broken */watchers/o-r.t1.bk.cursor: not a cursor of session bk task t1 (remove it to rebuild from the task log)" -- cw bk
+t no-task 2 "ERROR refused: no such task: */tasks/t9" -- "${RN[@]}" run "$M" watch --repo o/r --task t9 --session nt --every 0.2 --hours 0.0005
+t no-task-again 2 "ERROR refused: no such task: */tasks/t9" -- "${RN[@]}" run "$M" watch --repo o/r --task t9 --session nt --every 0.2 --hours 0.0005
+unset WATCH_LEVEL WATCH_TAIL
+
+# the module: the batch bound, the watcher's name, a seq whose record another writer appended
+cat > "$T/cursor.py" <<'PYEOF'
+import contextlib, importlib.util, io, json, os, pathlib, sys
+sys.dont_write_bytecode = True
+path, home = sys.argv[1], pathlib.Path(sys.argv[2])
+os.environ["LIPOK_HOME"] = str(home)
+spec = importlib.util.spec_from_file_location("lipok_watch", path)
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+st = m._state()
+(home / "projects" / "o-r" / "tasks" / "t1").mkdir(parents=True)
+class Src:
+    def __init__(self, events): self.events = events
+    def poll(self, now): return list(self.events)
+def run(session, sources, *extra):
+    out = io.StringIO()
+    argv = ["watch", "--repo", "o/r", "--task", "t1", "--session", session, "--every", "0.2",
+            "--hours", "0.0005", *extra]
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+        code = m.main(argv, sources=sources)
+    return code, out.getvalue().strip().splitlines()[-1]
+def log(watcher):
+    recs, _ = st.read_events(st.events_path("o/r", "t1"))
+    return [r for r in recs if r.get("watcher") == watcher]
+# the token bounds: a 64-character name and a 256-character ref pass, one more does not
+m.format_batch(0, [("s" * 64, "E" * 64, "r" * 256)])
+for bad in [("s" * 65, "E", "r"), ("s", "E" * 65, "r"), ("s", "E", "r" * 257)]:
+    try:
+        m.format_batch(0, [bad]); raise AssertionError(bad)
+    except ValueError:
+        pass
+assert m.parse_batch("a:B r1 · c:D r:2 · +3 more") == [("a", "B", "r1"), ("c", "D", "r:2")]
+# the watcher's name: <task>.<session>, or a hash for a session id that is no file name
+assert m.watcher_id("t1", "local_ab-1") == "t1.local_ab-1"
+h = m.watcher_id("t1", "a:b")
+assert h.startswith("t1.h") and len(h) == 28 and h == m.watcher_id("t1", "a:b") != m.watcher_id("t1", "a:c"), h
+assert len(m.watcher_id("t1", "x" * 128)) == 28
+code, line = run("a:b", [Src([("lane1", "READY", "k")])])
+assert (code, line) == (0, "WATCH 0 lane1:READY k") and [r["key"] for r in log(h)] == [f"watch:{h}:0"], line
+# a batch past one record: its first parts and "+K more"; the rest is the next batch, nothing twice
+# (a standing state reported on every poll, and occurrences reported once: those wait in the carry)
+for name, ref in (("ascii", "r" * 250), ("escaped", "é" * 250), ("quoted", '"' * 250),
+                  ("edge", "e" * 250)):
+    events = [(f"lane{i}", "READY", f"{ref}{i}") for i in range(40)]
+    seen, seq = [], 0
+    while True:
+        extra = ("--resume", "--ack", str(seq - 1)) if seq else ()
+        src = Src([] if name == "edge" and seq else events)
+        src.occurrences = name == "edge"
+        code, line = run(f"big-{name}", [src], *extra)
+        if line.startswith("WATCH END"):
+            break
+        assert code == 0 and line.startswith(f"WATCH {seq} "), line
+        parts = m.parse_batch(line.split(" ", 2)[2])
+        k = 40 - len(seen) - len(parts)
+        assert (line.endswith(f" · +{k} more") if k else "more" not in line), (k, line[-40:])
+        seen += parts
+        seq += 1
+    assert sorted(seen) == sorted(events) and len(seen) == len(set(seen)) and seq >= 2, (name, seq, len(seen))
+    recs = log(f"t1.big-{name}")
+    assert [r["seq"] for r in recs if r["event"] == "watch.notified"] == list(range(seq)), name
+    assert all(len(json.dumps(r, ensure_ascii=True, separators=(",", ":"))) < st.MAX_LINE for r in recs)
+# another writer appends this seq's record between the start and the batch: the emit is a
+# duplicate, and the line printed is the log's own record of that seq, pending until acked
+class Racer:   # reports its event on its first poll only: an occurrence, kept in the carry
+    occurrences = True
+    def __init__(self): self.n = 0
+    def poll(self, now):
+        self.n += 1
+        if self.n > 1:
+            return []
+        w = m.watcher_id("t1", "race")
+        st.emit("o/r", "t1", "watch.notified", "race", "manager", seq=0, batch="lane9:FIRST x",
+                watcher=w, key=f"watch:{w}:0")
+        return [("lane1", "READY", "k")]
+code, line = run("race", [Racer()])
+assert (code, line) == (0, "WATCH 0 lane9:FIRST x"), line
+assert [r["batch"] for r in log("t1.race")] == ["lane9:FIRST x"]
+code, line = run("race", [Src([])])
+assert line == "WATCH 0 lane9:FIRST x", line
+code, line = run("race", [Src([])], "--resume", "--ack", "0")
+assert line == "WATCH 1 lane1:READY k", line
+# the carry and a new occurrence of a carried subject: both delivered, each once
+class Once:
+    occurrences = True
+    def __init__(self, events): self.events = events
+    def poll(self, now):
+        out, self.events = self.events, []
+        return out
+first = [(f"lane{i}", "E", "r" * 250 + str(i)) for i in range(15)]
+code, line = run("carry", [Once(first)])
+shown0 = m.parse_batch(line.split(" ", 2)[2])
+assert line.startswith("WATCH 0 ") and "more" in line and len(shown0) < 15, line
+code, line = run("carry", [Once([("lane14", "E", "new")])], "--resume", "--ack", "0")
+shown1 = m.parse_batch(line.split(" ", 2)[2])
+assert sorted(shown0 + shown1) == sorted(first + [("lane14", "E", "new")]), (len(shown0), shown1)
+# a standing state cut from a batch and no longer reported afterwards is not notified stale
+big = [(f"lane{i}", "READY", "s" * 250 + str(i)) for i in range(15)]
+code, line = run("stale", [Src(big)])
+shown = m.parse_batch(line.split(" ", 2)[2])
+assert "more" in line, line
+code, line = run("stale", [Src(shown)], "--resume", "--ack", "0")
+assert line.startswith("WATCH END"), line
+# a subject's pairs split across two batches: the pairs shown first are not notified again
+pairs = [("lane1", f"E{i}", "p" * 250 + str(i)) for i in range(15)]
+code, a = run("split", [Src(pairs)])
+code, b = run("split", [Src(pairs)], "--resume", "--ack", "0")
+pa, pb = m.parse_batch(a.split(" ", 2)[2]), m.parse_batch(b.split(" ", 2)[2])
+assert not set(pa) & set(pb) and sorted(pa + pb) == sorted(pairs), (len(pa), len(pb))
+# a log of segments is read on from the cursor, never again from its start
+os.environ["LIPOK_STATE_SEGMENT_BYTES"] = "1024"
+for i in range(8):
+    run("sg2", [Src([("lane1", "READY", f"v{i}")])], *(("--resume", "--ack", str(i - 1)) if i else ()))
+assert len(list((home / "projects" / "o-r" / "tasks" / "t1").glob("events.*.jsonl"))) >= 2
+calls, real = [], st.read_events_from
+def counted(path, start=0, tail=None, starts=None):
+    out = real(path, start, tail, starts)
+    calls.append((start, out[2]))
+    return out
+st.read_events_from = counted
+code, line = run("sg2", [Src([("lane1", "READY", "v7")])], "--resume", "--ack", "7")
+st.read_events_from = real
+del os.environ["LIPOK_STATE_SEGMENT_BYTES"]
+assert line.startswith("WATCH END") and len(calls) == 1 and calls[0][0] > 0 and calls[0][1] is not None, (line, calls)
+# a named source keeps its state in the cursor: restore gets what save gave, None the first time
+class Named:
+    name = "nm"
+    def __init__(self): self.got = "unset"; self.n = 0
+    def restore(self, state): self.got = state
+    def save(self): return {"n": self.n}
+    def poll(self, now): self.n += 1; return []
+a = Named(); run("named", [a])
+b = Named(); run("named", [b])
+assert a.got is None and b.got == {"n": a.n} and a.n >= 2, (a.got, b.got, a.n)
+print("OK")
+PYEOF
+t cursor-module 0 "OK" -- python -I "$T/cursor.py" "$M" "$T/curhome"
 
 # --- the CI workflow: this file runs on both OSes; every step prints its output on failure -------
 WF="$(cd "$(dirname "$0")/.." && pwd)/.github/workflows/test.yml"
