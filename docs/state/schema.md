@@ -96,7 +96,10 @@ string), `deps` (list of item ids), `chunk` (non-empty string, `K<n>` by convent
 (non-empty string or non-negative integer), `owner` (session id), `pr` (positive integer), `sha`
 (non-empty string), `verdict` (string), `attempt` (positive integer), `source` (a file's base
 name), `items` (a count), `sid` (the session a `session.*` event is about: `id` always means an
-item id, so a filter on `id` never meets a session).
+item id, so a filter on `id` never meets a session), `seq` (a non-negative integer), `batch`
+(a string of 1 to 3072 characters) and `watcher` (a watcher's id: 1 to 128 characters of a
+session id's shape, `[A-Za-z0-9_-][A-Za-z0-9_.-]*`), the last three on `watch.*` events only
+(Watch events, below).
 
 **`ts` of migrated events.** `ts` is always the time the line was appended, migrated events
 included: a migration does not invent the past times it cannot know. What it read is in the
@@ -140,6 +143,8 @@ any of the five item fields of the rule below may ride on any item event.
 | `session.seen` | a session is heard from after a silence (Sessions, below) | `sid` | — | history |
 | `session.ended` | a session's file gets its `ended` | `sid` | — | history |
 | `lane.deployed` / `paused` / `resumed` | a lane changes | `lane` | — | history |
+| `watch.notified` | a watcher wakes a session, before the watcher exits (Watch events) | `seq`, `batch`, `watcher` | — | history |
+| `watch.acked` | the woken session acknowledges a notification (Watch events) | `seq`, `watcher` | — | history |
 
 One rule sets an item's fields, for every item event (`item.*`, and `pr.merged` with an `id`):
 each of `chunk`, `lane`, `owner`, `pr` and `sha` the event carries with a value sets the item's;
@@ -157,9 +162,39 @@ The names above cover the transitions the existing commands make — `task-new`,
 covered yet, and added as names of their own when a writer needs them: the other keys `task-set`
 and `set` change (they stay in `task.json` and lane state as today). A change of an item's title
 or deps after `item.added` is `item.edited` (added after the first version of this page: a
-reader that predates it counts it in `unknown`). Because replay counts every name of the `plan.`, `item.` or
+reader that predates it counts it in `unknown`). `watch.notified` and `watch.acked` were added
+later still; theirs is not a plan family, so a reader that predates them takes them as history
+and its plan is the same as this reader's. Because replay counts every name of the `plan.`, `item.` or
 `chunk.` family it does not know (`unknown`, below), such an addition there is visible to an
 older reader rather than silently lost.
+
+### Watch events
+
+A watcher (one process that waits on a task and wakes a session only when something happened)
+records each wake-up in the task log before it exits, so a wake-up is never lost between the
+watcher's end and the session's start; the session acknowledges what it read.
+
+- `watch.notified`: `seq` is the watcher's number for this notification; a watcher counts from
+  `0` (its first notification is `0`, the next `1`, …), by convention, not checked (below); `batch` is the text the session is given, a
+  summary of the events it is woken for; `watcher` names the watcher. `watch.acked` carries the
+  `seq` and `watcher` of the notification it acknowledges. Either may carry a `key` (Idempotency
+  keys), as any event may: a watcher that writes its notification again after a restart gives
+  it the same key and the log keeps one.
+- **Bounds.** `batch` is 1 to 3072 characters (`bad field` past that), `watcher` 1 to 128. The
+  whole line is still checked against 4096 bytes after JSON escaping, which can take a shorter
+  `batch` past it (a non-ASCII character is written as a 6-byte `\uXXXX`, a quote or a control
+  character as two bytes or more): such a record is refused `too long`. A `batch` of 3072
+  ASCII characters without quotes, backslashes or control characters, with a 128-character
+  `watcher`, a 200-character `key`, no `session`, role `user`, task `t1` and `seq` 1 is 3548
+  bytes: one line, with room left for a `session` id of 500 characters.
+- **The engine does not check the sequence.** Neither the writer nor replay checks that a
+  `seq` grows, that a `watch.acked` names a `seq` notified earlier, or that it is acknowledged
+  once: the watcher owns its cursor, and what an ack of an unknown `seq` means is its rule.
+- **No plan effect.** Both are history (Replay): replay counts them in `events` and nothing
+  else. A `key` they carry joins `keys` (it is taken, as any key). Items, chunks, `applied`,
+  `ignored`, `unknown` and `imported_at` are what the log without them gives, and a watch event
+  on a task whose plan is not imported yet does not import it. They stay in the log, in file
+  order, for whoever reads it (`read_events`).
 
 ### Transitions (the writer's rules)
 
@@ -857,7 +892,7 @@ lock. Every refusal is a `Refused` with one of these reasons, and nothing is app
 | `not next id`, `id taken` | `item.added` with an id that is not the next free one, or one already added (a dropped one included) |
 | `synthesized` | any item event on a parent an import made up (its status is derived from its children) |
 | `final parent`, `dep dropped`, `cycle` | the `item.added` and `item.edited` rules |
-| `bad checklist`, `no plan`, `too long` | a checklist an import cannot read, or one `task.json` names by a relative path or that is gone; a record over 4096 bytes |
+| `bad checklist`, `no plan`, `too long` | a checklist an import cannot read, or one `task.json` names by a relative path or that is gone; a record over 4096 bytes (a `watch.notified` whose escaped `batch` takes its line past that: Watch events) |
 | `already imported`, `unfinished import`, `source changed`, `needs migration` | the import and migration rules (`source changed` also for a migration re-run on files that moved its items) |
 | `locked` | the lock was not free within 30 s |
 
@@ -869,6 +904,6 @@ lock. Every refusal is a `Refused` with one of these reasons, and nothing is app
 `DUPLICATE key=<key>` (exit 0) when `emit`, `set` or `add` (`add R T PARENT TITLE [DEPS]
 [key=K]`) is given a `key=` that is taken; for a
 refusal `REFUSED <reason>: <detail>` with exit 4, and `ERROR …` with exit 1 for a file it cannot
-read or write. `k=v` fields: `pr`, `attempt` and `items`
+read or write. `k=v` fields: `pr`, `attempt`, `items` and `seq`
 are numbers, `deps` a comma-separated list, `session=` and `role=` the writer's; the rest
 strings. `home=`, `repo=`, `task=` (and `id=` for `set`) are a usage error (exit 2).

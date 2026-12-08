@@ -15,7 +15,9 @@
 # their migration; an import a crash cut short, finished by the
 # next writer; the import a first write makes; add's ids, refusals and plan_version; every item
 # event from every status against the transition table written out; set_status; the vocabulary
-# and field checks; item.edited and cycles; chunks; the snapshot repaired after a writer died
+# and field checks; item.edited and cycles; chunks; watch.notified and watch.acked (emitted, a
+# duplicate key, every refusal, history only: the plan of the log without them but its counts);
+# the snapshot repaired after a writer died
 # between append and snapshot; one lock with lipok.py's file_lock, both ways; two processes
 # writing one task at once beside lipok.py task-set; emit's cost on a 5000- and a 50000-event
 # log: the log bytes it reads (the new ones only) and its time beside a full replay's (printed
@@ -1491,6 +1493,87 @@ elif check == "concurrent":   # <work dir> <lipok_state.py source>
     data = json.loads(open(os.path.join(td, "task.json"), encoding="utf-8").read())
     assert (data["plan_version"], data["item_profile"]) == (1 + 2 * n, f"v{n - 1}"), data
     assert sorted(os.listdir(td)) == ["events.jsonl", "plan.json", "task.json"], os.listdir(td)
+elif check == "watch":   # <fixtures dir> <work dir>: watch.notified and watch.acked, history only
+    fx, w = args
+    home = os.path.join(w, "watch")
+    H = home
+    fresh(home)
+    m.add(REPO, "t1", None, "One", home=home)
+    m.add(REPO, "t1", None, "Two", deps=["1"], home=home)
+    emit(home, "item.handed_out", id="1", chunk="K1", lane=1)
+    emit(home, "chunk.handed_out", chunk="K1", lane=1)
+    before = same(home)
+
+    def rest(plan):   # what a history event must leave alone: all but the counts it moves
+        return {k: v for k, v in plan.items() if k not in ("events", "keys", "log")}
+    rec = emit(home, "watch.notified", seq=0, batch="item.ready 1 #12; pr.merged #41", watcher="watch-1",
+               key="watch:watch-1:0", session="local_wk1", role="worker")
+    assert (rec["event"], rec["seq"], rec["batch"], rec["watcher"], rec["key"]) == (
+        "watch.notified", 0, "item.ready 1 #12; pr.merged #41", "watch-1", "watch:watch-1:0"), rec
+    after = same(home)
+    assert rest(after) == rest(before) and after["events"] == before["events"] + 1, (before, after)
+    assert after["keys"] == sorted(before["keys"] + ["watch:watch-1:0"])
+    # the same notification again (a watcher restarted before it saw its own line): one event
+    n = len(log(home))
+    assert emit(home, "watch.notified", seq=0, batch="other text", watcher="watch-1",
+                key="watch:watch-1:0") == m.DUPLICATE
+    assert len(log(home)) == n
+    rec = emit(home, "watch.acked", seq=0, watcher="watch-1", key="ack:watch-1:0")
+    assert (rec["event"], rec["seq"], rec["watcher"]) == ("watch.acked", 0, "watch-1"), rec
+    assert emit(home, "watch.acked", seq=0, watcher="watch-1", key="ack:watch-1:0") == m.DUPLICATE
+    emit(home, "watch.acked", seq=7, watcher="watch-1")   # no key; a seq never notified: not checked
+    emit(home, "watch.notified", seq=1, batch="x" * m.BATCH_MAX, watcher="w" * m.WATCHER_MAX,
+         key="k" * m.KEY_MAX)   # every bound at its limit still fits one line
+    after = same(home)
+    assert rest(after) == rest(before) and after["events"] == before["events"] + 4
+    recs, _ = m.read_events(m.events_path(REPO, "t1", home))   # kept in the log, in order
+    assert [r["event"] for r in recs if r["event"].startswith("watch.")] == [
+        "watch.notified", "watch.acked", "watch.acked", "watch.notified"], recs
+    # the refusals: nothing appended (refused() checks the log)
+    ok = {"seq": 2, "batch": "b", "watcher": "watch-1"}
+    for k in ("seq", "batch", "watcher"):
+        refused("missing field", emit, home, "watch.notified", **{x: v for x, v in ok.items() if x != k})
+    refused("missing field", emit, home, "watch.acked")
+    refused("missing field", emit, home, "watch.acked", seq=1)
+    refused("missing field", emit, home, "watch.acked", watcher="watch-1")
+    for k, v in (("seq", -1), ("seq", "3"), ("seq", True), ("seq", 1.0),
+                 ("watcher", ""), ("watcher", "w" * (m.WATCHER_MAX + 1)), ("watcher", "a b"),
+                 ("watcher", "../x"), ("watcher", ".hidden"), ("watcher", 3),
+                 ("batch", ""), ("batch", "x" * (m.BATCH_MAX + 1)), ("batch", ["a"]), ("key", "a b")):
+        refused("bad field", emit, home, "watch.notified", **dict(ok, **{k: v}))
+    refused("bad field", emit, home, "watch.acked", seq=-1, watcher="watch-1")
+    refused("bad field", emit, home, "watch.acked", seq=1, watcher="")
+    refused("too long", emit, home, "watch.notified", **dict(ok, batch="\u00e9" * 1000))   # \u00e9 escaped: 6 bytes
+    for e, f in (("watch.notified", {"id": "1"}), ("watch.notified", {"mood": "x"}),
+                 ("watch.acked", {"batch": "b"}), ("watch.acked", {"pr": 3})):
+        base = ok if e == "watch.notified" else {"seq": 1, "watcher": "watch-1"}
+        refused("unknown field", emit, home, e, **dict(base, **f))
+    refused("bad field", emit, home, "watch.acked", seq=1, watcher="watch-1", migrated=True)
+    # no plan effect: the same item and chunk events with and without watch events between them
+    # give the same plan but for the event count; incremental == full replay at every step (same)
+    a, b = os.path.join(w, "watch-a"), os.path.join(w, "watch-b")
+    for hm in (a, b):
+        fresh(hm)
+        m.add(REPO, "t1", None, "One", home=hm)
+        if hm == a:
+            emit(hm, "watch.notified", seq=0, batch="b", watcher="w1")
+        m.set_status(REPO, "t1", "1", "handed_out", chunk="K1", lane=1, home=hm)
+        if hm == a:
+            emit(hm, "watch.acked", seq=0, watcher="w1")
+            same(hm)
+        m.set_status(REPO, "t1", "1", "working", home=hm)
+    pa, pb = same(a), same(b)
+    assert rest(pa) == rest(pb) and pa["events"] == pb["events"] + 2, (pa, pb)
+    assert (pa["applied"], pa["ignored"], pa["unknown"]) == (pb["applied"], pb["ignored"], pb["unknown"])
+    # a watch event is not a plan change: it does not import the plan task.json names
+    fresh(home, plan=os.path.join(fx, "flat.md"))
+    emit(home, "watch.notified", seq=0, batch="b", watcher="w1")
+    plan = same(home)
+    assert plan["items"] == [] and plan["imported_at"] is None and plan["events"] == 1, plan
+    # a replay of another task's watch events counts them and changes nothing else
+    rec = m.make_record("t2", "watch.acked", seq=0, watcher="w1")
+    p = m.replay([rec], "t1")
+    assert (p["events"], p["applied"], p["ignored"], p["unknown"], p["items"]) == (1, 0, 0, 0, []), p
 elif check == "keys":   # <work dir>: idempotency keys
     home = os.path.join(args[0], "keys")
     H = home
@@ -1830,6 +1913,9 @@ elif check == "cli":   # <work dir> <fixtures dir>: the write commands from a sh
     assert run("set", REPO, "t1", "4", "pending") == (4, "REFUSED bad field: status 'pending': there is no return to pending")
     assert run("emit", REPO, "t1", "item.started", "id=4", "attempt=x")[0] == 4
     assert run("emit", REPO, "t1", "item.blocked", "id") [0] == 2
+    assert run("emit", REPO, "t1", "watch.notified", "seq=3", "batch=item.ready 4", "watcher=w1") == (0, "EMITTED watch.notified")
+    assert run("emit", REPO, "t1", "watch.acked", "seq=3", "watcher=w1", "key=ack:w1:3") == (0, "EMITTED watch.acked")
+    assert run("emit", REPO, "t1", "watch.acked", "seq=x", "watcher=w1") == (4, "REFUSED bad field: seq 'x'")
     assert run("rebuild", REPO, "t1")[1].startswith("REBUILT events=")
     for bad in (["set", REPO, "t1", "4", "ready", "id=2"], ["emit", REPO, "t1", "gate.passed", "verdict=x", "home=" + w],
                 ["emit", REPO, "t1", "gate.passed", "task=t2"]):
@@ -2722,6 +2808,7 @@ t repair 0 "OK repair" -- "${W[@]}" repair "$T/w"
 t locks 0 "OK locks" -- "${W[@]}" locks "$T/w" "$PY"
 t concurrent 0 "OK concurrent" -- "${W[@]}" concurrent "$T/w" "$PY"
 t cost 0 "OK cost" -- "${W[@]}" cost "$T/w" "$T/timing.txt"
+t watch 0 "OK watch" -- "${W[@]}" watch "$FX/checklists" "$T/w"
 t keys 0 "OK keys" -- "${W[@]}" keys "$T/w"
 t keys-concurrent 0 "OK keys-concurrent" -- "${W[@]}" keys-concurrent "$T/w"
 t incremental 0 "OK incremental" -- "${W[@]}" incremental "$T/w"
