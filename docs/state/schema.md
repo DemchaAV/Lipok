@@ -3,8 +3,8 @@
 Status: **the contract.** This page fixes the three files of the Execution State Engine, the
 rules every reader follows and the rules every writer keeps. The read side, the safe append,
 the write side of the task log and its snapshot, and the migration of a task that ran before
-its log existed are built (`skills/lipok/scripts/lipok_state.py`: the read API and the write
-API, below); the commands that call the write side and the session registration come later and
+its log existed, and the writers of session files are built (`skills/lipok/scripts/lipok_state.py`:
+the read API and the write API, below); the commands that call the write side come later and
 keep to this page unchanged. The
 fixtures in `tests/fixtures/state/` are this page in files, and `tests/state.sh` holds the code
 to both.
@@ -784,12 +784,16 @@ not session files.
   `session.seen` per session per hour, and never one per `ALIVE`. `session.registered` is
   appended when the file is created and `session.ended` when its `ended` is set, each once; a
   session registered with a null `task` gets its `session.registered` in the log of the first
-  task it is set to, when that is set.
+  task it is set to, when that is set (`session_register` again with a `task`: the write API's
+  only way to set a session's task; a task once set is not changed).
 - **Which log.** A `session.*` event goes to the log of the session's `task` at the time it is
   written; a session whose `task` is null has no log to write to, and its file alone records it.
 - **One writer at a time.** A writer that reads a session file and writes it back (`last_seen`,
   `ended`, `task`) holds `file_lock` on it (`<id>.json.lock`) across both, so a `last_seen`
-  update never loses an `ended` written in between.
+  update never loses an `ended` written in between. Its `session.*` event is appended inside
+  that lock, before the file is written, with a key (Session writes, below), so a retry after a
+  crash between the two appends nothing again; the hour of silence is judged from `last_seen`
+  read under the lock, so two writers cannot both log one `session.seen`.
 
 ## Reader rules for the log
 
@@ -918,11 +922,35 @@ state is wired in.
 | `rebuild(repo, task, home=None)` | step 5 alone, from a full replay whatever `plan.json` holds (the repair after a hand edit of the log); returns the plan |
 | `current_plan(repo, task, home=None)` | `(plan, "snapshot")` when `plan.json` is current (nothing after its offset but a torn line), else `(plan, "replayed")`: the records after the offset applied in memory, or the whole log replayed (From the offset); takes no lock, writes nothing |
 | `bump_plan_version(repo, task, home=None)` | `task.json`'s `plan_version` + 1 under its lock, every other key and their order kept; `None` when there is no `task.json`; `bad task.json` when it is not a JSON object |
+| `session_register(id, role, project, folder, task=None, lane=None, home=None)` | creates `sessions/<id>.json` (`registered` and `last_seen` now, `ended` null) and appends `session.registered` (with `lane` when given) to the log of `task`; a null `task` writes no log. On a session that exists and has not ended it is idempotent: `role` and `project` must be the file's, `task` and `lane` are set where the file has null (a set one given otherwise is refused), `folder` stays as first registered; joining a task (null to a task) appends that task's `session.registered`, else it is `session_seen`'s sign of life (a `lane` set then goes into the file only: no event records it). Returns `(record as written, [events appended])` |
+| `session_seen(id, home=None)` | a sign of life: `last_seen` set to now; `session.seen` appended to the session's task's log only when the previous `last_seen` is an hour (`SEEN_SILENCE`, 3600 s) or more before now, or is not a time (Liveness). Returns `(record as written, [events appended])` |
+| `session_ended(id, home=None)` | `ended` set to now and `session.ended` appended; a session already ended is left as it is (`(record, [])`, nothing appended). Returns `(record, [events appended])` |
 | `make_record(task, event, session=None, role="user", **fields)` | the record, checked against the vocabulary only (no state) |
 | `parse_checklist(text)` | `[{"id", "title", "mark", "line"}]`, as an import reads it; a made-up parent also has `"synthesized": true` and `"line": null`; a checklist whose numbers are not ids gives its file-order ids (Numbers that are not ids) |
 | `derived_status(statuses)` | a made-up parent's status from its children's (Synthesized parents) |
 | `file_lock(path, timeout=30)`, `write_atomic(path, text)`, `now()` | as `lipok.py`'s |
 | `Refused` | the exception of every refusal: `.reason`, `.detail` |
+
+**Session writes.** `session_register`, `session_seen` and `session_ended` each read the file and
+write it back under its lock (`<id>.json.lock`, `file_lock`), the file written whole by
+`write_atomic` as one line of JSON (ASCII), the table's keys first and in its order, then any
+field a reader does not know, kept as read. The event goes to the log of the session's `task`
+through `emit` (its `session` and `role` the session's own, `sid` its id), inside the session's
+lock and before the file is written, with the key `session:<id>:registered`,
+`session:<id>:seen:<the previous last_seen>` or `session:<id>:ended` (`session:` and the SHA-256
+of `<id>:<the rest>` in hex when that is not a valid key: an id near 200 characters, a
+`last_seen` that is not printable ASCII); a refusal of the event writes no file, except that
+`session_seen`, `session_ended` (and a re-registration that is a sign of life) treat a task whose
+folder is gone as a null task: no event, the file written, so a session whose task was deleted
+can still be ended. The event's `ts` and the file's stamp are each read when written, so they
+may differ by the time the write takes. An ended
+session stays ended: `session_seen` and `session_register` refuse it (`session ended`), and its
+id is not registered again. **Lock order**: the session's lock, then the plan's (inside `emit`),
+then `task.json.lock` (`add`, or `emit` of an `item.added`); no writer takes a plan's or `task.json`'s lock and then a
+session's. Times come from `now()`, read at each call. The `id case` check scans the folder under the new
+id's own lock: on a file system that tells case apart, two ids differing only in case
+registered at the same instant take two locks and can both pass it (on Windows and macOS the
+two lock files are one, and the check holds).
 
 `session` is the writing session's id or `None`; `role` is `manager`, `worker`, `executor` or
 `user`; `fields` are the event's own fields of the vocabulary, each of its type (a field given
@@ -935,7 +963,7 @@ lock. Every refusal is a `Refused` with one of these reasons, and nothing is app
 | Reason | When |
 |---|---|
 | `unknown event`, `unknown field` | a name or a field the vocabulary does not have, or a field the event does not carry |
-| `bad field` | a field of the wrong type (a `key` that is not 1 to 200 printable ASCII characters without a space included, or a `migrate:` key on a record that is not migrated), a bad `role`, `session`, repo or task, `pending` or another unknown status for `set_status` (or an `id` among its fields), a `plan.imported` (with its required fields; without them `missing field` comes first), a `source` on `item.added` or `migrated` given to `emit`, `add` or `set_status`, a `plan.imported` whose `source` is not null exactly when `items` is 0 |
+| `bad field` | a field of the wrong type (a `key` that is not 1 to 200 printable ASCII characters without a space included, or a `migrate:` key on a record that is not migrated), a bad `role`, `session`, repo or task (for `session_register`: a role other than `manager` or `worker`, a `project` that is not `owner/name`, a `folder` that is not a one-line string, a `lane` that is not a non-empty string or a non-negative integer), `pending` or another unknown status for `set_status` (or an `id` among its fields), a `plan.imported` (with its required fields; without them `missing field` comes first), a `source` on `item.added` or `migrated` given to `emit`, `add` or `set_status`, a `plan.imported` whose `source` is not null exactly when `items` is 0 |
 | `missing field` | a required field (the vocabulary) left out of an event that is not migrated |
 | `no such task` | the task's folder does not exist (it is never created by a write) |
 | `bad task.json` | `task.json` is there but not a JSON object (the import reads its `plan`, `add` raises its `plan_version`) |
@@ -948,6 +976,11 @@ lock. Every refusal is a `Refused` with one of these reasons, and nothing is app
 | `final parent`, `dep dropped`, `cycle` | the `item.added` and `item.edited` rules |
 | `bad checklist`, `no plan`, `too long` | a checklist an import cannot read, or one `task.json` names by a relative path or that is gone (`migrate`: gone, and no brief lists an item); a record over 4096 bytes (a `watch.notified` whose escaped `batch` takes its line past that: Watch events) |
 | `already imported`, `unfinished import`, `source changed`, `needs migration` | the import and migration rules (`source changed` also for a migration re-run on files that moved its items) |
+| `bad session id` | a session id the Sessions rules refuse (`session_path`) |
+| `id case` | registering an id that differs only in case from an existing session's |
+| `no such session`, `bad session` | `session_seen` or `session_ended` with no file; a file there that is not a schema-1 session (Sessions: what a reader refuses), for any of the three |
+| `session ended` | `session_seen` or `session_register` on an ended session |
+| `session conflict` | `session_register` with a `role`, `project`, `task` or `lane` other than the file's |
 | `locked` | the lock was not free within 30 s |
 
 `python -I lipok_state.py import R T FILE | add R T PARENT TITLE [DEPS] | set R T ID STATUS
