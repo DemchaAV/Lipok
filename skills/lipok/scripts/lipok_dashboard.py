@@ -1957,8 +1957,8 @@ def main(argv, hub=None):
     except (AttributeError, OSError):
         pass
     if argv[1:] in (["-h"], ["--help"]):
-        # The help is longer than a pipe's write buffer: a reader that stops early (`| head -1`)
-        # closes the pipe, and the rest is dropped instead of a BrokenPipeError at exit.
+        # The help is longer than Python's 8 KiB stdout buffer: a reader that stops early
+        # (`| head -1`) closes the pipe, and the rest is dropped instead of a BrokenPipeError at exit.
         try:
             print(__doc__, flush=True)
         except BrokenPipeError:

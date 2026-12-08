@@ -24,7 +24,7 @@
 set -u
 PASS=0; FAIL=0; FAILED=; DONE=
 # The summary is the last line on every path the shell sees (not a SIGKILL): a harness that stops
-# early (a missing argument, an unset variable under set -u, an exit from a helper) says so on
+# early (a missing argument, an unset variable under set -u in this shell, an exit) says so on
 # stderr and counts as one more failure. A CI step that captures the output and stops on the
 # exit code before printing it still shows the failed names: they also go to $GITHUB_STEP_SUMMARY
 # when it is set.
@@ -32,7 +32,7 @@ summary() { # summary <fail count>: the stderr reason, the step summary, then th
   if [ "$1" != 0 ]; then
     [ -n "$FAILED" ] && echo "dashboard tests: $FAIL failed:$FAILED" >&2
     if [ -n "${GITHUB_STEP_SUMMARY:-}" ]; then
-      { echo "dashboard tests: PASS=$PASS FAIL=$1"; [ -n "$FAILED" ] && echo "failed:$FAILED"; [ "$1" != "$FAIL" ] && echo "the harness stopped early"; } >> "$GITHUB_STEP_SUMMARY" 2>/dev/null
+      { echo "dashboard tests: PASS=$PASS FAIL=$1"; [ -n "$FAILED" ] && echo "failed:$FAILED"; [ "$1" != "$FAIL" ] && echo "the harness stopped early"; } 2>/dev/null >> "$GITHUB_STEP_SUMMARY"
     fi
   fi
   echo "dashboard tests: PASS=$PASS FAIL=$1"
@@ -698,15 +698,16 @@ def start(home, *args, via=None):
                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     procs.append(p)
     end = time.monotonic() + WAIT
+    denied = None
     while True:
         if os.path.exists(pf):   # written atomically: there means whole
             try:
                 url = open(pf, encoding="utf-8").read()
                 break
-            except PermissionError:   # seen on Windows right after the file appears: try again
-                pass
+            except PermissionError as e:   # seen on Windows right after the file appears: try again
+                denied = e
         assert p.poll() is None, "the server ended: %r" % p.communicate()[0]
-        assert time.monotonic() < end, "no port file in %ds" % WAIT
+        assert time.monotonic() < end, "no port file in %ds%s" % (WAIT, "" if denied is None else ": %r" % denied)
         time.sleep(0.05)
     assert url.endswith("\n"), url
     url = url.strip()
