@@ -1285,7 +1285,39 @@ ST5="$SE/home/projects/o-r/tasks/t5"; SLS5="$ST5/chunks/K1/lane-state.md"
 SA chunk "$ST5/lanes/1/state.md" --chunk K1 >/dev/null 2>&1
 printf 'CHUNK: t5/L1/K1\nITEMS:\n- [ ] Alpha\nAREA: x\n' > "$ST5/chunks/K1/brief.md"
 t se-missing-migrated 0 "STATE migrated: t5" -- serr item "$SLS5" --chunk K1 --slug a --item "a — Alpha"
-t se-missing-started 0 "1" -- Q "$ST5/events.jsonl" item.started id=1 key=item:t5/L1/K1/a#1
+t se-missing-started 0 "1" -- Q "$ST5/events.jsonl" item.started id=1.1 key=item:t5/L1/K1/a#1
+# a chunk whose brief names one item is that item, worked as several lane items with a PR each:
+# each lane item is a sub-item of it, and the first PR merges that sub-item, not the whole item
+t se-sub-item 0 "1" -- Q "$ST5/events.jsonl" item.added id=1.1 parent=1 key=item-added:t5/L1/K1/a
+t se-sub-item-out 0 "1" -- Q "$ST5/events.jsonl" item.handed_out id=1.1 chunk=K1 key=chunk:t5/L1/K1:1.1
+mkdir -p "$ST5/chunks/K1/reports"
+printf 'STATUS: REVIEWED
+HEAD: abc1234
+TESTS: run 3, failed 0
+SABOTAGES: caught 1 of 1
+REVIEW: rounds 1, open majors 0
+BOTS: answered 0 of 0
+GATE: %s
+---
+u
+---
+PLAN-NOTE: n
+' "$G" > "$ST5/chunks/K1/reports/a.md"
+FAKE_GH_CASE=good LIPOK_HOME="$SE/home" $A verify-pr 12 --repo o/r --report "$ST5/chunks/K1/reports/a.md" --lane "$ST5/lanes/1/state.md" >/dev/null 2>&1
+FAKE_GH_CASE=merged LIPOK_HOME="$SE/home" $A book "$ST5/lanes/1/state.md" 12 --repo o/r >/dev/null 2>&1
+SA set "$SLS5" status=MERGED >/dev/null
+t se-sub-item-next 0 "0:" -- lines item "$SLS5" --chunk K1 --slug b --item "b — second step"
+t se-sub-item-merged 0 "1.1:merged 1:handed_out 1.2:working" -- python -I -c "import json,sys; st={i['id']: i['status'] for i in json.load(open(sys.argv[1]))['items']}; print('1.1:%s 1:%s 1.2:%s' % (st.get('1.1'), st.get('1'), st.get('1.2')))" "$ST5/plan.json"
+# bump and a re-run of item give the lane item its own sub-item again, and add nothing
+t se-sub-bump 0 "KEY t5/L1/K1/b#2" -- SA bump "$SLS5"
+t se-sub-bump-id 0 "1" -- Q "$ST5/events.jsonl" item.started id=1.2 attempt=2 key=item:t5/L1/K1/b#2
+t se-sub-rerun 0 "KEY t5/L1/K1/b#1" -- SA item "$SLS5" --chunk K1 --slug b --item "b — second step" --force
+t se-sub-rerun-none 0 "2" -- Q "$ST5/events.jsonl" item.added parent=1
+# a slug a sibling's title names ("b — second step" names "step") gets a sub-item of its own
+SA set "$SLS5" status=MERGED >/dev/null
+t se-sub-named 0 "0:" -- lines item "$SLS5" --chunk K1 --slug step --item "step — third"
+t se-sub-named-own 0 "1" -- Q "$ST5/events.jsonl" item.added id=1.3 parent=1 key=item-added:t5/L1/K1/step
+t se-sub-named-started 0 "1" -- Q "$ST5/events.jsonl" item.started id=1.3 key=item:t5/L1/K1/step#1
 # a lane-state.md book cannot read (not UTF-8): the booking stands, one STATE line
 python -I -c "import sys; open(sys.argv[1], 'wb').write(b'slug: a\npr: \xff\n')" "$SLS5"
 t se-book-unreadable 0 "BOOKED 11 fedcba9" -- env FAKE_GH_CASE=merged LIPOK_HOME="$SE/home" $A book "$ST5/lanes/1/state.md" 11 --repo o/r
@@ -1305,6 +1337,51 @@ t se-broken-stdout 0 "KEY t3/L1/K1/only#8" -- bash -c "SE_MARK='$SE/mark' LIPOK_
 t se-broken-rc 0 "KEY t3/L1/K1/only#9" -- SB bump "$SLS3"
 t se-broken-task-set 0 "SET title" -- SB task-set --repo o/r title=x
 t se-broken-task-set-line 0 "1:STATE lipok_state.py: RuntimeError: engine broken" -- bash -c "e=\$(SE_MARK='$SE/mark' LIPOK_HOME='$SE/home' python -I '$SE/stub/lipok.py' task-set --repo o/r title=y 2>&1 >/dev/null | tr -d '\r'); echo \"\$(printf '%s' \"\$e\" | grep -c .):\$e\""
+t se-broken-close-line 0 "1:STATE task-close: RuntimeError: engine broken" -- bash -c "e=\$(SE_MARK='$SE/mark' LIPOK_HOME='$SE/home' python -I '$SE/stub/lipok.py' task-close --repo o/r 2>&1 >/dev/null | tr -d '\r'); echo \"\$(printf '%s' \"\$e\" | grep -c .):\$e\""
+# an engine that loads but raises on each item.handed_out: a brief of two items gives the same
+# STATE line twice in one command, and it is printed once; the hand-out stands
+printf '# P\n## Progress\n- [ ] 1. One\n- [ ] 2. Two\n' > "$SE/plans/TWO.md"
+SA task-close --repo o/r >/dev/null 2>&1
+ST6="$SE/home/projects/o-r/tasks/$(SA task-new --repo o/r --title Two --plan "$SE/plans/TWO.md" 2>/dev/null | tr -d '\r' | sed -n 's/^TASK \([^ ]*\).*/\1/p')"
+SA chunk "$ST6/lanes/1/state.md" --chunk K1 >/dev/null 2>&1
+printf 'CHUNK: K1\nITEMS:\n- [ ] 1. One\n- [ ] 2. Two\nAREA: x\n' > "$ST6/chunks/K1/brief.md"
+SA set "$ST6/lanes/1/state.md" chunk-status=DONE >/dev/null
+mkdir -p "$SE/stub2"; cp "$PY" "$SE/stub2/lipok.py"; cp "$(dirname "$PY")/lipok_state.py" "$SE/stub2/real_state.py"
+cat > "$SE/stub2/lipok_state.py" <<'P'
+import os
+_real = os.path.join(os.path.dirname(__file__), "real_state.py")
+exec(compile(open(_real, encoding="utf-8").read(), _real, "exec"))
+_emit = emit
+def emit(repo, task, event, *a, **k):
+    if event in os.environ.get("SE_FAIL_EV", "item.handed_out").split()             and k.get("id") == os.environ.get("SE_FAIL_ID", k.get("id")):
+        raise RuntimeError("emit broken")
+    return _emit(repo, task, event, *a, **k)
+_add = add
+def add(*a, **k):
+    if os.environ.get("SE_FAIL_ADD"):
+        raise RuntimeError("add broken")
+    return _add(*a, **k)
+P
+t se-warn-once 0 "1:STATE item.handed_out: RuntimeError: emit broken" -- bash -c "e=\$(LIPOK_HOME='$SE/home' python -I '$SE/stub2/lipok.py' chunk '$ST6/lanes/1/state.md' --chunk K1 --force 2>&1 >/dev/null | tr -d '\r'); echo \"\$(printf '%s' \"\$e\" | grep -c .):\$e\""
+t se-warn-once-none 0 "0" -- Q "$ST6/events.jsonl" item.handed_out
+# a sub-item whose hand-out and start both failed is handed out by the next run of item, and
+# item.started names it, never the brief's item
+SA set "$ST6/lanes/1/state.md" chunk-status=DONE >/dev/null
+SA chunk "$ST6/lanes/1/state.md" --chunk K2 >/dev/null 2>&1
+printf 'CHUNK: K2\nITEMS:\n- [ ] 2. Two\nAREA: x\n' > "$ST6/chunks/K2/brief.md"; SLS6="$ST6/chunks/K2/lane-state.md"
+t se-sub-orphan 0 "STATE item.handed_out: RuntimeError: emit broken" -- bash -c "SE_FAIL_ID=2.1 SE_FAIL_EV='item.handed_out item.started' LIPOK_HOME='$SE/home' python -I '$SE/stub2/lipok.py' item '$SLS6' --chunk K2 --slug x --item 'x first' 2>&1 >/dev/null"
+t se-sub-orphan-added 0 "1" -- Q "$ST6/events.jsonl" item.added id=2.1 parent=2 key=item-added:t6/L1/K2/x
+t se-sub-orphan-out 0 "0" -- Q "$ST6/events.jsonl" item.handed_out id=2.1
+t se-sub-orphan-rerun 0 "KEY t6/L1/K2/x#1" -- SA item "$SLS6" --chunk K2 --slug x --item "x first" --force
+t se-sub-orphan-out2 0 "1" -- Q "$ST6/events.jsonl" item.handed_out id=2.1 chunk=K2 key=chunk:t6/L1/K2:2.1
+t se-sub-orphan-started 0 "1" -- Q "$ST6/events.jsonl" item.started id=2.1 key=item:t6/L1/K2/x#1
+t se-sub-orphan-parent 0 "0" -- Q "$ST6/events.jsonl" item.started id=2
+# an add that fails is a STATE line of its own, and item.started is still recorded
+SA set "$SLS6" status=MERGED >/dev/null; SA set "$ST6/lanes/1/state.md" chunk-status=DONE >/dev/null
+SA chunk "$ST6/lanes/1/state.md" --chunk K3 >/dev/null 2>&1
+printf 'CHUNK: K3\nITEMS:\n- [ ] 1. One\nAREA: x\n' > "$ST6/chunks/K3/brief.md"
+t se-sub-add-fails 0 "STATE item.added: RuntimeError: add broken" -- bash -c "SE_FAIL_ADD=1 LIPOK_HOME='$SE/home' python -I '$SE/stub2/lipok.py' item '$ST6/chunks/K3/lane-state.md' --chunk K3 --slug y --item 'y first' 2>&1 >/dev/null"
+t se-sub-add-fails-started 0 "1" -- Q "$ST6/events.jsonl" item.started id=1 key=item:t6/L1/K3/y#1
 # no __pycache__ beside the scripts after a recording command and a hub command
 mkdir -p "$SE/clean"; for f in lipok.py lipok_state.py lipok_hub.py lipok_runner.py; do cp "$(dirname "$PY")/$f" "$SE/clean/$f"; done
 LIPOK_HOME="$SE/home" python -I "$SE/clean/lipok.py" bump "$SLS3" >/dev/null 2>&1

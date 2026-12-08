@@ -527,7 +527,12 @@ def load_state():
 def state_warn(what, err):
     """One `STATE <what>: <reason>` line on stderr, never on stdout where results are parsed;
     `err` an exception (a lipok_state.Refused gives its reason and detail) or a text. The same
-    line is printed once per process."""
+    line is printed once per process, and so is the error lipok_state.py failed to load with,
+    whatever command or file it is reported for."""
+    if _state_failed and err is _state_failed[0]:
+        if _state_failed[0] in _state_said:
+            return
+        _state_said.add(_state_failed[0])
     if isinstance(err, str):
         text = err
     elif getattr(err, "reason", None) is not None:
@@ -658,25 +663,44 @@ def brief_ids(log, chunk):
     return list(dict.fromkeys(log.st._brief_ids(read_text(brief), plan_entries(plan))))
 
 
-def item_id(log, chunk, slug, line):
-    """The plan id of the lane item `slug` of chunk `chunk` (its line `line`), never guessed:
-    of the chunk's sub-items (items of this chunk under one of the items its brief names: the
-    lines of its plan.md a migration added), the one whose title names the slug, as a migration
-    reads a lane state (lipok_state._slug_line); else, of the items the brief names, the one
-    whose title stands whole in the item's line; else the brief's only item (the chunk is that
-    item). None when none of these gives exactly one. Neither set changes when the brief's items
-    are handed out, so item and bump give one item the same id."""
+SLUG_LEAD = re.compile(r"([a-z0-9][a-z0-9_-]*) — ")   # "<slug> — ...": a lane item's line
+
+
+def sub_item(log, chunk, slug, ids):
+    """The plan entry of the lane item `slug` among the sub-items of chunk `chunk` (items under
+    the one of `ids`, the brief's items, that this chunk holds or that no chunk holds yet: the
+    lines of its plan.md a migration added, or the lane items `item` added), or None: the one
+    whose title names the slug, as a migration reads a lane state (lipok_state._slug_line). A
+    title led by another lane item's slug ("docs — update the api docs") is that item's, never
+    the one of a slug it merely names ("api")."""
     plan = log.plan()
     if plan is None:
         return None
-    entries = plan_entries(plan)
-    ids = brief_ids(log, chunk)
-    subs = [e for e in entries if e["chunk"] == chunk and e["id"] not in ids
-            and e["id"].rpartition(".")[0] in ids]
+    subs = []
+    for e in plan_entries(plan):
+        if e["id"] in ids or e["id"].rpartition(".")[0] not in ids or e["chunk"] not in (chunk, None):
+            continue
+        lead = SLUG_LEAD.match(e["title"])
+        if lead is None or lead.group(1) == slug:
+            subs.append(e)
     n = log.st._slug_line(slug, subs)
-    if n is not None:
-        return subs[n]["id"]
-    titles = {e["id"]: e["title"] for e in entries}
+    return subs[n] if n is not None else None
+
+
+def item_id(log, chunk, slug, line):
+    """The plan id of the lane item `slug` of chunk `chunk` (its line `line`), never guessed:
+    its sub-item (sub_item); else, of the items the brief names, the one whose title stands
+    whole in the item's line; else the brief's only item (the chunk is that item). None when
+    none of these gives exactly one. Neither set changes when the brief's items are handed out,
+    so item and bump give one item the same id."""
+    plan = log.plan()
+    if plan is None:
+        return None
+    ids = brief_ids(log, chunk)
+    sub = sub_item(log, chunk, slug, ids)
+    if sub is not None:
+        return sub["id"]
+    titles = {e["id"]: e["title"] for e in plan_entries(plan)}
     named = [i for i in ids if titles.get(i) and re.search(
         r"(?<!\w)" + re.escape(titles[i]) + r"(?!\w)", line or "")]
     if len(named) == 1:
@@ -960,10 +984,43 @@ def cmd_item(args):
 
 def record_item(log, f):
     """The chunk's hand-out, when `chunk` ran before its brief was written (the same keys:
-    recorded once), then item.started at attempt 1."""
+    recorded once), the lane item's sub-item (record_sub_item), then item.started at attempt 1.
+    A sub-item that cannot be recorded is a STATE line of its own; item.started still runs."""
     ckey = f"{f['task']}/L{f['lane']}/{f['chunk']}"
-    record_handout(log, f["chunk"], f["lane"], lane_worker(log.tdir, f["lane"]), ckey)
+    owner = lane_worker(log.tdir, f["lane"])
+    record_handout(log, f["chunk"], f["lane"], owner, ckey)
+    record(log, "item.added", record_sub_item, f, ckey, owner)
     record_item_started(log, f)
+
+
+def record_sub_item(log, f, ckey, owner):
+    """A chunk whose brief names one item is that item, worked as several lane items, each with
+    its own PR: each lane item becomes a sub-item of it, as a migration makes the lines of such a
+    chunk's plan.md (docs/state/schema.md, "What migrate reads"), so that its first merged PR does
+    not finish the whole item. When the lane item has no sub-item (sub_item), lipok_state.add
+    one (key item-added:<item key without the attempt>; add raises plan_version), titled by the
+    item's line led by the slug ("<slug> — <line>" when the line does not start so); then
+    item.handed_out to the chunk and lane for a sub-item no chunk holds yet, so a hand-out an
+    earlier run could not write is written by the next."""
+    chunk, slug = f["chunk"], f["slug"]
+    ids = brief_ids(log, chunk)
+    if log.plan() is None or len(ids) != 1:
+        return
+    sub = sub_item(log, chunk, slug, ids)
+    if sub is None:
+        line = f.get("item", "")
+        lead = SLUG_LEAD.match(line)
+        title = line if lead is not None and lead.group(1) == slug else f"{slug} — {line}"
+        log.st.add(log.repo, log.task, ids[0], title, role=log.role, home=log.home,
+                   key=f"item-added:{ckey}/{slug}")
+        log._plan = None   # read again: the new sub-item, or the one an earlier run added
+        sub = sub_item(log, chunk, slug, ids)
+        if sub is None:
+            return
+    if sub["chunk"] is None:
+        log.emit("item.handed_out", f"chunk:{ckey}:{sub['id']}", id=sub["id"], chunk=chunk,
+                 lane=str(f["lane"]), owner=owner)
+        log._plan = None
 
 
 def cmd_bump(args):
