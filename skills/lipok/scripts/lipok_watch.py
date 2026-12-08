@@ -116,7 +116,9 @@ Per lane, subject `lane<N>`, ref in brackets:
         been still for 2 minutes;
     SESSION-QUIET [<stem>@<epoch>]  nothing written - the transcript or its subagents'
         (<stem>/subagents/*.jsonl) - for the profile's quiet_window_min (default 20), counted
-        from the later of the last write and this watcher's start;
+        from the later of the last write and the time this lane's transcript was first watched
+        (kept in the cursor, so a watcher restarted after another lane's batch does not restart
+        it; a new transcript or worker starts it again);
     SESSION-GONE [<stem> | <folder>]  the transcript read before vanished, the folder holds no
         other and no file of its name is in any project folder (one there, or a newer one in the
         folder, is followed), or the folder has held no transcript for 30 minutes.
@@ -135,8 +137,9 @@ Per lane, subject `lane<N>`, ref in brackets:
   pid and start time (lipok_hub.why_lock); a hub ledger job whose pid is alive (lipok_hub.
   ledger_view) and whose output lies in the lane's chunk folder.
 - Lines the Manager has not stamped: UNSEEN-READY, UNSEEN-DECISION, UNSEEN-BLOCKED [<item key>]
-  (the lane-state's status REVIEWED, DECISION, BLOCKED; or the item report's STATUS DECISION or
-  BLOCKED with the lane-state's key), UNSEEN-CHUNK_DONE [<chunk key>] (the chunk's done.md while
+  (the item report's STATUS DECISION or BLOCKED with the lane-state's key - it wins over a
+  REVIEWED lane-state, since the worker raises BLOCKED after READY; else the lane-state's
+  status REVIEWED, DECISION, BLOCKED), UNSEEN-CHUNK_DONE [<chunk key>] (the chunk's done.md while
   chunk-status is not DONE or DROPPED), reported 10 minutes after the change - the file's time
   when the change is first seen - while state.md holds nothing that line leaves: for READY and
   CHUNK_DONE a progress-line from 2 minutes before the change on, pr-status READY or REDIRECTED
@@ -1401,8 +1404,10 @@ class LocalSource:
         self.state["missing"].pop(key, None)
         if rec is None or rec.get("path") != path.as_posix():
             rec = {"folder": folder.as_posix(), "path": path.as_posix(), "size": -1, "offset": None,
-                   "mtime_ns": None, "error": None}
+                   "mtime_ns": None, "error": None, "armed": now}
             tr[key] = rec
+        if type(rec.get("armed")) not in (int, float):
+            rec["armed"] = self.armed   # a record saved before the lane kept its own arming
         try:
             st = _retry(lambda: os.stat(path))
         except FileNotFoundError:
@@ -1416,7 +1421,7 @@ class LocalSource:
         _sub, sub_t = _newest(path.with_suffix("") / "subagents")
         if sub_t is not None and sub_t > active:
             active = sub_t
-        active = max(active, self.armed)
+        active = max(active, rec["armed"])
         if still >= self.w["error_still"] and rec.get("error") in ("LIMIT", "ERROR"):
             return ("SESSION-" + rec["error"], self._ref(f"{path.stem}@{rec.get('at')}"))
         if now - active >= quiet_s:
@@ -1592,12 +1597,14 @@ class LocalSource:
         if done is not None and done.is_file():
             ck = f.get("chunk-key", "none")
             kind, ref, path = "CHUNK_DONE", ck if not _none(ck) else f"{self.task}/L{n}/{chunk}", done
-        elif g is not None and g.get("status") in UNSEEN_OF and not _none(g.get("key")):
-            kind, ref, path = UNSEEN_OF[g["status"]], g["key"], None
-        elif g is not None and not _none(g.get("report")) and not _none(g.get("key")):
-            r = self.fields.read(pathlib.Path(g["report"]))
+        elif g is not None and not _none(g.get("key")):
+            # the report's DECISION or BLOCKED first: after READY the worker raises BLOCKED in
+            # the report while the lane-state still says REVIEWED
+            r = self.fields.read(pathlib.Path(g["report"])) if not _none(g.get("report")) else None
             if r and r.get("STATUS") in ("DECISION", "BLOCKED") and r.get("KEY") == g["key"]:
                 kind, ref, path = r["STATUS"], g["key"], pathlib.Path(g["report"])
+            elif g.get("status") in UNSEEN_OF:
+                kind, ref, path = UNSEEN_OF[g["status"]], g["key"], None
         if kind is None or _none(ref) or not TOKEN_RE.fullmatch(ref):
             lines.pop(key, None)
             return []

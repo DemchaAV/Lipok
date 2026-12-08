@@ -796,6 +796,11 @@ t local-quiet-armed 0 "WATCH END once" -- lw LIPOK_WATCH_QUIET_S=60 -- --once
 S0=$(now_ms)
 t local-quiet 0 "WATCH 0 lane1:SESSION-QUIET s1@*" -- lw LIPOK_WATCH_QUIET_S=1 -- --every 0.2 --hours 0.01
 within local-quiet-latency 6000 "$S0"   # the quiet window + one poll (+ start-up)
+# a restarted watcher keeps each lane's arming: it does not restart the quiet clock
+scene quiet-restart; lane 1 worker-dir=wk1; lstate; lx transcript "$PJ/wk1" normal s1 3000 >/dev/null
+t local-quiet-rearm-first 0 "WATCH END once" -- lw LIPOK_WATCH_QUIET_S=60 -- --once
+sleep 2.5
+t local-quiet-kept-arming 0 "WATCH 0 lane1:SESSION-QUIET s1@*" -- lw LIPOK_WATCH_QUIET_S=2 -- --once
 # a subagent writing keeps the session from being quiet; once it stops, quiet comes
 scene sub; lane 1 worker-dir=wk1; lstate; lx transcript "$PJ/wk1" normal s1 3000 >/dev/null
 mkdir -p "$PJ/wk1/s1/subagents"
@@ -961,6 +966,9 @@ scene ready-other-pr; lane 1 progress-line=ago:3000 pr=8 pr-status=READY; lstate
 t local-ready-other-pr 0 "WATCH 0 lane1:UNSEEN-READY t1/L1/K1/x#1" -- lw "${U0[@]}" -- --once
 scene ready-verified; lane 1 progress-line=ago:3000 pr=7 pr-status=READY; lstate status=REVIEWED pr=7
 t local-ready-verified 0 "WATCH END once" -- lw "${U0[@]}" -- --once
+# BLOCKED raised in the report after READY (the lane-state still REVIEWED) is its own line
+lx report "$TD/chunks/K1/reports/x.md" BLOCKED "t1/L1/K1/x#1"
+t local-blocked-after-ready 0 "WATCH 0 lane1:UNSEEN-BLOCKED t1/L1/K1/x#1" -- lw "${U0[@]}" -- --once
 scene decision; lane 1 last-line=ago:3000; lstate status=DECISION
 t local-unseen-decision 0 "WATCH 0 lane1:UNSEEN-DECISION t1/L1/K1/x#1" -- lw "${U0[@]}" -- --once
 scene decision-seen; lane 1 last-line=ago:3000 wait-kind=decision wait-since=ago:3000; lstate status=DECISION
