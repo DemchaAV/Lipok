@@ -137,6 +137,25 @@ A holder is <repo>:<key>, compared without its `#<attempt>`: o/r:t1/L1/K1/x#1 an
 are the same holder; o/r:t1/L1/K1/x and o/q:t1/L1/K1/x are not.
 item/bump/set/task-set/task-close serialise on a lock file beside the file they change.
 
+Execution state. The commands that change a task also record it in the task's log
+(events.jsonl and plan.json, docs/state/schema.md) through lipok_state.py beside this file, which
+only those commands load: task-new (task.created, then the import of the plan task.json names,
+stored as an absolute path), task-close (task.closed), chunk (chunk.handed_out; item.handed_out
+for the items its brief.md names, recorded by item when the brief comes later), item and bump
+(item.started, attempt N from the lane state), verify-pr --lane on VERIFY OK (pr.verified,
+item.ready), book on BOOKED (pr.merged, item.merged) and gate-run (gate.passed / gate.failed,
+in the repository's active task). Each event carries an idempotency key from what makes it
+unique (task-new:<task>, chunk:<chunk key>[:<id>], item:<item key>, verify:<pr>:<sha>,
+ready:<pr>:<sha>, book:<pr>[:item], task-close:<task>, gate:<job>), so a command run again
+records nothing twice. A lane item is the plan item its chunk's sub-items name by slug, else the
+one of its brief's items whose title stands whole in its line, else the brief's only item; one
+that maps to none records its history events only. A task without plan.json ran before its log
+existed (Lipok 1.1.0) and is migrated once, on its first touch. The engine never decides a
+result: its refusal or error is one `STATE <what>: <reason>` line on stderr (as is the one-time
+`STATE migrated: ...`), and the command's stdout and exit code stay what they were. task.json,
+which lipok_state.py writes too (plan_version), is locked and written with its file_lock and
+write_atomic.
+
 lock run rules. The holder file is the one lock acquire writes; lock run adds
 locks/<res>/meta.json {holder, pid, pid_start, pid_space, since, child_pid, child_start}: the lock
 run process and, once started, its command. An owner is dead only on proof: the same pid_space
@@ -289,6 +308,9 @@ def read_json(path):
 
 
 def write_atomic(path, text):
+    st = shared_state_module(path)
+    if st is not None:   # a file lipok_state.py writes too: its implementation, one for both
+        return st.write_atomic(path, text)
     path = pathlib.Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
@@ -311,7 +333,22 @@ def write_atomic(path, text):
 
 @contextmanager
 def file_lock(path, timeout=30):
-    """Serialise read-modify-write of one file across processes."""
+    """Serialise read-modify-write of one file across processes. A file lipok_state.py writes
+    too (SHARED_STATE_FILES) is locked by its file_lock, the same lock file and format, so the
+    two scripts share one implementation there."""
+    st = shared_state_module(path)
+    if st is not None:
+        entered = False
+        try:
+            with st.file_lock(path, timeout):
+                entered = True
+                yield
+        except st.Refused as e:
+            if entered or e.reason != "locked":
+                raise
+            raise Refused(f"REFUSED {show_path(path)} is locked by another writer "
+                          f"({show_path(str(path) + '.lock')})") from None
+        return
     lock = pathlib.Path(str(path) + ".lock")
     lock.parent.mkdir(parents=True, exist_ok=True)
     end = time.time() + timeout
@@ -464,6 +501,227 @@ def task_dir_of(state_path):
     return pathlib.Path(state_path).resolve().parent.parent.parent
 
 
+# ---------------------------------------------------------------- the execution state
+# The commands that change a task's state record it in the task's log (docs/state/schema.md)
+# through lipok_state.py beside this file, loaded only by those commands. The engine never
+# decides a command's result: its refusal or error is one `STATE <what>: <reason>` line on
+# stderr, and the command's own stdout lines and exit code stand.
+
+SHARED_STATE_FILES = ("task.json",)   # this script writes it, and lipok_state.py (plan_version)
+_state_failed = []                     # the error lipok_state.py could not be loaded with
+_state_said = set()                    # STATE lines printed by this process
+
+
+def load_state():
+    """lipok_state.py beside this file (load_beside); a load that failed once is not tried
+    again in this process."""
+    if _state_failed:
+        raise _state_failed[0]
+    try:
+        return load_beside("lipok_state")
+    except Exception as e:
+        _state_failed.append(e)
+        raise
+
+
+def state_warn(what, err):
+    """One `STATE <what>: <reason>` line on stderr, never on stdout where results are parsed;
+    `err` an exception (a lipok_state.Refused gives its reason and detail) or a text. The same
+    line is printed once per process."""
+    if isinstance(err, str):
+        text = err
+    elif getattr(err, "reason", None) is not None:
+        text = f"{err.reason}: {err.detail}" if getattr(err, "detail", "") else err.reason
+    else:
+        text = f"{type(err).__name__}: {err}"
+    line = "STATE " + " ".join(f"{what}: {text}".split())
+    if line not in _state_said:
+        _state_said.add(line)
+        print(line, file=sys.stderr, flush=True)
+
+
+def shared_state_module(path):
+    """lipok_state for a file in SHARED_STATE_FILES, whose lock and atomic write are then that
+    module's; None for any other file, or when the module cannot be loaded (a STATE line, and
+    this script's own copy of the same algorithm is used)."""
+    if pathlib.Path(path).name not in SHARED_STATE_FILES:
+        return None
+    try:
+        return load_state()
+    except Exception as e:
+        state_warn("lipok_state.py", e)
+        return None
+
+
+class StateLog:
+    """The log of one task, for the events one command records (state_log opens it)."""
+
+    def __init__(self, st, tdir, repo, task, home, role):
+        self.st, self.tdir, self.repo, self.task, self.home, self.role = st, tdir, repo, task, home, role
+        self._plan = None
+
+    def plan_or_raise(self):
+        if self._plan is None:
+            self._plan = self.st.current_plan(self.repo, self.task, self.home)[0]
+        return self._plan
+
+    def plan(self):
+        """The task's plan (current_plan: plan.json and the log after its offset; no lock),
+        read once per command; None after a STATE line when it cannot be read."""
+        try:
+            return self.plan_or_raise()
+        except Exception as e:
+            state_warn("plan", e)
+            return None
+
+    def emit(self, event, key, **fields):
+        """Append `event` with the idempotency key `key`: a command run again records nothing
+        twice (a key the plan read by this command already holds is not even sent). True when
+        appended; a refusal or an error is a STATE line."""
+        if self._plan is not None and key in (self._plan.get("keys") or ()):
+            return False
+        try:
+            rec = self.st.emit(self.repo, self.task, event, role=self.role, home=self.home,
+                               key=key, **fields)
+        except Exception as e:
+            state_warn(event, e)
+            return False
+        return rec != self.st.DUPLICATE
+
+
+def state_log(tdir, role, what, first_touch=True):
+    """The StateLog of the task in folder `tdir`, or None after one STATE line (`what` names
+    the command) when the engine cannot be loaded or the folder is not where it looks for that
+    task's log. `first_touch`: a task without plan.json ran before its log existed (task-new
+    writes both, from this version on), and is migrated from its Lipok 1.1.0 files once, here,
+    before the command changes them; a STATE line on stderr says so. So is a log with no
+    plan.imported (task-new could not import the plan it names: a path that is not there), which
+    every plan-changing event would refuse once a chunk folder exists; migrate reads the plan
+    if it is there by now, else the chunks' briefs."""
+    try:
+        st = load_state()
+        tdir = pathlib.Path(tdir)
+        data = read_json(tdir / "task.json")
+        repo = data.get("repo") if isinstance(data, dict) else None
+        task, home = tdir.name, tdir.parent.parent.parent.parent
+        if not isinstance(repo, str) or os.path.normcase(st.task_dir(repo, task, home).resolve()) \
+                != os.path.normcase(tdir.resolve()):
+            raise Broken(f"{show_path(tdir)} is not the folder of task {task} of {repo!r}")
+        log = StateLog(st, tdir, repo, task, home, role)
+        if first_touch and (not (tdir / "plan.json").exists() or log.plan_or_raise()["imported_at"] is None):
+            try:
+                n = st.migrate(repo, task, role=role, home=home)[1]
+            except st.Refused as e:
+                if e.reason != "already imported":   # a log with a plan: plan.json is rebuilt
+                    raise
+                n = 0
+            if n:
+                state_warn("migrated", f"{task} from its Lipok 1.1.0 files, {n} records")
+            log._plan = None   # read again after the migration
+        return log
+    except Exception as e:
+        state_warn(what, e)
+        return None
+
+
+def lane_worker(tdir, lane):
+    """The worker session of lane `lane` (lanes/<N>/state.md), as an item's owner; None when
+    unset."""
+    w = read_fields(pathlib.Path(tdir) / "lanes" / str(lane) / "state.md", must_exist=False).get("worker")
+    return w if w not in (None, "", "none") else None
+
+
+def plan_entries(plan):
+    """The plan's items as parse_checklist's entries (id, title, synthesized) plus chunk,
+    status and pr, for the matching rules of lipok_state (_brief_ids, _slug_line)."""
+    synth = set((plan.get("writer") or {}).get("synthesized") or ())
+    return [{"id": i.get("id"), "title": i.get("title") or "", "synthesized": i.get("id") in synth,
+             "chunk": i.get("chunk"), "lane": i.get("lane"), "status": i.get("status"),
+             "pr": i.get("pr")}
+            for i in plan.get("items") or () if isinstance(i, dict)]
+
+
+def plan_items(log):
+    """True when the task's plan has an item (a plan read; a task created without a plan has
+    none, and a lane item that names none of them is then no news)."""
+    plan = log.plan()
+    return bool(plan and plan.get("items"))
+
+
+def brief_ids(log, chunk):
+    """The plan ids chunk `chunk`'s brief.md names under ITEMS:, matched as a migration
+    matches them (lipok_state._brief_ids); [] without a brief or a plan."""
+    plan = log.plan()
+    brief = log.tdir / "chunks" / chunk / "brief.md"
+    if plan is None or not brief.is_file():
+        return []
+    return list(dict.fromkeys(log.st._brief_ids(read_text(brief), plan_entries(plan))))
+
+
+def item_id(log, chunk, slug, line):
+    """The plan id of the lane item `slug` of chunk `chunk` (its line `line`), never guessed:
+    of the chunk's sub-items (items of this chunk under one of the items its brief names: the
+    lines of its plan.md a migration added), the one whose title names the slug, as a migration
+    reads a lane state (lipok_state._slug_line); else, of the items the brief names, the one
+    whose title stands whole in the item's line; else the brief's only item (the chunk is that
+    item). None when none of these gives exactly one. Neither set changes when the brief's items
+    are handed out, so item and bump give one item the same id."""
+    plan = log.plan()
+    if plan is None:
+        return None
+    entries = plan_entries(plan)
+    ids = brief_ids(log, chunk)
+    subs = [e for e in entries if e["chunk"] == chunk and e["id"] not in ids
+            and e["id"].rpartition(".")[0] in ids]
+    n = log.st._slug_line(slug, subs)
+    if n is not None:
+        return subs[n]["id"]
+    titles = {e["id"]: e["title"] for e in entries}
+    named = [i for i in ids if titles.get(i) and re.search(
+        r"(?<!\w)" + re.escape(titles[i]) + r"(?!\w)", line or "")]
+    if len(named) == 1:
+        return named[0]
+    return ids[0] if len(ids) == 1 else None
+
+
+def record_handout(log, chunk, lane, owner, ckey):
+    """item.handed_out for each item chunk `chunk`'s brief names that is not final and not
+    already out to this chunk and lane, key chunk:<chunk key>:<id>."""
+    plan = log.plan()
+    if plan is None:
+        return
+    items = {e["id"]: e for e in plan_entries(plan)}
+    for i in brief_ids(log, chunk):
+        it = items[i]
+        if it["status"] in ("merged", "dropped") or (
+                it["status"] != "pending" and it["chunk"] == chunk and it["lane"] == str(lane)):
+            continue
+        log.emit("item.handed_out", f"chunk:{ckey}:{i}", id=i, chunk=chunk, lane=str(lane), owner=owner)
+
+
+def record(log, what, fn, *args):
+    """Run the recording `fn(log, *args)` when the log is open; anything it raises (a bug, an
+    unreadable brief) is a STATE line naming `what`, never the command's failure."""
+    if log is None:
+        return
+    try:
+        fn(log, *args)
+    except Exception as e:
+        state_warn(what, e)
+
+
+def record_item_started(log, f):
+    """item.started for the lane item `f` (a lane-state.md's fields) at its attempt, key
+    item:<item key>; one STATE line when no plan item is that item."""
+    iid = item_id(log, f["chunk"], f["slug"], f.get("item", ""))
+    if iid is None:
+        if plan_items(log):   # a plan with no items (none was given) has nothing to name
+            state_warn("item.started", f"{f['key']} names no item of the plan")
+        return
+    log.emit("item.started", f"item:{f['key']}", id=iid, attempt=int(f["attempt"]),
+             chunk=f["chunk"], lane=f["lane"], owner=lane_worker(log.tdir, f["lane"]))
+
+
 def cmd_root(args):
     repo = opt(args, "--repo")
     no_rest(args)
@@ -582,6 +840,8 @@ def cmd_task_new(args):
     nums = [int(m.group(1)) for d in tasks.iterdir() if (m := re.fullmatch(r"t(\d+)", d.name))]
     tid = f"t{max(nums, default=0) + 1}"
     tdir = tasks / tid
+    if plan:   # absolute, so every reader finds it whatever folder it runs in
+        plan = show_path(os.path.abspath(os.path.expanduser(plan)))
     task = {
         "id": tid, "title": title, "repo": repo, "plan": plan, "scheme": scheme,
         "lanes": lanes, "item_profile": item_profile,
@@ -593,7 +853,19 @@ def cmd_task_new(args):
         write_fields(tdir / "lanes" / str(n) / "state.md", fresh_lane(tid, n, repo))
     write_atomic(tdir / "task.json", json.dumps(task, ensure_ascii=False, indent=2) + "\n")
     write_atomic(pdir / "active", tid + "\n")
+    # The log starts here, before any chunk folder exists (the engine takes a task with one and
+    # no plan.imported for a Lipok 1.1.0 task to migrate): task.created, then the import of the
+    # plan task.json names (plan.imported with no items when it names none).
+    record(state_log(tdir, "manager", "task-new", first_touch=False), "plan.imported", record_task_new, title)
     print(f"TASK {tid} {show_path(tdir)}")
+
+
+def record_task_new(log, title):
+    log.emit("task.created", f"task-new:{log.task}", title=title)
+    try:
+        log.st.import_plan(log.repo, log.task, None, role=log.role, home=log.home)
+    except Exception as e:
+        state_warn("plan.imported", e)
 
 
 def cmd_task_active(args):
@@ -626,12 +898,14 @@ def cmd_task_close(args):
     repo = opt(args, "--repo")
     no_rest(args)
     t = need_active(repo)
+    log = state_log(t, "manager", "task-close")   # a 1.1.0 task is migrated before it closes
     tj = t / "task.json"
     with file_lock(tj):
         data = read_json(tj)
         data["status"], data["closed"] = "closed", now()
         write_atomic(tj, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
     write_atomic(project_dir(repo) / "active", "")
+    record(log, "task.closed", lambda lg: lg.emit("task.closed", f"task-close:{lg.task}"))
     print(f"CLOSED {data['id']}")
 
 
@@ -660,6 +934,7 @@ def cmd_item(args):
     path = args[0]
     if not is_item_state(path):
         raise Usage("item works on the worker's chunks/<K>/lane-state.md (v6), not on lanes/<N>/state.md")
+    log = state_log(task_dir_of(path), "worker", "item") if pathlib.Path(path).is_file() else None
     with file_lock(path):
         f = read_fields(path)
         if f.get("chunk") not in (None, "none", chunk):
@@ -678,13 +953,24 @@ def cmd_item(args):
         for sub in ("briefs", "reports", "notes"):
             (task_dir_of(path) / "chunks" / chunk / sub).mkdir(parents=True, exist_ok=True)
         write_fields(path, f)
+    record(log, "item.started", record_item, f)
     print(f"REPORT {f['report']}")
     print(f"KEY {f['key']}")
+
+
+def record_item(log, f):
+    """The chunk's hand-out, when `chunk` ran before its brief was written (the same keys:
+    recorded once), then item.started at attempt 1."""
+    ckey = f"{f['task']}/L{f['lane']}/{f['chunk']}"
+    record_handout(log, f["chunk"], f["lane"], lane_worker(log.tdir, f["lane"]), ckey)
+    record_item_started(log, f)
 
 
 def cmd_bump(args):
     if len(args) != 1:
         raise Usage("bump <state.md>")
+    log = (state_log(task_dir_of(args[0]), "worker", "bump")
+           if is_item_state(args[0]) and pathlib.Path(args[0]).is_file() else None)
     with file_lock(args[0]):
         f = read_fields(args[0])
         if not f.get("attempt", "").isdigit() or f["attempt"] == "0":
@@ -692,6 +978,7 @@ def cmd_bump(args):
         f["attempt"] = str(int(f["attempt"]) + 1)
         f["key"] = lane_key(f)
         write_fields(args[0], f)
+    record(log, "item.started", record_item_started, f)   # attempt N: the lane state's
     print(f"KEY {f['key']}")
 
 
@@ -780,6 +1067,7 @@ def cmd_chunk(args):
     if is_item_state(path):
         raise Usage("chunk works on the Manager's lanes/<N>/state.md")
     tdir = task_dir_of(path)
+    log = state_log(tdir, "manager", "chunk") if pathlib.Path(path).is_file() else None
     with file_lock(path):
         f = read_fields(path)
         if not force and f.get("chunk-status", "none") not in CHUNK_DONE:
@@ -807,10 +1095,19 @@ def cmd_chunk(args):
                   "last-line": now(), "progress-line": now(), "loop-ack": "none",
                   "death-turn": "none"})
         write_fields(path, f)
+    record(log, "chunk.handed_out", record_chunk, chunk, f, ckey)
     print(f"BRIEF {show_path(cdir / 'brief.md')}")
     print(f"PLAN {show_path(cdir / 'plan.md')}")
     print(f"LANE-STATE {show_path(ls)}")
     print(f"CHUNK-KEY {ckey}")
+
+
+def record_chunk(log, chunk, f, ckey):
+    """chunk.handed_out (key chunk:<chunk key>) and item.handed_out for the items its brief
+    names, when the brief is written already; otherwise `item` records them once it is."""
+    owner = f.get("worker") if f.get("worker") not in (None, "", "none") else None
+    log.emit("chunk.handed_out", f"chunk:{ckey}", chunk=chunk, lane=f["lane"])
+    record_handout(log, chunk, f["lane"], owner, ckey)
 
 
 WORKER_LINES = {"LANE", "PLAN", "READY", "MERGED", "DECISION", "BLOCKED", "CHUNK_DONE", "ALIVE",
@@ -906,6 +1203,7 @@ def cmd_book(args):
         raise Refused(f"NOT MERGED {pr} {v.get('state')}")
     sha = ((v.get("mergeCommit") or {}).get("oid") or "")[:7]
     merged = parse_time(v["mergedAt"])
+    log = state_log(task_dir_of(path), "manager", "book")
     with file_lock(path):
         f = read_fields(path)
         if pr in booked(f):
@@ -917,10 +1215,36 @@ def cmd_book(args):
             add_minutes(f, "merge-wait-min", n)
             f["wait-since"], f["wait-kind"] = "none", "none"
             wait = f" waited {n}m"
+        try:   # read before the lane forgets the PR; the booking never fails on it
+            item = lane_item(f)
+        except Exception as e:
+            state_warn("item.merged", e)
+            item = {}
         f["booked"] = ",".join(booked(f) + [pr])
         f["pr"], f["pr-status"] = "none", "none"
         write_fields(path, f)
+    record(log, "pr.merged", record_booked, int(pr), sha or None, item)
     print(f"BOOKED {pr} {sha} {merged:%Y-%m-%d}{wait}")
+
+
+def record_booked(log, pr, sha, item):
+    """pr.merged (key book:<pr>) and item.merged (key book:<pr>:item) for the item that
+    carries the PR: the one item of the plan, not final, whose pr it is (item.ready set it),
+    else the lane's item when its lane-state.md names the PR; without one, pr.merged alone
+    (history) and a STATE line."""
+    log.emit("pr.merged", f"book:{pr}", pr=pr, sha=sha)
+    plan = log.plan()
+    if plan is None:
+        return
+    ids = [e["id"] for e in plan_entries(plan) if e["pr"] == pr and e["status"] not in ("merged", "dropped")]
+    iid = ids[0] if len(ids) == 1 else None
+    if iid is None and not ids and item.get("pr") == str(pr) and item.get("chunk") and item.get("slug"):
+        iid = item_id(log, item["chunk"], item["slug"], item.get("item", ""))
+    if iid is None:
+        if plan_items(log):
+            state_warn("item.merged", f"PR #{pr} is no item of the plan")
+        return
+    log.emit("item.merged", f"book:{pr}:item", id=iid, pr=pr, sha=sha)
 
 
 def gh_json(args):
@@ -1027,7 +1351,7 @@ def cmd_verify_pr(args):
             raise Usage("--lane is the Manager's lanes/<N>/state.md")
         read_fields(lane)   # it must exist before GitHub is asked anything
     try:
-        verify_pr(pr, repo, report, area)
+        head = verify_pr(pr, repo, report, area)
     except Refused:
         if lane is not None:
             with file_lock(lane):
@@ -1036,12 +1360,38 @@ def cmd_verify_pr(args):
                 write_fields(lane, f)
         raise
     if lane is not None:
+        log = state_log(task_dir_of(lane), "manager", "verify-pr")
         with file_lock(lane):
             f = read_fields(lane)
             f["pr"], f["pr-status"] = pr, "READY"
             if f.get("wait-kind", "none") != "merge":
                 f["wait-since"], f["wait-kind"] = now(), "merge"
             write_fields(lane, f)
+        record(log, "pr.verified", record_verified, int(pr), head, report, f)
+    print(f"VERIFY OK {pr} {head[:7]}")
+
+
+def lane_item(f):
+    """The fields of the lane-state.md a Manager's lane state `f` names ({} when none)."""
+    ls = f.get("lane-state", "none")
+    return read_fields(ls, must_exist=False) if ls not in ("", "none") else {}
+
+
+def record_verified(log, pr, head, report, f):
+    """pr.verified and item.ready (keys verify:<pr>:<sha>, ready:<pr>:<sha>) for the item whose
+    report verify-pr read (chunks/<K>/reports/<slug>.md): the lane's item when that is its slug;
+    without such an item of the plan, pr.verified alone and a STATE line."""
+    ls, rp = lane_item(f), pathlib.Path(report)
+    if ls.get("slug") == rp.stem and ls.get("chunk"):
+        iid = item_id(log, ls["chunk"], ls["slug"], ls.get("item", ""))
+    else:
+        iid = item_id(log, rp.parent.parent.name, rp.stem, "")
+    log.emit("pr.verified", f"verify:{pr}:{head}", pr=pr, sha=head, verdict="OK", id=iid)
+    if iid is None:
+        if plan_items(log):
+            state_warn("item.ready", f"PR #{pr} ({rp.name}) is no item of the plan")
+        return
+    log.emit("item.ready", f"ready:{pr}:{head}", id=iid, pr=pr, sha=head)
 
 
 def required_checks(prof):
@@ -1132,7 +1482,7 @@ def verify_pr(pr, repo, report, area):
 
     if fails:
         raise Refused(f"VERIFY FAIL {pr}: " + "; ".join(fails))
-    print(f"VERIFY OK {pr} {head[:7]}")
+    return head   # the caller prints VERIFY OK, after it recorded the verdict
 
 
 def stall_line(path, window_h, max_attempts):
@@ -2189,40 +2539,34 @@ GATE_PROBE_SECONDS = 30           # each gate_probes command; one that runs over
 GATE_RECORD_MODES = ("optional", "required")   # the profile's gate_record; absent = optional
 
 
-def load_runner():
-    """lipok_runner.py beside this file, loaded by absolute path: `python -I` leaves the script
-    folder off sys.path, so a plain import would not find it."""
+def load_beside(name):
+    """The module <name>.py beside this file, loaded by absolute path: `python -I` leaves the
+    script folder off sys.path, so a plain import would not find it. sys.dont_write_bytecode is
+    set first, so no __pycache__ is written beside the script (an installed skill folder stays
+    as installed); it stays set for the rest of the process, which covers the modules a loaded
+    one loads in turn."""
     import importlib.util
-    if "lipok_runner" in sys.modules:
-        return sys.modules["lipok_runner"]
-    path = pathlib.Path(__file__).resolve().parent / "lipok_runner.py"
-    spec = importlib.util.spec_from_file_location("lipok_runner", path)
+    if name in sys.modules:
+        return sys.modules[name]
+    path = pathlib.Path(__file__).resolve().parent / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(name, path)
     mod = importlib.util.module_from_spec(spec)
-    sys.modules["lipok_runner"] = mod
+    sys.dont_write_bytecode = True
+    sys.modules[name] = mod
     try:
         spec.loader.exec_module(mod)
     except BaseException:
-        del sys.modules["lipok_runner"]
+        del sys.modules[name]
         raise
     return mod
+
+
+def load_runner():
+    return load_beside("lipok_runner")
 
 
 def load_hub():
-    """lipok_hub.py beside this file, loaded by absolute path as load_runner loads lipok_runner.py
-    (`python -I` leaves the script folder off sys.path)."""
-    import importlib.util
-    if "lipok_hub" in sys.modules:
-        return sys.modules["lipok_hub"]
-    path = pathlib.Path(__file__).resolve().parent / "lipok_hub.py"
-    spec = importlib.util.spec_from_file_location("lipok_hub", path)
-    mod = importlib.util.module_from_spec(spec)
-    sys.modules["lipok_hub"] = mod
-    try:
-        spec.loader.exec_module(mod)
-    except BaseException:
-        del sys.modules["lipok_hub"]
-        raise
-    return mod
+    return load_beside("lipok_hub")
 
 
 def cmd_hub(args):
@@ -2771,11 +3115,27 @@ def gate_run_job(prof, repo, top, out, runner, job, control):
                          f"{', '.join(bad) or verdict}")
         path = pathlib.Path(out) / GATE_RECORD
         write_atomic(path, json.dumps(record, ensure_ascii=False, indent=2) + "\n")
+        record_gate(repo, verdict, head, job)   # before the lines below: the gate's line stays last
         print(f"GATE-RUN {verdict} exit={code} sha={head} job={job} record={show_path(path)}")
         print(last)
         return 0 if verdict == "PASS" else 4
     finally:
         gate_restore_signals(old)
+
+
+def record_gate(repo, verdict, sha, job):
+    """gate.passed or gate.failed (verdict, sha; key gate:<job>) in the log of the repository's
+    active task; nothing when it has none (a gate run outside a task)."""
+    try:
+        t = active_task(repo)
+    except NotFound:   # `active` names a task folder that is gone: no task to record in
+        return
+    except Exception as e:   # the gate's own result stands
+        state_warn("gate-run", e)
+        return
+    if t is not None:
+        record(state_log(t, "worker", "gate-run"), "gate", lambda log: log.emit(
+            "gate.passed" if verdict == "PASS" else "gate.failed", f"gate:{job}", verdict=verdict, sha=sha))
 
 
 COMMANDS = {
