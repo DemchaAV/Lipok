@@ -1,0 +1,3 @@
+{"type":"assistant","isApiErrorMessage":true,"message":{"role":"assistant","content":[{"type":"text","text":"API Error: 500"}]},"uuid":"a0"}
+{"type":"user","message":{"role":"user","content":"The last turn said: You've hit your session limit. Continue."},"uuid":"u1"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Continuing; the earlier API Error: 529 is past."}]},"uuid":"a1"}
