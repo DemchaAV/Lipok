@@ -1,0 +1,14 @@
+{
+  "id": "t1",
+  "title": "Gadgets",
+  "repo": "acme/widgets",
+  "plan": "GONE.md",
+  "scheme": "flat",
+  "lanes": 2,
+  "item_profile": "none",
+  "created": "2026-11-30T08:00:00Z",
+  "status": "active",
+  "plan_version": 1,
+  "arch": "v6",
+  "manager": "local_mgr"
+}

@@ -56,6 +56,7 @@ WATCHER_MAX = 128   # characters of a watcher id (watch.notified, watch.acked)
 BATCH_MAX = 3072    # characters of watch.notified's batch; the whole line still within MAX_LINE
 LOG_WINDOW = 64   # bytes before a snapshot's offset whose hash it records ("The plan")
 DUPLICATE = "duplicate"   # what emit, add and set_status return for a key already in the log
+FILE_ORDER = "file-order"   # plan.imported's `ids` for a checklist whose numbers are not ids
 # The version of the replay rules a snapshot was built with (EVENTS, _step, _apply, _State.add,
 # and the reader rules: _parse_lines, _unglue, GLUE_RE): raised with any change to them, so a
 # snapshot an older engine built is replayed in full, not gone on from. A name added outside the
@@ -1044,6 +1045,7 @@ FIELDS = {
     "lane": lambda v: _lane(v) is not None, "owner": _str, "pr": _pr, "sha": _str,
     "verdict": _str, "attempt": _pr, "source": _source, "items": _count, "sid": _str,
     "migrated": lambda v: v is True, "key": _key, "synthesized": _synth,
+    "ids": lambda v: v == FILE_ORDER,
     "seq": _count, "batch": _batch, "watcher": _watcher,
 }
 # The writer's required fields per event (the vocabulary's Required column); ONE_OF: at least one.
@@ -1071,7 +1073,7 @@ for _name in ALLOWED:
         ALLOWED[_name] |= set(_ITEM_FIELDS)
 ALLOWED["item.added"] |= {"parent", "deps", "source"}
 ALLOWED["item.edited"] |= {"title", "deps"}
-ALLOWED["plan.imported"] |= {"source", "synthesized"}
+ALLOWED["plan.imported"] |= {"source", "synthesized", "ids"}
 ALLOWED["chunk.done"] |= {"lane"}
 ALLOWED["session.registered"] |= {"lane"}
 for _name in ("gate.passed", "gate.failed"):
@@ -1492,17 +1494,16 @@ class _Ctx:
         the lines of an unfinished import, which the file must still hold. `auto` (the import a
         first write makes, of the plan task.json names): a plan without a Progress section is an
         import of no items, not a refusal."""
-        if path is None:
-            entries, source = [], None
-        else:
+        entries, source, ids = [], None, None
+        if path is not None:
             try:
                 text = _read_text(path)
             except (OSError, UnicodeDecodeError) as e:
                 raise Refused("no plan", f"{pathlib.Path(path).as_posix()}: {type(e).__name__}")
             if auto and _progress_start(text.split("\n")) is None:
-                entries, path, source = [], None, None
+                path = None
             else:
-                entries = parse_checklist(text)
+                entries, ids = _read_checklist(text)
         if path is not None:
             source = pathlib.Path(path).name
             if not _source(source):
@@ -1528,7 +1529,8 @@ class _Ctx:
                                      migrated=True, source=source), imported=True)
         self.put(make_record(self.task, "plan.imported", session, role, items=len(entries),
                              source=source if entries else None,
-                             synthesized=[e["id"] for e in entries if e.get("synthesized")] or None),
+                             synthesized=[e["id"] for e in entries if e.get("synthesized")] or None,
+                             ids=ids),
                  imported=True)
 
 
@@ -1638,14 +1640,41 @@ def parse_checklist(text):
     of "#" left out), else "Group <id>". Its status is derived from its children (replay), and
     it is not a line of the checklist. A checklist that has every parent gives what it gave
     before this rule: no entry has "synthesized".
+    The leading numbers are ids only when reading them so gives no id twice: no number on two
+    lines ("2.5.5 — …" twice), no line with the number a parent was made up as ("1.1" above "1"),
+    no number an earlier unnumbered line took as its next free id ("A" = 1 above "1. B"), no
+    sub-items numbered again from 1 under a numbered item. A checklist that breaks this is read in
+    file order instead, the whole of it: every item gets the next free id under the item it is
+    indented under, its whole text (the number included) is its title, and nothing is made up
+    (_read_checklist names this reading FILE_ORDER; an import records it in plan.imported's `ids`).
     The heading is matched in any case; lines inside a fenced code block (``` or ~~~, closed by
     the same character) are neither items nor headings. Refused("bad checklist") for no
-    section, a duplicate id (a made-up parent included: "1.1" above a line "1"), or an empty
-    title."""
+    section, an empty title or a carriage return inside a line."""
+    return _read_checklist(text)[0]
+
+
+class _Twice(Refused):
+    """The numbered reading of a checklist gave an id twice: it is read in file order."""
+
+
+def _read_checklist(text):
+    """(parse_checklist's entries, the ids' reading): None when the leading numbers are ids,
+    FILE_ORDER when the numbered reading gives an id twice and the checklist is read in file
+    order (parse_checklist)."""
     lines = text.split("\n")
     start = _progress_start(lines)
     if start is None:
         raise Refused("bad checklist", "no '## Progress' section")
+    try:
+        return _checklist(lines, start, True), None
+    except _Twice:
+        return _checklist(lines, start, False), FILE_ORDER
+
+
+def _checklist(lines, start, numbered):
+    """The items of the Progress section that starts at line `start` (parse_checklist); with
+    `numbered` False every item takes the next free id and keeps its whole text as its title.
+    _Twice when an id comes twice (numbered only: the next free id is never taken)."""
     entries, stack, ids, made, heading = [], [], set(), {}, None
     for n, line, fenced in _fences(lines):
         if n <= start or fenced:
@@ -1663,7 +1692,7 @@ def parse_checklist(text):
         while stack and stack[-1][0] >= indent:
             stack.pop()
         body = m.group(3)
-        num = NUMBER_RE.fullmatch(body)
+        num = NUMBER_RE.fullmatch(body) if numbered else None
         if num and (num.group(2) or "." in num.group(1)):
             item_id, title = num.group(1), num.group(3).strip()
             parts = item_id.split(".")
@@ -1685,7 +1714,7 @@ def parse_checklist(text):
         if "\r" in title:
             raise Refused("bad checklist", f"line {n + 1}: a carriage return inside the line")
         if item_id in ids:
-            raise Refused("bad checklist", f"line {n + 1}: id {item_id} twice" + (
+            raise _Twice("bad checklist", f"line {n + 1}: id {item_id} twice" + (
                 f" (made up above as the parent of {made[item_id]})" if item_id in made else ""))
         ids.add(item_id)
         entries.append({"id": item_id, "title": title, "mark": m.group(2), "line": n + 1})
@@ -1865,14 +1894,16 @@ def _num(v):
     return int(v) if isinstance(v, str) and LANE_DIR_RE.fullmatch(v) else None
 
 
-def _brief_ids(text, entries):
+def _brief_ids(text, entries, numbered=True):
     """The ids of the checklist items (`entries`, parse_checklist's) a chunk's brief.md lists
     under its ITEMS: line ("- [~] 2 Title"): the item whose title is the line's text, else the
     one whose title starts with it and a space (a line the Manager annotated since: "Title =
     #21 OPEN"), else the one whose title starts with the line's leading number ("2 Title", which
     parse_checklist does not read as a number), else the item with that number as its id; a line
     naming none of them, or two, is passed over. A parent the parser made up is no line of the
-    checklist: a brief never names one (its title may be a heading another line repeats)."""
+    checklist: a brief never names one (its title may be a heading another line repeats). With
+    `numbered` False (a checklist read in file order: its ids are places, its titles keep their
+    numbers) only the first two matches are tried."""
     entries = [e for e in entries if not e.get("synthesized")]
     by_title, lead = {}, {}
     for e in entries:
@@ -1899,11 +1930,51 @@ def _brief_ids(text, entries):
             num = num.group(1) if num else None
             starts = [e["id"] for e in entries if body and e["title"].startswith(body + " ")]
             ids_n = [num] if num in known and num not in lead else []
-            for found in (by_title.get(body, []), starts, lead.get(num, []), ids_n):
+            tries = (by_title.get(body, []), starts) + ((lead.get(num, []), ids_n) if numbered else ())
+            for found in tries:
                 if len(found) == 1:
                     ids.append(found[0])
                     break
     return ids
+
+
+BRIEF_FIELD_RE = re.compile(r"[A-Z][A-Z0-9 _-]*:")   # "AREA: …": a brief's next field
+
+
+def _brief_lines(text):
+    """[(mark, text)] of the lines under a chunk brief's ITEMS: (a task whose plan file is gone
+    takes its items from them): "- [m] text" with its mark, and an unindented line with no box
+    (" " its mark), up to the next field line ("AREA: …", a capital name and a colon); an
+    indented line with no box (an item's continuation, "  findings: …"), a blank line, an empty
+    text and "none" are passed over."""
+    out, on = [], False
+    for line in text.splitlines():
+        if line.startswith("ITEMS:"):
+            on, line = True, line[len("ITEMS:"):].lstrip()
+        elif not on:
+            continue
+        elif BRIEF_FIELD_RE.match(line):
+            break
+        m = ITEM_LINE_RE.fullmatch(line)
+        mark, body = (m.group(2), m.group(3)) if m else (" ", "" if line[:1] in " \t" else line.strip())
+        if body and body.lower() != "none":
+            out.append((mark, body))
+    return out
+
+
+def _brief_entries(cdir, names):
+    """The items of a task whose plan file is gone, from its chunks' brief.md (_brief_lines), as
+    parse_checklist's entries: one per distinct text, in chunk and line order, file-order ids
+    1, 2, 3 (no number read), the text as its title, the mark of the last chunk listing it; and
+    {chunk: [the ids its brief lists]}."""
+    marks, lists = {}, {}
+    for k in names:
+        lists[k] = _brief_lines(_file_text(cdir / k / "brief.md") or "")
+        for mark, body in lists[k]:
+            marks[body] = mark   # a dict keeps the first place; a later chunk's mark wins
+    ids = {body: str(n) for n, body in enumerate(marks, 1)}
+    entries = [{"id": ids[b], "title": b, "mark": mk, "line": None} for b, mk in marks.items()]
+    return entries, {k: [ids[b] for _mk, b in lst] for k, lst in lists.items()}
 
 
 def _report(text):
@@ -1945,22 +2016,40 @@ def _migration(ctx, session, role, checklist=None):
             raise Refused("bad task.json", f"{tj.as_posix()}: {type(e).__name__}")
         if not isinstance(data, dict):
             raise Refused("bad task.json", f"{tj.as_posix()} is not an object")
+    cdir = tdir / "chunks"
+    names = sorted((d.name for d in (cdir.iterdir() if cdir.is_dir() else ())
+                    if d.is_dir() and CHUNK_DIR_RE.fullmatch(d.name)), key=lambda n: int(n[1:]))
+    gone = None   # the base name of the plan task.json names, when that file is gone
     try:
         plan_file = checklist if checklist is not None else ctx.named_plan(None)
     except Refused as e:   # import_plan would be refused too (needs migration): name the way out
         if e.reason != "no plan":
             raise
-        raise Refused("no plan", f"task.json names {data.get('plan')!r}, not an absolute path to a "
-                                 f"file: pass the plan to migrate (migrate R T FILE)")
-    entries, source = [], None
+        named = data.get("plan")
+        base = re.split(r"[\\/]", named.rstrip("\\/"))[-1] if isinstance(named, str) else ""
+        if not (base and pathlib.Path(named).is_absolute() and not pathlib.Path(named).exists()
+                and pathlib.Path(pathlib.Path(named).anchor).is_dir()):
+            raise Refused("no plan", f"task.json names {named!r}, not an absolute path to a "
+                                     f"file: pass the plan to migrate (migrate R T FILE)")
+        plan_file, gone = None, base
+    entries, source, ids_reading, listed = [], None, None, {}
     if plan_file is not None:
         text = _file_text(plan_file, "no plan")
         if text is None:
             raise Refused("no plan", f"{pathlib.Path(plan_file).as_posix()} is not a file")
         if _progress_start(text.split("\n")) is not None:
-            entries, source = parse_checklist(text), pathlib.Path(plan_file).name
+            (entries, ids_reading), source = _read_checklist(text), pathlib.Path(plan_file).name
             if not _source(source):
                 raise Refused("bad field", f"source {source!r}")
+    elif gone is not None:
+        entries, listed = _brief_entries(cdir, names)
+        if not entries:
+            raise Refused("no plan", f"{gone}, the plan task.json names, is gone and no chunk's "
+                                     f"brief.md lists an item: pass the plan to migrate "
+                                     f"(migrate R T FILE)")
+        source = f"briefs (plan file missing: {gone})"
+        if not _source(source):
+            raise Refused("bad field", f"source {source!r}")
     items = {e["id"]: {"title": e["title"], "source": source, "status": MARK_STATUS[e["mark"]],
                        "chunk": None, "lane": None, "owner": None, "pr": None, "sha": None,
                        "attempt": None, "synthesized": e.get("synthesized", False)} for e in entries}
@@ -1979,10 +2068,7 @@ def _migration(ctx, session, role, checklist=None):
                     - {None})
 
     chunks = []
-    cdir = tdir / "chunks"
-    names = [d.name for d in (cdir.iterdir() if cdir.is_dir() else ())
-             if d.is_dir() and CHUNK_DIR_RE.fullmatch(d.name)]
-    for k in sorted(names, key=lambda n: int(n[1:])):
+    for k in names:
         kd = cdir / k
         ls = _fields(_file_text(kd / "lane-state.md") or "")
         lane = ls.get("lane") if LANE_DIR_RE.fullmatch(ls.get("lane", "")) else current.get(k)
@@ -1991,16 +2077,25 @@ def _migration(ctx, session, role, checklist=None):
         worker = lf.get("worker") if here and lf.get("worker") not in (None, "", "none") else None
         done = (kd / "done.md").is_file() or (here and lf.get("chunk-status") == "DONE")
         chunks.append((k, lane, done))
-        ids = list(dict.fromkeys(_brief_ids(_file_text(kd / "brief.md") or "", entries)))
+        ids = list(dict.fromkeys(listed[k] if gone is not None
+                                 else _brief_ids(_file_text(kd / "brief.md") or "", entries,
+                                                 ids_reading is None)))
         for i in ids:   # a later chunk naming the item again wins
             items[i].update(chunk=k, lane=lane, owner=worker)
         if len(ids) != 1:   # sub-items need the one item they belong to
             continue
         _sub_items(items, ids[0], kd, k, lane, worker, lf if here else {}, ls, set(booked))
+    if gone is not None:   # a brief's marks are its hand-out's: a done chunk finished its items
+        done = {k for k, _lane, d in chunks if d}
+        for e in entries:
+            it = items[e["id"]]
+            if it["chunk"] in done and it["status"] not in FINAL:
+                pr = _only(PR_REF_RE, it["title"])
+                it.update(status="merged", pr=int(pr) if pr else None, sha=_sha_of(it["title"]))
     for it in items.values():   # a ready item (or sub-item) whose PR is booked was merged since
         if it["status"] == "ready" and it["pr"] in booked:
             it.update(status="merged", sha=None)
-    return _records(task, session, role, data, items, chunks, lanes, booked, source)
+    return _records(task, session, role, data, items, chunks, lanes, booked, source, ids_reading)
 
 
 def _sub_items(items, parent, kd, chunk, lane, worker, lane_f, ls, booked):
@@ -2054,7 +2149,7 @@ def _sub_items(items, parent, kd, chunk, lane, worker, lane_f, ls, booked):
         items[new_id] = it
 
 
-def _records(task, session, role, data, items, chunks, lanes, booked, source):
+def _records(task, session, role, data, items, chunks, lanes, booked, source, ids_reading=None):
     def rec(event, key, **fields):
         return make_record(task, event, session, role, migrated=True, key=f"migrate:{event}:{key}",
                            **fields)
@@ -2093,7 +2188,7 @@ def _records(task, session, role, data, items, chunks, lanes, booked, source):
         out.append(rec("task.closed", task))
     out.append(rec("plan.imported", task, items=len(items), source=source if items else None,
                    synthesized=sorted((i for i in items if items[i]["synthesized"]), key=id_key)
-                   or None))
+                   or None, ids=ids_reading))
     return out
 
 
@@ -2109,8 +2204,11 @@ def migrate(repo, task, session=None, role="user", home=None, checklist=None):
     task whose log has a plan of its own (an import, items or chunks not written by a
     migration); history events (a session's) do not count. Reads nothing it then changes: the
     1.1.0 files stay as they are. `checklist`: the plan to read instead of the one task.json
-    names (a task whose task.json names it by a relative path, or one that moved). Returns
-    (plan, the number of records appended)."""
+    names (a task whose task.json names it by a relative path, or one that moved). A plan
+    task.json names by an absolute path that is gone: the items come from the chunks' briefs
+    (_brief_entries; source "briefs (plan file missing: <base name>)"), an item of a done chunk
+    merged; Refused("no plan") when no brief lists one. Returns (plan, the number of records
+    appended)."""
     def decide(ctx):
         st = ctx.state
         if f"migrate:plan.imported:{task}" in st.keys:

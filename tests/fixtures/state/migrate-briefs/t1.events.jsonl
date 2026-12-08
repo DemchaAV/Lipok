@@ -1,0 +1,26 @@
+{"schema":1,"ts":"2026-12-01T09:00:00Z","event":"task.created","task":"t1","session":null,"role":"user","key":"migrate:task.created:t1","migrated":true,"title":"Gadgets"}
+{"schema":1,"ts":"2026-12-01T09:00:00Z","event":"item.added","task":"t1","session":null,"role":"user","id":"1","key":"migrate:item.added:1","migrated":true,"source":"briefs (plan file missing: GONE.md)","title":"K1 parser and grammar"}
+{"schema":1,"ts":"2026-12-01T09:00:00Z","event":"item.merged","task":"t1","session":null,"role":"user","chunk":"K1","id":"1","key":"migrate:item.merged:1","lane":"1","migrated":true}
+{"schema":1,"ts":"2026-12-01T09:00:00Z","event":"item.added","task":"t1","session":null,"role":"user","id":"1.1","key":"migrate:item.added:1.1","migrated":true,"source":"plan.md","title":"tokens \u2014 #31 b1c2d3e \u2014 the tokenizer"}
+{"schema":1,"ts":"2026-12-01T09:00:00Z","event":"item.merged","task":"t1","session":null,"role":"user","chunk":"K1","id":"1.1","key":"migrate:item.merged:1.1","lane":"1","migrated":true,"pr":31,"sha":"b1c2d3e"}
+{"schema":1,"ts":"2026-12-01T09:00:00Z","event":"item.added","task":"t1","session":null,"role":"user","id":"1.2","key":"migrate:item.added:1.2","migrated":true,"source":"plan.md","title":"grammar \u2014 #32 c2d3e4f"}
+{"schema":1,"ts":"2026-12-01T09:00:00Z","event":"item.merged","task":"t1","session":null,"role":"user","chunk":"K1","id":"1.2","key":"migrate:item.merged:1.2","lane":"1","migrated":true,"pr":32,"sha":"c2d3e4f"}
+{"schema":1,"ts":"2026-12-01T09:00:00Z","event":"item.added","task":"t1","session":null,"role":"user","id":"1.3","key":"migrate:item.added:1.3","migrated":true,"source":"plan.md","title":"errors"}
+{"schema":1,"ts":"2026-12-01T09:00:00Z","event":"item.dropped","task":"t1","session":null,"role":"user","chunk":"K1","id":"1.3","key":"migrate:item.dropped:1.3","lane":"1","migrated":true}
+{"schema":1,"ts":"2026-12-01T09:00:00Z","event":"item.added","task":"t1","session":null,"role":"user","id":"2","key":"migrate:item.added:2","migrated":true,"source":"briefs (plan file missing: GONE.md)","title":"4 Renderer"}
+{"schema":1,"ts":"2026-12-01T09:00:00Z","event":"item.merged","task":"t1","session":null,"role":"user","chunk":"K2","id":"2","key":"migrate:item.merged:2","lane":"2","migrated":true}
+{"schema":1,"ts":"2026-12-01T09:00:00Z","event":"item.added","task":"t1","session":null,"role":"user","id":"3","key":"migrate:item.added:3","migrated":true,"source":"briefs (plan file missing: GONE.md)","title":"5 Fonts"}
+{"schema":1,"ts":"2026-12-01T09:00:00Z","event":"item.handed_out","task":"t1","session":null,"role":"user","chunk":"K3","id":"3","key":"migrate:item.handed_out:3","lane":"2","migrated":true,"owner":"local_wk2"}
+{"schema":1,"ts":"2026-12-01T09:00:00Z","event":"item.added","task":"t1","session":null,"role":"user","id":"4","key":"migrate:item.added:4","migrated":true,"source":"briefs (plan file missing: GONE.md)","title":"6 Exporter = #40"}
+{"schema":1,"ts":"2026-12-01T09:00:00Z","event":"item.handed_out","task":"t1","session":null,"role":"user","chunk":"K3","id":"4","key":"migrate:item.handed_out:4","lane":"2","migrated":true,"owner":"local_wk2"}
+{"schema":1,"ts":"2026-12-01T09:00:00Z","event":"chunk.handed_out","task":"t1","session":null,"role":"user","chunk":"K1","key":"migrate:chunk.handed_out:K1","lane":"1","migrated":true}
+{"schema":1,"ts":"2026-12-01T09:00:00Z","event":"chunk.done","task":"t1","session":null,"role":"user","chunk":"K1","key":"migrate:chunk.done:K1","lane":"1","migrated":true}
+{"schema":1,"ts":"2026-12-01T09:00:00Z","event":"chunk.handed_out","task":"t1","session":null,"role":"user","chunk":"K2","key":"migrate:chunk.handed_out:K2","lane":"2","migrated":true}
+{"schema":1,"ts":"2026-12-01T09:00:00Z","event":"chunk.done","task":"t1","session":null,"role":"user","chunk":"K2","key":"migrate:chunk.done:K2","lane":"2","migrated":true}
+{"schema":1,"ts":"2026-12-01T09:00:00Z","event":"chunk.handed_out","task":"t1","session":null,"role":"user","chunk":"K3","key":"migrate:chunk.handed_out:K3","lane":"2","migrated":true}
+{"schema":1,"ts":"2026-12-01T09:00:00Z","event":"chunk.handed_out","task":"t1","session":null,"role":"user","chunk":"K4","key":"migrate:chunk.handed_out:K4","lane":"1","migrated":true}
+{"schema":1,"ts":"2026-12-01T09:00:00Z","event":"chunk.done","task":"t1","session":null,"role":"user","chunk":"K4","key":"migrate:chunk.done:K4","lane":"1","migrated":true}
+{"schema":1,"ts":"2026-12-01T09:00:00Z","event":"lane.deployed","task":"t1","session":null,"role":"user","key":"migrate:lane.deployed:2","lane":"2","migrated":true}
+{"schema":1,"ts":"2026-12-01T09:00:00Z","event":"pr.merged","task":"t1","session":null,"role":"user","key":"migrate:pr.merged:33","migrated":true,"pr":33}
+{"schema":1,"ts":"2026-12-01T09:00:00Z","event":"pr.merged","task":"t1","session":null,"role":"user","key":"migrate:pr.merged:34","migrated":true,"pr":34}
+{"schema":1,"ts":"2026-12-01T09:00:00Z","event":"plan.imported","task":"t1","session":null,"role":"user","items":7,"key":"migrate:plan.imported:t1","migrated":true,"source":"briefs (plan file missing: GONE.md)"}

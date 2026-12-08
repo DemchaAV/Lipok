@@ -40,6 +40,12 @@
 # writes nothing to a task not migrated; how a brief names its items, which PRs and hashes a line
 # gives; the refusals; a migration killed after each of several lines, finished by the next; two
 # migrations beside a live writer, each key once; the KEYS line printed with the timings.
+# Checklists whose numbers are not ids (tests/fixtures/state/checklists/repeated.md: the same
+# version number on several lines) read in file order, against their committed snapshot, the exact
+# rule case by case, plan.imported's `ids`. A 1.1.0 task whose plan file is gone
+# (tests/fixtures/state/migrate-briefs) migrated from its chunks' briefs, against its committed log
+# and snapshot; run again, on a second copy, with the plan file back after it finished and after a
+# migration that died; the brief readers; no plan and no briefs, or a relative plan: refused.
 # The fixture log also holds events a writer refuses but replay applies (id `5` added after `3`,
 # not the next free id; `item.blocked` on item 2 and `item.decision` on item 3.1 while they are
 # `pending`): replay checks no writer rule, and these are not examples of legal transitions.
@@ -646,7 +652,7 @@ if check == "import-fixtures":   # <fixtures dir> <work dir>
             added = [(r["id"], r["title"], r["source"]) for r in recs if r["event"] == "item.added"]
             assert added == [(i, t, name + ".md") for i, t, _ in rows], added
             assert recs[-1]["event"] == "plan.imported" and recs[-1]["items"] == len(rows)
-            assert recs[-1]["source"] == name + ".md"
+            assert recs[-1]["source"] == name + ".md" and "ids" not in recs[-1]   # numbered reading
             assert all(r["migrated"] is True for r in recs if r["event"] not in ("item.added", "plan.imported"))
             assert all("migrated" not in r for r in recs if r["event"] in ("item.added", "plan.imported"))
             # parse_checklist gives every line its id again, so marks can be rendered back
@@ -676,13 +682,21 @@ if check == "import-fixtures":   # <fixtures dir> <work dir>
     text = ("## Progress\n~~~\n- [ ] In\n```\n- [ ] Still in\n~~~ not a close\n~~~~\n- [ ] Out\n"
             "```text\n# not the end\n```\n- [ ] Out two\n")
     assert [(e["id"], e["title"]) for e in m.parse_checklist(text)] == [("1", "Out"), ("2", "Out two")]
+    # a checklist the numbered reading gives an id twice is read in file order (FILE_ORDER)
+    for text, rows in (("## Progress\n- [ ] 1. A\n- [ ] 1) B\n", [("1", "1. A"), ("2", "1) B")]),
+                       ("## Progress\n- [ ] A\n- [ ] 1. B\n", [("1", "A"), ("2", "1. B")]),
+                       ("## Progress\n- [ ] 3.2 Orphan\n- [ ] 3. Late parent\n",
+                        [("1", "3.2 Orphan"), ("2", "3. Late parent")]),
+                       ("## Progress\n- [ ] 1. A\n  - [ ] 2.1 Not under 2\n- [ ] 2. Late parent\n",
+                        [("1", "1. A"), ("1.1", "2.1 Not under 2"), ("2", "2. Late parent")])):
+        ents, ids = m._read_checklist(text)
+        assert ids == m.FILE_ORDER and [(e["id"], e["title"]) for e in ents] == rows, ents
+        assert not any("synthesized" in e for e in ents)
     # bad checklists: refused, nothing written
     home = os.path.join(w, "bad")
     H = home
     fresh(home)
-    for text in ("# No progress\n- [ ] A\n", "## Progress\n- [ ] 1. A\n- [ ] 1) B\n",
-                 "## Progress\n- [ ] A\n- [ ] 1. B\n", "## Progress\n- [ ] 3.2 Orphan\n- [ ] 3. Late parent\n",
-                 "## Progress\n- [ ] 1. A\n  - [ ] 2.1 Not under 2\n- [ ] 2. Late parent\n"):
+    for text in ("# No progress\n- [ ] A\n", "## Progress\n- [ ] 1. A\n- [ ] 1. A\n- [ ] \n"):
         p = os.path.join(w, "bad.md")
         open(p, "w", encoding="utf-8").write(text)
         refused("bad checklist", m.import_plan, REPO, "t1", p, home=home)
@@ -776,19 +790,18 @@ elif check == "orphans":   # <fixtures dir> <work dir>: numbered sub-items whose
     assert S not in plan["writer"] and b'"synthesized"' not in log(home)
     assert b'"synthesized"' not in open(m.plan_path(REPO, "t1", home), "rb").read()
     assert items(plan)["1"]["status"] == "pending"   # a real parent's status is its own
-    # a repeated number is still refused, and so is a line with the number a parent was made up as
-    refused_text = {
-        open(os.path.join(fx, "orphans-repeat.md"), encoding="utf-8").read(): "line 6: id 2.5.5 twice",
-        "## Progress\n- [ ] 1.1 A\n- [ ] 1. Late parent\n": "line 3: id 1 twice (made up above as the parent of 1.1)",
-        "## Progress\n- [ ] 2.3.1 A\n- [ ] 2.3 Late\n": "line 3: id 2.3 twice (made up above as the parent of 2.3.1)",
+    # a repeated number, and a line with the number a parent was made up as: the numbered reading
+    # gives an id twice, so the whole checklist is read in file order and nothing is made up
+    file_order = {
+        open(os.path.join(fx, "orphans-repeat.md"), encoding="utf-8").read():
+            [("1", "2.5.5 — First part"), ("2", "2.5.5 — Second part")],
+        "## Progress\n- [ ] 1.1 A\n- [ ] 1. Late parent\n": [("1", "1.1 A"), ("2", "1. Late parent")],
+        "## Progress\n- [ ] 2.3.1 A\n- [ ] 2.3 Late\n": [("1", "2.3.1 A"), ("2", "2.3 Late")],
     }
-    for text, detail in refused_text.items():
-        try:
-            m.parse_checklist(text)
-        except m.Refused as e:
-            assert (e.reason, e.detail) == ("bad checklist", detail), str(e)
-        else:
-            raise AssertionError("not refused: " + text)
+    for text, rows in file_order.items():
+        ents, ids = m._read_checklist(text)
+        assert ids == m.FILE_ORDER and [(e["id"], e["title"]) for e in ents] == rows, ents
+        assert not any(e.get(S) for e in ents) and m.parse_checklist(text) == ents
     # a deep orphan under a heading: every missing ancestor gets the heading, one present is kept
     ents = m.parse_checklist("## Progress\n- [ ] 2. Two\n#### Deep   #\n- [ ] 2.3.1 A\n- [ ] 4.1.1 B\n")
     assert [(e["id"], e["title"], bool(e.get(S))) for e in ents] == [
@@ -2623,21 +2636,42 @@ elif check == "migrate-rules":   # <fixture dir> <work dir>: refusals, matching 
     def nothing(td):
         assert not os.path.exists(os.path.join(td, "events.jsonl")), "a refusal wrote a log"
         assert not os.path.exists(os.path.join(td, "plan.json")), "a refusal wrote plan.json"
+    # a chunk plan, and a checklist, whose numbers come twice: read in file order (the whole text
+    # of each line its title); plan.imported's `ids` names the checklist's reading only
     td = small("## Progress\n- [~] 1 A\n", [("K1", "1", ["- [~] 1 A"],
                                                "## Progress\n- [ ] 2.1 orphan\n- [ ] 2. late parent\n")])
+    plan, _ = mig(home)
+    assert [(i["id"], i["title"]) for i in plan["items"]] == [
+        ("1", "1 A"), ("1.1", "2.1 orphan"), ("1.2", "2. late parent")], plan["items"]
+    assert "ids" not in m.read_events(m.events_path(REPO, "t1", home))[0][-1]
+    td = small("## Progress\n- [x] 2.1 orphan #5\n- [ ] 2. late parent\n", [("K1", "1", ["- [ ] 2. late parent"], None)])
+    plan, _ = mig(home)
+    it = items(plan)
+    assert [(i, it[i]["title"], it[i]["status"], it[i]["chunk"]) for i in sorted(it, key=m.id_key)] == [
+        ("1", "2.1 orphan #5", "merged", None), ("2", "2. late parent", "pending", "K1")], it
+    last = m.read_events(m.events_path(REPO, "t1", home))[0][-1]
+    assert (last["event"], last["ids"], last["source"]) == ("plan.imported", "file-order", "P.md"), last
+    assert it["1"]["pr"] == 5 and "synthesized" not in plan["writer"]
+    # a brief's line against a file-order checklist: by title only, never by the number it starts
+    # with (a place there, not an id) nor by a title that starts with that number
+    small("## Progress\n- [x] 2.5.5 — perf\n- [x] 2.5.5 — gates\n- [ ] 1. Coalesce spans\n- [ ] Docs\n",
+          [("K1", "1", ["- [~] 4 Coalesce spans"], None), ("K2", "2", ["- [~] 1 Coalesce spans"], None),
+           ("K3", "1", ["- [~] Docs"], None)])
+    plan, _ = mig(home)
+    it = items(plan)
+    assert [(i, it[i]["chunk"]) for i in sorted(it, key=m.id_key)] == [
+        ("1", None), ("2", None), ("3", None), ("4", "K3")], it
+    # task.json names a plan that is gone, and no chunk's brief lists an item: refused, named
+    td = small("## Progress\n- [ ] A\n", [("K1", "1", [], None)])
+    os.remove(os.path.join(home, "P.md"))
     try:
         mig(home)
     except m.Refused as e:
-        assert e.reason == "bad checklist" and e.detail.startswith("K1/plan.md: line 3: id 2 twice"), str(e)
+        assert e.reason == "no plan" and e.detail.startswith("P.md, the plan task.json names, is gone"), str(e)
     else:
-        raise AssertionError("a chunk plan the import cannot read was migrated")
-    nothing(td)
-    td = small("## Progress\n- [ ] 2.1 orphan\n- [ ] 2. late parent\n", [("K1", "1", [], None)])
-    refused("bad checklist", mig, home)
+        raise AssertionError("a task with no plan and no briefs was migrated")
     refused("needs migration", m.add, REPO, "t1", None, "X", home=home)
     nothing(td)
-    os.remove(os.path.join(home, "P.md"))
-    refused("no plan", mig, home)   # task.json names a plan that is gone
     nothing(td)
     data = json.loads(open(os.path.join(td, "task.json")).read())
     data["plan"] = "P.md"
@@ -2788,6 +2822,181 @@ elif check == "seg-cost":   # <work dir> <timing file>: emit on a log of many se
                 f"{t_seal * 1000:.0f} ms; the next {t_after * 1000:.0f} ms, {after_read} log bytes read; "
                 f"a full replay (rebuild) {t_full * 1000:.0f} ms\n")
     assert max(times) < 1.0 and t_seal < 1.0 and t_after < 1.0 and worst < 1024 and after_read < 1024
+elif check == "file-order-ids":   # <fixtures dir> <work dir>: numbers that are not ids
+    fx, w = args
+    m.now = lambda: CLOCK
+    rows = [("1", "3.1 — speed (one version, three lines)", "merged"),
+            ("1.1", "Cache the fonts = #21 `a1b2c3d`", "merged"), ("1.2", "Coalesce spans", "merged"),
+            ("2", "3.1 — gates and cleanup", "merged"), ("2.1", "Strict API check", "handed_out"),
+            ("3", "3.1 — release notes = #24", "ready"),
+            ("4", "3.2.1 — next version (its parents would be made up in the numbered reading)", "pending"),
+            ("4.1", "1. Plan it", "pending"), ("4.2", "2. Build it", "pending"), ("5", "Release 3.2", "pending")]
+    lf = open(os.path.join(fx, "repeated.md"), "rb").read()
+    assert b"\r" not in lf
+    for variant, data in (("lf", lf), ("crlf", lf.replace(b"\n", b"\r\n"))):
+        home = os.path.join(w, f"repeated-{variant}")
+        H = home
+        os.makedirs(os.path.join(home, "src"), exist_ok=True)
+        cl = os.path.join(home, "src", "repeated.md")
+        open(cl, "wb").write(data)
+        fresh(home)
+        plan = m.import_plan(REPO, "t1", cl, session="local_mgr", role="manager", home=home)
+        assert [(i["id"], i["title"], i["status"]) for i in plan["items"]] == rows, plan["items"]
+        assert same(home) == plan and "synthesized" not in plan["writer"]
+        assert open(m.plan_path(REPO, "t1", home), "rb").read() == \
+            open(os.path.join(fx, "repeated.plan.json"), "rb").read(), variant
+        recs, _ = m.read_events(m.events_path(REPO, "t1", home))
+        # plan.imported names the reading; the item.added lines are the mapping, title -> id
+        assert (recs[-1]["event"], recs[-1]["ids"], recs[-1]["items"]) == ("plan.imported", "file-order", 10)
+        assert [(r["id"], r["title"]) for r in recs if r["event"] == "item.added"] == [(i, t) for i, t, _ in rows]
+        # parsed again, every line gets the id it got at the import (marks can be rendered back)
+        ents, ids = m._read_checklist(data.decode("utf-8"))
+        assert ids == m.FILE_ORDER and [(e["id"], e["title"]) for e in ents] == [(i, t) for i, t, _ in rows]
+        assert all(data.split(b"\n")[e["line"] - 1].rstrip(b"\r").endswith(e["title"].encode()) for e in ents)
+        refused("already imported", m.import_plan, REPO, "t1", cl, home=home)
+        m.set_status(REPO, "t1", "4.1", "handed_out", chunk="K1", lane="1", home=home)   # an ordinary plan
+        same(home)
+    # the exact rule: numbers are ids unless reading them so gives an id twice
+    def reading(text):
+        ents, ids = m._read_checklist("## Progress\n" + text)
+        return ids, [e["id"] for e in ents]
+    assert reading("- [ ] 1. A\n- [ ] 2. B\n- [ ] 2.1 C\n") == (None, ["1", "2", "2.1"])
+    assert reading("- [ ] 1.1 A\n- [ ] 3.2 B\n") == (None, ["1", "1.1", "3", "3.2"])   # parents made up
+    assert reading("- [ ] 5. A\n- [ ] B\n- [ ] 2. C\n") == (None, ["5", "6", "2"])     # gaps, any order
+    assert reading("- [ ] 2.5.5 A\n- [ ] 2.5.5 B\n") == ("file-order", ["1", "2"])      # a number twice
+    assert reading("- [ ] 1.1 A\n- [ ] 1. B\n") == ("file-order", ["1", "2"])          # a made-up parent's number
+    assert reading("- [ ] A\n- [ ] 1. B\n") == ("file-order", ["1", "2"])              # a next free id's number
+    assert reading("- [ ] 1. S\n  - [ ] 1. a\n  - [ ] 2. b\n") == ("file-order", ["1", "1.1", "1.2"])   # numbered again
+    # a checklist the numbered reading takes gives what it gave: no `ids` on its plan.imported
+    home = os.path.join(w, "numbered-ids")
+    H = home
+    fresh(home)
+    p = os.path.join(w, "numbered-ids.md")
+    open(p, "w", encoding="utf-8").write("## Progress\n- [ ] 1. A\n- [ ] 2.1 B\n")
+    m.import_plan(REPO, "t1", p, home=home)
+    last = m.read_events(m.events_path(REPO, "t1", home))[0][-1]
+    assert "ids" not in last and last["synthesized"] == ["2"], last
+    # `ids` is an import's field: only "file-order", and emit is refused plan.imported anyway
+    refused("bad field", m.make_record, "t1", "plan.imported", items=0, source=None, ids="numbered")
+    rec = m.make_record("t1", "plan.imported", items=1, source="x.md", ids="file-order")
+    assert rec["ids"] == "file-order"
+    refused("unknown field", m.make_record, "t1", "item.added", id="1", title="A", ids="file-order")
+    refused("bad field", emit, home, "plan.imported", items=1, source="x.md", ids="file-order")
+elif check == "migrate-briefs":   # <fixture dir> <work dir>: a 1.1.0 task whose plan file is gone
+    fx, w = args
+    home = os.path.join(w, "migrate-briefs")
+    H = home
+
+    def briefs_copy(home):
+        """The fixture task as t1 under `home`, its task.json naming GONE.md there (no such file)."""
+        td = m.task_dir(REPO, "t1", home)
+        if os.path.exists(home):
+            shutil.rmtree(home)
+        shutil.copytree(os.path.join(fx, "t1"), td)
+        tj = os.path.join(td, "task.json")
+        data = json.loads(open(tj, encoding="utf-8").read())
+        data["plan"] = os.path.abspath(os.path.join(home, "GONE.md")).replace("\\", "/")
+        open(tj, "w", encoding="utf-8", newline="\n").write(json.dumps(data, indent=2) + "\n")
+        return td
+    td = briefs_copy(home)
+    files = tree(td)
+    plan, n = mig(home)
+    want_log = open(os.path.join(fx, "t1.events.jsonl"), "rb").read()
+    assert log(home) == want_log, "the migrated log changed"
+    assert open(m.plan_path(REPO, "t1", home), "rb").read() == open(os.path.join(fx, "t1.plan.json"), "rb").read()
+    got = same(home)
+    recs, _ = m.read_events(m.events_path(REPO, "t1", home))
+    src = "briefs (plan file missing: GONE.md)"   # the base name only: no path in the log
+    assert (recs[-1]["event"], recs[-1]["items"], recs[-1]["source"]) == ("plan.imported", 7, src)
+    assert "ids" not in recs[-1] and b"migrate-briefs" not in want_log
+    assert [r["source"] for r in recs if r["event"] == "item.added"] == [src, "plan.md", "plan.md", "plan.md",
+                                                                        src, src, src]
+    assert all(r["migrated"] is True and r["key"].startswith(f"migrate:{r['event']}:") for r in recs)
+    it = items(got)
+    K = ("status", "chunk", "lane", "owner", "pr", "sha")
+    want = {
+        # K1's one item (its "findings:" line a continuation), done: merged; its plan.md sub-items
+        "1": ("merged", "K1", "1", None, None, None),
+        "1.1": ("merged", "K1", "1", None, 31, "b1c2d3e"), "1.2": ("merged", "K1", "1", None, 32, "c2d3e4f"),
+        "1.3": ("dropped", "K1", "1", None, None, None),           # its lane state: DROPPED
+        # K2's lines without a box, K2 done: 4 is merged; 5 and 6 named again by K3 (not done): K3's [~]
+        "2": ("merged", "K2", "2", None, None, None),
+        "3": ("handed_out", "K3", "2", "local_wk2", None, None),
+        "4": ("handed_out", "K3", "2", "local_wk2", None, None)}
+    assert {i: tuple(it[i][k] for k in K) for i in it} == want, {i: tuple(it[i][k] for k in K) for i in it}
+    assert [it[i]["title"] for i in ("1", "2", "3", "4")] == ["K1 parser and grammar", "4 Renderer", "5 Fonts",
+                                                             "6 Exporter = #40"]
+    assert got["chunks"] == {"K1": {"lane": "1", "status": "done"}, "K2": {"lane": "2", "status": "done"},
+                             "K3": {"lane": "2", "status": "handed_out"}, "K4": {"lane": "1", "status": "done"}}
+    assert [r["pr"] for r in recs if r["event"] == "pr.merged"] == [33, 34]   # booked, no item carries them
+    assert got["writer"]["imported_source"] == src
+    assert tree(td) == files   # the 1.1.0 files are read only
+    # run again: nothing appended; a second copy migrates to the same bytes (keys built from the files)
+    assert mig(home)[1] == 0 and log(home) == want_log
+    home2 = os.path.join(w, "migrate-briefs-2")
+    briefs_copy(home2)
+    m.migrate(REPO, "t1", home=home2)
+    assert log(home2) == want_log
+    # the plan file found again after the migration: nothing (migrated once), and no second import
+    open(os.path.join(home, "GONE.md"), "w", encoding="utf-8").write("## Progress\n- [x] K1 parser and grammar\n")
+    assert mig(home)[1] == 0 and log(home) == want_log
+    refused("already imported", m.import_plan, REPO, "t1", os.path.join(home, "GONE.md"), home=home)
+    assert m.add(REPO, "t1", "4", "Kerning", home=home) == "4.1"   # the plan goes on
+    # a migration from the briefs that died, then the plan file found again: refused, for a person
+    for cut in (3, 25):
+        briefs_copy(home)
+        orig, count = m.append_line, [0]
+
+        def dying(p, line, orig=orig, count=count, cut=cut):
+            if count[0] == cut:
+                raise KeyboardInterrupt("killed")
+            count[0] += 1
+            orig(p, line)
+        m.append_line = dying
+        try:
+            mig(home)
+        except KeyboardInterrupt:
+            pass
+        finally:
+            m.append_line = orig
+        part = log(home)
+        assert part == b"".join(want_log.split(b"\n")[i] + b"\n" for i in range(cut))
+        open(os.path.join(home, "GONE.md"), "w", encoding="utf-8").write("## Progress\n- [x] K1 parser and grammar\n")
+        refused("source changed", mig, home)
+        refused("needs migration", m.add, REPO, "t1", None, "X", home=home)
+        os.remove(os.path.join(home, "GONE.md"))   # gone again: the next run finishes it
+        plan, n = mig(home)
+        assert n == 26 - cut and log(home) == want_log, (cut, n)
+    # the brief readers: a box keeps its mark, a line with none is " ", an indented one is passed
+    # over, a field line ends the list
+    assert m._brief_lines("X: y\nITEMS: 1 Inline\n- [~] A\nB\n  c continues B\n\n- [x] D\nAREA: x\nE\n") == [
+        (" ", "1 Inline"), ("~", "A"), (" ", "B"), ("x", "D")]
+    assert m._brief_lines("no items here\n- [ ] A\n") == []
+    assert m._brief_lines("ITEMS: none\nNone\nA\nAREA:x\nB\n") == [(" ", "A")]
+    # a plan named with a trailing separator: its base name is the last part that is not empty
+    td = briefs_copy(home)
+    tj = os.path.join(td, "task.json")
+    data = json.loads(open(tj, encoding="utf-8").read())
+    data["plan"] = data["plan"][:-len("GONE.md")] + "gonedir/"
+    open(tj, "w", encoding="utf-8").write(json.dumps(data))
+    mig(home)
+    assert m.read_events(m.events_path(REPO, "t1", home))[0][-1]["source"] == "briefs (plan file missing: gonedir)"
+    # a plan on a drive that is not there (unplugged, a share offline) is not gone: refused
+    free = [d for d in "QRSTUVWXYZ" if not os.path.exists(d + ":/")] if os.name == "nt" else []
+    if free:
+        td = briefs_copy(home)
+        data = json.loads(open(tj, encoding="utf-8").read())
+        data["plan"] = free[0] + ":/nowhere/PLAN.md"
+        open(tj, "w", encoding="utf-8").write(json.dumps(data))
+        refused("no plan", mig, home)
+    # task.json naming a relative path that is not there: refused as before (it may be elsewhere)
+    td = briefs_copy(home)
+    tj = os.path.join(td, "task.json")
+    data = json.loads(open(tj, encoding="utf-8").read())
+    data["plan"] = "docs/GONE.md"
+    open(tj, "w", encoding="utf-8").write(json.dumps(data))
+    refused("no plan", mig, home)
+    assert not os.path.exists(os.path.join(td, "events.jsonl"))
 else:
     print(f"unknown check {check}")
     sys.exit(1)
@@ -2823,6 +3032,8 @@ t migrate-untouched 0 "OK migrate-untouched" -- "${W[@]}" migrate-untouched "$FX
 t migrate-rules 0 "OK migrate-rules" -- "${W[@]}" migrate-rules "$FX/migrate" "$T/w"
 t migrate-crash 0 "OK migrate-crash" -- "${W[@]}" migrate-crash "$FX/migrate" "$T/w"
 t migrate-race 0 "OK migrate-race" -- "${W[@]}" migrate-race "$FX/migrate" "$T/w"
+t file-order-ids 0 "OK file-order-ids" -- "${W[@]}" file-order-ids "$FX/checklists" "$T/w"
+t migrate-briefs 0 "OK migrate-briefs" -- "${W[@]}" migrate-briefs "$FX/migrate-briefs" "$T/w"
 t write-unknown 1 "unknown check nothing" -- "${W[@]}" nothing
 
 # The CLI, run on the module alone in a folder and on a copy in a folder whose name has a space:

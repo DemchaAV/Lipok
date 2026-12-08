@@ -1,0 +1,9 @@
+task: t1
+lane: 1
+chunk: K1
+slug: errors
+attempt: 1
+status: DROPPED
+pr: none
+booked: none
+paused: no
