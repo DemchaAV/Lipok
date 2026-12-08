@@ -61,7 +61,8 @@ Manager session and task has one cursor, <LIPOK_HOME>/watchers/<owner>-<repo>.<w
 or is too long), written whole with write_atomic, never removed by a watcher, and written only
 by the watcher the duplicate guard registered for that session and task - the registration,
 judged by process identity, is the cursor's lock, so a watcher killed mid-write leaves no lock
-to wait out: next_seq, acked (the last acknowledged seq), pending (the notification not
+to wait out (within one pid space: a record from another machine sharing the folder is
+`unknown`, neither a rival nor reclaimed, so such sharing is not supported): next_seq, acked (the last acknowledged seq), pending (the notification not
 acknowledged yet: seq and batch), notified (the last notified state of each subject: its
 [event, ref] pairs), carry (parts a truncated batch left out), sources (each named source's own
 state, e.g. a file source's {path: {size, offset}}) and log (where the watcher stopped reading
@@ -116,7 +117,9 @@ grace=STOP_GRACE_S). The seam for what later work adds: a source is any object w
 (watch(..., sources=[...])). A source that reports occurrences rather than a standing state (each
 one once, on the poll that finds it) says so with `occurrences = True`, so that what a truncated
 batch leaves out of it waits in the carry, and gives each occurrence its own ref, since a pair
-reported as before is not notified again. One with a `name` (letters, digits, `_`, `-`) and `restore(state)` /
+reported as before is not notified again. A source that cannot read what it watches raises
+(the watch ends with ERROR) rather than report nothing: nothing reported forgets what was
+notified, and the same state is notified again once it is read. One with a `name` (letters, digits, `_`, `-`) and `restore(state)` /
 `save() -> state` keeps a JSON state in the cursor: restore gets the saved state (or None) before
 the first poll, and save's result is written with each batch and each clean end.
 
@@ -681,11 +684,19 @@ class Cursor:
                                batch="x", watcher=self.watcher, key=key)
         room = st.MAX_LINE - 1 - (len(json.dumps(probe, ensure_ascii=True, separators=(",", ":"))) - 3)
         texts = [_part(*p) for p in parts]
-        for k in range(len(texts), 0, -1):
-            batch = SEP.join(texts[:k]) + (f"{SEP}+{len(texts) - k} more" if k < len(texts) else "")
-            if len(batch) <= st.BATCH_MAX and _escaped(batch) <= room:
-                return batch, k
-        raise Broken(f"batch-too-long: {texts[0][:80]}")
+        n, best, chars, esc = len(texts), 0, 0, 2   # esc counts the two quotes once
+        for k in range(1, n + 1):   # JSON escapes character by character: lengths add up
+            glue = SEP if k > 1 else ""
+            chars += len(glue) + len(texts[k - 1])
+            esc += _escaped(glue + texts[k - 1]) - 2
+            if chars > st.BATCH_MAX or esc > room:
+                break   # a longer prefix only grows
+            tail = f"{SEP}+{n - k} more" if k < n else ""
+            if chars + len(tail) <= st.BATCH_MAX and esc + _escaped(tail) - 2 <= room:
+                best = k
+        if not best:
+            raise Broken(f"batch-too-long: {texts[0][:80]}")
+        return SEP.join(texts[:best]) + (f"{SEP}+{n - best} more" if best < n else ""), best
 
     def commit(self, events_parts, sources, occurrences=()):
         """Notify one batch: (1) watch.notified in the task log, (2) the cursor, then the caller
@@ -715,7 +726,10 @@ class Cursor:
         occ = {tuple(p) for p in occurrences}
         d["carry"] = [list(p) for p in left if tuple(p) in occ]
         self.keep_sources(sources)
-        self.save()
+        try:
+            self.save()
+        except OSError as e:   # the log record makes it pending for the next start: print it now
+            print(f"WATCH cannot write {self.path.as_posix()}: {e}", file=sys.stderr)
         _crash("after-cursor")
         return self.line()
 
@@ -792,9 +806,9 @@ def _new_id(now):
     return time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now)) + f"-{os.getpid()}"
 
 
-def register(home, repo, task, session, lanes, every, hours, adopt, runner=None, seq=0):
-    """Write this process's record after the duplicate guard; the record, or Broken. `seq` is
-    the seq its next batch gets (the cursor's next_seq), shown in the record."""
+def register(home, repo, task, session, lanes, every, hours, adopt, runner=None):
+    """Write this process's record after the duplicate guard; the record, or Broken. Its `seq`
+    is 0 until the watcher has read its cursor and rewritten the record."""
     st, runner = _state(), runner or _runner()
     space, me = pid_space(), os.getpid()
     start = runner.process_start(me)
@@ -821,7 +835,7 @@ def register(home, repo, task, session, lanes, every, hours, adopt, runner=None,
                 rec = {"schema": SCHEMA, "id": _new_id(now), "pid": me, "pid_start": start,
                        "pid_space": space, "session": session, "project": repo, "task": task,
                        "lanes": lanes, "started": _now_iso(now), "last_tick": _now_iso(now),
-                       "every_s": every, "hours": hours, "seq": seq, "took_over": took,
+                       "every_s": every, "hours": hours, "seq": 0, "took_over": took,
                        "counters": {"ticks": 0, "polls": 0, "events": 0, "batches": 0,
                                     "record_writes": 1}}
                 rec.update(self_usage())

@@ -413,6 +413,17 @@ lvl() { printf '%s\n' "$1" > "$WATCH_LEVEL"; }
 CW=(watch --repo o/r --task t1 --every 0.2 --hours 0.0005)   # each run polls ~9 times, then ends
 cw() { local s="$1"; shift; "${RN[@]}" run "$M" "${CW[@]}" --session "$s" "$@"; }
 lg() { "${RN[@]}" log "$M" o/r t1 "t1.$1"; }
+# forgot <session> <subject>: wait up to 20 s for the cursor to be written without that subject
+forgot() { python -I -c 'import json, sys, time
+end = time.time() + 20
+while time.time() < end:
+    try:
+        if sys.argv[2] not in json.load(open(sys.argv[1], encoding="utf-8"))["notified"]:
+            print("yes"); sys.exit(0)
+    except (OSError, ValueError, KeyError):
+        pass
+    time.sleep(0.1)
+print("no")' "$LIPOK_HOME/watchers/o-r.t1.$1.cursor" "$2"; }
 : > "$WATCH_TAIL"
 lvl '{"lane1": [["READY", "a"]]}'
 t c-first 0 "WATCH 0 lane1:READY a" -- cw c1
@@ -484,10 +495,20 @@ t m2-log 0 "N=0,1 A=0 K=3/3" -- lg m2
 t m1-kill 70 "" -- env WATCH_TAIL="$T/tail-m1.txt" LIPOK_WATCH_CRASH=after-emit "${RN[@]}" run "$M" "${CW[@]}" --session m1
 t m1-again 0 "WATCH 0 lane3:ERROR e1" -- env WATCH_TAIL="$T/tail-m1.txt" "${RN[@]}" run "$M" "${CW[@]}" --session m1
 read -r M1PID M1START < <(WATCH_TAIL="$T/tail-m1.txt" pp start "$T/m1.out" -- "${RN[@]}" run "$M" watch --repo o/r --task t1 --session m1 --resume --ack 0 --every 0.2 --hours 0.05)
-sleep 3
+t m1-forgot 0 "yes" -- forgot m1 lane3
 t m1-killed 0 "ended" -- "${P[@]}" end "$M1PID" "$M1START"
 t m1-not-again 0 "WATCH END hours 0.0005" -- env WATCH_TAIL="$T/tail-m1.txt" "${RN[@]}" run "$M" "${CW[@]}" --session m1
 t m1-log 0 "N=0 A=0 K=2/2" -- lg m1
+# a standing state that goes away is forgotten in the cursor at once: a watcher killed after
+# that notifies the state when it comes back
+lvl '{"lane1": [["READY", "a"]]}'
+t lf-batch 0 "WATCH 0 lane1:READY a" -- env WATCH_TAIL= "${RN[@]}" run "$M" "${CW[@]}" --session lf
+lvl '{}'
+read -r LFPID LFSTART < <(WATCH_TAIL= pp start "$T/lf.out" -- "${RN[@]}" run "$M" watch --repo o/r --task t1 --session lf --resume --ack 0 --every 0.2 --hours 0.05)
+t lf-forgot 0 "yes" -- forgot lf lane1
+t lf-killed 0 "ended" -- "${P[@]}" end "$LFPID" "$LFSTART"
+lvl '{"lane1": [["READY", "a"]]}'
+t lf-back 0 "WATCH 1 lane1:READY a" -- env WATCH_TAIL= "${RN[@]}" run "$M" "${CW[@]}" --session lf
 
 # a kill between the ack's record and the cursor: the record is taken in, the ack again a no-op
 lvl '{"lane1": [["READY", "a"]]}'
@@ -570,6 +591,30 @@ for bad in [("s" * 65, "E", "r"), ("s", "E" * 65, "r"), ("s", "E", "r" * 257)]:
     except ValueError:
         pass
 assert m.parse_batch("a:B r1 · c:D r:2 · +3 more") == [("a", "B", "r1"), ("c", "D", "r:2")]
+# the bound keeps the most parts that fit: the same as trying every cut, on random parts
+import random
+rnd = random.Random(7)
+cur = m.Cursor(home, "o/r", "t1", "bnd")
+def brute(seq, parts):
+    probe = st.make_record("t1", "watch.notified", "bnd", "manager", seq=seq, batch="x",
+                           watcher=cur.watcher, key=f"watch:{cur.watcher}:{seq}")
+    room = st.MAX_LINE - 1 - (len(json.dumps(probe, ensure_ascii=True, separators=(",", ":"))) - 3)
+    texts = [m._part(*p) for p in parts]
+    for k in range(len(texts), 0, -1):
+        b = m.SEP.join(texts[:k]) + (f"{m.SEP}+{len(texts) - k} more" if k < len(texts) else "")
+        if len(b) <= st.BATCH_MAX and len(json.dumps(b, ensure_ascii=True)) <= room:
+            return b, k
+for trial in range(60):
+    alphabet = rnd.choice(["abc", "a\u00e9\"", "\u4e2dxz"])
+    parts = [(f"s{i}", "E", "".join(rnd.choice(alphabet) for _ in range(rnd.randint(1, 256))))
+             for i in range(rnd.randint(1, 60))]
+    seq = rnd.randint(0, 10 ** 6)
+    assert cur.bound(seq, parts) == brute(seq, parts), trial
+# and across the edge of the escaped budget, where the escaped "· +K more" decides the cut:
+# seven parts of 256 quotes, an eighth of 1 to 256, and one more so that a tail is needed
+for n in range(1, 257):
+    parts = [(f"q{i}", "E", '"' * 256) for i in range(7)] + [("q7", "E", '"' * n), ("q8", "E", "x")]
+    assert cur.bound(0, parts) == brute(0, parts), n
 # the watcher's name: <task>.<session>, or a hash for a session id that is no file name
 assert m.watcher_id("t1", "local_ab-1") == "t1.local_ab-1"
 h = m.watcher_id("t1", "a:b")
@@ -662,6 +707,20 @@ code, line = run("sg2", [Src([("lane1", "READY", "v7")])], "--resume", "--ack", 
 st.read_events_from = real
 del os.environ["LIPOK_STATE_SEGMENT_BYTES"]
 assert line.startswith("WATCH END") and len(calls) == 1 and calls[0][0] > 0 and calls[0][1] is not None, (line, calls)
+# a cursor that cannot be written after the batch's record landed: the line is printed all the
+# same, and the next start, reading the record, prints it again until it is acknowledged
+real_save = m.Cursor.save
+def held(self):
+    if self.data["pending"] is not None:
+        raise PermissionError("held open")
+    real_save(self)
+m.Cursor.save = held
+code, line = run("held", [Src([("lane1", "READY", "h")])])
+m.Cursor.save = real_save
+assert (code, line) == (0, "WATCH 0 lane1:READY h"), (code, line)
+code, line = run("held", [Src([("lane1", "READY", "h")])])
+assert (code, line) == (0, "WATCH 0 lane1:READY h"), (code, line)
+assert [r["seq"] for r in log("t1.held")] == [0]
 # a named source keeps its state in the cursor: restore gets what save gave, None the first time
 class Named:
     name = "nm"
