@@ -1,0 +1,10 @@
+task: t1
+lane: 1
+repo: acme/widgets
+worker: none
+chunk: K4
+chunk-status: DONE
+pr: none
+pr-status: none
+booked: 31,32,34
+paused: no
