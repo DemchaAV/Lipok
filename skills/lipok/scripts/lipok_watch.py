@@ -349,7 +349,12 @@ def _records(home):
         paths = sorted(p for p in folder.iterdir() if p.suffix == ".json" and p.is_file())
     except FileNotFoundError:
         return []
-    return [(p, _read(p)) for p in paths]
+    out = []
+    for p in paths:
+        rec = _read(p)
+        if rec is not None or p.exists():   # one removed since the listing is left out
+            out.append((p, rec))
+    return out
 
 
 def _same(a, b):
@@ -398,7 +403,12 @@ def _stop_one(path, rec, grace, runner):
         _terminate_identity(rec["pid"], rec["pid_start"], runner)
         if not _gone(rec, runner, KILL_WAIT_S):
             return "failed: still running"
-    with _lock(path.parent.parent):
+    try:
+        with _lock(path.parent.parent):
+            _remove(path, rec)
+    except _state().Refused:
+        # a lock left by the process just ended (it is stale only after 120 s): the record is
+        # ended either way, and removed only while it still names that process
         _remove(path, rec)
     return "stopped"
 
@@ -472,8 +482,8 @@ class _Watch:
                     return False
                 self.rec["counters"]["record_writes"] += 1
                 st.write_atomic(self.path, json.dumps(self.rec, indent=1, sort_keys=True) + "\n")
-        except st.Refused:
-            pass   # the registry is busy: the next write carries this one
+        except (st.Refused, OSError):
+            pass   # the registry is busy, or the file held open: the next write carries this one
         return True
 
     def remove(self):
@@ -553,10 +563,11 @@ def _stop_signals(flag):
 
 
 def watch(home, repo, task, session, lanes=(), every=DEFAULT_EVERY_S, hours=DEFAULT_HOURS,
-          adopt=False, once=False, record_every=RECORD_EVERY_S, sources=None):
+          adopt=False, once=False, record_every=RECORD_EVERY_S, sources=None, emit=None):
     """One watch, as `watch` runs it: (exit code, the one line). `sources` are polled each poll.
-    The stop signals are caught before the record exists, so a stop that arrives while it is being
-    written still ends the watch through its clean exit."""
+    The stop signals are caught from before the record exists until after `emit(line)` ran (when
+    given), so a stop that crosses the watcher's own exit neither leaves its record nor kills it
+    before its line is out."""
     runner = _runner()
     stop = [0]
     old = _stop_signals(stop)
@@ -564,12 +575,15 @@ def watch(home, repo, task, session, lanes=(), every=DEFAULT_EVERY_S, hours=DEFA
         rec = register(home, repo, task, session, list(lanes), every, hours, adopt, runner)
         w = _Watch(home, rec, runner, record_every, stop)
         try:
-            return _loop(w, rec, sources, every, hours, once, record_every)
+            code, line = _loop(w, rec, sources, every, hours, once, record_every)
         finally:
             try:
                 w.remove()
             except OSError as e:   # never instead of the line: a record left is reclaimed later
                 print(f"WATCH cannot remove {w.path.as_posix()}: {e}", file=sys.stderr)
+        if emit is not None:
+            emit(line)
+        return code, line
     finally:
         for sig, handler in old.items():
             try:
@@ -688,9 +702,9 @@ def main(argv=None, sources=None):
         a = _parser().parse_args(argv)
         if a.cmd == "watch":
             _check_ids(a)
-            code, line = watch(lipok_home(), a.repo, a.task, a.session, a.lanes, a.every, a.hours,
-                               a.adopt, a.once, a.record_every, sources)
-            print(line, flush=True)
+            code, _ = watch(lipok_home(), a.repo, a.task, a.session, a.lanes, a.every, a.hours,
+                            a.adopt, a.once, a.record_every, sources,
+                            emit=lambda line: print(line, flush=True))
             return code
         if a.cmd == "list":
             items = list_watchers()
