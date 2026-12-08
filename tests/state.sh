@@ -2972,7 +2972,7 @@ elif check == "migrate-briefs":   # <fixture dir> <work dir>: a 1.1.0 task whose
     assert m._brief_lines("X: y\nITEMS: 1 Inline\n- [~] A\nB\n  c continues B\n\n- [x] D\nAREA: x\nE\n") == [
         (" ", "1 Inline"), ("~", "A"), (" ", "B"), ("x", "D")]
     assert m._brief_lines("no items here\n- [ ] A\n") == []
-    assert m._brief_lines("ITEMS: none\nNone\nA\nAREA:x\nB\n") == [(" ", "A")]
+    assert m._brief_lines("ITEMS: none\nNone\n-\nA\nAREA:x\nB\n") == [(" ", "A")]
     # an item line in capitals with a colon is no field: only the brief's own fields end the list
     assert m._brief_lines("ITEMS:\nCI: fix the gate\n- plain bullet\n- [ ] after\nPREVIOUS PR: #3\nX\n") == [
         (" ", "CI: fix the gate"), (" ", "plain bullet"), (" ", "after")]
@@ -2990,6 +2990,22 @@ elif check == "migrate-briefs":   # <fixture dir> <work dir>: a 1.1.0 task whose
         open(tj, "w", encoding="utf-8").write(json.dumps(data))
         refused("no plan", mig, home)
         assert m._volume_missing(data["plan"]) and not m._volume_missing(os.path.join(home, "GONE.md"))
+        assert m._volume_missing(os.path.join(mounts, "x", "..", "Nope", "PLAN.md"))   # normalised
+        # the volume there (a folder in it exists), the plan deleted: gone, from the briefs
+        os.makedirs(os.path.join(mounts, "Disk", "sub"), exist_ok=True)
+        data["plan"] = os.path.abspath(os.path.join(mounts, "Disk", "sub", "GONE.md")).replace("\\", "/")
+        open(tj, "w", encoding="utf-8").write(json.dumps(data))
+        assert not m._volume_missing(data["plan"])
+        mig(home)
+        # a mounted volume's own root (here Disk, taken for a mount point): its folder deleted is gone
+        disk = os.path.abspath(os.path.join(mounts, "Disk"))
+        real_ismount = m.os.path.ismount
+        m.os.path.ismount = lambda q: os.path.abspath(q) == disk or real_ismount(q)
+        try:
+            assert not m._volume_missing(os.path.join(disk, "plans", "PLAN.md"))
+        finally:
+            m.os.path.ismount = real_ismount
+        assert m._volume_missing(os.path.join(disk, "plans", "PLAN.md"))
     finally:
         m.MOUNT_PARENTS = saved_mp
     # a plan named with a trailing separator: its base name is the last part that is not empty

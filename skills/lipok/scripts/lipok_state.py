@@ -1952,13 +1952,16 @@ def _volume_missing(path):
     """True when absolute `path` may sit on a volume that is not there now: its root is missing (an
     unplugged drive, a share offline), or the nearest folder above it that exists is one of
     MOUNT_PARENTS or a folder in one of them (/media/<user>), so the missing part starts at a mount
-    point. Then a missing file is not known to be gone."""
-    p = pathlib.Path(path)
+    point. Then a missing file is not known to be gone. A nearest folder that is itself a mount
+    point (not the root) is a volume that is there: the plan is gone."""
+    p = pathlib.Path(os.path.normpath(path))
     if not pathlib.Path(p.anchor).is_dir():
         return True
     up = p.parent
     while not up.is_dir() and up != up.parent:
         up = up.parent
+    if up != pathlib.Path(up.anchor) and os.path.ismount(up):
+        return False
     near = up.as_posix().rstrip("/")
     return any(near == m or up.parent.as_posix().rstrip("/") == m for m in MOUNT_PARENTS)
 
@@ -1980,7 +1983,7 @@ def _brief_lines(text):
         m = ITEM_LINE_RE.fullmatch(line)
         mark, body = (m.group(2), m.group(3)) if m else (
             " ", "" if line[:1] in " \t" else BULLET_RE.sub("", line.strip(), count=1))
-        if body and body.lower() != "none":
+        if body and body.lower() != "none" and body != "-":
             out.append((mark, body))
     return out
 
