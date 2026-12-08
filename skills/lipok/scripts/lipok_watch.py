@@ -101,7 +101,8 @@ segments). Every watcher process of that session and task resumes it:
 Local sources - what `watch` polls (the command line always; watch(..., sources=None) polls
 nothing). One source over the task's lanes (--lanes, else every <task>/lanes/<N>/state.md): each
 poll stats the files below and reads one only when its size or time changed, a transcript only from
-where the last read ended (its path, size and offset are kept in the cursor); a lane that is quiet
+where the last read ended (its path, size and offset go to the cursor with each batch, each
+change of what is notified and each clean end); a lane that is quiet
 also has its lock holders and the hub ledger read (below). It starts no process on Windows or Linux
 (elsewhere lipok_runner's process_start asks `ps` for a lock's or a job's pid).
 Per lane, subject `lane<N>`, ref in brackets:
@@ -116,9 +117,9 @@ Per lane, subject `lane<N>`, ref in brackets:
     SESSION-QUIET [<stem>@<epoch>]  nothing written - the transcript or its subagents'
         (<stem>/subagents/*.jsonl) - for the profile's quiet_window_min (default 20), counted
         from the later of the last write and this watcher's start;
-    SESSION-GONE [<stem> | <folder>]  the transcript read before vanished and no file of its name
-        is in any project folder (one there is followed), or the folder has held no transcript
-        for 30 minutes.
+    SESSION-GONE [<stem> | <folder>]  the transcript read before vanished, the folder holds no
+        other and no file of its name is in any project folder (one there, or a newer one in the
+        folder, is followed), or the folder has held no transcript for 30 minutes.
 - The stall rule, `lipok.py stall-check`'s (the lane-state is the file state.md's `lane-state`
   names): STALL-LOOP [<item key>] (the lane-state's attempt past
   max_attempts above loop-ack, or past its planned attempts plus max_attempts - 1), STALL-QUIET
@@ -128,7 +129,8 @@ Per lane, subject `lane<N>`, ref in brackets:
   pr-status READY (a PR waiting on the merge).
 - Not quiet, not stalled: SESSION-QUIET (also nothing while the lane is idle) and STALL-QUIET are
   not reported while a live process is the reason - an executor's transcript (subagents/) written
-  within the quiet window; the lane-state's gate-run folder writing gate.txt within it; a lock
+  within the quiet window; while the lane-state names a gate run (gate-run), a
+  <chunk>/work/*/gate-*/gate.txt written within it; a lock
   under <LIPOK_HOME>/locks held for `<repo>:<task>/L<N>/...` whose lock run or command is alive by
   pid and start time (lipok_hub.why_lock); a hub ledger job whose pid is alive (lipok_hub.
   ledger_view) and whose output lies in the lane's chunk folder.
@@ -139,9 +141,11 @@ Per lane, subject `lane<N>`, ref in brackets:
   when the change is first seen - while state.md holds nothing that line leaves: for READY and
   CHUNK_DONE a progress-line from 2 minutes before the change on, pr-status READY or REDIRECTED
   for the lane-state's PR, chunk-status DONE or DROPPED; for DECISION and BLOCKED an open
-  decision wait. A last-line alone (ALIVE, LANE) answers nothing. A line the Manager stamped is
-  never announced; one whose stamp state.md cannot tell apart from a later progress line (a PLAN
-  or MERGED stamped after it) is taken as stamped.
+  decision wait or a chunk-status of the same name. A last-line alone (ALIVE, LANE) answers
+  nothing. A line once answered stays answered while the lane shows the same line and key (an
+  ANSWERED that closes the wait does not bring it back). A line whose stamp state.md cannot tell
+  apart from a later one (a PLAN or MERGED after it, a READY sent again for the same key and PR)
+  is taken as stamped.
 
 Events one poll finds wait COALESCE_S (5 s) for others, then go out in one batch; a state already
 notified is not notified again while it stands (the cursor's pairs); a state that stops being
@@ -1250,14 +1254,18 @@ class LocalSource:
         p = self.home / "projects" / self.repo.replace("/", "-") / "project.json"
         try:
             st = os.stat(p)
-        except OSError:
+        except FileNotFoundError:
             return {}
+        except OSError:   # held by a writer this poll: the last profile read, read again next poll
+            return self._prof[1] if getattr(self, "_prof", None) else {}
         sig = (st.st_size, st.st_mtime_ns)
         if getattr(self, "_prof", None) and self._prof[0] == sig:
             return self._prof[1]
         try:
-            d = json.loads(p.read_text(encoding="utf-8-sig"))
-        except (OSError, ValueError):
+            d = json.loads(_retry(lambda: p.read_text(encoding="utf-8-sig")))
+        except OSError:
+            return self._prof[1] if getattr(self, "_prof", None) else {}   # read again next poll
+        except ValueError:
             d = {}
         d = d if isinstance(d, dict) else {}
         self._prof = (sig, d)
@@ -1303,9 +1311,15 @@ class LocalSource:
             events.append((subject,) + session)
         # A quiet session counted its executors' writes already; a quiet stall counts them here.
         quiet = session is not None and session[0] == "SESSION-QUIET"
-        if quiet and not idle and not self._busy(n, f, g, now, quiet_s, executor=False):
+        busy = []   # the live reason, read at most once per lane and poll
+
+        def live():
+            if not busy:
+                busy.append(self._busy(n, f, g, now, quiet_s))
+            return busy[0]
+        if quiet and not idle and not live():
             events.append((subject,) + session)
-        if stall[0] == "QUIET" and not self._busy(n, f, g, now, quiet_s, executor=True):
+        if stall[0] == "QUIET" and not self._executor(n, now, quiet_s) and not live():
             events.append((subject, "STALL-QUIET", stall[1]))
         events += [(subject,) + u for u in self._unseen(n, f, g, ls_path, now)]
         return events
@@ -1473,23 +1487,41 @@ class LocalSource:
         rec["size"], rec["mtime_ns"] = size, st.st_mtime_ns
 
     # the live reasons a quiet lane is not stalled
-    def _busy(self, n, f, g, now, quiet_s, executor):
-        """The first live reason the lane is working though nothing it writes moved, or "" (one
-        of: an executor transcript written within the quiet window - only with `executor` - the
-        lane's gate run writing its output, a lock of the lane held by a live process, a hub job
-        of the lane running)."""
-        chunk = f.get("chunk", "none")
+    def _executor(self, n, now, quiet_s):
+        """True when one of the worker's subagent (executor) transcripts was written within the
+        quiet window."""
         tr = self.state["transcripts"].get(str(n))
-        if executor and isinstance(tr, dict) and tr.get("path"):
+        if isinstance(tr, dict) and tr.get("path"):
             _sub, sub_t = _newest(pathlib.Path(tr["path"]).with_suffix("") / "subagents")
-            if sub_t is not None and now - sub_t < quiet_s:
-                return "executor"
-        if g is not None and not _none(g.get("gate-run")):
+            return sub_t is not None and now - sub_t < quiet_s
+        return False
+
+    def _busy(self, n, f, g, now, quiet_s):
+        """The first live reason other than an executor the lane is working though nothing it
+        writes moved, or "": its gate run writing output, a lock of the lane held by a live
+        process, a hub job of the lane running."""
+        chunk = f.get("chunk", "none")
+        if not _none(chunk) and g is not None and not _none(g.get("gate-run")):
+            # gate-run names the worker's background task; the run writes <work>/<slug>/gate-<pr>/
+            # gate.txt under the chunk's folder (references/worker.md, "To READY")
+            work = self.tdir / "chunks" / chunk / "work"
             try:
-                if now - os.stat(pathlib.Path(g["gate-run"]) / "gate.txt").st_mtime < quiet_s:
-                    return "gate-run"
+                with os.scandir(work) as slugs:
+                    dirs = [d.path for d in slugs if d.is_dir()]
             except OSError:
-                pass
+                dirs = []
+            for d in dirs:
+                try:
+                    with os.scandir(d) as it:
+                        outs = [e.path for e in it if e.name.startswith("gate-") and e.is_dir()]
+                except OSError:
+                    continue   # gone mid-scan: the other slugs are still read
+                for o in outs:
+                    try:
+                        if now - os.stat(os.path.join(o, "gate.txt")).st_mtime < quiet_s:
+                            return "gate-run"
+                    except OSError:
+                        pass
         if self._lock_live(n):
             return "lock"
         if not _none(chunk) and self._hub_live(chunk):
@@ -1578,7 +1610,10 @@ class LocalSource:
             except OSError:
                 since = now
             rec = lines[key] = {"kind": kind, "ref": ref, "since": since}
+        if rec.get("seen") is True:
+            return []   # answered once: an ANSWERED that closed the wait does not make it unseen
         if self._seen(kind, f, g, rec["since"]):
+            rec["seen"] = True
             return []
         if now - rec["since"] < self.w["unseen"]:
             return []
@@ -1589,7 +1624,7 @@ class LocalSource:
         leaves for that line only: for READY and CHUNK_DONE a progress-line from the change on (less
         SEEN_SLACK_S; ALIVE and LANE stamp only last-line, so they answer nothing), pr-status READY
         or REDIRECTED for the lane-state's PR, chunk-status DONE or DROPPED; for DECISION and
-        BLOCKED an open decision wait."""
+        BLOCKED an open decision wait or a chunk-status of the same name."""
         if kind in ("READY", "CHUNK_DONE"):
             pl = f.get("progress-line", "none")
             stamp = None if _none(pl) else parse_stamp(pl)
@@ -1599,7 +1634,7 @@ class LocalSource:
             return f.get("pr-status") in ("READY", "REDIRECTED") and g is not None and \
                 not _none(f.get("pr")) and f.get("pr") == g.get("pr")
         if kind in ("DECISION", "BLOCKED"):
-            return f.get("wait-kind") == "decision"
+            return f.get("wait-kind") == "decision" or f.get("chunk-status") == kind
         return f.get("chunk-status") in ("DONE", "DROPPED")
 
 

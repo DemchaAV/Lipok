@@ -935,8 +935,14 @@ scene exec-live; lane 1 worker-dir=wk1 progress-line=ago:11000; lstate; lx trans
 t local-executor-live 0 "WATCH END once" -- lw -- --once
 scene exec-old; lane 1 worker-dir=wk1 progress-line=ago:11000; lstate; lx transcript "$PJ/wk1" normal s1 >/dev/null; lx transcript "$PJ/wk1/s1/subagents" normal agent-a 3000 >/dev/null
 t local-executor-old 0 "WATCH 0 lane1:STALL-QUIET 20*Z" -- lw -- --once
-scene gate-live; lane 1 progress-line=ago:11000; lstate "gate-run=$TD/chunks/K1/work/x/gate-7"; mkdir -p "$TD/chunks/K1/work/x/gate-7"; echo run > "$TD/chunks/K1/work/x/gate-7/gate.txt"
+# gate-run holds the worker's background task id; the run writes <work>/<slug>/gate-<pr>/gate.txt
+scene gate-none; lane 1 progress-line=ago:11000; lstate; mkdir -p "$TD/chunks/K1/work/x/gate-7"; echo run > "$TD/chunks/K1/work/x/gate-7/gate.txt"
+t local-gate-none 0 "WATCH 0 lane1:STALL-QUIET 20*Z" -- lw -- --once
+scene gate-live; lane 1 progress-line=ago:11000; lstate gate-run=b1x2y3z4; mkdir -p "$TD/chunks/K1/work/x/gate-7"; echo run > "$TD/chunks/K1/work/x/gate-7/gate.txt"
 t local-gate-live 0 "WATCH END once" -- lw -- --once
+# a gate run writing under another chunk's work folder is not this lane's
+scene gate-other; lane 1 progress-line=ago:11000; lstate gate-run=b1x2y3z4; mkdir -p "$TD/chunks/K1/work/x" "$TD/chunks/K2/work/x/gate-7"; echo run > "$TD/chunks/K2/work/x/gate-7/gate.txt"
+t local-gate-other-chunk 0 "WATCH 0 lane1:STALL-QUIET 20*Z" -- lw -- --once
 lx age "$TD/chunks/K1/work/x/gate-7/gate.txt" 3000
 t local-gate-old 0 "WATCH 0 lane1:STALL-QUIET 20*Z" -- lw -- --once
 
@@ -959,6 +965,17 @@ scene decision; lane 1 last-line=ago:3000; lstate status=DECISION
 t local-unseen-decision 0 "WATCH 0 lane1:UNSEEN-DECISION t1/L1/K1/x#1" -- lw "${U0[@]}" -- --once
 scene decision-seen; lane 1 last-line=ago:3000 wait-kind=decision wait-since=ago:3000; lstate status=DECISION
 t local-decision-waiting 0 "WATCH END once" -- lw "${U0[@]}" -- --once
+# the Manager answers (ANSWERED closes the wait, chunk WORKING) before the report is rewritten
+lane 1 last-line=ago:10 wait-kind=none wait-since=none
+t local-decision-answered 0 "WATCH END once" -- lw "${U0[@]}" -- --once
+# a stamped BLOCKED while a merge wait is open: the Manager's chunk-status answers it
+scene blocked-merge; lane 1 chunk-status=BLOCKED wait-kind=merge wait-since=ago:3000; lstate; lx report "$TD/chunks/K1/reports/x.md" BLOCKED "t1/L1/K1/x#1"
+t local-blocked-merge-wait 0 "WATCH END once" -- lw "${U0[@]}" -- --once
+# chunk-status answers the line of its own name only
+scene decision-chunk; lane 1 chunk-status=DECISION wait-kind=merge wait-since=ago:3000; lstate status=DECISION
+t local-decision-chunk-status 0 "WATCH END once" -- lw "${U0[@]}" -- --once
+scene blocked-other-status; lane 1 chunk-status=DECISION wait-kind=merge wait-since=ago:3000; lstate status=BLOCKED
+t local-blocked-other-status 0 "WATCH 0 lane1:UNSEEN-BLOCKED t1/L1/K1/x#1" -- lw "${U0[@]}" -- --once
 scene blocked-report; lane 1 last-line=ago:3000; lstate; lx report "$TD/chunks/K1/reports/x.md" BLOCKED "t1/L1/K1/x#1"
 t local-unseen-blocked-report 0 "WATCH 0 lane1:UNSEEN-BLOCKED t1/L1/K1/x#1" -- lw "${U0[@]}" -- --once
 scene report-old; lane 1 last-line=ago:3000; lstate; lx report "$TD/chunks/K1/reports/x.md" BLOCKED "t1/L1/K1/x#0"
