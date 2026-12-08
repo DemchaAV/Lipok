@@ -118,7 +118,7 @@ any of the five item fields of the rule below may ride on any item event.
 |---|---|---|---|---|
 | `task.created` | a task is created | `title` | — | history |
 | `task.closed` | a task is closed | — | — | history |
-| `plan.imported` | a plan's import is complete (after its items' `item.added` lines) | `items`, `source` (null when `items` is 0) | — | sets `imported_at` |
+| `plan.imported` | a plan's import is complete (after its items' `item.added` lines) | `items`, `source` (null when `items` is 0) | `synthesized` | sets `imported_at`; the ids in `synthesized` get a derived status (Synthesized parents) |
 | `item.added` | an item gets its id | **`id`**, **`title`**; `source` when an import writes it | `parent`, `deps`, `chunk`, `lane`, `owner` | adds the item, `pending` |
 | `item.moved` | an item changes chunk or lane | **`id`**, `chunk` or `lane` | the other, `owner` | status unchanged |
 | `item.edited` | an item's title or deps change after `item.added` | **`id`**, **`title` or `deps`** | the other | sets the `title` and the `deps` it carries (deps sorted, no repeats); status unchanged |
@@ -236,19 +236,72 @@ headings. An item is a line `- [m] text` (`*` and `+` too, indented
 for a sub-item) with `m` one of ` `, `~`, `>`, `x` (or `X`); any other line is passed over. A
 text that starts with a number followed by `.`, `)` or `:`, or with a dot inside (`1. A`,
 `2) B`, `3.2 C`), keeps that number as its id and leaves it out of the title; its parent is the
-id without its last part, which must be an item above it. Every other item gets the next free id
-under the item it is indented under, in file order: with no numbers `1`, `2`, `3`, and `3.1`,
-`3.2` under `3`; after `5` the next is `6`. A duplicate id, a numbered sub-item whose parent is
-not above it, an empty title, a missing section, or a line too long for the log is refused
-(`bad checklist`, `too long`) and nothing is written; so is a title that only looks like a
-numbered id (`3.5 inch drive` with no item `3` above it), and sub-items numbered again from 1
-under a numbered item (`1. Stage` with `1. step` under it: `id 1 twice`): they are refused,
-never guessed. A heading may be indented up to three spaces, as in CommonMark. After
+id without its last part. When that parent is not an item above it (`1.1` with no item `1`;
+`2.3.1` with no `2.3`, or no `2` either), the import makes up each missing ancestor just above
+that line, as if a line with its number stood there (Synthesized parents, below). Every other
+item gets the next free id under the item it is indented under, in file order, made-up parents
+counted: with no numbers `1`, `2`, `3`, and `3.1`, `3.2` under `3`; after `5` the next is `6`.
+A duplicate id (a made-up parent's included: a line `1.` below a `1.1` that had no `1` above it,
+`id 1 twice (made up above as the parent of 1.1)`), an empty title, a missing section, or a line
+too long for the log is refused (`bad checklist`, `too long`) and nothing is written; so are
+sub-items numbered again from 1 under a numbered item (`1. Stage` with `1. step` under it:
+`id 1 twice`), and the same number on two lines (a version written as `2.5.5 — …` twice): they
+are refused, never guessed. A number with a zero part (`2.6.0`, `0.1`) or a letter after it
+(`3.2a`) is not an id: the line is an unnumbered item, title and all. A heading may be indented
+up to three spaces, as in CommonMark. After
 all the import's `item.added` lines (so a finished parent still takes its children), a mark
 other than `[ ]` gives its item **one** migrated status event, in file order, as a migration
 writes it (below):
 `[~]` `item.handed_out`, `[>]` `item.ready`, `[x]` `item.merged`, each carrying the `source` and
 nothing it cannot know (no chunk, lane, PR or sha).
+
+**Synthesized parents.** A parent the checklist does not have (above) is an item like any
+other in `plan.json` — the same twelve keys, its own `item.added` with the import's `source` —
+with three differences:
+
+- **Its title** is the text of the nearest heading of level 3 to 6 above the line that needed it
+  inside the Progress section (trimmed, a closing run of `#` left out; not one in a fenced code
+  block), else `Group <id>` (`Group 2.5`). Every ancestor made up for one line gets the same
+  heading (`Group 2` and `Group 2.5` when there is none).
+- **It is named in the import's `plan.imported`**: `synthesized`, the made-up ids in file order
+  (a non-empty list of distinct ids; absent when the import made none up, so a checklist that
+  has every parent imports byte for byte as it did before this rule). It gets no status event of
+  its own (no mark is read for it), and `parse_checklist` gives it as
+  `{"id", "title", "mark": " ", "line": null, "synthesized": true}`: it is not a line of the
+  checklist, and a renderer passes it over.
+- **Its status is derived, never set**: replay computes it from its children's statuses (all of
+  them, made-up children included), the first rule that holds: every child `dropped` →
+  `dropped`; every child `merged` or `dropped` → `merged`; every child that is not final `ready`
+  → `ready`; a child `working`, `ready`, `blocked`, `decision` or `merged` → `working`; a child
+  `handed_out` → `handed_out`; else `pending`. Replay applies it when the `plan.imported` that
+  names the id is applied (the deepest first) and again, for each made-up parent above it, after
+  every item event (`item.*`, `pr.merged` with an `id`) on a child or on the parent itself, so the
+  snapshot stays a pure function of the log and an offset read gives what a full one does. An
+  event on the made-up id in the log (a hand edit) applies its fields, and the status stays the
+  derived one. Ids a `plan.imported` names that are not items, a `synthesized` that is not a
+  non-empty list of distinct ids, or one of another task mark nothing.
+- **The writer refuses every item event on it** (`synthesized`): `set_status`, and `emit` of
+  `item.*` or `pr.merged` with its id, `item.edited` and `item.moved` included. `add` under it is
+  allowed while it is not final (its children decide its status, so a new pending child takes a
+  `ready` or `merged`-bound parent back to `working`), and refused once it is (`final parent`); a
+  `deps` naming it is allowed (a derived `merged` satisfies it), and an `item.dropped` of a child
+  that would take it to `dropped` while a live item has it in `deps` is refused
+  (`has dependents`), as dropping it would be. Its title and deps are not edited either
+  (`item.edited` is refused like the rest). The set is kept in the
+  snapshot's `writer.synthesized`, so a writer going on from the offset knows it.
+
+The rule adds a field (`synthesized`) and changes no replay of a log that lacks it, so
+`REPLAY_RULES` stays 1: a snapshot an older engine built of such a log is still exact. A log
+that holds the field is not: an older engine neither derives nor keeps `writer.synthesized`, so
+one write of its leaves a snapshot that this engine goes on from as if nothing were made up
+(`rebuild` repairs it). Do not mix engines on one task.
+
+**Made-up parents do not regroup lines.** Only a missing number is made up; a line that has an
+id keeps it. So in a checklist whose first line is unnumbered (`0.1 Setup` under `### Stage 0`:
+a zero part, so the next free id, `1`), the `1.1` lines below a `### Stage 1` heading are
+sub-items of that line, not of a made-up `Stage 1` (and `add` under it is refused once it is
+merged); an unnumbered line between numbered groups (`3.2a`) takes the next free top-level id,
+which a later `N.1` then uses as its parent.
 
 **Rendering marks back** (the checklist as a projection of `plan.json`) needs no more than this:
 the import's `item.added` lines record each id with its title and `source`, and `parse_checklist`
@@ -280,7 +333,8 @@ titles), the writer stops with an error (`unfinished import`, `source changed`) 
 nothing, for a person to decide. History events need no import and do not trigger one.
 
 **Migration** is that import for a task that ran before its log existed: for each item, in id
-order (a parent before its children), its `item.added` and, when it is past `pending`, **one**
+order (a parent before its children), its `item.added` and, when it is past `pending` and not a
+made-up parent (Synthesized parents: its `item.added` only, and `plan.imported` names it), **one**
 status event that takes it straight to the status it has (`item.handed_out`, `item.started`,
 `item.ready`, `item.merged`, `item.blocked`, `item.decision` or `item.dropped`), one
 `chunk.handed_out` or `chunk.done` for each chunk it knows of, then `plan.imported` — all with
@@ -310,7 +364,7 @@ mark migrated items, and a reader that needs to tell reads the log.
 | `lanes/<N>/state.md` `worker`, `paused` | `lane.deployed` for a lane with a worker; `lane.paused` for `paused: yes` |
 | `lanes/<N>/state.md` `booked` | a ready item (checklist or chunk line) whose PR is booked is merged (the PR was booked before its mark was set; its merge commit unknown); `pr.merged` (`pr`, no `id`) for each booked PR no merged item carries |
 | `task.json` `status: closed` | `task.closed` |
-| — | `plan.imported` (`items` all the items above, `source` the plan's base name, null with no items) |
+| — | `plan.imported` (`items` all the items above, `source` the plan's base name, null with no items; `synthesized` the made-up parents of the checklist and of chunk plans, in id order, when there are any) |
 
 Every record carries `migrated: true` and the key `migrate:<event>:<what>` — the item id, the
 chunk, the lane, the PR number or the task (`migrate:item.merged:2.3`,
@@ -324,7 +378,9 @@ commit of a line that names none or several, an item dropped that is not its lan
 one (1.1.0 marks it in prose; its checkbox mark is read), and a chunk dropped (its
 `chunk.handed_out` only: there is no event for a dropped chunk). Sub-items of a chunk whose brief names several items (or none) are
 not written: such a chunk has no one parent for them; their merged PRs are its `pr.merged`
-history. A chunk's lines do not belong to a checklist the plan renders (their `source` is
+history, and they are not migrated as items. A brief that names a made-up parent gives it no
+chunk or lane (it has no events of its own), and a chunk's `plan.md` may have made-up parents
+too: they are sub-items under the brief's one item, like its lines. A chunk's lines do not belong to a checklist the plan renders (their `source` is
 `plan.md`).
 
 **Once only.** A log that holds the migration's `plan.imported` (its key) is migrated:
@@ -449,7 +505,8 @@ avoid reading the whole log goes on from the snapshot instead (From the offset, 
   `item.decision`, after their last `item.handed_out` (the `item.answered` rule), in id order;
   `unfinished_import`, `{id, title, source}` of each `item.added` with a source after the last
   `plan.imported` (An unfinished import); `imported_source`, the `source` of the first
-  `plan.imported` that has one (null when none: `already imported`). Records of another task
+  `plan.imported` that has one (null when none: `already imported`); `synthesized`, only when
+  there is one, the made-up parents in id order (Synthesized parents). Records of another task
   count in none of them.
 - **Still schema 1.** `keys`, `log` and `writer` were added after the first version of this
   page, and `log.base` with segments; a reader that predates them ignores them, as it ignores any field it does not know. Like
@@ -773,7 +830,8 @@ state is wired in.
 | `current_plan(repo, task, home=None)` | `(plan, "snapshot")` when `plan.json` is current (nothing after its offset but a torn line), else `(plan, "replayed")`: the records after the offset applied in memory, or the whole log replayed (From the offset); takes no lock, writes nothing |
 | `bump_plan_version(repo, task, home=None)` | `task.json`'s `plan_version` + 1 under its lock, every other key and their order kept; `None` when there is no `task.json`; `bad task.json` when it is not a JSON object |
 | `make_record(task, event, session=None, role="user", **fields)` | the record, checked against the vocabulary only (no state) |
-| `parse_checklist(text)` | `[{"id", "title", "mark", "line"}]`, as an import reads it |
+| `parse_checklist(text)` | `[{"id", "title", "mark", "line"}]`, as an import reads it; a made-up parent also has `"synthesized": true` and `"line": null` |
+| `derived_status(statuses)` | a made-up parent's status from its children's (Synthesized parents) |
 | `file_lock(path, timeout=30)`, `write_atomic(path, text)`, `now()` | as `lipok.py`'s |
 | `Refused` | the exception of every refusal: `.reason`, `.detail` |
 
@@ -797,6 +855,7 @@ lock. Every refusal is a `Refused` with one of these reasons, and nothing is app
 | `not started` | `item.answered` for an item handed out and not started since (answer it with `item.handed_out`) |
 | `has dependents` | `item.dropped` while a live item has it as parent or dep |
 | `not next id`, `id taken` | `item.added` with an id that is not the next free one, or one already added (a dropped one included) |
+| `synthesized` | any item event on a parent an import made up (its status is derived from its children) |
 | `final parent`, `dep dropped`, `cycle` | the `item.added` and `item.edited` rules |
 | `bad checklist`, `no plan`, `too long` | a checklist an import cannot read, or one `task.json` names by a relative path or that is gone; a record over 4096 bytes |
 | `already imported`, `unfinished import`, `source changed`, `needs migration` | the import and migration rules (`source changed` also for a migration re-run on files that moved its items) |

@@ -450,6 +450,22 @@ def _opt(ev, key, check):
     return (True, v) if check(v) else (False, None)
 
 
+def derived_status(statuses):
+    """The status of a synthesized item (one an import made up as the parent of numbered
+    sub-items, docs/state/schema.md "Synthesized parents") from its children's `statuses` (not
+    empty), the first rule that holds: every child dropped -> dropped; every child merged or
+    dropped -> merged; every child that is not final ready -> ready; a child working, ready,
+    blocked, decision or merged -> working; a child handed_out -> handed_out; else pending."""
+    live = [s for s in statuses if s not in ("merged", "dropped")]
+    if not live:
+        return "merged" if "merged" in statuses else "dropped"
+    if all(s == "ready" for s in live):
+        return "ready"
+    if any(s in ("working", "ready", "blocked", "decision", "merged") for s in statuses):
+        return "working"
+    return "handed_out" if "handed_out" in statuses else "pending"
+
+
 def new_plan(task=None):
     return {"schema": SCHEMA, "task": task, "imported_at": None, "items": {}, "chunks": {},
             "events": 0, "applied": 0, "ignored": 0, "unknown": 0}
@@ -537,7 +553,11 @@ class _State:
                   item.decision) after their last item.handed_out (item.answered);
       unfinished  {id, title, source} of each item.added with a source after the last
                   plan.imported (an import a crash cut short);
-      imported_source  the source of the first plan.imported with one (import_plan refuses then).
+      imported_source  the source of the first plan.imported with one (import_plan refuses then);
+      synthesized the ids a plan.imported names in its `synthesized` (parents an import made up
+                  for numbered sub-items whose parent the checklist does not have): replay
+                  derives their status from their children (derived_status), never from an
+                  event, and the writer refuses every item event on them.
     `log` is the position in the log file the state was read to (None for records alone)."""
 
     def __init__(self, task):
@@ -546,6 +566,7 @@ class _State:
         self.items = self.plan["items"]
         self.keys, self.attempts, self.started = set(), {}, set()
         self.unfinished, self.imported_source = [], None
+        self.synthesized = set()
         self.log = None
         self.from_snapshot, self.tail_records, self.snapshot_offset = False, 0, None
         self.read_end = None   # the byte of the whole log the read ended at (_load_state)
@@ -562,11 +583,19 @@ class _State:
             self.unfinished = []
             if self.imported_source is None and rec.get("source") is not None:
                 self.imported_source = rec["source"]
+            marked = [i for i in rec.get("synthesized") or () if _id(i) and i in self.items] \
+                if _synth(rec.get("synthesized")) else []
+            self.synthesized.update(marked)
+            for i in sorted(marked, key=lambda i: (-i.count("."), id_key(i))):   # deepest first
+                self.derive(i)
         elif name == "item.added" and rec.get("source") is not None:
             self.unfinished.append({"id": item_id, "title": rec.get("title"),
                                     "source": rec.get("source")})
         if not _id(item_id):
             return
+        if self.synthesized and item_id in self.items and (
+                name.startswith("item.") or name == "pr.merged"):
+            self.derive(item_id if item_id in self.synthesized else self.items[item_id]["parent"])
         if name == "item.handed_out":
             self.started.discard(item_id)
         elif name == "item.started":
@@ -574,6 +603,15 @@ class _State:
             self.attempts[item_id] = self.attempts.get(item_id, 0) + 1
         elif rec.get("migrated") is True and name in ("item.ready", "item.blocked", "item.decision"):
             self.started.add(item_id)
+
+    def derive(self, item_id):
+        """Set the status of the synthesized item `item_id` (None: nothing) from its children's
+        (derived_status), then of each synthesized parent above it."""
+        while item_id is not None and item_id in self.synthesized:
+            kids = [i["status"] for i in self.items.values() if i["parent"] == item_id]
+            if kids:
+                self.items[item_id]["status"] = derived_status(kids)
+            item_id = self.items[item_id]["parent"]
 
     def next_id(self, parent):
         """The next free id under `parent` (None: the top level): one past the highest last part
@@ -607,6 +645,8 @@ class _State:
                           "started": sorted(self.started, key=id_key),
                           "unfinished_import": [dict(u) for u in self.unfinished],
                           "imported_source": self.imported_source}
+        if self.synthesized:   # absent when none, so a plan without one is as it always was
+            plan["writer"]["synthesized"] = sorted(self.synthesized, key=id_key)
         return plan
 
     @classmethod
@@ -653,7 +693,11 @@ class _State:
                     or not isinstance(unf, list) or not all(
                         isinstance(u, dict) and set(u) == {"id", "title", "source"} for u in unf)):
                 return None
+            syn = w.get("synthesized", [])
+            if "synthesized" in w and (not _synth(syn) or not all(i in st.items for i in syn)):
+                return None
             st.attempts, st.started, st.unfinished = dict(att), set(started), list(unf)
+            st.synthesized = set(syn)
             st.imported_source = w["imported_source"]
             st.log = dict(log)
             return st
@@ -973,13 +1017,18 @@ def _count(v):
     return type(v) is int and v >= 0
 
 
+def _synth(v):
+    """plan.imported's `synthesized`: a non-empty list of distinct ids."""
+    return isinstance(v, list) and bool(v) and all(_id(i) for i in v) and len(set(v)) == len(v)
+
+
 # Every field an event may carry besides the common ones, with its check (docs/state/schema.md,
 # "Events"). A field not named here is refused: a new one is added to the schema first.
 FIELDS = {
     "id": _id, "parent": _id, "title": _title, "deps": _deps, "chunk": _str,
     "lane": lambda v: _lane(v) is not None, "owner": _str, "pr": _pr, "sha": _str,
     "verdict": _str, "attempt": _pr, "source": _source, "items": _count, "sid": _str,
-    "migrated": lambda v: v is True, "key": _key,
+    "migrated": lambda v: v is True, "key": _key, "synthesized": _synth,
 }
 # The writer's required fields per event (the vocabulary's Required column); ONE_OF: at least one.
 REQUIRED = {
@@ -1005,7 +1054,7 @@ for _name in ALLOWED:
         ALLOWED[_name] |= set(_ITEM_FIELDS)
 ALLOWED["item.added"] |= {"parent", "deps", "source"}
 ALLOWED["item.edited"] |= {"title", "deps"}
-ALLOWED["plan.imported"] |= {"source"}
+ALLOWED["plan.imported"] |= {"source", "synthesized"}
 ALLOWED["chunk.done"] |= {"lane"}
 ALLOWED["session.registered"] |= {"lane"}
 for _name in ("gate.passed", "gate.failed"):
@@ -1113,6 +1162,9 @@ def _check(state, rec, imported=False):
     if not (name.startswith("item.") or (name == "pr.merged" and "id" in rec)):
         return
     item_id = rec["id"]
+    if item_id in state.synthesized:
+        raise Refused("synthesized", f"{item_id}: an import made it up as a parent; its status is "
+                                     f"derived from its children")
     if name == "item.added":
         parent = item_id.rpartition(".")[0] or None
         if rec.get("parent") not in (None, parent):
@@ -1146,6 +1198,18 @@ def _check(state, rec, imported=False):
                       key=id_key)
         if live:
             raise Refused("has dependents", f"{item_id} is the parent or a dep of {live[0]}")
+        # a made-up parent this drop would take to dropped is held to the same rule
+        status, cur = {item_id: "dropped"}, items[item_id]["parent"]
+        while cur in state.synthesized:
+            kids = [status.get(i["id"], i["status"]) for i in items.values() if i["parent"] == cur]
+            status[cur] = derived_status(kids)
+            if status[cur] != "dropped":
+                break
+            deps = sorted((i["id"] for i in items.values() if i["status"] not in FINAL
+                           and i["id"] not in status and cur in i["deps"]), key=id_key)
+            if deps:
+                raise Refused("has dependents", f"dropping {item_id} drops {cur}, a dep of {deps[0]}")
+            cur = items[cur]["parent"]
     elif name == "item.edited" and "deps" in rec:
         _check_deps(state, item_id, rec["deps"])
 
@@ -1446,7 +1510,9 @@ class _Ctx:
                 self.put(make_record(self.task, event, session, role, id=e["id"],
                                      migrated=True, source=source), imported=True)
         self.put(make_record(self.task, "plan.imported", session, role, items=len(entries),
-                             source=source if entries else None), imported=True)
+                             source=source if entries else None,
+                             synthesized=[e["id"] for e in entries if e.get("synthesized")] or None),
+                 imported=True)
 
 
 # ---------------------------------------------------------------- write: the API
@@ -1527,6 +1593,8 @@ def _fences(lines):
 END_RE = re.compile(r"[ ]{0,3}#{1,2}(?:[ \t]|$)")
 ITEM_LINE_RE = re.compile(r"([ \t]*)[-*+][ \t]+\[([ ~>xX])\][ \t]+(.*?)[ \t]*")
 NUMBER_RE = re.compile(r"([1-9][0-9]*(?:\.[1-9][0-9]*)*)([.):])?[ \t]+(\S.*)")
+SUB_HEADING_RE = re.compile(r"[ ]{0,3}#{3,6}(?:[ \t]+(.*?))?[ \t]*")   # inside the section
+CLOSING_RE = re.compile(r"(?:^|[ \t]+)#+$")   # an ATX heading's optional closing sequence
 
 
 def _progress_start(lines):
@@ -1544,22 +1612,33 @@ def parse_checklist(text):
     "+" too) with m one of " ", "~", ">", "x" (or "X"); other lines are passed over. A text that
     starts with a number followed by ".", ")" or ":", or with a dot inside ("1. A", "2) B",
     "3.2 C"), keeps the number as its id and leaves it out of the title; its parent is the id
-    without its last part, which must be an item above it. Any other item gets the next free id
-    under the item it is indented under, so with no numbers: 1, 2, 3, then 3.1, 3.2 under 3.
+    without its last part. Any other item gets the next free id under the item it is indented
+    under, so with no numbers: 1, 2, 3, then 3.1, 3.2 under 3.
+    A numbered sub-item whose parent is not above it ("1.1" with no item 1; "2.3.1" with no 2.3,
+    or no 2 either) gets each missing ancestor made up just above it, as if its line stood there:
+    an entry {"id", "title", "mark": " ", "line": None, "synthesized": True}, titled with the
+    nearest heading of level 3 to 6 above it inside the section (its text trimmed, a closing run
+    of "#" left out), else "Group <id>". Its status is derived from its children (replay), and
+    it is not a line of the checklist. A checklist that has every parent gives what it gave
+    before this rule: no entry has "synthesized".
     The heading is matched in any case; lines inside a fenced code block (``` or ~~~, closed by
-    the same character) are neither items nor headings. A title that starts like a numbered id
-    ("3.5 inch drive" with no item 3 above it) is refused, not read as a title. Refused("bad checklist") for no section, a duplicate id, a
-    numbered sub-item whose parent is not above it, or an empty title."""
+    the same character) are neither items nor headings. Refused("bad checklist") for no
+    section, a duplicate id (a made-up parent included: "1.1" above a line "1"), or an empty
+    title."""
     lines = text.split("\n")
     start = _progress_start(lines)
     if start is None:
         raise Refused("bad checklist", "no '## Progress' section")
-    entries, stack, ids = [], [], set()
+    entries, stack, ids, made, heading = [], [], set(), {}, None
     for n, line, fenced in _fences(lines):
         if n <= start or fenced:
             continue
         if END_RE.match(line):
             break
+        h = SUB_HEADING_RE.fullmatch(line)
+        if h:
+            heading = CLOSING_RE.sub("", h.group(1) or "").strip() or None
+            continue
         m = ITEM_LINE_RE.fullmatch(line)
         if not m:
             continue
@@ -1570,9 +1649,14 @@ def parse_checklist(text):
         num = NUMBER_RE.fullmatch(body)
         if num and (num.group(2) or "." in num.group(1)):
             item_id, title = num.group(1), num.group(3).strip()
-            parent = item_id.rpartition(".")[0] or None
-            if parent is not None and parent not in ids:
-                raise Refused("bad checklist", f"line {n + 1}: {item_id} has no item {parent} above it")
+            parts = item_id.split(".")
+            for k in range(1, len(parts)):   # each missing ancestor, the outermost first
+                anc = ".".join(parts[:k])
+                if anc not in ids:
+                    ids.add(anc)
+                    made[anc] = item_id
+                    entries.append({"id": anc, "title": heading or f"Group {anc}", "mark": " ",
+                                    "line": None, "synthesized": True})
         else:
             parent = stack[-1][1] if stack else None
             prefix = f"{parent}." if parent else ""
@@ -1584,7 +1668,8 @@ def parse_checklist(text):
         if "\r" in title:
             raise Refused("bad checklist", f"line {n + 1}: a carriage return inside the line")
         if item_id in ids:
-            raise Refused("bad checklist", f"line {n + 1}: id {item_id} twice")
+            raise Refused("bad checklist", f"line {n + 1}: id {item_id} twice" + (
+                f" (made up above as the parent of {made[item_id]})" if item_id in made else ""))
         ids.add(item_id)
         entries.append({"id": item_id, "title": title, "mark": m.group(2), "line": n + 1})
         stack.append((indent, item_id))
@@ -1769,7 +1854,9 @@ def _brief_ids(text, entries):
     one whose title starts with it and a space (a line the Manager annotated since: "Title =
     #21 OPEN"), else the one whose title starts with the line's leading number ("2 Title", which
     parse_checklist does not read as a number), else the item with that number as its id; a line
-    naming none of them, or two, is passed over."""
+    naming none of them, or two, is passed over. A parent the parser made up is no line of the
+    checklist: a brief never names one (its title may be a heading another line repeats)."""
+    entries = [e for e in entries if not e.get("synthesized")]
     by_title, lead = {}, {}
     for e in entries:
         by_title.setdefault(e["title"], []).append(e["id"])
@@ -1812,11 +1899,13 @@ def _report(text):
 def _slug_line(slug, entries):
     """The index of the entry of chunk plan `entries` that is the item `slug`: the one line
     whose title names it as a word before any "deps:" (a line whose deps name the slug is
-    another item), or, when several do, the one whose title starts with it; else None."""
+    another item), or, when several do, the one whose title starts with it; else None. A parent
+    the parser made up (its title a heading) is never the one."""
     if not slug or slug == "none":
         return None
     word = re.compile(r"(?<![A-Za-z0-9_-])" + re.escape(slug) + r"(?![A-Za-z0-9_-])")
-    hits = [n for n, e in enumerate(entries) if word.search(DEPS_RE.split(e["title"], 1)[0])]
+    hits = [n for n, e in enumerate(entries)
+            if not e.get("synthesized") and word.search(DEPS_RE.split(e["title"], 1)[0])]
     if len(hits) > 1:
         hits = [n for n in hits if word.match(entries[n]["title"])]
     return hits[0] if len(hits) == 1 else None
@@ -1857,7 +1946,7 @@ def _migration(ctx, session, role, checklist=None):
                 raise Refused("bad field", f"source {source!r}")
     items = {e["id"]: {"title": e["title"], "source": source, "status": MARK_STATUS[e["mark"]],
                        "chunk": None, "lane": None, "owner": None, "pr": None, "sha": None,
-                       "attempt": None} for e in entries}
+                       "attempt": None, "synthesized": e.get("synthesized", False)} for e in entries}
     for it in items.values():
         if it["status"] in ("ready", "merged"):
             pr = _only(PR_REF_RE, it["title"])
@@ -1928,8 +2017,10 @@ def _sub_items(items, parent, kd, chunk, lane, worker, lane_f, ls, booked):
         lane_status = LANE_ITEM_STATUS.get(ls.get("status")) if n == cur else None
         cur_pr = _num(ls.get("pr")) if n == cur else None
         it = {"title": e["title"], "source": CHUNK_PLAN, "chunk": chunk, "lane": lane,
-              "owner": worker, "pr": None, "sha": None, "attempt": None}
-        if e["mark"] in "xX" or lane_status == "merged":
+              "owner": worker, "pr": None, "sha": None, "attempt": None, "synthesized": False}
+        if e.get("synthesized"):   # made up: its status is its children's
+            it.update(status="pending", synthesized=True)
+        elif e["mark"] in "xX" or lane_status == "merged":
             pr = pr_line or (rep_pr if rep_pr in booked else None) or (cur_pr if cur_pr in booked else None)
             it.update(status="merged", pr=pr, sha=sha_line)
         elif lane_status == "dropped":
@@ -1957,6 +2048,8 @@ def _records(task, session, role, data, items, chunks, lanes, booked, source):
     for i in sorted(items, key=id_key):
         it = items[i]
         out.append(rec("item.added", i, id=i, title=it["title"], source=it["source"]))
+        if it["synthesized"]:   # made up by the parser: no event of its own, replay derives it
+            continue
         where = {k: it[k] for k in ("chunk", "lane", "owner")}
         if it["status"] == "pending":
             if it["chunk"] is not None or it["lane"] is not None:
@@ -1981,7 +2074,9 @@ def _records(task, session, role, data, items, chunks, lanes, booked, source):
             out.append(rec("pr.merged", pr, pr=pr))
     if data.get("status") == "closed":
         out.append(rec("task.closed", task))
-    out.append(rec("plan.imported", task, items=len(items), source=source if items else None))
+    out.append(rec("plan.imported", task, items=len(items), source=source if items else None,
+                   synthesized=sorted((i for i in items if items[i]["synthesized"]), key=id_key)
+                   or None))
     return out
 
 
