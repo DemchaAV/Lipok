@@ -1301,6 +1301,22 @@ def files(home):
     return out
 
 
+def put(path, text):
+    """Rewrite `path` through lipok_state.write_atomic, as lipok.py and lipok_state.py write
+    task.json and project.json: a temporary file in its folder, then os.replace - a new inode
+    every time. A rewrite in place keeps the inode, and one of the same size within a coarse
+    file-time tick (about 15.6 ms on some Windows machines) leaves size, mtime and inode all as
+    they were: a reader keyed by them sees no change."""
+    if "st" not in PUT:
+        spec = importlib.util.spec_from_file_location("lipok_state_put", os.path.join(SRC, "lipok_state.py"))
+        PUT["st"] = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(PUT["st"])
+    PUT["st"].write_atomic(path, text)
+
+
+PUT = {}   # put()'s lipok_state, loaded on its first use
+
+
 def load():
     spec = importlib.util.spec_from_file_location("lipok_dashboard", DASH)
     m = importlib.util.module_from_spec(spec)
@@ -1588,7 +1604,7 @@ try:
         t1 = os.path.join(HOME, "projects", "acme-widgets", "tasks", "t1")
         t2 = os.path.join(HOME, "projects", "acme-widgets", "tasks", "t2")
         os.makedirs(t2)
-        tj = lambda d, status: open(os.path.join(d, "task.json"), "w", encoding="utf-8").write(json.dumps({"title": "x", "status": status}))
+        tj = lambda d, status: put(os.path.join(d, "task.json"), json.dumps({"title": "x", "status": status}))
         tj(t2, "active")
         # --task t1: closing t1 stops it, t2 open or not
         p, url, port, tok = start(HOME, "--task", "t1", "--idle-sec", "60")
@@ -1626,7 +1642,7 @@ try:
             d = os.path.join(h, "projects", folder, "tasks", tid)
             os.makedirs(d, exist_ok=True)
             if data is not None:
-                open(os.path.join(d, "task.json"), "w", encoding="utf-8").write(data if isinstance(data, str) else json.dumps(data))
+                put(os.path.join(d, "task.json"), data if isinstance(data, str) else json.dumps(data))
         assert m.Closure(h).look() is False   # no home at all
         os.makedirs(os.path.join(h, "projects"))
         assert m.Closure(h).look() is False   # no task: nothing to close
@@ -1658,6 +1674,16 @@ try:
         assert t3.look() is False and t3.seen_open
         tj("a-b", "t3", {"status": "closed"})
         assert t3.look() is True
+        # a rewrite as lipok.py and lipok_state.py make it (a new file) is seen within one file-time
+        # tick: the same size, the mtime set back to the old one's - the inode alone tells them apart
+        tick = m.Closure(h, repo="a/b", task="t3")
+        p3 = os.path.join(h, "projects", "a-b", "tasks", "t3", "task.json")
+        tj("a-b", "t3", {"status": "active"})
+        assert tick.look() is False
+        was = os.stat(p3).st_mtime_ns
+        tj("a-b", "t3", {"status": "closed"})
+        os.utime(p3, ns=(was, was))
+        assert tick.look() is True, "a rewrite within one tick not seen"
         tj("a-b", "t2", {"status": "active"})            # another task open: not t3's page's business
         assert t3.look() is True
         assert m.Closure(h, task="t9").look() is False    # a task that is not there: nothing to close
@@ -1809,8 +1835,7 @@ try:
         same("large log")
         # unchanged: no file opened by the cache, nor by the watcher's polls (project.json included)
         pj = os.path.join(os.path.dirname(os.path.dirname(t1)), "project.json")
-        with open(pj, "w") as f:
-            f.write('{"progress_window_h": 6, "max_attempts": 5}\n')
+        put(pj, '{"progress_window_h": 6, "max_attempts": 5}\n')
         w = m.Watcher(HOME, cache=cache)
         assert w.poll() is False   # the first look
         del opened[:]
@@ -1840,8 +1865,7 @@ try:
         assert "stall rule 6 h, 5 attempts (project.json)" in page, "the profile's stall rule"
         # project.json changed: the watcher sees it, the next render reads it once
         assert w.poll() is False
-        with open(pj, "w") as f:
-            f.write('{"progress_window_h": 2, "max_attempts": 4}\n')
+        put(pj, '{"progress_window_h": 2, "max_attempts": 4}\n')
         assert w.poll() is True, "the watcher did not see project.json change"
         del opened[:]
         page = m.render(HOME, time.time(), cache=cache)
