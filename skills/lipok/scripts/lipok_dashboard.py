@@ -1,12 +1,14 @@
 """lipok_dashboard.py - Lipok's dashboard page. Run with
 `python -I lipok_dashboard.py --html --out FILE [--repo OWNER/NAME] [--task t<n>]`, or
-`python -I lipok_dashboard.py --serve [--idle-min N] [--port-file FILE] [--repo OWNER/NAME]
-[--task t<n>]`, or as `lipok_hub.py dashboard ...` (lipok.py hub dashboard ...) with the same
-arguments.
+`python -I lipok_dashboard.py --serve [--idle-min N] [--max-hours N] [--port-file FILE]
+[--repo OWNER/NAME] [--task t<n>]`, or as `lipok_hub.py dashboard ...` (lipok.py hub dashboard
+...) with the same arguments.
 
 It reads <LIPOK_HOME> (the environment variable, else ~/.lipok) and writes one static HTML page
 (--html), or serves it (--serve, below); it starts no process and never changes or creates a
-file under <LIPOK_HOME>.
+file under <LIPOK_HOME>. (A process that a lock or watcher record names is judged by its
+identity only on Windows and on Linux with /proc, where that starts nothing; elsewhere those
+records count as not judged.)
   projects  projects/<owner>-<repo>/, each with its tasks
   tasks     projects/<owner>-<repo>/tasks/t<n>/: task.json (title, status, created, read with
             .get; without a title, the title of the log's first task.created), and its state files read through lipok_state.py beside this file (loaded by
@@ -14,16 +16,30 @@ file under <LIPOK_HOME>.
             the records read_events gives for events.jsonl; otherwise the log is replayed in
             memory (replay), and plan.json is never written. A task with neither file (one from
             before the state engine) shows only its lanes and chunks
-  needs     first on the page, "Needs you": plan items in decision or blocked; a chunk whose
+  summary   at the top: tasks running, agents working, PRs in progress, ready to merge, need
+            you (summary_model)
+  needs     first on the page, "Needs you", each with the answer it waits for: plan items in
+            decision or blocked; a chunk whose
             lane-state.md, or the report of its current key, says DECISION or BLOCKED; a lane
-            whose chunk-status says so; a CI failure (the CI line of a current key's report with
-            failures, or the last gate run of an item or of the task failed); a stalled lane
+            whose chunk-status says so; a stalled lane
             (lipok.py stall-check's rule from the files: not paused, idle or waiting on a READY
             PR, and no progress-line, else last-line, for the window, or its item past the
             attempts plus its planned ones; the window and the attempts are the project's
             project.json progress_window_h and max_attempts, else lipok.py's defaults STALL_H
-            and MAX_ATTEMPTS); a lost session. A closed task adds nothing; with nothing,
-            "nothing needs you"
+            and MAX_ATTEMPTS); a lost session; a finished task (every live plan leaf merged, no lane
+            holding a chunk, the task open); an idle one (items left, no lane holding a chunk, no session of the task
+            active). A CI failure or a failed gate is the worker's to fix and shows on its lane.
+            A closed task adds nothing; with nothing, "nothing needs you"
+  board     each task's state (lane_view and board_task: Running, Waiting for CI, Waiting for
+            resources, Waiting for review, Idle, Blocked, Stale, Completed, else Unknown), the
+            rule that gave it, its "Now:" text, a chip per lane (chunk, PR and its link, stage,
+            state), progress over the plan's leaves (dropped ones out of the total; a task without
+            a plan over its chunk plans' marks), the plan tree with sub-items, open deps and the
+            items added during the run, and who is working: Manager, workers, executors (the
+            current keys' reports) and the Unified Watcher (lipok_watch.list_watchers, loaded by
+            path). Stale only from a session file (lipok_state.session_state); a live lock run or
+            lock-queue ticket of the lane (<LIPOK_HOME>/locks, judged by its process identity)
+            makes it Running or Waiting for resources; what the files cannot tell is Unknown
   plan      the items as a tree of <details> (an item with open sub-items opens by itself), each
             with its sub-items' progress (merged of the live ones below it), PR, sha, last gate
             run and pr.verified, and its own events (item.*, pr.*, gate.* naming it, newest
@@ -49,7 +65,16 @@ file under <LIPOK_HOME>.
             over): the running jobs, reservations and queue of ledger_view (owner liveness is
             not judged: no process is started), and the newest machine sample in
             hub/samples/ (physical memory, commit against its limit, CPU). Without the hub's
-            files, or without lipok_hub.py, the panel says "no hub data"
+            files, or without lipok_hub.py, the panel says "no hub data". Above it the figures
+            (machine_figures): Lipok's overhead (the live watchers' own RSS and CPU), the hub's
+            builds, its Docker and WSL jobs (from the ledger: no docker or wsl is started), and
+            the free disk under LIPOK_HOME; each Not available where nothing records it.
+            Below them the watchers (watchers_panel): one row per record of
+            lipok_watch.list_watchers (the records of the tasks on the page with --repo or
+            --task; a broken record, which names no task, only without them) - its id, project
+            and task, state (live, dead, unknown, broken), started, last tick and its age, RSS,
+            CPU, notifications (its counters' batches: this run's) and seq (the next
+            notification's number), only as the record carries them, else Not available
 A log's torn, glued, invalid and other-schema lines are counted on the page and never stop it;
 a file that cannot be read is named in the page's notes. Of a report only its header's STATUS,
 KEY, TURN, PR, BRANCH/HEAD, CI, GATE and TESTS are shown, of a lane state the fields named above:
@@ -60,8 +85,16 @@ or AWS key, a Bearer value, a token=/password: assignment, a long random run) is
 value is R<12 hex of an HMAC-SHA256 under a key drawn at random when the module loads
 (ANCHOR_KEY): stable within one process, never on the page, so no anchor can be checked against
 a guessed value. The page is self-contained (inline CSS; with --html no script, font or network
-request: its Content-Security-Policy forbids them; the served page adds one script, below) and
-readable in light and dark.
+request: its Content-Security-Policy forbids them; the served page adds one script, below),
+in light and dark (the system's colour scheme) and from a phone's width up.
+
+The layout (page): the summary counts; filters by project and by task state (radio inputs and CSS,
+no script); "Needs you", one sentence per entry with its answer; "Running now", a card per task
+in Running or a Waiting state, then "Other open tasks" (project, title, state - with "n lanes
+stale" when a stale lane is outranked -, progress "n of m", "Now:", a chip per lane holding a
+chunk with its PR as a link); "Machine"; "Completed", one line per closed task; the sessions.
+Every card and completed line is a <details> that opens into its plan tree and who is working,
+and below them the task's technical details, folded.
 
 render(home, now, repo=None, task=None, hub=None, live=False) returns the page as a string
 (build, then page); live is the served page.
@@ -70,8 +103,13 @@ Options: one of --html and --serve. --html and --out FILE go together; --repo OW
 the page to one project (its folder name, matched exactly, case included); --task t<n> to that
 task (in every project, or in --repo's).
 
---serve: an HTTP server on 127.0.0.1 only, on a port the system picks, read-only, until Ctrl-C or
---idle-min N minutes (default 30) with no request open (an open page keeps its event stream open).
+--serve: an HTTP server on 127.0.0.1 only, on a port the system picks, read-only, until the first
+of: Ctrl-C; --idle-min N minutes (default 30) with no request open and none ended in that time,
+the event stream not counted (an open tab that only holds its stream, with nothing changing, is
+idle); --max-hours N hours since it started (default 12), whatever it serves; and every task the
+page shows closed (task.json status "closed", looked at about every CLOSED_SEC, each task.json
+read again only when it changes) once one of them was seen open - a page of tasks that were all
+closed when it started stops only by the other rules, and an empty one shows no task to close.
 It prints `DASHBOARD SERVE http://127.0.0.1:<port>/?t=<token>` once it listens, and writes the
 same line's URL to --port-file FILE when given (atomically, as --out). The token is random
 (secrets.token_urlsafe) and is the session's secret: every request needs it as t=<token> (else
@@ -79,7 +117,8 @@ same line's URL to --port-file FILE when given (atomically, as --out). The token
 (else 400: a DNS-rebinding guard); only GET and HEAD are answered (else 405). `/` is the page,
 built fresh on each request, with one inline script (allowed by its hash in the
 Content-Security-Policy, the only script it allows) that opens `/events` and reloads the page on
-`changed`. `/events` is a server-sent event stream: while one is open, one watcher (Watcher)
+`changed`, keeping the open cards, the filters and the scroll position across the reload
+(sessionStorage). `/events` is a server-sent event stream: while one is open, one watcher (Watcher)
 compares the sizes and modification times of the files the page reads about every POLL_SEC - every
 poll for the tasks with recent changes or an open session, once a minute for the rest - and each
 stream sends `changed` when they differ, and a keep-alive comment every KEEPALIVE_SEC. The page is
@@ -90,14 +129,17 @@ page's build gives that time, "wake"); other ages on it ("seen ... ago") move on
 Cache-Control: no-store and Referrer-Policy: no-referrer. The port file is created owner-only
 (0600 on POSIX) and removed on stop. Agents never talk to the server, and tasks run the same with
 it running, stopped or killed. --idle-sec N (for tests) is the idle limit in seconds instead of
---idle-min.
+--idle-min, and --max-sec N the lifetime in seconds instead of --max-hours. The watcher also
+looks at the names in <LIPOK_HOME>/watchers/ (a watcher started or gone reloads the page; a
+record's own periodic rewrite does not).
 
 Exit codes (Lipok's): 0 done, 1 the page could not be written (--serve: cannot listen, or the port
 file cannot be written), 2 usage, 4 refused (--out or --port-file is a folder, or inside
 <LIPOK_HOME>). The page is written to a temporary file beside FILE and moved over it, so FILE is
 never left half written. Last line: `DASHBOARD <FILE> tasks=<n> sessions=<m>` (the tasks and the
-session files on the page); --serve's `DASHBOARD STOPPED interrupt` (Ctrl-C) or
-`DASHBOARD STOPPED idle`.
+session files on the page); --serve's `DASHBOARD STOPPED interrupt` (Ctrl-C),
+`DASHBOARD STOPPED idle`, `DASHBOARD STOPPED lifetime` (--max-hours) or `DASHBOARD STOPPED
+closed` (every task it shows closed).
 """
 import base64
 import hashlib
@@ -106,11 +148,13 @@ import html
 import http.server
 import importlib.util
 import json
+import math
 import os
 import pathlib
 import re
 import secrets
 import select
+import shutil
 import socket
 import socketserver
 import stat
@@ -151,8 +195,9 @@ CI_FAIL_RE = re.compile(r"(?<![-.])\b[1-9][0-9]*[ \t]+(?:failed|failing|failures
                         r"|\b(?:failed|failing|failures?|fail)\b[ \t]*[=:]?[ \t]*[1-9]"
                         r"|\bCI-FAIL\b|^[ \t]*(?:failed|failing|failure|fail)\b(?![ \t]*[=:]?[ \t]*[0-9])",
                         re.I)
-NEEDS = ("DECISION", "BLOCKED", "CI failure", "stall", "lost session")
+NEEDS = ("DECISION", "BLOCKED", "stall", "lost session", "finished", "idle")
 DIGITS = re.compile(r"[0-9]+")   # ASCII digits only: str.isdigit() takes "²", which int() refuses
+TS_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")   # lipok_state's stamp
 
 
 class Usage(Exception):
@@ -399,7 +444,8 @@ def lanes_model(d, notes):
         chunks.append({"chunk": k, "plan": plan is not None, "marks": counts,
                        "status": ls.get("status"), "key": ls.get("key"),
                        "attempt": ls.get("attempt"), "pr": ls.get("pr"), "turn": ls.get("turn"),
-                       "planned": ls.get("planned-attempts")})
+                       "planned": ls.get("planned-attempts"), "watch": ls.get("watch"),
+                       "gate-run": ls.get("gate-run")})
     return lanes, chunks
 
 
@@ -468,7 +514,7 @@ def task_model(st, home, folder, tid, sessions, notes, every=(), now=0, rule=DEF
     t = {"folder": folder, "id": tid, "anchor": anchor("task", folder, tid),
          "title": text(info.get("title")), "status": text(info.get("status")),
          "created": text(info.get("created")), "repo": text(info.get("repo")),
-         "manager": text(info.get("manager")),
+         "manager": text(info.get("manager")), "closed": text(info.get("closed")),
          "has_state": (d / "events.jsonl").exists() or (d / "plan.json").exists(),
          "plan": None, "source": None, "stats": None, "history": [], "history_total": 0,
          "attempts": [], "attempts_total": 0, "started": {}, "sessions": [], "rule": rule}
@@ -544,10 +590,6 @@ def task_model(st, home, folder, tid, sessions, notes, every=(), now=0, rule=DEF
     t["item_events"] = {iid: (len(idx), [event_row(records[i]) for i in idx[:-ITEM_EVENTS - 1:-1]])
                         for iid, idx in by_item.items()}
     t["checks"] = {k: checks_text(records, gates.get(k), verified.get(k)) for k in set(gates) | set(verified)}
-    t["gate_failed"] = sorted((k, records[i]) for k, i in gates.items() if k is not None
-                              and records[i].get("event") == "gate.failed")
-    if gates.get(None) is not None and records[gates[None]].get("event") == "gate.failed":
-        t["gate_failed"].insert(0, (None, records[gates[None]]))
     paused = {ln["lane"] for ln in t["lanes"] if ln.get("paused") == "yes"}
     for s in rows:
         s["view"] = view_of(s["state"], s.get("lane") in paused and s.get("task") == tid)
@@ -696,16 +738,18 @@ def needs_model(st, t, now):
     """What needs the user in this task (none when task.json says closed): plan items in decision
     or blocked; a chunk whose lane-state.md, or the report of its current key, says DECISION or
     BLOCKED (a chunk a lane holds, its chunk-status not none, DONE or DROPPED); a lane whose
-    chunk-status says so (its chunk not counted already); a CI failure (a
-    current key's report CI with failures, or an item's or the task's last gate run failed); a
-    stalled lane (stall)."""
+    chunk-status says so (its chunk not counted already); a stalled lane (stall). A CI failure or
+    a failed gate is not here: the worker fixes it (a new attempt, a re-run), and it reaches the
+    user only as the BLOCKED it sends when it cannot; the lane's stage shows it (lane_view). The
+    task-level situations (finished, idle) are board_task's. Each entry carries the answer it
+    waits for (ANSWERS)."""
     if t["status"] == "closed":
         return []
     out = []
     def add(kind, what, at, age=None):
         if age is None and at is not None:
             age = since(st, now, at)[1]
-        out.append({"kind": kind, "what": what, "at": at, "age": age})
+        out.append({"kind": kind, "what": what, "at": at, "age": age, "answer": ANSWERS[kind]})
     items = [i for i in (t["plan"] or {}).get("items", []) if isinstance(i, dict)]
     for i in items:
         s = text(i.get("status"))
@@ -726,8 +770,6 @@ def needs_model(st, t, now):
                 add(status, f"chunk {c['chunk']}, {c['key']} ({src})", at)
                 waiting.add(c["chunk"])
                 break
-        if r and r["ci"] and CI_FAIL_RE.search(r["ci"]):
-            add("CI failure", f"chunk {c['chunk']}, {c['key']}: CI {r['ci']}", r["when"])
     chunks = {c["chunk"]: c for c in t["chunks"]}
     for ln in t["lanes"]:
         if ln.get("chunk-status") in WAITS and ln.get("chunk") not in waiting:
@@ -737,13 +779,390 @@ def needs_model(st, t, now):
         if why:
             at, age = since(st, now, ln.get("progress-line"), ln.get("last-line"))
             add("stall", f"lane {ln['lane']}, chunk {ln.get('chunk') or '-'}: {why}", at, age)
-    status = {text(i.get("id")): text(i.get("status")) for i in items}
-    for k, r in t["gate_failed"]:
-        if status.get(k) in ("merged", "dropped"):
-            continue
-        add("CI failure", (f"item {k}: " if k else "") + f"gate failed {text(r.get('verdict')) or ''}".rstrip(),
-            text(r.get("ts")))
     return out
+
+
+# --- the board: each task's state, "Now:", lanes, progress, tree and who is working ------------
+
+def can_judge():
+    """True where a process can be judged by its identity without starting one (Windows; Linux
+    with /proc): elsewhere lipok_runner.process_start asks `ps`, and the page starts no process."""
+    return sys.platform == "win32" or os.path.isdir("/proc/self")
+
+
+def prober(hub):
+    """A function alive(record, owner=False) giving 'alive', 'dead' or 'unknown' for a record's
+    {pid, pid_start, pid_space}, with lipok_runner.process_start as the clock: a queue ticket by
+    lipok_hub.liveness, a lock's meta.json (owner=True) by lipok_hub.owner_state (the lock run or
+    its command alive), as lipok.py judges them; or None: on a system where judging starts a
+    process (can_judge), or without lipok_hub.py or lipok_runner.py."""
+    if not can_judge() or hub is None or not all(callable(getattr(hub, n, None))
+                                                 for n in ("liveness", "owner_state", "pid_space")):
+        return None
+    runner, _ = load_module("lipok_runner")
+    if runner is None:
+        return None
+    space = hub.pid_space()
+
+    def alive(m, owner=False):
+        return hub.owner_state(m, runner, space)[0] if owner else hub.liveness(m, runner, space)
+    return alive
+
+
+HOLDER_RE = re.compile(r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+):(t[1-9][0-9]*)/L([0-9]+)/(\S+)")
+
+
+def locks_model(home, alive, notes):
+    """The live lock-run holders and lock-queue waiters of <home>/locks that name a lane: a held
+    lock (<res>/holder and its meta.json) and a ticket (.queue/<res>/<stamp>) whose process is
+    proven alive by its identity (alive: a held lock's run or its command). Each {res, kind ('holds' or 'waits'), folder (the
+    holder's repository as a project folder), task, lane, key}. A lock taken by lock acquire has
+    no process to judge (no meta.json) and is not counted; without `alive` (prober) nothing is."""
+    out = []
+    if alive is None:
+        return out
+    locks = home / "locks"
+    def add(res, kind, holder):
+        m = HOLDER_RE.fullmatch((holder or "").split(" since ")[0].strip())
+        if m:
+            out.append({"res": res, "kind": kind, "folder": m[1].replace("/", "-"), "task": m[2],
+                        "lane": str(int(m[3])), "key": f"{m[2]}/L{m[3]}/{m[4]}"})
+    for res in listdir(locks, notes):
+        if res.startswith(".") or not (locks / res).is_dir():
+            continue
+        meta, _ = read_json(locks / res / "meta.json")
+        if meta is not None and alive(meta, owner=True) == "alive":
+            add(res, "holds", read_head(locks / res / "holder", 4096))
+    queue = locks / ".queue"
+    for res in listdir(queue, notes):
+        if not (queue / res).is_dir():
+            continue
+        for n in listdir(queue / res, notes)[:ROWS]:
+            if n.endswith(".tmp"):
+                continue
+            ticket, _ = read_json(queue / res / n)
+            if ticket is not None and alive(ticket) == "alive":
+                add(res, "waits", text(ticket.get("holder")))
+    return out
+
+
+def watchers_model(home, notes):
+    """(the registry's records as lipok_watch.list_watchers gives them, None), or (None, why):
+    where judging a record would start a process (can_judge), without lipok_watch.py, or when the
+    registry cannot be read."""
+    if not can_judge():
+        return None, "judging a watcher by its identity would start ps on this system"
+    w, why = load_module("lipok_watch")
+    if w is None:
+        return None, f"lipok_watch.py: {why}"
+    try:
+        return [r for r in w.list_watchers(home) if isinstance(r, dict)], None
+    except Exception as e:   # an unreadable folder, or a reader that fails: the page goes on
+        notes.append(f"the watcher registry cannot be read: {type(e).__name__}: {e}")
+        return None, f"the registry cannot be read: {type(e).__name__}"
+
+
+def count(v):
+    """A whole number of a record (not a bool, not negative), or None."""
+    return v if type(v) is int and v >= 0 else None
+
+
+def watchers_panel(st, watchers, watchers_why, now, repo=None, task=None):
+    """The Watchers panel: {"rows": [...], "total": n} with one row per record of
+    lipok_watch.list_watchers - those of --repo's project and --task's task when given (a broken
+    record names no task: only without them) - in the registry's order, at most ROWS: id, project,
+    task, session, state, started, last_tick and its age at `now`, rss_bytes, cpu_s, notified (its
+    counters' batches: this run's notifications) and seq (the next one's number). Only what the
+    record carries: a field absent or of another shape is None (Not available), never measured.
+    Without the registry {"rows": None, "why": why}."""
+    if watchers is None:
+        return {"rows": None, "why": watchers_why or "no watcher registry"}
+    rows = []
+    for r in watchers:
+        proj, tk = r.get("project"), r.get("task")
+        if (repo is not None and proj != repo) or (task is not None and tk != task):
+            continue
+        lt = r.get("last_tick") if isinstance(r.get("last_tick"), str) else None
+        at = parse_ts(st, lt) if lt else None
+        c = r.get("counters") if isinstance(r.get("counters"), dict) else {}
+        rows.append({"id": text(r.get("id")), "project": proj if isinstance(proj, str) else None,
+                     "task": tk if isinstance(tk, str) else None,
+                     "session": r.get("session") if isinstance(r.get("session"), str) else None,
+                     "state": text(r.get("state")) or "unknown",
+                     "started": r.get("started") if isinstance(r.get("started"), str) else None,
+                     "last_tick": lt, "age": now - at if at is not None else None,
+                     "rss_bytes": count(r.get("rss_bytes")),
+                     "cpu_s": r.get("cpu_s") if num(r.get("cpu_s")) and r.get("cpu_s") >= 0 else None,
+                     "notified": count(c.get("batches")), "seq": count(r.get("seq"))})
+    return {"rows": rows[:ROWS], "total": len(rows)}
+
+
+FREE = ("none", "", "DONE", "DROPPED")   # a lane that holds no chunk
+NONE = (None, "", "none")
+# The answer each "Needs you" entry waits for.
+ANSWERS = {"DECISION": "your decision", "BLOCKED": "what unblocks it",
+           "lost session": "resume the session, or close the task?",
+           "stall": "look at the lane: resume it or stop it?",
+           "finished": "close the task?", "idle": "hand out the next chunk, or close the task?"}
+# A task's state is the first of these its lanes have (a task with a blocked plan item is
+# Blocked); with no lane holding a chunk it is Idle; a closed task is Completed.
+LANE_ORDER = ("Blocked", "Running", "Stale", "Unknown", "Waiting for resources", "Waiting for CI",
+              "Waiting for review", "Idle")
+STATES = LANE_ORDER + ("Completed",)
+IN_FLIGHT = ("Running", "Waiting for resources", "Waiting for CI", "Waiting for review")
+
+
+def pr_url(repo, pr):
+    return f"https://github.com/{repo}/pull/{pr}" if repo and pr else None
+
+
+def lane_view(ln, c, report, session, locks, repo):
+    """One lane's chip: {lane, chunk, key, pr, pr_url, held, stage, state, why}. The state, the
+    first rule that holds:
+      Idle                   it holds no chunk (chunk-status none, DONE, DROPPED), or is paused
+      Blocked                its chunk-status, its chunk's lane-state.md or the current key's
+                             report says DECISION or BLOCKED
+      Waiting for review     pr-status READY: its PR waits on the merge
+      Waiting for resources  a live lock-queue ticket of this lane (locks_model)
+      Stale                  its worker's session file says ended, or stale past the threshold
+                             (lipok_state.session_state), and no live lock run of this lane
+      Running                a live lock run of this lane holds a lock
+      Waiting for CI         its chunk's lane-state.md names a PR watch (watch)
+      Running                its worker's session file says active
+      Unknown                otherwise: no worker named, or no session file for it (a quiet lane is
+                             never taken for a dead one)
+    The stage is the step it is at, in words, from the same files."""
+    status = ln.get("chunk-status") or "none"
+    chunk = ln.get("chunk") if ln.get("chunk") not in NONE else None
+    pr = next((v for v in (ln.get("pr"), c and c.get("pr")) if v and DIGITS.fullmatch(v)), None)
+    key = c.get("key") if c and c.get("key") not in NONE else None
+    v = {"lane": ln["lane"], "chunk": chunk, "key": key, "pr": int(pr) if pr else None,
+         "pr_url": pr_url(repo, int(pr) if pr else None), "held": status not in FREE}
+    def done(state, stage, why):
+        v.update(state=state, stage=stage, why=why)
+        return v
+    if not v["held"]:
+        return done("Idle", "no chunk" if chunk is None or status in NONE else f"chunk {chunk} {status.lower()}",
+                    f"chunk-status {status}")
+    if ln.get("paused") == "yes":
+        return done("Idle", "paused", "its state.md says paused: yes")
+    for s, src in ((status, "chunk-status"), (c and c.get("status"), "its chunk's lane-state.md"),
+                   (report and report["status"], "the current report")):
+        if s in WAITS:
+            return done("Blocked", "waits on a decision" if s == "DECISION" else "blocked", f"{src} says {s}")
+    if ln.get("pr-status") == "READY":
+        return done("Waiting for review", f"PR #{pr} ready to merge" if pr else "ready to merge",
+                    "pr-status READY: the PR waits on the merge")
+    if status == "PLAN":
+        stage = "plan sent, waits for GO"
+    elif status == "BRIEFED":
+        stage = "chunk briefed, no plan yet"
+    elif key:
+        a = (c.get("attempt") or "") if c else ""
+        stage = f"item {key.rsplit('/', 1)[-1].split('#')[0]}" + (f", attempt {a}" if DIGITS.fullmatch(a) else "")
+        if report and report["status"]:
+            stage += f", report {report['status']}"
+    else:
+        stage = f"chunk {chunk or '-'} {status.lower()}"
+    if c and c.get("gate-run") not in NONE:
+        stage += ", gate running"
+    if c and c.get("watch") not in NONE:
+        stage += ", PR watch armed"
+    if report and report["ci"] and CI_FAIL_RE.search(report["ci"]):
+        stage += f", CI failed ({report['ci']})"
+    wait = next((x for x in locks if x["kind"] == "waits"), None)
+    if wait:
+        return done("Waiting for resources", f"{stage}, waits for the lock {wait['res']}",
+                    f"a live lock-queue ticket of {wait['key']}")
+    hold = next((x for x in locks if x["kind"] == "holds"), None)
+    w = ln.get("worker")
+    if session is not None and session["state"] in ("ended", "stale") and hold is None:
+        return done("Stale", stage, f"worker {w}'s session file says {session['state']}")
+    if hold:
+        return done("Running", f"{stage}, holds the lock {hold['res']}", f"a live lock run of {hold['key']}")
+    if c and c.get("watch") not in NONE:
+        return done("Waiting for CI", stage, "its chunk's lane-state.md names a PR watch")
+    if session is not None and session["state"] == "active":
+        return done("Running", stage, f"worker {w}'s session file says active")
+    return done("Unknown", stage, "no worker named in its state.md" if w in NONE
+                else f"no session file for worker {w}")
+
+
+def tree_model(t, items, repo):
+    """The plan as a list of nodes in tree order (an item, then its sub-items): {id, title,
+    status, depth, parent, leaf, deps, open_deps (deps not merged or dropped), added (True for
+    an item added after the plan's import, by its added_at against the plan's imported_at; None
+    when either is not a time), pr, pr_url, merged and live (merged and not dropped items at any
+    depth below it), open (it has a sub-item not merged or dropped)}. An item whose parent is not
+    in the plan is at the top. Built without recursion (ids may nest deep)."""
+    ids = {text(i.get("id")) for i in items}
+    status = {text(i.get("id")): text(i.get("status")) for i in items}
+    kids, top = {}, []
+    for i in items:
+        par = text(i.get("parent"))
+        (kids.setdefault(par, []) if par in ids and par != text(i.get("id")) else top).append(i)
+    # stamps compared as text: in the one format the engine writes (TS_RE), text order is time
+    # order, and no stamp is parsed per item
+    imported = (t["plan"] or {}).get("imported_at")
+    imported = imported if isinstance(imported, str) and TS_RE.fullmatch(imported) else None
+    below, order = {}, []
+    stack = [(i, 0, False) for i in reversed(top)]
+    seen = set()
+    while stack:   # pre-order for the list, post-order for the counts below each item
+        i, depth, back = stack.pop()
+        k = text(i.get("id"))
+        if back:
+            m = n = 0
+            for c in kids.get(k, []):
+                cm, cn = below.get(text(c.get("id")), (0, 0))
+                m += cm + (status.get(text(c.get("id"))) == "merged")
+                n += cn + (status.get(text(c.get("id"))) != "dropped")
+            below[k] = (m, n)
+            continue
+        if k in seen:
+            continue
+        seen.add(k)
+        order.append((i, depth))
+        stack.append((i, depth, True))
+        stack += [(c, depth + 1, False) for c in reversed(kids.get(k, []))]
+    nodes = []
+    for i, depth in order:
+        k = text(i.get("id")) or "?"
+        sub = kids.get(k, [])
+        deps = [x for x in (i.get("deps") if isinstance(i.get("deps"), list) else []) if isinstance(x, str)]
+        added = i.get("added_at") if isinstance(i.get("added_at"), str) and TS_RE.fullmatch(i["added_at"]) else None
+        pr = i["pr"] if type(i.get("pr")) is int else None
+        m, n = below.get(k, (0, 0))
+        nodes.append({"id": k, "title": text(i.get("title")), "status": text(i.get("status")),
+                      "depth": depth, "parent": text(i.get("parent")), "leaf": not sub,
+                      "deps": deps, "open_deps": [d for d in deps if status.get(d) not in ("merged", "dropped")],
+                      "added": None if added is None or imported is None else added > imported,
+                      "pr": pr, "pr_url": pr_url(repo, pr), "merged": m, "live": n,
+                      "open": any(text(c.get("status")) not in ("merged", "dropped") for c in sub)})
+    return nodes
+
+
+def progress_model(t, nodes):
+    """{done, total, dropped, source} or None: over the plan's leaves (an item with no sub-item),
+    a dropped one out of the total; for a task without a plan, over its chunk plans' marks ([x]
+    of every mark)."""
+    if nodes:
+        leaves = [n for n in nodes if n["leaf"]]
+        dropped = sum(n["status"] == "dropped" for n in leaves)
+        return {"done": sum(n["status"] == "merged" for n in leaves), "total": len(leaves) - dropped,
+                "dropped": dropped, "source": "plan leaves"}
+    marks = [c["marks"] for c in t["chunks"] if c["plan"]]
+    if t["plan"] is None and marks:
+        return {"done": sum(m["x"] for m in marks), "total": sum(sum(m.values()) for m in marks),
+                "dropped": 0, "source": "chunk plan marks"}
+    return None
+
+
+def board_task(st, t, every, locks, watchers, watchers_why, now):
+    """The task's board fields: chips (lane_view per lane), state and why, now (the "Now:" text),
+    progress, tree, who {manager, workers, executors, watchers, watchers_why}; and its task-level
+    "Needs you" entries appended to t["needs"] (finished: every live leaf merged; idle: no lane
+    holds a chunk, items are left, and no session of the task is active). Read only."""
+    repo = t["repo"] if t["repo"] and REPO_RE.fullmatch(t["repo"]) else None
+    paused = {ln["lane"] for ln in t["lanes"] if ln.get("paused") == "yes"}
+    by_id = {s["id"]: dict(s, view=view_of(s["state"], s["lane"] in paused and s["task"] == t["id"]
+                                           and (s["project"] or "").replace("/", "-") == t["folder"]))
+             for s in every}
+    chunks = {c["chunk"]: c for c in t["chunks"]}
+    reports = {a["key"]: a for a in t["attempts"] if a["source"] == "report" and a["key"]}
+    mine = [x for x in locks if x["folder"] == t["folder"] and x["task"] == t["id"]]
+    chips = []
+    for ln in t["lanes"]:
+        c = chunks.get(ln.get("chunk") or "")
+        key = c.get("key") if c and c.get("key") not in NONE else None
+        w = ln.get("worker")
+        chips.append(lane_view(ln, c, reports.get(key) if key else None,
+                               by_id.get(w) if w not in NONE else None,
+                               [x for x in mine if x["lane"] == ln["lane"]], repo))
+    items = [i for i in (t["plan"] or {}).get("items", []) if isinstance(i, dict)]
+    nodes = tree_model(t, items, repo)
+    progress = progress_model(t, nodes)
+    held = [c for c in chips if c["held"]]
+    stuck = [i for i in items if text(i.get("status")) in ("decision", "blocked")]
+    finished = (progress is not None and progress["source"] == "plan leaves" and progress["total"] > 0
+                and progress["done"] == progress["total"])
+    if t["status"] == "closed":
+        state, why = "Completed", "task.json says closed" + (f" ({t['closed']})" if t["closed"] else "")
+    elif stuck:
+        state, why = "Blocked", f"item {text(stuck[0].get('id'))} is in {text(stuck[0].get('status'))}"
+    elif held:
+        best = min(held, key=lambda c: LANE_ORDER.index(c["state"]))
+        state, why = best["state"], f"lane {best['lane']}: {best['why']}"
+    else:
+        state = "Idle"
+        why = ("no lane holds a chunk" + (f"; all {progress['total']} items merged" if finished else "")
+               + ("" if t["lanes"] else " (no lane)"))
+    # "Now:": the titles of the items being worked on, else of those handed out, else the
+    # current items of the lanes, else what the state says
+    def titles(s):
+        return [f"{x['title'] or x['id']}" for x in nodes if x["status"] == s and x["leaf"]]
+    work = titles("working") or titles("handed_out") or [
+        f"item {c['key'].rsplit('/', 1)[-1].split('#')[0]}" for c in held if c["key"]]
+    if state == "Completed":
+        now_ = "closed" + (f" {t['closed']}" if t["closed"] else "")
+    elif work:
+        now_ = " · ".join(work[:3]) + (f" · +{len(work) - 3} more" if len(work) > 3 else "")
+    elif state == "Blocked":
+        now_ = "waits on you"
+    elif finished:
+        now_ = "every item merged"
+    elif state == "Idle":
+        now_ = "nothing in progress"
+    else:
+        now_ = held[0]["stage"] if held else "nothing in progress"
+    # who is working
+    def person(sid, role):
+        s = by_id.get(sid)
+        return {"role": role, "who": sid, "state": s["view"] if s else "Unknown",
+                "why": f"its session file says {s['state']}" if s else "no session file",
+                "seen": s["last_seen"] if s else None, "age": s["age"] if s else None}
+    manager = [person(t["manager"], "manager")] if t["manager"] else []
+    workers = []
+    for ln, c in zip(t["lanes"], chips):
+        if ln.get("worker") in NONE:
+            continue
+        workers.append(dict(person(ln["worker"], "worker"), lane=ln["lane"], doing=c["stage"]))
+    executors = []
+    for c in held:
+        if not c["key"]:
+            continue
+        r, ch = reports.get(c["key"]), chunks.get(c["chunk"] or "")
+        at, age = since(st, now, r and r["when"], ch and ch.get("turn"))
+        executors.append({"role": "executor", "lane": c["lane"], "who": c["key"],
+                          "state": (r and r["status"]) or (ch and ch.get("status")) or "Unknown",
+                          "why": "its report's STATUS" if r and r["status"] else
+                          ("its chunk's lane-state.md" if ch and ch.get("status") else "no report"),
+                          "seen": at, "age": age})
+    if watchers is None:
+        mw = None
+    else:
+        mw = [{"role": "watcher", "who": text(r.get("id")), "state": text(r.get("state")),
+               "session": text(r.get("session")), "last_tick": text(r.get("last_tick")),
+               "rss_bytes": r.get("rss_bytes") if type(r.get("rss_bytes")) is int else None,
+               "cpu_s": r.get("cpu_s") if isinstance(r.get("cpu_s"), (int, float))
+               and not isinstance(r.get("cpu_s"), bool) else None,
+               "seq": r.get("seq") if type(r.get("seq")) is int else None}
+              for r in watchers if isinstance(r.get("project"), str)
+              and r["project"].replace("/", "-") == t["folder"] and r.get("task") == t["id"]]
+    t.update(chips=chips, state=state, why=why, now=now_, progress=progress, tree=nodes,
+             who={"manager": manager, "workers": workers, "executors": executors,
+                  "watchers": mw, "watchers_why": watchers_why if watchers is None else None})
+    if t["status"] == "closed":
+        return
+    if finished and not held:
+        t["needs"].append({"kind": "finished", "what": f"all {progress['total']} items merged; the task is still open",
+                           "at": None, "age": None, "answer": ANSWERS["finished"]})
+    elif state == "Idle" and progress is not None and progress["done"] < progress["total"] \
+            and not any(s["view"] == "active" for s in t["sessions"]) \
+            and not any(ln.get("paused") == "yes" for ln in t["lanes"]):
+        t["needs"].append({"kind": "idle", "what": f"{progress['done']} of {progress['total']} done;"
+                           " no lane holds a chunk and no session of the task is active",
+                           "at": None, "age": None, "answer": ANSWERS["idle"]})
 
 
 def event_row(r):
@@ -785,27 +1204,97 @@ def latest_sample(folder, notes):
     return None
 
 
-def machine_model(home, now, hub, hub_why, notes):
+def machine_model(home, now, hub, hub_why, notes, watchers=None, watchers_why=None):
+    """The Machine panel: the hub's ledger view and newest sample ("empty" with why without
+    them), and on every path its figures (machine_figures)."""
+    view, sample, out = None, None, None
     if hub is None:
-        return {"empty": True, "why": f"lipok_hub.py: {hub_why}"}
-    hubdir = home / "hub"
-    if not hubdir.is_dir():
-        return {"empty": True, "why": f"no hub folder ({hubdir})"}
-    view = {"running": [], "reservations": [], "queue": []}
+        out = {"empty": True, "why": f"lipok_hub.py: {hub_why}"}
+    elif not (home / "hub").is_dir():
+        out = {"empty": True, "why": f"no hub folder ({home / 'hub'})"}
+    else:
+        view = {"running": [], "reservations": [], "queue": []}
+        try:
+            view = hub.ledger_view(home, now)
+        except Exception as e:   # a reader that fails: the panel degrades, the page goes on
+            notes.append(f"hub ledger cannot be read: {type(e).__name__}: {e}")
+            view = None
+        sample = latest_sample(home / "hub" / "samples", notes)
+        if not (view and (view["running"] or view["reservations"] or view["queue"])) and sample is None:
+            out = {"empty": True, "why": "no ledger entry, queue entry or sample"}
+        else:
+            out = {"empty": False, "view": view or {"running": [], "reservations": [], "queue": []},
+                   "sample": sample}
     try:
-        view = hub.ledger_view(home, now)
-    except Exception as e:   # a reader that fails: the panel degrades, the page goes on
-        notes.append(f"hub ledger cannot be read: {type(e).__name__}: {e}")
-    sample = latest_sample(hubdir / "samples", notes)
-    if not (view["running"] or view["reservations"] or view["queue"]) and sample is None:
-        return {"empty": True, "why": "no ledger entry, queue entry or sample"}
-    return {"empty": False, "view": view, "sample": sample}
+        out["figures"] = machine_figures(home, hub, view, watchers, watchers_why, notes)
+    except Exception as e:   # a file of a shape no check foresaw: the figures only
+        notes.append(f"the machine figures cannot be read: {type(e).__name__}: {e}")
+        out["figures"] = {k: {"na": f"cannot be read ({type(e).__name__})"}
+                          for k in ("lipok", "builds", "docker", "wsl", "disk")}
+    return out
+
+
+NA = "Not available"
+
+
+def machine_figures(home, hub, view, watchers, watchers_why, notes):
+    """What the page can say about the machine without measuring anything itself; each figure a
+    dict of numbers, or {"na": why} (shown as Not available):
+      lipok    Lipok's own processes that measure themselves: the live watchers (their registry
+               records' rss_bytes and cpu_s, added); the agent sessions record no cost
+      builds   the hub ledger's running jobs and reservations and the hub queue's waiters
+      docker   the running hub jobs of that backend (their ledger entries' backend_limit) and
+      wsl      their memory limits added; what Docker or WSL itself uses is not recorded
+      disk     free and total bytes of the disk LIPOK_HOME is on (shutil.disk_usage)
+    No process is started (GO: never docker or wsl to measure)."""
+    f = {}
+    if watchers is None:
+        f["lipok"] = {"na": watchers_why or "no watcher registry"}
+    else:
+        live = [r for r in watchers if r.get("state") == "live"]
+        rss = [r["rss_bytes"] for r in live if type(r.get("rss_bytes")) is int]
+        cpu = [r["cpu_s"] for r in live if isinstance(r.get("cpu_s"), (int, float)) and not isinstance(r.get("cpu_s"), bool)]
+        f["lipok"] = {"watchers": len(live), "rss_bytes": sum(rss) if rss else None,
+                      "cpu_s": round(sum(cpu), 1) if cpu else None}
+    if view is None:
+        f["builds"] = f["docker"] = f["wsl"] = {"na": "no hub data"}
+    else:
+        running = [e for e in view["running"] if not e.get("unreadable")]
+        f["builds"] = {"running": len(running), "reserved": len(view["reservations"]),
+                       "queued": len(view["queue"])}
+        backends = {"docker": [], "wsl": []}
+        reserved = getattr(hub, "is_reservation", None)
+        for path in sorted((home / "hub" / "ledger").glob("*.json")):
+            rec, _ = read_json(path)
+            if rec is None or (reserved(rec) if callable(reserved) else rec.get("reservation") is True):
+                continue
+            bl = rec.get("backend_limit") if isinstance(rec.get("backend_limit"), dict) else {}
+            b = next((x for x in (bl.get("backend"), rec.get("backend")) if isinstance(x, str) and x in backends), None)
+            if b is not None:
+                m = bl.get("memory_bytes")
+                backends[b].append(m if type(m) is int else None)
+        for b, mems in backends.items():
+            known = [m for m in mems if m is not None]
+            f[b] = {"jobs": len(mems), "memory_limit_bytes": sum(known) if known else None}
+    p = home
+    while not p.exists() and p.parent != p:
+        p = p.parent
+    try:
+        du = shutil.disk_usage(p)
+        f["disk"] = {"free": du.free, "total": du.total}
+    except OSError as e:
+        f["disk"] = {"na": f"cannot be read ({type(e).__name__})"}
+    return f
 
 
 def build(home, now, repo=None, task=None, hub=None, cache=None):
-    """The page's record: {t, home, filters, notes, sessions, skipped, stale_min, machine,
-    projects [{folder, tasks}]}. Reads only; with `cache` (the server's Cache) the task logs,
-    plans, replays and session files come from it."""
+    """The page's record: {t, home, filters, notes, sessions, skipped, stale_min, needs, wake,
+    summary, build_s, machine, projects [{folder, tasks}]}, each task with its board fields
+    (board_task). Reads only; with `cache` (the server's Cache) the task logs, plans, replays and
+    session files come from it. Deterministic: the same files and `now` give the same record
+    (build_s, the time the build took, and the liveness of the processes the lock and watcher
+    records name aside)."""
+    began = time.perf_counter()
     home = pathlib.Path(home)
     notes = []
     st, st_why = load_module("lipok_state")
@@ -821,6 +1310,12 @@ def build(home, now, repo=None, task=None, hub=None, cache=None):
         stale_min = STALE_MIN
     sessions, skipped = sessions_model(st, home, now, stale_min, notes)
     every = list(sessions)
+    try:
+        locks = locks_model(home, prober(hub), notes)
+    except Exception as e:   # a record of a shape no check foresaw: no lock is counted
+        notes.append(f"the lock records cannot be read: {type(e).__name__}: {e}")
+        locks = []
+    watchers, watchers_why = watchers_model(home, notes)
     if repo is not None:
         sessions = [s for s in sessions if s["project"] == repo]
     if task is not None:
@@ -839,6 +1334,16 @@ def build(home, now, repo=None, task=None, hub=None, cache=None):
             projects.append({"folder": folder, "anchor": anchor("p", folder), "rule": rule,
                              "tasks": [task_model(st, home, folder, n, sessions, notes, every, now, rule)
                                        for n in tids]})
+    for p in projects:
+        for t in p["tasks"]:
+            try:
+                board_task(st, t, every, locks, watchers, watchers_why, now)
+            except Exception as e:   # a file of a shape no check foresaw: this task's board only
+                notes.append(f"{p['folder']} {t['id']}: its state cannot be told: {type(e).__name__}: {e}")
+                t.update(chips=[], state="Unknown", why=f"cannot be told: {type(e).__name__}",
+                         now="Unknown", progress=None, tree=[],
+                         who={"manager": [], "workers": [], "executors": [], "watchers": None,
+                              "watchers_why": "cannot be told"})
     places = {(p["folder"], t["id"]): t for p in projects for t in p["tasks"]}
     needs = []
     for s in sessions:
@@ -851,7 +1356,7 @@ def build(home, now, repo=None, task=None, hub=None, cache=None):
             needs.append({"kind": "lost session", "href": s["href"], "where": f"{t['folder'] if t else (s['project'] or '-')} {s['task'] or '-'}",
                           "what": f"{s['role'] or 'session'} {s['id']}" + (f", lane {s['lane']}" if s["lane"] else "")
                           + f": no sign of life for more than {stale_min} minutes",
-                          "at": s["last_seen"], "age": s["age"]})
+                          "at": s["last_seen"], "age": s["age"], "answer": ANSWERS["lost session"]})
     for p in projects:
         for t in p["tasks"]:
             needs += [dict(n, href=t["anchor"], where=f"{p['folder']} {t['id']}") for n in t["needs"]]
@@ -868,11 +1373,48 @@ def build(home, now, repo=None, task=None, hub=None, cache=None):
                     turns.append(now + t["rule"][0] * 3600 - at)
     active = {(s["project"] or "").replace("/", "-") for s in sessions if s["view"] == "active"}
     projects.sort(key=lambda p: (p["folder"] not in active, p["folder"]))
+    tasks = [t for p in projects for t in p["tasks"]]
+    machine = machine_model(home, now, hub, hub_why, notes, watchers, watchers_why)
+    try:
+        machine["watchers"] = watchers_panel(st, watchers, watchers_why, now, repo, task)
+    except Exception as e:   # a record of a shape no check foresaw: this panel only
+        notes.append(f"the watcher records cannot be shown: {type(e).__name__}: {e}")
+        machine["watchers"] = {"rows": None, "why": f"cannot be read ({type(e).__name__})"}
     return {"t": datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "now": now, "home": str(home), "repo": repo, "task": task, "notes": notes,
             "sessions": sessions, "skipped": skipped, "stale_min": stale_min, "needs": needs,
             "wake": min((x for x in turns if x > now), default=None),
-            "machine": machine_model(home, now, hub, hub_why, notes), "projects": projects}
+            "summary": summary_model(tasks, sessions, needs), "machine": machine,
+            "projects": projects, "build_s": time.perf_counter() - began}
+
+
+def summary_model(tasks, sessions, needs):
+    """The counts at the top of the page:
+      tasks_running    tasks in Running, Waiting for resources, Waiting for CI or Waiting for
+                       review (IN_FLIGHT)
+      agents_working   Manager and worker sessions on the page whose session file says active
+                       (an executor has no session file: not counted)
+      prs_in_progress  the PRs of open tasks' lanes holding a chunk, and of plan items handed out,
+                       working, blocked or in decision, not ready to merge: each (task, PR) once
+      ready_to_merge   the PRs of lanes with pr-status READY and of plan items ready: each once
+      need_you         the "Needs you" entries"""
+    ready, going = set(), set()
+    for t in tasks:
+        if t["status"] == "closed":
+            continue
+        k = (t["folder"], t["id"])
+        for c in t.get("chips", []):
+            if c["pr"] is not None:
+                (ready if c["state"] == "Waiting for review" and c["held"] else going if c["held"] else set()).add(k + (c["pr"],))
+        for n in t.get("tree", []):
+            if n["pr"] is not None and n["status"] == "ready":
+                ready.add(k + (n["pr"],))
+            elif n["pr"] is not None and n["status"] in ("handed_out", "working", "blocked", "decision"):
+                going.add(k + (n["pr"],))
+    return {"tasks_running": sum(t.get("state") in IN_FLIGHT for t in tasks),
+            "agents_working": sum(s["view"] == "active" for s in sessions),
+            "prs_in_progress": len(going - ready), "ready_to_merge": len(ready),
+            "need_you": len(needs)}
 
 
 # --- the page --------------------------------------------------------------------------------
@@ -885,10 +1427,13 @@ def esc(v):
 
 
 def table(headers, rows):
-    """A table; a cell given as (value, css class) gets that class; ("<a>", text, href) a link."""
+    """A table; a cell given as (value, css class) gets that class; ("<a>", text, anchor) a link
+    within the page, ("<url>", text, url) a link to the url."""
     def cell(c):
         if isinstance(c, tuple) and len(c) == 3:
-            return f'<td><a href="#{esc(c[2])}">{esc(c[1])}</a></td>' if c[2] else f"<td>{esc(c[1])}</td>"
+            href = (f"#{esc(c[2])}" if c[0] == "<a>" else esc(c[2])) if c[2] else None
+            rel = ' rel="noreferrer"' if c[0] == "<url>" else ""
+            return f'<td><a href="{href}"{rel}>{esc(c[1])}</a></td>' if href else f"<td>{esc(c[1])}</td>"
         if isinstance(c, tuple):
             return f'<td class="{esc(c[1])}">{esc(c[0])}</td>' if c[1] else f"<td>{esc(c[0])}</td>"
         return f"<td>{esc(c)}</td>"
@@ -911,7 +1456,8 @@ def more(shown, total, what):
 
 STATUS_CSS = {"merged": "ok", "ready": "ok", "working": "c1", "handed_out": "c1",
               "blocked": "bad", "decision": "warn", "dropped": "muted", "active": "ok",
-              "stale": "warn", "ended": "muted", "lost": "bad", "paused": "warn"}
+              "stale": "warn", "ended": "muted", "lost": "bad", "paused": "warn", "live": "ok",
+              "dead": "bad"}
 
 
 def gb(v):
@@ -923,26 +1469,119 @@ def sec(rec, key):
     return v if isinstance(v, dict) and v.get("available") is not False else {}
 
 
+def gauge(label, value, pct=None, warn=False, gid=None):
+    """One figure of the Machine panel: a label, its value (HTML, already escaped) and, when `pct`
+    is a number, a bar filled that far (0-100)."""
+    bar = ""
+    if num(pct):
+        w = max(0, min(100, round(pct)))
+        hot = ' class="hot"' if warn else ""
+        bar = f'<div class="bar"><i{hot} style="width:{w}%"></i></div>'
+    ident = f' id="{gid}"' if gid else ""
+    return (f'<div class="gauge"{ident}><div class="l"><span>{esc(label)}</span>'
+            f"<span>{value}</span></div>{bar}</div>")
+
+
+def na(fig):
+    return f'<b>{esc(NA)}</b> <span class="muted">({esc(fig["na"])})</span>'
+
+
+def num(v):
+    """A number the page can draw: an int or float, not a bool, finite (a hub sample read by
+    json may hold NaN or Infinity)."""
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def figures_html(m):
+    """The Machine panel's gauges, each Not available with its reason where nothing records it:
+    memory in use and CPU (the hub's newest sample), heavy jobs (the hub's builds), Lipok's own
+    overhead (the live watchers' self-measured RSS and CPU), Docker and WSL (the hub's jobs of
+    that backend; their own use is not recorded) and the free disk under LIPOK_HOME."""
+    f, s = m["figures"], None if m["empty"] else m["sample"]
+    mem, cpu = sec(s, "memory"), sec(s, "cpu")
+    tot, av = mem.get("physical_total"), mem.get("physical_available")
+    nosample = {"na": "no hub data" if m["empty"] else "no hub sample" if s is None else "not in the hub sample"}
+    out = [gauge("Memory in use", f"{esc(gb(tot - av))} of {esc(gb(tot))} GB", 100 * (tot - av) / tot)
+           if num(tot) and num(av) and tot > 0 else gauge("Memory in use", na(nosample)),
+           gauge("CPU", f"{esc(round(cpu['percent'], 1))}%", cpu["percent"], cpu["percent"] >= 75)
+           if num(cpu.get("percent")) else gauge("CPU", na(nosample))]
+    b = f["builds"]
+    out.append(gauge("Heavy jobs (tests, builds)", na(b) if "na" in b else
+                     f"{esc(b['running'])} running · {esc(b['queued'])} queued"
+                     + (f" · {esc(b['reserved'])} reserved" if b["reserved"] else "")))
+    lip = f["lipok"]
+    out.append(gauge("Lipok overhead", na(lip) if "na" in lip else
+                     f"{esc(lip['watchers'])} live watchers · RSS "
+                     + esc(f"{gb(lip['rss_bytes'])} GB" if lip["rss_bytes"] is not None else NA) + " · CPU "
+                     + esc(f"{lip['cpu_s']} s" if lip["cpu_s"] is not None else NA)))
+    for k, name in (("docker", "Docker"), ("wsl", "WSL")):
+        x = f[k]
+        out.append(gauge(name, na(x) if "na" in x else
+                         f"{esc(x['jobs'])} hub jobs"
+                         + (f" · limits {esc(gb(x['memory_limit_bytes']))} GB" if x["memory_limit_bytes"] is not None else "")
+                         + f" · own use {esc(NA)}"))
+    d = f["disk"]
+    out.append(gauge("Disk in use", na(d), gid="disk") if "na" in d else
+               gauge("Disk in use", f"{esc(gb(d['total'] - d['free']))} of {esc(gb(d['total']))} GB"
+                     f" ({esc(gb(d['free']))} GB free)",
+                     100 * (d["total"] - d["free"]) / d["total"] if d["total"] else None,
+                     bool(d["total"]) and d["free"] < d["total"] / 10, gid="disk"))
+    when = f'<p class="muted small">hub sample {esc(text(s.get("t")))}</p>' if s else ""
+    return '<div class="machine" id="figures">' + "".join(out) + "</div>" + when
+
+
+def mb(v):
+    return f"{v / 1024 ** 2:.1f} MB"
+
+
+WATCHER_CSS = {"live": "ok", "dead": "bad", "broken": "warn"}   # unknown: grey
+
+
+def watchers_html(w):
+    """The Watchers panel (watchers_panel) of the Machine section: a table, one row per record,
+    each value Not available where the record does not carry it."""
+    out = ['<h3 id="watchers">Watchers</h3>']
+    if w["rows"] is None:
+        return out + [nodata(f"{NA} ({w['why']})")]
+    if not w["rows"]:
+        return out + [nodata("no watcher in the registry")]
+    rows = []
+    for x in w["rows"]:
+        tick = NA if x["last_tick"] is None else (
+            f"{x['last_tick']} ({ago(x['age'])} ago)" if x["age"] is not None else x["last_tick"])
+        rows.append((x["id"] or NA, " ".join(v for v in (x["project"], x["task"]) if v) or NA,
+                     x["session"] or NA, (x["state"], WATCHER_CSS.get(x["state"], "muted")),
+                     x["started"] or NA, tick,
+                     NA if x["rss_bytes"] is None else mb(x["rss_bytes"]),
+                     NA if x["cpu_s"] is None else f"{round(x['cpu_s'], 1)} s",
+                     NA if x["notified"] is None else x["notified"],
+                     NA if x["seq"] is None else x["seq"]))
+    return out + [table(["watcher", "task", "session", "state", "started", "last tick", "RSS",
+                         "CPU", "notifications (this run)", "next seq"], rows)
+                  + more(len(w["rows"]), w["total"], "watchers")]
+
+
 def machine_html(m):
-    out = ['<h2 id="machine">Machine</h2>']
+    """The Machine section: the gauges (figures_html), the watchers (watchers_html), then the
+    hub's running jobs, reservations and queue folded under "Hub jobs and queue"."""
+    out = ['<h2 id="machine">Machine</h2>', figures_html(m)]
+    if "watchers" in m:
+        out += watchers_html(m["watchers"])
     if m["empty"]:
         return out + [nodata(f"no hub data: {m['why']}")]
     v, s = m["view"], m["sample"]
+    tech = []
     if s is None:
-        out.append(nodata("no machine sample (hub sample)"))
+        tech.append(nodata("no machine sample (hub sample)"))
     else:
-        mem, com, cpu = sec(s, "memory"), sec(s, "commit"), sec(s, "cpu")
-        cpu_pct = text(cpu.get("percent"))
+        com = sec(s, "commit")
         lim, tot = com.get("limit"), com.get("total")
         pct = (f"{tot / lim:.0%}" if isinstance(tot, (int, float)) and isinstance(lim, (int, float))
                and lim > 0 else "-")
-        out.append('<div class="stats">'
-                   f"<span>sample <b>{esc(text(s.get('t')))}</b></span>"
-                   f"<span>RAM available <b>{esc(gb(mem.get('physical_available')))}</b> of"
-                   f" {esc(gb(mem.get('physical_total')))} GB</span>"
-                   f"<span>commit <b>{esc(gb(tot))}</b> of {esc(gb(lim))} GB ({esc(pct)})</span>"
-                   f"<span>CPU <b>{esc(cpu_pct + '%' if cpu_pct is not None else '-')}</b></span></div>")
-    out.append("<h3>Running jobs and reservations</h3>")
+        tech.append('<div class="stats">'
+                    f"<span>sample <b>{esc(text(s.get('t')))}</b></span>"
+                    f"<span>commit <b>{esc(gb(tot))}</b> of {esc(gb(lim))} GB ({esc(pct)})</span></div>")
+    tech.append("<h4>Running jobs and reservations</h4>")
     rows = []
     for e in v["running"]:
         if e.get("unreadable"):
@@ -955,17 +1594,19 @@ def machine_html(m):
         rows.append((text(e.get("job")), text(e.get("repo")), text(e.get("holder")),
                      text(e.get("class")), ("reservation, stale", "warn") if e.get("stale")
                      else "reservation", text(e.get("started"))))
-    out.append(table(["job", "repo", "job / holder", "class", "kind", "started"], rows[:ROWS])
-               + more(min(len(rows), ROWS), len(rows), "entries") if rows
-               else nodata("no running job and no reservation"))
-    out.append("<h3>Queue</h3>")
+    tech.append(table(["job", "repo", "job / holder", "class", "kind", "started"], rows[:ROWS])
+                + more(min(len(rows), ROWS), len(rows), "entries") if rows
+                else nodata("no running job and no reservation"))
+    tech.append("<h4>Queue</h4>")
     q = v["queue"]
-    out.append(table(["#", "job", "repo", "job", "class", "priority", "waited", "reason"],
-                     [(i, text(e.get("job")), text(e.get("repo")), text(e.get("job_name")),
-                       text(e.get("class")), text(e.get("priority")) or "none",
-                       ago(e.get("waited_s")), text(e.get("reason")))
-                      for i, e in enumerate(q[:ROWS], 1)]) + more(min(len(q), ROWS), len(q), "waiters")
-               if q else nodata("nobody waits"))
+    tech.append(table(["#", "job", "repo", "job", "class", "priority", "waited", "reason"],
+                      [(i, text(e.get("job")), text(e.get("repo")), text(e.get("job_name")),
+                        text(e.get("class")), text(e.get("priority")) or "none",
+                        ago(e.get("waited_s")), text(e.get("reason")))
+                       for i, e in enumerate(q[:ROWS], 1)]) + more(min(len(q), ROWS), len(q), "waiters")
+                if q else nodata("nobody waits"))
+    out.append('<details class="tech" id="machine-tech"><summary>Hub jobs and queue</summary>'
+               + "".join(tech) + "</details>")
     return out
 
 
@@ -1000,23 +1641,43 @@ def sessions_html(rec):
     return out
 
 
-def needs_html(rec):
-    out = ['<h2 id="needs">Needs you</h2>',
-           '<details class="tech"><summary>what counts</summary>'
-           f'<p class="muted">DECISION and BLOCKED (plan items, lane and chunk states, current'
-           f" reports), CI failure (a current report's CI with failures, a failed last gate run),"
-           f" stall (lipok.py stall-check's rule: no progress line for the window, or an item past the"
-           f" attempts; each project's progress_window_h and max_attempts from its project.json, else"
-           f" {esc(STALL_H)} h and {esc(MAX_ATTEMPTS)}), lost session (stale past"
-           f" {esc(rec['stale_min'])} minutes); closed tasks left out</p></details>"]
+# The pill of each "Needs you" kind: its word and colour (the mockup's: stopped red, waiting amber,
+# idle grey).
+NEED_PILL = {"DECISION": ("decision", "p-warn"), "BLOCKED": ("blocked", "p-stop"),
+             "stall": ("stalled", "p-warn"), "lost session": ("lost", "p-stop"),
+             "finished": ("finished", "p-idle"), "idle": ("idle", "p-idle")}
+
+
+def needs_html(rec, places):
+    """"Needs you": one plain sentence per entry - its pill, the project and task (a link to the
+    task's card), what happened and since when, and the answer it waits for. `places` maps a
+    task's anchor to (project name, task, filter classes)."""
+    out = ['<h2 id="needs">Needs you</h2>']
     n = rec["needs"]
     if not n:
-        return out + ['<p class="ok">nothing needs you</p>']
-    out.append(table(["what", "where", "detail", "since"],
-                     [((x["kind"], "bad" if x["kind"] in ("BLOCKED", "CI failure", "lost session") else "warn"),
-                       ("<a>", x["where"], x["href"]), x["what"],
-                       f"{ago(x['age'])} ago ({x['at']})" if x["age"] is not None else (x["at"] or "-"))
-                      for x in n[:ROWS]]) + more(min(len(n), ROWS), len(n), "entries"))
+        out.append('<p class="ok">nothing needs you</p>')
+    else:
+        rows = []
+        for x in n[:ROWS]:
+            word, pill = NEED_PILL.get(x["kind"], (x["kind"], "p-idle"))
+            name, t, cls = places.get(x["href"], (None, None, ""))
+            where = (f'<b>{esc(name)}</b> — <a href="#{esc(x["href"])}">{esc(t["title"] or t["id"])}</a>'
+                     f' <span class="muted">{esc(t["id"])}</span>' if t is not None else f"<b>{esc(x['where'])}</b>")
+            when = f" · since {ago(x['age'])} ago" if x["age"] is not None else (f" · since {x['at']}" if x["at"] else "")
+            # a row of a task takes its filter classes; one of no task on the page (a lost
+            # session of a task not shown) none, so no filter hides it
+            rows.append(f'<div class="need{" t " + cls if cls else ""}"><span class="pill {pill}">{esc(word)}</span>'
+                        f'<div class="what">{where}<div class="why">{esc(x["what"] + when)}</div></div>'
+                        f'<div class="act">{esc(x["answer"])}</div></div>')
+        out.append('<div class="needs">' + "".join(rows) + "</div>" + more(min(len(n), ROWS), len(n), "entries"))
+    out.append('<details class="tech" id="needs-tech"><summary>what counts</summary>'
+               f'<p class="muted">DECISION and BLOCKED (plan items, lane and chunk states, current'
+               f" reports), stall (lipok.py stall-check's rule: no progress line for the window, or an item past the"
+               f" attempts; each project's progress_window_h and max_attempts from its project.json, else"
+               f" {esc(STALL_H)} h and {esc(MAX_ATTEMPTS)}), lost session (stale past"
+               f" {esc(rec['stale_min'])} minutes), finished (every item merged, the task open), idle"
+               f" (items left, no lane holds a chunk, no session of the task active); closed tasks left"
+               f" out. A CI failure or a failed gate is the worker's to fix: it shows on its lane</p></details>")
     return out
 
 
@@ -1034,80 +1695,194 @@ OPEN = ' open=""'
 
 
 def tree_html(t, items):
-    """The plan as nested <details>: an item's summary holds its id, title, status, its
-    sub-items' progress (merged of the live ones below it, at any depth), chunk, lane, owner, PR,
-    sha and last checks; its body its deps and its own events (ITEM_EVENTS, newest first), then
-    its sub-items. An item opens by itself when it has sub-items and one of them is not merged or
-    dropped. Built without recursion (ids may nest deep); an item whose parent is not in the plan
-    is shown at the top."""
-    ids = {text(i.get("id")) for i in items}
-    kids, top = {}, []
-    for i in items:
-        par = text(i.get("parent"))
-        (kids.setdefault(par, []) if par in ids and par != text(i.get("id")) else top).append(i)
-    below = {}   # id -> (merged, live) over every item below it
-    def count(i):
-        stack, done = [(i, False)], {}
-        while stack:
-            x, back = stack.pop()
-            k = text(x.get("id"))
-            if k in done:
-                continue
-            if not back:
-                stack.append((x, True))
-                stack += [(c, False) for c in kids.get(k, []) if text(c.get("id")) not in done]
-                continue
-            m = n = 0
-            for c in kids.get(k, []):
-                cm, cn = done.get(text(c.get("id")), (0, 0))
-                st_ = text(c.get("status"))
-                m += cm + (st_ == "merged")
-                n += cn + (st_ != "dropped")
-            done[k] = (m, n)
-        return done
-    for i in top:
-        below.update(count(i))
-    out, stack = ['<div class="tree">'], [(i, 0) for i in reversed(top)]
-    while stack:
-        i, close = stack.pop()
-        if close:
+    """The plan as nested <details>, from the board's tree (tree_model): an item's summary holds
+    its id, title, status, its sub-items' progress (merged of the live ones below it, at any
+    depth), chunk, lane, owner, PR, sha, last checks and whether it was added during the run;
+    its body its deps (those not merged yet named) and its own events (ITEM_EVENTS, newest
+    first), then its sub-items. An item opens by itself when one of its sub-items is not merged
+    or dropped. At most ITEM_ROWS items, in tree order."""
+    by_id = {text(i.get("id")) or "?": i for i in items}
+    out, depths = ['<div class="tree">'], []
+    for node in t["tree"][:ITEM_ROWS]:
+        while depths and depths[-1] >= node["depth"]:
+            depths.pop()
             out.append("</details>")
-            continue
-        k, st_ = text(i.get("id")) or "?", text(i.get("status"))
-        m, n = below.get(k, (0, 0))
-        sub = kids.get(k, [])
-        pr = f"#{i['pr']}" if type(i.get("pr")) is int else None
+        i, k, st_ = by_id.get(node["id"], {}), node["id"], node["status"]
+        pr = f"#{node['pr']}" if node["pr"] is not None else None
         bits = [x for x in (text(i.get("chunk")) and f"chunk {text(i.get('chunk'))}",
                             text(i.get("lane")) and f"lane {text(i.get('lane'))}",
                             text(i.get("owner")) and f"owner {text(i.get('owner'))}",
                             pr and f"PR {pr}", text(i.get("sha")) and f"sha {text(i.get('sha'))}",
                             t["checks"].get(k)) if x]
-        opened = bool(sub) and any(text(c.get("status")) not in ("merged", "dropped") for c in sub)
-        out.append(f'<details class="item"{OPEN if opened else ""}><summary><b>{esc(k)}</b> {esc(text(i.get("title")))}'
+        out.append(f'<details class="item"{OPEN if node["open"] else ""}><summary><b>{esc(k)}</b> {esc(node["title"])}'
                    f' <span class="{esc(STATUS_CSS.get(st_, ""))}">{esc(st_)}</span>'
-                   + (f' <span class="muted">sub-items merged {esc(m)} of {esc(n)}</span>' if sub else "")
-                   + (f' <span class="muted">{esc(", ".join(bits))}</span>' if bits else "") + "</summary>")
-        deps = [x for x in (i.get("deps") if isinstance(i.get("deps"), list) else []) if isinstance(x, str)]
-        if deps:
-            out.append(f'<p class="muted">deps {esc(", ".join(deps))}</p>')
+                   + (f' <span class="muted">sub-items merged {esc(node["merged"])} of {esc(node["live"])}</span>'
+                      if not node["leaf"] else "")
+                   + (f' <span class="muted">{esc(", ".join(bits))}</span>' if bits else "")
+                   + (' <span class="muted">added during the run</span>' if node["added"] else "") + "</summary>")
+        if node["deps"]:
+            out.append(f'<p class="muted">deps {esc(", ".join(node["deps"]))}'
+                       + (f'; not merged yet: {esc(", ".join(node["open_deps"]))}' if node["open_deps"] else "")
+                       + "</p>")
         total, evs = t["item_events"].get(k, (0, []))
         if evs:
             out.append(table(["when", "event", "session", "what"],
                              [(e["ts"], e["event"], e["session"] or "-", e["what"]) for e in evs])
                        + more(len(evs), total, "events"))
-        stack.append((i, 1))
-        stack += [(c, 0) for c in reversed(sub)]
+        depths.append(node["depth"])
+    return out + ["</details>"] * len(depths) + ["</div>"]
+
+
+STATE_CSS = {"Running": "ok", "Waiting for CI": "c1", "Waiting for resources": "c1",
+             "Waiting for review": "c1", "Idle": "muted", "Blocked": "bad", "Stale": "warn",
+             "Completed": "ok", "Unknown": "muted"}
+# The pill of a task or lane state, in the mockup's colours: running green, waiting amber,
+# blocked and stale red, the rest grey.
+STATE_PILL = {"Running": "p-run", "Waiting for CI": "p-warn", "Waiting for resources": "p-warn",
+              "Waiting for review": "p-warn", "Idle": "p-idle", "Blocked": "p-stop", "Stale": "p-stop",
+              "Completed": "p-idle", "Unknown": "p-idle"}
+# The pill of a person's state on "Who is working" (a session's view, a report's STATUS, a
+# watcher's state); anything else grey.
+WHO_PILL = {"active": "p-run", "live": "p-run", "WORKING": "p-run", "paused": "p-warn",
+            "DECISION": "p-warn", "lost": "p-stop", "stale": "p-stop", "dead": "p-stop",
+            "BLOCKED": "p-stop"}
+# A plan item's mark in the tree: merged, in hand (handed out, working, ready), waiting on the
+# user (decision, blocked), dropped; anything else (pending) not started.
+MARK = {"merged": ("x", "✓"), "handed_out": ("w", "●"), "working": ("w", "●"), "ready": ("w", "●"),
+        "decision": ("s", "!"), "blocked": ("s", "!"), "dropped": ("o", "–")}
+RUNNING_NOW = IN_FLIGHT   # the task states shown under "Running now"; other open tasks below it
+
+
+def link(url, label):
+    """A link out of the page (a PR on GitHub): no referrer is sent."""
+    return f'<a href="{esc(url)}" rel="noreferrer">{esc(label)}</a>'
+
+
+def project_name(p):
+    """A project as the page names it: the repository's name (OWNER/NAME's NAME) a task.json of
+    it gives, else its folder."""
+    for t in p["tasks"]:
+        if t["repo"] and REPO_RE.fullmatch(t["repo"]):
+            return t["repo"].split("/", 1)[1]
+    return p["folder"]
+
+
+def pill(state, extra=""):
+    return f'<span class="pill {STATE_PILL.get(state, "p-idle")}">{esc(state + extra)}</span>'
+
+
+def stale_note(t):
+    """" · n lanes stale" when a lane of the task is Stale and the task's own state, which a
+    Blocked or Running lane outranks, says otherwise; else ""."""
+    n = sum(c["state"] == "Stale" for c in t["chips"])
+    if not n or t["state"] == "Stale":
+        return ""
+    return f" · {n} lane{'s' if n > 1 else ''} stale"
+
+
+def progress_html(pg):
+    if pg is None:
+        return f'<div class="prog"><span class="pt">progress {esc(NA)}</span></div>'
+    w = round(100 * pg["done"] / pg["total"]) if pg["total"] else 0
+    return (f'<div class="prog"><div class="bar"><i style="width:{max(0, min(100, w))}%"></i></div>'
+            f'<span class="pt">{esc(pg["done"])} of {esc(pg["total"])}</span></div>')
+
+
+def chip_html(c):
+    """A lane chip: lane, chunk, its PR (a link), the stage it is at and the lane's state."""
+    bits = [f"<b>Lane {esc(c['lane'])}</b>"]
+    if c["chunk"]:
+        bits.append(esc(c["chunk"]))
+    if c["pr"] is not None:
+        bits.append(link(c["pr_url"], f"PR #{c['pr']}") if c["pr_url"] else esc(f"PR #{c['pr']}"))
+    bits.append(esc(c["stage"]))
+    bits.append(f'<span class="sc {STATE_PILL.get(c["state"], "p-idle")}">{esc(c["state"])}</span>')
+    return '<span class="lane">' + " · ".join(bits) + "</span>"
+
+
+def tree_list_html(t):
+    """The plan tree of a card: every item (at most ITEM_ROWS, in tree order) indented by its
+    depth, with its mark, id and title, "added during the run", the deps not merged yet, its PR (a
+    link) and, for an item with sub-items, how many of them are merged, and its status."""
+    nodes = t["tree"]
+    if not nodes:
+        return [nodata("no plan items" if t["plan"] is not None else
+                       "a task from before the state engine: its plan is in its chunks' marks")]
+    rows = []
+    for n in nodes[:ITEM_ROWS]:
+        m, ch = MARK.get(n["status"], ("o", "○"))
+        cls = " cur" if n["status"] in ("handed_out", "working", "ready", "decision", "blocked") else \
+            " drop" if n["status"] == "dropped" else ""
+        right = ([link(n["pr_url"], f"#{n['pr']}") if n["pr_url"] else esc(f"#{n['pr']}")]
+                 if n["pr"] is not None else [])
+        if not n["leaf"]:
+            right.append(f'{esc(n["merged"])} of {esc(n["live"])}')
+        right.append(esc(n["status"] or "?"))
+        rows.append(f'<li class="d{min(n["depth"], 8)}{cls}"><span class="m {m}">{ch}</span>'
+                    f'<span class="it"><span class="muted">{esc(n["id"])}</span> {esc(n["title"])}'
+                    + (' <span class="tag">added during the run</span>' if n["added"] else "")
+                    + (f' <span class="dep">after {esc(", ".join(n["open_deps"]))}</span>' if n["open_deps"] else "")
+                    + f'</span><span class="pr">{" · ".join(right)}</span></li>')
+    return ['<ul class="tree">' + "".join(rows) + "</ul>", more(min(len(nodes), ITEM_ROWS), len(nodes), "items")]
+
+
+def who_html(t):
+    """"Who is working": the Manager, the workers, the executors and the Unified Watcher, apart."""
+    w = t["who"]
+
+    def agent(head, who, state, line):
+        return (f'<div class="agent"><b>{esc(head)}</b> · {esc(who)}'
+                f' <span class="sc {WHO_PILL.get(state, "p-idle")}">{esc(state)}</span>'
+                f'<div class="r">{esc(line)}</div></div>')
+
+    def seen(x):
+        if x.get("age") is not None:
+            return f" · seen {ago(x['age'])} ago"
+        return f" · seen {x['seen']}" if x.get("seen") else ""
+    out = ['<div class="who"><h3>Who is working</h3>', "<h4>Manager</h4>"]
+    out += [agent("Manager", x["who"], x["state"], x["why"] + seen(x)) for x in w["manager"][:ROWS]] or \
+        [nodata("task.json names no Manager")]
+    out.append("<h4>Workers</h4>")
+    out += [agent(f"Lane {x['lane']}", x["who"], x["state"], f"{x['doing']} · {x['why']}{seen(x)}")
+            for x in w["workers"][:ROWS]] or [nodata("no lane names a worker")]
+    out.append("<h4>Executors</h4>")
+    out += [agent(f"Lane {x['lane']}", x["who"], x["state"], x["why"] + seen(x))
+            for x in w["executors"][:ROWS]] or [nodata("no lane holds an item")]
+    out.append("<h4>Unified Watcher</h4>")
+    if w["watchers"] is None:
+        out.append(nodata(f"{NA} ({w['watchers_why']})"))
+    elif not w["watchers"]:
+        out.append(nodata("no watcher in the registry for this task"))
+    for x in (w["watchers"] or [])[:ROWS]:
+        out.append(agent("Watcher", x["who"], x["state"], " · ".join(v for v in (
+            x["session"] and f"for {x['session']}",
+            f"RSS {gb(x['rss_bytes'])} GB" if x["rss_bytes"] is not None else "RSS " + NA,
+            f"CPU {x['cpu_s']} s" if x["cpu_s"] is not None else "CPU " + NA,
+            f"last tick {x['last_tick']}" if x["last_tick"] else "") if v)))
     return out + ["</div>"]
 
 
-def task_html(t):
-    title = t["title"] or "(no title)"
-    out = [f'<section class="task" id="{esc(t["anchor"])}"><h3>{esc(t["id"])} — {esc(title)}</h3>',
-           f'<p class="muted">status {esc(t["status"] or "-")}, created {esc(t["created"] or "-")}'
-           + (f', repo {esc(t["repo"])}' if t["repo"] else "") + "</p>"]
+def tech_html(t):
+    """A task's technical details, folded at the end of its card: its status line, state and the
+    rule that gave it, progress, the lanes with the rule of each, the plan's counts, the plan as
+    nested <details> with each item's events, roles, active and merged items, executor attempts,
+    lanes and chunks, the task's sessions and their events, the history; last, folded again, where
+    the plan came from, the log's counts and the stall rule."""
+    out = [f'<p class="muted">status {esc(t["status"] or "-")}, created {esc(t["created"] or "-")}'
+           + (f', repo {esc(t["repo"])}' if t["repo"] else "") + "</p>",
+           f'<p class="board"><b>state</b> <span class="{esc(STATE_CSS.get(t["state"], ""))}">{esc(t["state"])}</span>'
+           f' <span class="muted">({esc(t["why"])})</span></p>']
+    pg = t["progress"]
+    out.append("<p>progress " + (f'<b>{esc(pg["done"])} of {esc(pg["total"])}</b> <span class="muted">('
+                                 f'{esc(pg["source"])}, dropped {esc(pg["dropped"])} left out)</span>'
+                                 if pg else f"<b>{NA}</b>") + "</p>")
+    if t["chips"]:
+        out.append(table(["lane", "chunk", "PR", "stage", "state", "why"],
+                         [(c["lane"], c["chunk"] or "-",
+                           ("<url>", f"#{c['pr']}", c["pr_url"]) if c["pr"] is not None else "-",
+                           c["stage"], (c["state"], STATE_CSS.get(c["state"], "")), c["why"])
+                          for c in t["chips"][:ROWS]]))
     p, s = t["plan"], t["stats"]
-    # the technical lines, folded at the end of the section: where the plan came from, the log's
-    # counts, the events applied, the stall rule
     tech = [f'<p class="muted">stall rule {esc(t["rule"][0])} h, {esc(t["rule"][1])} attempts'
             f' ({esc(t["rule"][2])})</p>']
     if not t["has_state"]:
@@ -1135,7 +1910,7 @@ def task_html(t):
                         f' ignored {esc(p.get("ignored"))}, unknown {esc(p.get("unknown"))}</p>')
         out.append("<h4>Plan</h4>")
         if items:
-            out += tree_html(t, items[:ITEM_ROWS])
+            out += tree_html(t, items)
             out.append(more(min(len(items), ITEM_ROWS), len(items), "items"))
         else:
             out.append(nodata("no items"))
@@ -1217,51 +1992,210 @@ def task_html(t):
                           for e in t["history"]]) + more(len(t["history"]), t["history_total"], "events"))
     else:
         out.append(nodata("no event"))
-    out.append('<details class="tech"><summary>technical details</summary>' + "".join(tech) + "</details>")
-    out.append("</section>")
+    out.append('<details class="tech"><summary>plan source, log counts, stall rule</summary>'
+               + "".join(tech) + "</details>")
     return out
 
 
+def card_body(t):
+    """What a task opens into: its plan tree and who is working side by side, then its technical
+    details, folded."""
+    return ('<div class="body"><div class="plan"><h3>Plan</h3>' + "".join(tree_list_html(t)) + "</div>"
+            + "".join(who_html(t)) + "</div>"
+            + f'<details class="tech more" id="{esc(t["anchor"])}-tech"><summary>Technical details</summary>'
+            + "".join(tech_html(t)) + "</details>")
+
+
+def card_html(t, name, cls):
+    """A task's card (a <details>, closed): project and task, title, state, progress "n of m",
+    "Now:", a chip per lane holding a chunk; it opens into card_body."""
+    held = [c for c in t["chips"] if c["held"]]
+    return (f'<details class="card t {cls}" id="{esc(t["anchor"])}"><summary><div class="top"><div>'
+            f'<div class="proj">{esc(name)} · {esc(t["id"])}</div>'
+            f'<div class="title">{esc(t["title"] or "(no title)")}</div>'
+            f"</div>{pill(t['state'], stale_note(t))}</div>" + progress_html(t["progress"])
+            + f'<div class="now"><span class="k">Now:</span> {esc(t["now"])}</div>'
+            + ('<div class="lanes">' + "".join(chip_html(c) for c in held[:ROWS]) + "</div>" if held else "")
+            + '<div class="open-hint">Open for the plan ▸</div></summary>' + card_body(t) + "</details>")
+
+
+def done_html(t, name, cls):
+    """A completed task in one line (a <details>: it opens into card_body too)."""
+    pg, closed = t["progress"], t["closed"]
+    when = closed[:10] if TS_RE.fullmatch(closed or "") else (closed or "(date not recorded)")
+    tail = ", ".join(x for x in (pg and f"{pg['done']} of {pg['total']}", f"closed {when}") if x)
+    return (f'<details class="done t {cls}" id="{esc(t["anchor"])}"><summary><span><b>{esc(name)}</b> —'
+            f' {esc(t["title"] or "(no title)")} <span class="muted">{esc(t["id"])}</span></span>'
+            f'<span class="muted">{esc(tail)}</span></summary>' + card_body(t) + "</details>")
+
+
+def filters(rec, names, index):
+    """The filters by project and by task state: radio inputs ahead of the page (no script: the
+    page's CSS hides every .t element without the chosen class: only a card, a completed line and
+    a "Needs you" row carry the class t), their labels in a bar. Classes
+    and ids are indexes (p<i> the project of index[i], its place by folder name; s<j> the j-th
+    of STATES): no file value reaches the CSS. Returns (inputs, bar, css)."""
+    counts = [len(p["tasks"]) for p in rec["projects"]]
+    states = {}
+    for p in rec["projects"]:
+        for t in p["tasks"]:
+            states[t["state"]] = states.get(t["state"], 0) + 1
+    present = [(j, s) for j, s in enumerate(STATES) if s in states]
+    inputs = ['<input class="f" type="radio" name="fp" id="fp" checked="">']
+    inputs += [f'<input class="f" type="radio" name="fp" id="fp{i}">' for i in index]
+    inputs += ['<input class="f" type="radio" name="fs" id="fs" checked="">']
+    inputs += [f'<input class="f" type="radio" name="fs" id="fs{j}">' for j, _ in present]
+    bar = ['<div class="filters" id="filters"><span class="fl">Project</span><label for="fp">All</label>']
+    bar += [f'<label for="fp{index[k]}">{esc(n)} <span class="c">{esc(counts[k])}</span></label>' for k, n in enumerate(names)]
+    bar += ['<span class="fl">State</span><label for="fs">All</label>']
+    bar += [f'<label for="fs{j}">{esc(s)} <span class="c">{esc(states[s])}</span></label>' for j, s in present]
+    bar.append("</div>")
+    ids = ["fp"] + [f"fp{i}" for i in index] + ["fs"] + [f"fs{j}" for j, _ in present]
+    css = [f"#fp{i}:checked~.wrap .t:not(.p{i}){{display:none}}" for i in index]
+    css += [f"#fs{j}:checked~.wrap .t:not(.s{j}){{display:none}}" for j, _ in present]
+    css += [",".join(f"#{x}:checked~.wrap label[for={x}]" for x in ids)
+            + "{background:var(--ink);color:var(--bg);border-color:var(--ink)}",
+            ",".join(f"#{x}:focus-visible~.wrap label[for={x}]" for x in ids)
+            + "{outline:2px solid var(--accent);outline-offset:1px}"]
+    return "".join(inputs), "".join(bar), "\n".join(css)
+
+
 CSS = """
-:root{--bg:#ffffff;--fg:#1c2128;--muted:#5d6672;--line:#d8dde3;--head:#f3f5f7;--c1:#2463d1;
---bad:#b42318;--warn:#a15c07;--ok:#127a5b;--hl:#fff4c2}
-@media (prefers-color-scheme: dark){:root{--bg:#121519;--fg:#e4e7eb;--muted:#9aa3ad;
---line:#2d333b;--head:#1b2027;--c1:#6ea2ff;--bad:#ff8a7a;--warn:#f0b35a;--ok:#4fc79f;
---hl:#3a3216}}
+:root{--bg:#f6f5f2;--panel:#ffffff;--ink:#1d1d1b;--muted:#6b6a65;--line:#e4e2dc;
+--run:#2f7d4f;--run-bg:#e6f2ea;--warn:#a15c00;--warn-bg:#fbf0de;--stop:#b3261e;--stop-bg:#fbe7e5;
+--idle:#5a5f73;--idle-bg:#ebecf1;--bar:#e9e7e1;--accent:#2f7d4f;--link:#1f5fbf;--head:#f1efea;--hl:#fff4c2}
+@media (prefers-color-scheme: dark){:root{--bg:#151513;--panel:#1f1f1c;--ink:#ecebe6;--muted:#9a998f;
+--line:#2f2e2a;--run:#7cc79a;--run-bg:#1c2e22;--warn:#e5ad5c;--warn-bg:#33281a;--stop:#ef8a82;
+--stop-bg:#3a1f1c;--idle:#a9adbf;--idle-bg:#25262d;--bar:#2c2b27;--accent:#7cc79a;--link:#8ab4f8;
+--head:#262622;--hl:#3a3216}}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,-apple-system,
-"Segoe UI",Roboto,sans-serif}
-main{max-width:1200px;margin:0 auto;padding:16px}
-a{color:var(--c1)}
-h1{font-size:22px;margin:8px 0 2px}h2{font-size:18px;margin:28px 0 8px;padding-top:12px;
-border-top:1px solid var(--line)}h3{font-size:16px;margin:20px 0 6px}h4{font-size:14px;margin:14px 0 6px}
-.muted,.nodata{color:var(--muted)}.nodata{font-style:italic}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,-apple-system,"Segoe UI",
+Roboto,sans-serif}
+a{color:var(--link)}
+.wrap{max-width:1100px;margin:0 auto;padding:20px 16px 48px}
+header{display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap}
+h1{font-size:20px;margin:0}
+.upd{color:var(--muted);font-size:13px}.upd b{color:var(--run);font-weight:600}
+.summary{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px;margin:16px 0 14px}
+.stat{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+.stat .n{font-size:26px;font-weight:650;line-height:1.1}.stat .l{color:var(--muted);font-size:13px}
+.stat.alert{border-color:var(--warn);background:var(--warn-bg)}.stat.alert .n{color:var(--warn)}
+input.f{position:absolute;opacity:0;pointer-events:none}
+.filters{display:flex;flex-wrap:wrap;gap:6px;align-items:center;font-size:13px}
+.filters .fl{color:var(--muted);margin:0 2px 0 8px}.filters .fl:first-child{margin-left:0}
+.filters label{border:1px solid var(--line);background:var(--panel);border-radius:99px;padding:2px 10px;
+cursor:pointer;white-space:nowrap}
+.filters .c{opacity:.7}
+h2{font-size:14px;color:var(--muted);font-weight:600;margin:26px 0 10px;letter-spacing:.01em}
+h3{font-size:13px;color:var(--muted);margin:0 0 8px;font-weight:600}
+h4{font-size:13px;margin:14px 0 6px}
+.needs{background:var(--panel);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.need{display:flex;gap:12px;align-items:flex-start;padding:12px 14px;border-top:1px solid var(--line)}
+.need:first-child{border-top:0}
+.need .what{flex:1;min-width:0}.need .what b{font-weight:600}
+.need .why{color:var(--muted);font-size:13px;overflow-wrap:anywhere}
+.need .act{font-size:13px;color:var(--muted)}
+.pill{display:inline-block;font-size:12px;font-weight:600;padding:2px 8px;border-radius:99px;white-space:nowrap}
+.p-run{color:var(--run);background:var(--run-bg)}.p-warn{color:var(--warn);background:var(--warn-bg)}
+.p-stop{color:var(--stop);background:var(--stop-bg)}.p-idle{color:var(--idle);background:var(--idle-bg)}
+.sc{font-size:12px;font-weight:600;padding:0 6px;border-radius:99px;white-space:nowrap}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:12px}
+details.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;min-width:0}
+details.card[open]{grid-column:1/-1}
+details.card>summary,details.done>summary{list-style:none;cursor:pointer}
+details.card>summary{padding:14px 16px}
+details.card>summary::-webkit-details-marker,details.done>summary::-webkit-details-marker{display:none}
+details.card:target,details.done:target{outline:2px solid var(--accent)}
+.top{display:flex;justify-content:space-between;gap:10px;align-items:flex-start}
+.proj{font-size:13px;color:var(--muted)}.title{font-weight:620;font-size:16px;margin-top:1px;overflow-wrap:anywhere}
+.prog{display:flex;align-items:center;gap:10px;margin:12px 0 8px}
+.bar{flex:1;height:8px;background:var(--bar);border-radius:99px;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--accent);border-radius:99px}.bar i.hot{background:var(--warn)}
+.prog .pt{font-size:13px;color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums}
+.now{font-size:13.5px;overflow-wrap:anywhere}.now .k{color:var(--muted)}
+.lanes{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
+.lane{font-size:12.5px;border:1px solid var(--line);border-radius:8px;padding:3px 8px;color:var(--muted);
+overflow-wrap:anywhere}
+.lane b{color:var(--ink);font-weight:600}
+.open-hint{font-size:12.5px;color:var(--muted);margin-top:10px}
+details[open]>summary .open-hint{display:none}
+.body{border-top:1px solid var(--line);padding:14px 16px 16px;display:grid;grid-template-columns:1.4fr 1fr;gap:20px}
+.body>div{min-width:0}
+ul.tree{list-style:none;margin:0;padding:0}
+ul.tree li{display:flex;gap:10px;padding:5px 0;border-bottom:1px dashed var(--line);font-size:14px}
+ul.tree li:last-child{border-bottom:0}
+ul.tree .d1{padding-left:18px}ul.tree .d2{padding-left:36px}ul.tree .d3{padding-left:54px}
+ul.tree .d4{padding-left:72px}ul.tree .d5{padding-left:90px}ul.tree .d6{padding-left:108px}
+ul.tree .d7{padding-left:126px}ul.tree .d8{padding-left:144px}
+.m{width:20px;text-align:center;flex:none}
+.m.x{color:var(--run)}.m.w{color:var(--warn)}.m.s{color:var(--stop);font-weight:700}.m.o{color:var(--muted)}
+ul.tree .it{min-width:0;overflow-wrap:anywhere}
+ul.tree .pr{margin-left:auto;color:var(--muted);font-size:12.5px;white-space:nowrap}
+ul.tree li.cur{font-weight:600}ul.tree li.drop .it{text-decoration:line-through;color:var(--muted)}
+.tag,.dep{font-size:12px;font-weight:400;color:var(--muted);border:1px solid var(--line);border-radius:6px;padding:0 5px}
+.who h4{color:var(--muted);font-weight:600;margin:10px 0 6px}.who h4:first-of-type{margin-top:0}
+.agent{border:1px solid var(--line);border-radius:10px;padding:8px 12px;margin-bottom:8px;font-size:13.5px;
+overflow-wrap:anywhere}
+.agent .r{color:var(--muted);font-size:12.5px}
+details.tech{font-size:13px;color:var(--muted)}
+details.tech>summary{cursor:pointer;padding:2px 0}
+details.more{border-top:1px solid var(--line);padding:8px 16px 12px;color:var(--ink)}
+details.more>summary{color:var(--muted)}
+.machine{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px;
+display:flex;gap:14px 28px;flex-wrap:wrap;align-items:flex-start}
+.gauge{min-width:200px;flex:1}
+.gauge .l{font-size:13px;color:var(--muted);display:flex;justify-content:space-between;gap:10px}
+.gauge .l span:last-child{color:var(--ink);text-align:right}
+.gauge .bar{margin-top:4px}
+.done-list{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:6px 14px}
+details.done{border-top:1px solid var(--line)}details.done:first-child{border-top:0}
+details.done>summary{display:flex;justify-content:space-between;gap:10px;padding:7px 0;font-size:14px}
+details.done>summary>span:last-child{color:var(--muted);font-size:13px;white-space:nowrap}
+details.done>.body,details.done>details.more{padding-left:0;padding-right:0}
+.note{margin-top:28px;font-size:12.5px;color:var(--muted);border-top:1px solid var(--line);padding-top:12px;
+overflow-wrap:anywhere}
+.muted,.nodata{color:var(--muted)}.small{font-size:12.5px;margin:6px 0}.nodata{font-style:italic;font-size:13px}
 .scroll{overflow-x:auto}
-table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
+table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums;font-size:13px}
 th,td{text-align:left;padding:4px 8px;border-bottom:1px solid var(--line);vertical-align:top}
 th{background:var(--head);font-weight:600;white-space:nowrap}
-.bad{color:var(--bad);font-weight:600}.warn{color:var(--warn)}.ok{color:var(--ok)}.c1{color:var(--c1)}
+.bad{color:var(--stop);font-weight:600}.warn{color:var(--warn)}.ok{color:var(--run)}.c1{color:var(--link)}
 .stats{display:flex;flex-wrap:wrap;gap:6px 20px;margin:6px 0}.stats b{font-weight:600}
-section.task{border:1px solid var(--line);border-radius:6px;padding:4px 12px 12px;margin:12px 0}
 ul.sessions{list-style:none;padding:0;margin:0}
 li.session{padding:6px 8px;border-left:3px solid transparent;margin:4px 0}
-li.session:target{background:var(--hl);border-left-color:var(--c1)}
-section.task:target{border-color:var(--c1)}
-ul.notes{color:var(--muted);margin:4px 0;padding-left:20px}
-details.item{margin:2px 0 2px 0}details.item details.item{margin-left:18px}
-details.item>summary,details.group>summary,details.tech>summary{cursor:pointer;padding:2px 0}
-details.tech>summary{color:var(--muted)}
+li.session:target{background:var(--hl);border-left-color:var(--link)}
+ul.notes{color:var(--muted);margin:4px 0;padding-left:20px;font-size:13px}
+details.item{margin:2px 0}details.item details.item{margin-left:18px}
+details.item>summary,details.group>summary{cursor:pointer;padding:2px 0}
 details.item>table,details.item>p,details.item>.scroll{margin-left:18px}
-nav ul{margin:4px 0;padding-left:20px}
+@media (max-width:760px){.summary{grid-template-columns:repeat(2,minmax(0,1fr))}
+.body{grid-template-columns:1fr}.need{display:grid;grid-template-columns:auto minmax(0,1fr)}
+.need .act{grid-column:2}.cards{grid-template-columns:minmax(0,1fr)}}
 """
 
 
-# The served page's one script. It opens the event stream at the page's own address (the token
-# taken from it, so the script's text, and its hash in the policy, never change) with the
-# watcher's generation the page was built at (the <html> element's data-g), and reloads the page
-# when the server says a watched file changed.
-LIVE_JS = ('new EventSource("events"+location.search+"&g="+document.documentElement.dataset.g)'
-           '.addEventListener("changed",function(){location.reload()});')
+# The served page's one script. It keeps what the reader opened, chose and scrolled to across
+# the reloads: before the page goes (pagehide) it keeps the open state of every <details> with an
+# id, the filters chosen and the scroll position in sessionStorage, and puts them back when the
+# page loads; with nothing kept, it opens the <details> around the address's #target. It opens the
+# event stream at the page's own address (the token taken from it, so the script's text, and its
+# hash in the policy, never change) with the watcher's generation the page was built at (the
+# <html> element's data-g), and reloads the page when the server says a watched file changed.
+LIVE_JS = ('(function(){var d=document,k="lipok-dashboard",s=null;'
+           'try{s=JSON.parse(sessionStorage.getItem(k))}catch(e){}'
+           'if("scrollRestoration" in history)history.scrollRestoration="manual";'
+           'function reveal(){var e=null,t;try{e=location.hash?d.getElementById(decodeURIComponent(location.hash.slice(1))):null}catch(x){}t=e;'
+           'for(;e;e=e.parentElement)if(e.tagName=="DETAILS")e.open=true;if(t)t.scrollIntoView()}'
+           'if(s){(s.o||[]).forEach(function(x){var e=d.getElementById(x[0]);if(e&&e.tagName=="DETAILS")e.open=!!x[1]});'
+           '(s.c||[]).forEach(function(x){var e=d.getElementById(x);if(e&&e.type=="radio")e.checked=true});'
+           'scrollTo(0,+s.y||0)}else reveal();'
+           'addEventListener("hashchange",reveal);'
+           'addEventListener("pagehide",function(){var o=[],c=[];'
+           'd.querySelectorAll("details[id]").forEach(function(e){o.push([e.id,e.open])});'
+           'd.querySelectorAll("input.f:checked").forEach(function(e){c.push(e.id)});'
+           'try{sessionStorage.setItem(k,JSON.stringify({o:o,c:c,y:scrollY}))}catch(e){}});'
+           'new EventSource("events"+location.search+"&g="+document.documentElement.dataset.g)'
+           '.addEventListener("changed",function(){location.reload()})})();')
 LIVE_HASH = base64.b64encode(hashlib.sha256(LIVE_JS.encode("ascii")).digest()).decode("ascii")
 
 
@@ -1276,57 +2210,82 @@ def csp(live=False):
 
 
 def page(rec, live=False, gen=0):
-    """The HTML page of a build() record; `live` (the served page) adds the script that reloads it
-    when a watched file changes, its policy, and `gen` (the watcher's generation it was built
-    at) as the <html> element's data-g."""
+    """The HTML page of a build() record, in the approved layout: the summary bar, the filters,
+    "Needs you", "Running now" (the cards of the tasks in IN_FLIGHT), the other open tasks'
+    cards, "Machine", "Completed" (one line per closed task), then the sessions. Every card and
+    line opens into its plan tree, who is working and its technical details. `live` (the served
+    page) adds the script that keeps the open cards, the filters and the scroll position across
+    the reloads it makes when a watched file changes, its policy, and `gen` (the watcher's
+    generation it was built at) as the <html> element's data-g."""
     filt = ", ".join(x for x in (rec["repo"] and f"repo {rec['repo']}",
                                  rec["task"] and f"task {rec['task']}") if x)
     ntasks = sum(len(p["tasks"]) for p in rec["projects"])
-    out = ["<h1>Lipok dashboard</h1>",
-           f'<p class="muted">{esc(rec["t"])} from {esc(rec["home"])}'
-           + (f" ({esc(filt)})" if filt else "")
-           + f": {esc(len(rec['projects']))} projects, {esc(ntasks)} tasks,"
-             f" {esc(len(rec['sessions']))} sessions</p>"]
+    names = [project_name(p) for p in rec["projects"]]
+    # a project's filter index is its place by folder name, not on the page (projects with an
+    # active session come first there): a filter the served page keeps across a reload names the
+    # same project after a session starts or ends
+    fix = {f: k for k, f in enumerate(sorted(p["folder"] for p in rec["projects"]))}
+    places, cards, other, done = {}, [], [], []
+    for i, p in enumerate(rec["projects"]):
+        for t in p["tasks"]:
+            cls = f"p{fix[p['folder']]} s{STATES.index(t['state']) if t['state'] in STATES else STATES.index('Unknown')}"
+            places[t["anchor"]] = (names[i], t, cls)
+            for x in t["sessions"]:   # a lost session's entry links to the session, in its task
+                places.setdefault(x["anchor"], (names[i], t, cls))
+            try:
+                if t["state"] == "Completed":
+                    done.append(done_html(t, names[i], cls))
+                else:
+                    (cards if t["state"] in RUNNING_NOW else other).append(card_html(t, names[i], cls))
+            except Exception as e:   # a file of a shape no check foresaw: this task only
+                (done if t["state"] == "Completed" else other).append(
+                    f'<div class="card t {cls}" id="{esc(t["anchor"])}"><b>{esc(names[i])} {esc(t["id"])}</b>'
+                    + nodata(f"cannot be shown: {type(e).__name__}: {e}") + "</div>")
+    inputs, bar, fcss = filters(rec, names, [fix[p["folder"]] for p in rec["projects"]])
+    sm = rec["summary"]
+    out = ['<header><h1>Lipok</h1><div class="upd">'
+           + ("<b>● live</b> · updated " if live else "static page · built ")
+           + f'{esc(rec["t"][11:16])} UTC · {esc(len(rec["projects"]))} projects · {esc(ntasks)} tasks'
+           + (f" · {esc(filt)}" if filt else "") + "</div></header>",
+           '<div class="summary" id="summary">' + "".join(
+               f'<div class="stat{" alert" if k == "need_you" and sm[k] else ""}"><div class="n">{esc(sm[k])}</div>'
+               f'<div class="l">{esc(label)}</div></div>' for k, label in (
+                   ("tasks_running", "tasks running"), ("agents_working", "agents working"),
+                   ("prs_in_progress", "PRs in progress"), ("ready_to_merge", "ready to merge"),
+                   ("need_you", "need you"))) + "</div>", bar]
     if rec["notes"]:
         out.append('<ul class="notes">' + "".join(f"<li>{esc(n)}</li>" for n in rec["notes"][:ROWS])
                    + "</ul>" + more(min(len(rec["notes"]), ROWS), len(rec["notes"]), "notes"))
     try:
-        out += needs_html(rec)
+        out += needs_html(rec, places)
     except Exception as e:   # a file of a shape no check foresaw: this panel only
         out.append('<h2 id="needs">Needs you</h2>' + nodata(f"cannot be shown: {type(e).__name__}: {e}"))
-    out.append('<nav><ul><li><a href="#needs">Needs you</a></li><li><a href="#sessions">Sessions'
-               '</a></li><li><a href="#machine">Machine</a></li><li><a href="#projects">Projects</a><ul>'
-               + "".join(f'<li><a href="#{esc(p["anchor"])}">{esc(p["folder"])}</a>: '
-                         + ", ".join(f'<a href="#{esc(t["anchor"])}">{esc(t["id"])}</a>'
-                                     for t in p["tasks"]) + "</li>" for p in rec["projects"])
-               + "</ul></li></ul></nav>")
-    for part, title, anchor_ in ((sessions_html, "Sessions", "sessions"),
-                                 (machine_html, "Machine", "machine")):
-        try:
-            out += part(rec["machine"] if part is machine_html else rec)
-        except Exception as e:   # a file of a shape no check foresaw: this panel only
-            out.append(f'<h2 id="{anchor_}">{title}</h2>'
-                       + nodata(f"cannot be shown: {type(e).__name__}: {e}"))
-    out.append('<h2 id="projects">Projects</h2><p class="muted">projects with an active session'
-               ' first</p>')
+    out.append('<h2 id="running">Running now</h2>')
+    out.append('<div class="cards">' + "".join(cards) + "</div>" if cards else nodata("no task running"))
+    if other:
+        out.append('<h2 id="open">Other open tasks</h2><div class="cards">' + "".join(other) + "</div>")
     if not rec["projects"]:
         out.append(nodata("no project with a task"))
-    for p in rec["projects"]:
-        out.append(f'<h3 class="project" id="{esc(p["anchor"])}">{esc(p["folder"])}</h3>')
-        if not p["tasks"]:
-            out.append(nodata("no task"))
-        for t in p["tasks"]:
-            try:
-                out += task_html(t)
-            except Exception as e:   # a file of a shape no check foresaw: this task only
-                out.append(f'<section class="task" id="{esc(t["anchor"])}"><h3>{esc(t["id"])}</h3>'
-                           + nodata(f"cannot be shown: {type(e).__name__}: {e}") + "</section>")
+    try:
+        out += machine_html(rec["machine"])
+    except Exception as e:   # a file of a shape no check foresaw: this panel only
+        out.append('<h2 id="machine">Machine</h2>' + nodata(f"cannot be shown: {type(e).__name__}: {e}"))
+    out.append('<h2 id="completed">Completed</h2>')
+    out.append('<div class="done-list">' + "".join(done) + "</div>" if done else nodata("no completed task"))
+    try:
+        out += sessions_html(rec)
+    except Exception as e:   # a file of a shape no check foresaw: this panel only
+        out.append('<h2 id="sessions">Sessions</h2>' + nodata(f"cannot be shown: {type(e).__name__}: {e}"))
+    out.append(f'<div class="note">built {esc(rec["t"])} from {esc(rec["home"])}.'
+               + (" It refreshes by itself when a file it reads changes; open cards, filters and the"
+                  " scroll position stay." if live else " A static page: it does not refresh.")
+               + " Read-only: nothing on it changes a task.</div>")
     return ("<!doctype html>\n<html lang=\"en\""
             + (f' data-g="{int(gen)}"' if live else "") + "><head><meta charset=\"utf-8\">"
             f"<meta http-equiv=\"Content-Security-Policy\" content=\"{csp(live)}\">"
             "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
-            f"<title>Lipok dashboard</title><style>{CSS}</style></head><body><main>"
-            + "\n".join(out) + "</main>" + (f"<script>{LIVE_JS}</script>" if live else "")
+            f"<title>Lipok dashboard</title><style>{CSS}{fcss}</style></head><body>{inputs}<div class=\"wrap\">"
+            + "\n".join(out) + "</div>" + (f"<script>{LIVE_JS}</script>" if live else "")
             + "</body></html>\n")
 
 
@@ -1346,6 +2305,8 @@ POLL_SEC = 1.0          # how often the watcher looks at the watched files, whil
 KEEPALIVE_SEC = 15.0    # a comment line on a quiet event stream, so proxies and the browser keep it
 WAKE_SEC = 0.25         # how often the main thread looks at the idle clock
 IDLE_MIN = 30           # --idle-min's default
+MAX_HOURS = 12          # --max-hours's default: the server's lifetime, whatever it serves
+CLOSED_SEC = 2.0        # how often the main thread looks whether every task on the page is closed
 REQUEST_TIMEOUT = 30    # seconds a connection may take to send its request, or to take a write
 HOT_SEC = 3600          # a task with a file changed this recently is looked at on every poll
 COLD_EVERY = 60         # every other task on every COLD_EVERY-th poll (about once a minute)
@@ -1480,7 +2441,9 @@ class Cache:
 class Watcher:
     """The watched files, one stat pass per poll: every entry of every file in sessions/ (ended
     ones included), hub/ledger, hub/queue and hub/machine.json, the newest two day files of
-    hub/samples (the ones the page reads), projects/ and each project's project.json and tasks/
+    hub/samples (the ones the page reads), the names of the watcher registry's records
+    (watchers/*.json: a record is rewritten every minute or so, which alone reloads nothing),
+    projects/ and each project's project.json and tasks/
     (--repo's only) on every poll; and of each task folder (t<n>, --task's only) with its lanes/<N>/, chunks/<K>/ and
     chunks/<K>/reports/ - on every poll for a hot task (a file of it changed within HOT_SEC, or
     an open session file names it), on every COLD_EVERY-th poll for the others. A folder counts
@@ -1549,6 +2512,11 @@ class Watcher:
         self.entries(self.home / "sessions", top)
         for sub in ("ledger", "queue"):
             self.entries(self.home / "hub" / sub, top)
+        try:   # the watcher registry by name only: a record's periodic rewrite changes nothing
+            regs = sorted(n for n in os.listdir(self.home / "watchers") if n.endswith(".json"))
+        except OSError:
+            regs = []
+        top += [(os.path.join(self.home / "watchers", n), -1, 0) for n in regs]
         mj = self.home / "hub" / "machine.json"   # the queue's priorities
         self.stats += 1
         try:
@@ -1597,10 +2565,10 @@ class Watcher:
 
 class Server(http.server.ThreadingHTTPServer):
     """127.0.0.1 only, one thread per connection (daemon threads: an open event stream never
-    keeps the process alive). enter() and leave() bracket every accepted request (one past the
-    Host and token checks); idle_for() is how long none has been open (0 while one is). One
-    watcher thread polls while an event stream is open and raises `gen` on a change; every
-    stream waits on `cond` for it."""
+    keeps the process alive). enter() and leave() bracket every GET or HEAD request past the Host
+    and token checks but the event stream (a page, or a 404); idle_for() is how long none has been
+    open (0 while one is): a tab that only holds its stream is idle. One watcher thread polls while
+    an event stream is open and raises `gen` on a change; every stream waits on `cond` for it."""
     daemon_threads = True
     allow_reuse_address = False   # port 0 is a fresh port; SO_REUSEADDR on Windows lets others share it
 
@@ -1741,6 +2709,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path is None:
             return
         srv = self.server
+        if path == "/events":   # not a request for the idle clock: an open tab holds it for ever
+            self.respond(200, ctype="text/event-stream")
+            if self.command == "GET":
+                self.stream()
+            return
         srv.enter()
         try:
             if path == "/":
@@ -1756,10 +2729,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     self.respond(500, f"cannot render: {type(e).__name__}\n".encode("utf-8"))
                     return
                 self.respond(200, body, "text/html; charset=utf-8", csp(live=True))
-            elif path == "/events":
-                self.respond(200, ctype="text/event-stream")
-                if self.command == "GET":
-                    self.stream()
             else:
                 self.respond(404, b"not found\n")
         finally:
@@ -1810,12 +2779,88 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return True
 
 
-def serve(home, repo, task, hub, idle_sec, port_file):
-    """Serve the live page until Ctrl-C or `idle_sec` seconds with no accepted request open; the
-    last line is `DASHBOARD STOPPED interrupt|idle`, and the port file, when it still holds this
-    server's URL, is removed. 0; 1 when it cannot listen or cannot write the port file (then the
-    last line is the ERROR, and nothing was served). lipok_state and lipok_hub are loaded here,
-    before any request (without lipok_state there is no cache, and each page reads as --html)."""
+class Closure:
+    """Whether every task the page shows (--repo's and --task's) is closed: look() is True once
+    every one is - task.json's status "closed" - after one of them was seen open at an earlier or
+    this look (a page of tasks all closed from the start, or of none, never turns True). A
+    task.json is read again only when its (size, mtime, inode) changed; a task without one, or
+    with one that cannot be read, is open. A tasks/ folder that cannot be listed (not missing)
+    raises: its tasks cannot be told closed. Reads only."""
+
+    def __init__(self, home, repo=None, task=None):
+        self.home, self.repo, self.task = pathlib.Path(home), repo, task
+        self.memo = {}          # task.json path -> (stat_key, closed)
+        self.seen_open = False
+
+    def look(self):
+        memo, shown, closed = {}, 0, 0
+        want = self.repo.replace("/", "-") if self.repo is not None else None
+        try:
+            folders = os.listdir(self.home / "projects")
+        except OSError:
+            folders = []
+        for folder in folders:
+            if want is not None and folder != want:
+                continue
+            tdir = self.home / "projects" / folder / "tasks"
+            try:
+                tids = os.listdir(tdir)
+            except FileNotFoundError:   # a project without tasks
+                continue   # any other error raises: its tasks are not known closed
+            for tid in tids:
+                if (not TASK_RE.fullmatch(tid) or (self.task is not None and tid != self.task)
+                        or not (tdir / tid).is_dir()):
+                    continue
+                shown += 1
+                p = str(tdir / tid / "task.json")
+                k = stat_key(p)
+                old = self.memo.get(p)
+                if old is not None and old[0] == k:
+                    done = old[1]
+                else:
+                    info, _ = read_json(p) if k is not None else (None, "missing")
+                    done = isinstance(info, dict) and info.get("status") == "closed"
+                memo[p] = (k, done)
+                closed += done
+        self.memo = memo
+        if shown > closed:
+            self.seen_open = True
+            return False
+        return shown > 0 and self.seen_open
+
+
+def until(srv, closure, idle_sec, max_sec):
+    """Wait until the server should stop; the reason: "lifetime" (`max_sec` seconds since the
+    call), "closed" (closure.look(), about every CLOSED_SEC; a look that fails counts as not
+    closed) or "idle" (srv.idle_for() reaches
+    `idle_sec`), looked at in that order every WAKE_SEC. A Ctrl-C goes through to the caller."""
+    began = time.monotonic()
+    look_at = began
+    while True:
+        now = time.monotonic()
+        if now - began >= max_sec:
+            return "lifetime"
+        if now >= look_at:
+            look_at = now + CLOSED_SEC
+            try:
+                done = closure.look()
+            except Exception:   # a tasks/ folder that cannot be listed: not closed, it goes on
+                done = False
+            if done:
+                return "closed"
+        if srv.idle_for() >= idle_sec:
+            return "idle"
+        time.sleep(WAKE_SEC)
+
+
+def serve(home, repo, task, hub, idle_sec, port_file, max_sec=MAX_HOURS * 3600):
+    """Serve the live page until Ctrl-C, `idle_sec` seconds with no accepted request but the event
+    stream open or ended, `max_sec` seconds since it started, or every task it shows closed
+    (until, Closure); the last line is `DASHBOARD STOPPED interrupt|idle|lifetime|closed`, and the
+    port file, when it still holds this server's URL, is removed. 0; 1 when it cannot listen or
+    cannot write the port file (then the last line is the ERROR, and nothing was served).
+    lipok_state and lipok_hub are loaded here, before any request (without lipok_state there is no
+    cache, and each page reads as --html)."""
     st, _ = load_module("lipok_state")
     if hub is None:
         hub, _ = load_module("lipok_hub")
@@ -1842,9 +2887,7 @@ def serve(home, repo, task, hub, idle_sec, port_file):
         started = True
         threads[1].start()
         print(f"DASHBOARD SERVE {url}", flush=True)
-        while srv.idle_for() < idle_sec:
-            time.sleep(WAKE_SEC)
-        reason = "idle"
+        reason = until(srv, Closure(home, repo, task), idle_sec, max_sec)
     except KeyboardInterrupt:
         reason = "interrupt"
     finally:
@@ -1865,8 +2908,9 @@ def serve(home, repo, task, hub, idle_sec, port_file):
 # --- command line ----------------------------------------------------------------------------
 
 USE = ("lipok_dashboard.py --html --out FILE [--repo OWNER/NAME] [--task t<n>]"
-       " | --serve [--idle-min N] [--port-file FILE] [--repo OWNER/NAME] [--task t<n>]")
-VALUED = ("--out", "--repo", "--task", "--idle-min", "--idle-sec", "--port-file")
+       " | --serve [--idle-min N] [--max-hours N] [--port-file FILE] [--repo OWNER/NAME] [--task t<n>]")
+VALUED = ("--out", "--repo", "--task", "--idle-min", "--idle-sec", "--max-hours", "--max-sec",
+          "--port-file")
 
 
 def parse(argv):
@@ -1900,15 +2944,16 @@ def parse(argv):
     if o["--html"]:
         if o["--out"] is None:
             raise Usage("--html and --out FILE go together, and are required")
-        for k in ("--idle-min", "--idle-sec", "--port-file"):
+        for k in ("--idle-min", "--idle-sec", "--max-hours", "--max-sec", "--port-file"):
             if o[k] is not None:
                 raise Usage(f"{k} goes with --serve")
     else:
         if o["--out"] is not None:
             raise Usage("--out goes with --html")
-        if o["--idle-min"] is not None and o["--idle-sec"] is not None:
-            raise Usage("--idle-min and --idle-sec exclude each other")
-        for k in ("--idle-min", "--idle-sec"):
+        for a, b in (("--idle-min", "--idle-sec"), ("--max-hours", "--max-sec")):
+            if o[a] is not None and o[b] is not None:
+                raise Usage(f"{a} and {b} exclude each other")
+        for k in ("--idle-min", "--idle-sec", "--max-hours", "--max-sec"):
             if o[k] is not None:
                 if not re.fullmatch(r"[1-9][0-9]{0,5}", o[k]):
                     raise Usage(f"{k} must be a whole number from 1, not {o[k]!r}")
@@ -1981,8 +3026,9 @@ def main(argv, hub=None):
             return 4
     if o["--serve"]:
         idle = o["--idle-sec"] if o["--idle-sec"] is not None else 60 * (o["--idle-min"] or IDLE_MIN)
+        life = o["--max-sec"] if o["--max-sec"] is not None else 3600 * (o["--max-hours"] or MAX_HOURS)
         return serve(home, o["--repo"], o["--task"], hub, idle,
-                     out if o["--port-file"] else None)
+                     out if o["--port-file"] else None, life)
     rec = build(home, time.time(), o["--repo"], o["--task"], hub)
     ntasks = sum(len(p["tasks"]) for p in rec["projects"])
     for n in rec["notes"]:

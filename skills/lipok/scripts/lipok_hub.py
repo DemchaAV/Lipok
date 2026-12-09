@@ -30,14 +30,16 @@ Commands (a machine-readable result comes with --json; the last line is the one 
                                    (lipok_hub_report.py: its arguments, output, last line and
                                    exit code; at least one of --html and --json)
   dashboard --html --out FILE [--repo R] [--task T]
-           --serve [--idle-min N] [--port-file FILE] [--repo R] [--task T]
+           --serve [--idle-min N] [--max-hours N] [--port-file FILE] [--repo R] [--task T]
                                    one page of the Lipok projects, tasks, plans, sessions and
                                    the machine, with what needs you first (decisions, blocks,
-                                   CI failures, stalls, lost sessions) and no secret or chat
-                                   text, written to FILE or served on 127.0.0.1 with a
-                                   token, reloading when the state files change, until Ctrl-C
-                                   or N idle minutes (lipok_dashboard.py: its arguments, output,
-                                   last line and exit code)
+                                   stalls, lost sessions, finished and idle tasks), each task's
+                                   state, and no secret or chat text, written to FILE or served
+                                   on 127.0.0.1 with a token, reloading when the state files
+                                   change, until Ctrl-C, N idle minutes (default 30; a tab that
+                                   only holds its event stream is idle), N hours (default 12) or
+                                   every task it shows closed (lipok_dashboard.py: its
+                                   arguments, output, last line and exit code)
   mcp      [--json]                agent sessions, their MCP servers, duplicates, orphans
   reap     [--dry-run] [--json]    end ledger entries whose owner is gone, with proof
   config-check --repo R [--json]   check a repository's hub.json, and machine.json when present
