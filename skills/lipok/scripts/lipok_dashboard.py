@@ -1692,10 +1692,10 @@ def stale_note(t):
 
 def progress_html(pg):
     if pg is None:
-        return f'<div class="prog"><span class="t">progress {esc(NA)}</span></div>'
+        return f'<div class="prog"><span class="pt">progress {esc(NA)}</span></div>'
     w = round(100 * pg["done"] / pg["total"]) if pg["total"] else 0
     return (f'<div class="prog"><div class="bar"><i style="width:{max(0, min(100, w))}%"></i></div>'
-            f'<span class="t">{esc(pg["done"])} of {esc(pg["total"])}</span></div>')
+            f'<span class="pt">{esc(pg["done"])} of {esc(pg["total"])}</span></div>')
 
 
 def chip_html(c):
@@ -1941,7 +1941,8 @@ def done_html(t, name, cls):
 
 def filters(rec, names, index):
     """The filters by project and by task state: radio inputs ahead of the page (no script: the
-    page's CSS hides every .t element without the chosen class), their labels in a bar. Classes
+    page's CSS hides every .t element without the chosen class: only a card, a completed line and
+    a "Needs you" row carry the class t), their labels in a bar. Classes
     and ids are indexes (p<i> the project of index[i], its place by folder name; s<j> the j-th
     of STATES): no file value reaches the CSS. Returns (inputs, bar, css)."""
     counts = [len(p["tasks"]) for p in rec["projects"]]
@@ -2020,7 +2021,7 @@ details.card:target,details.done:target{outline:2px solid var(--accent)}
 .prog{display:flex;align-items:center;gap:10px;margin:12px 0 8px}
 .bar{flex:1;height:8px;background:var(--bar);border-radius:99px;overflow:hidden}
 .bar i{display:block;height:100%;background:var(--accent);border-radius:99px}.bar i.hot{background:var(--warn)}
-.prog .t{font-size:13px;color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums}
+.prog .pt{font-size:13px;color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums}
 .now{font-size:13.5px;overflow-wrap:anywhere}.now .k{color:var(--muted)}
 .lanes{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
 .lane{font-size:12.5px;border:1px solid var(--line);border-radius:8px;padding:3px 8px;color:var(--muted);
@@ -2148,7 +2149,7 @@ def page(rec, live=False, gen=0):
                     (cards if t["state"] in RUNNING_NOW else other).append(card_html(t, names[i], cls))
             except Exception as e:   # a file of a shape no check foresaw: this task only
                 (done if t["state"] == "Completed" else other).append(
-                    f'<div class="t {cls}" id="{esc(t["anchor"])}"><b>{esc(names[i])} {esc(t["id"])}</b>'
+                    f'<div class="card t {cls}" id="{esc(t["anchor"])}"><b>{esc(names[i])} {esc(t["id"])}</b>'
                     + nodata(f"cannot be shown: {type(e).__name__}: {e}") + "</div>")
     inputs, bar, fcss = filters(rec, names, [fix[p["folder"]] for p in rec["projects"]])
     sm = rec["summary"]

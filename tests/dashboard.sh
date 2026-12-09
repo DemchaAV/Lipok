@@ -782,7 +782,7 @@ elif check == "page":
               '<b>state</b> <span class="c1">Waiting for review</span>',
               '<span class="pill p-warn">Waiting for review</span>',
               '<div class="now"><span class="k">Now:</span> Build the thing</div>',
-              '<div class="bar"><i style="width:33%"></i></div><span class="t">1 of 3</span>',
+              '<div class="bar"><i style="width:33%"></i></div><span class="pt">1 of 3</span>',
               '<span class="lane"><b>Lane 1</b> · K1 · <a href="https://github.com/b/oard/pull/12" rel="noreferrer">PR #12</a> · PR #12 ready to merge · <span class="sc p-warn">Waiting for review</span></span>',
               '<a href="https://github.com/b/oard/pull/12" rel="noreferrer">#12</a>',
               '<span class="pr"><a href="https://github.com/b/oard/pull/6" rel="noreferrer">#6</a> · merged</span>',
@@ -794,7 +794,7 @@ elif check == "page":
               '<div class="agent"><b>Watcher</b> · w-live <span class="sc p-run">live</span>',
               '<span>Lipok overhead</span><span>1 live watchers · RSS 0.02 GB · CPU 1.5 s</span>',
               '<span>Docker</span><span>1 hub jobs · limits 2.00 GB · own use Not available</span>',
-              'progress <b>Not available</b>', '<span class="t">progress Not available</span>',
+              'progress <b>Not available</b>', '<span class="pt">progress Not available</span>',
               # Running outranks a stale lane: the pill says so
               '<span class="pill p-run">Running · 1 lane stale</span>',
               # Completed: one line, opening like a card
@@ -820,6 +820,11 @@ elif check == "page":
         assert ('#fs%d:checked~.wrap .t:not(.s%d){display:none}' % (j, j) in page) == (st_ in state.values()), st_
     assert '<label for="fp0">oard <span class="c">%d</span></label>' % len(state) in page
     assert '#fp0:checked~.wrap .t:not(.p0){display:none}' in page
+    # the filters hide every .t without the chosen class: only a task's own row carries it, never
+    # an element inside one (which the filter would hide in a row it keeps)
+    for c in re.findall(r' class="([^"]*)"', page):
+        if "t" in c.split():
+            assert re.fullmatch(r"(card|done|need) t p[0-9]+ s[0-9]+", c), c
     # nothing from outside: no src, no url(), no @import, every link in the page or a PR on GitHub;
     # the page stays small (27 tasks, every tree and technical detail in it)
     assert not re.search(r"\bsrc=|url\(|@import", page), re.search(r"\bsrc=|url\(|@import", page)
