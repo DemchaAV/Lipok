@@ -79,8 +79,16 @@ or AWS key, a Bearer value, a token=/password: assignment, a long random run) is
 value is R<12 hex of an HMAC-SHA256 under a key drawn at random when the module loads
 (ANCHOR_KEY): stable within one process, never on the page, so no anchor can be checked against
 a guessed value. The page is self-contained (inline CSS; with --html no script, font or network
-request: its Content-Security-Policy forbids them; the served page adds one script, below) and
-readable in light and dark.
+request: its Content-Security-Policy forbids them; the served page adds one script, below),
+in light and dark (the system's colour scheme) and from a phone's width up.
+
+The layout (page): the summary counts; filters by project and by task state (radio inputs and CSS,
+no script); "Needs you", one sentence per entry with its answer; "Running now", a card per task
+in Running or a Waiting state, then "Other open tasks" (project, title, state - with "n lanes
+stale" when a stale lane is outranked -, progress "n of m", "Now:", a chip per lane holding a
+chunk with its PR as a link); "Machine"; "Completed", one line per closed task; the sessions.
+Every card and completed line is a <details> that opens into its plan tree and who is working,
+and below them the task's technical details, folded.
 
 render(home, now, repo=None, task=None, hub=None, live=False) returns the page as a string
 (build, then page); live is the served page.
@@ -98,7 +106,8 @@ same line's URL to --port-file FILE when given (atomically, as --out). The token
 (else 400: a DNS-rebinding guard); only GET and HEAD are answered (else 405). `/` is the page,
 built fresh on each request, with one inline script (allowed by its hash in the
 Content-Security-Policy, the only script it allows) that opens `/events` and reloads the page on
-`changed`. `/events` is a server-sent event stream: while one is open, one watcher (Watcher)
+`changed`, keeping the open cards, the filters and the scroll position across the reload
+(sessionStorage). `/events` is a server-sent event stream: while one is open, one watcher (Watcher)
 compares the sizes and modification times of the files the page reads about every POLL_SEC - every
 poll for the tasks with recent changes or an open session, once a minute for the rest - and each
 stream sends `changed` when they differ, and a keep-alive comment every KEEPALIVE_SEC. The page is
@@ -125,6 +134,7 @@ import html
 import http.server
 import importlib.util
 import json
+import math
 import os
 import pathlib
 import re
@@ -1368,7 +1378,8 @@ def table(headers, rows):
     def cell(c):
         if isinstance(c, tuple) and len(c) == 3:
             href = (f"#{esc(c[2])}" if c[0] == "<a>" else esc(c[2])) if c[2] else None
-            return f'<td><a href="{href}">{esc(c[1])}</a></td>' if href else f"<td>{esc(c[1])}</td>"
+            rel = ' rel="noreferrer"' if c[0] == "<url>" else ""
+            return f'<td><a href="{href}"{rel}>{esc(c[1])}</a></td>' if href else f"<td>{esc(c[1])}</td>"
         if isinstance(c, tuple):
             return f'<td class="{esc(c[1])}">{esc(c[0])}</td>' if c[1] else f"<td>{esc(c[0])}</td>"
         return f"<td>{esc(c)}</td>"
@@ -1404,45 +1415,86 @@ def sec(rec, key):
     return v if isinstance(v, dict) and v.get("available") is not False else {}
 
 
-def figures_html(f):
-    """The machine figures (machine_figures), each Not available with its reason where it is."""
-    def one(name, fig, say):
-        return f"<span>{esc(name)} <b>{esc(NA)}</b> ({esc(fig['na'])})</span>" if "na" in fig else \
-            f"<span>{esc(name)} {say(fig)}</span>"
+def gauge(label, value, pct=None, warn=False, gid=None):
+    """One figure of the Machine panel: a label, its value (HTML, already escaped) and, when `pct`
+    is a number, a bar filled that far (0-100)."""
+    bar = ""
+    if num(pct):
+        w = max(0, min(100, round(pct)))
+        hot = ' class="hot"' if warn else ""
+        bar = f'<div class="bar"><i{hot} style="width:{w}%"></i></div>'
+    ident = f' id="{gid}"' if gid else ""
+    return (f'<div class="gauge"{ident}><div class="l"><span>{esc(label)}</span>'
+            f"<span>{value}</span></div>{bar}</div>")
+
+
+def na(fig):
+    return f'<b>{esc(NA)}</b> <span class="muted">({esc(fig["na"])})</span>'
+
+
+def num(v):
+    """A number the page can draw: an int or float, not a bool, finite (a hub sample read by
+    json may hold NaN or Infinity)."""
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
+
+
+def figures_html(m):
+    """The Machine panel's gauges, each Not available with its reason where nothing records it:
+    memory in use and CPU (the hub's newest sample), heavy jobs (the hub's builds), Lipok's own
+    overhead (the live watchers' self-measured RSS and CPU), Docker and WSL (the hub's jobs of
+    that backend; their own use is not recorded) and the free disk under LIPOK_HOME."""
+    f, s = m["figures"], None if m["empty"] else m["sample"]
+    mem, cpu = sec(s, "memory"), sec(s, "cpu")
+    tot, av = mem.get("physical_total"), mem.get("physical_available")
+    nosample = {"na": "no hub data" if m["empty"] else "no hub sample" if s is None else "not in the hub sample"}
+    out = [gauge("Memory in use", f"{esc(gb(tot - av))} of {esc(gb(tot))} GB", 100 * (tot - av) / tot)
+           if num(tot) and num(av) and tot > 0 else gauge("Memory in use", na(nosample)),
+           gauge("CPU", f"{esc(round(cpu['percent'], 1))}%", cpu["percent"], cpu["percent"] >= 75)
+           if num(cpu.get("percent")) else gauge("CPU", na(nosample))]
+    b = f["builds"]
+    out.append(gauge("Heavy jobs (tests, builds)", na(b) if "na" in b else
+                     f"{esc(b['running'])} running · {esc(b['queued'])} queued"
+                     + (f" · {esc(b['reserved'])} reserved" if b["reserved"] else "")))
     lip = f["lipok"]
-    parts = [one("Lipok overhead", lip, lambda x: f"<b>{esc(x['watchers'])}</b> live watchers, RSS <b>"
-                 + esc(f"{gb(x['rss_bytes'])} GB" if x["rss_bytes"] is not None else NA) + "</b>, CPU <b>"
-                 + esc(f"{x['cpu_s']} s" if x["cpu_s"] is not None else NA) + "</b>"),
-             one("builds", f["builds"], lambda x: f"<b>{esc(x['running'])}</b> running,"
-                 f" {esc(x['reserved'])} reserved, {esc(x['queued'])} queued")]
-    for b in ("docker", "wsl"):
-        parts.append(one(b.capitalize() if b == "docker" else "WSL", f[b], lambda x: f"<b>{esc(x['jobs'])}</b> hub jobs"
-                         + (f", limits {esc(gb(x['memory_limit_bytes']))} GB" if x["memory_limit_bytes"] is not None else "")
-                         + f", own use {NA}"))
-    parts.append(one("disk", f["disk"], lambda x: f"<b>{esc(gb(x['free']))}</b> of {esc(gb(x['total']))} GB free"))
-    return '<div class="stats" id="figures">' + "".join(parts) + "</div>"
+    out.append(gauge("Lipok overhead", na(lip) if "na" in lip else
+                     f"{esc(lip['watchers'])} live watchers · RSS "
+                     + esc(f"{gb(lip['rss_bytes'])} GB" if lip["rss_bytes"] is not None else NA) + " · CPU "
+                     + esc(f"{lip['cpu_s']} s" if lip["cpu_s"] is not None else NA)))
+    for k, name in (("docker", "Docker"), ("wsl", "WSL")):
+        x = f[k]
+        out.append(gauge(name, na(x) if "na" in x else
+                         f"{esc(x['jobs'])} hub jobs"
+                         + (f" · limits {esc(gb(x['memory_limit_bytes']))} GB" if x["memory_limit_bytes"] is not None else "")
+                         + f" · own use {esc(NA)}"))
+    d = f["disk"]
+    out.append(gauge("Disk in use", na(d), gid="disk") if "na" in d else
+               gauge("Disk in use", f"{esc(gb(d['total'] - d['free']))} of {esc(gb(d['total']))} GB"
+                     f" ({esc(gb(d['free']))} GB free)",
+                     100 * (d["total"] - d["free"]) / d["total"] if d["total"] else None,
+                     bool(d["total"]) and d["free"] < d["total"] / 10, gid="disk"))
+    when = f'<p class="muted small">hub sample {esc(text(s.get("t")))}</p>' if s else ""
+    return '<div class="machine" id="figures">' + "".join(out) + "</div>" + when
 
 
 def machine_html(m):
-    out = ['<h2 id="machine">Machine</h2>', figures_html(m["figures"])]
+    """The Machine section: the gauges (figures_html), then the hub's running jobs, reservations
+    and queue folded under "Hub jobs and queue"."""
+    out = ['<h2 id="machine">Machine</h2>', figures_html(m)]
     if m["empty"]:
         return out + [nodata(f"no hub data: {m['why']}")]
     v, s = m["view"], m["sample"]
+    tech = []
     if s is None:
-        out.append(nodata("no machine sample (hub sample)"))
+        tech.append(nodata("no machine sample (hub sample)"))
     else:
-        mem, com, cpu = sec(s, "memory"), sec(s, "commit"), sec(s, "cpu")
-        cpu_pct = text(cpu.get("percent"))
+        com = sec(s, "commit")
         lim, tot = com.get("limit"), com.get("total")
         pct = (f"{tot / lim:.0%}" if isinstance(tot, (int, float)) and isinstance(lim, (int, float))
                and lim > 0 else "-")
-        out.append('<div class="stats">'
-                   f"<span>sample <b>{esc(text(s.get('t')))}</b></span>"
-                   f"<span>RAM available <b>{esc(gb(mem.get('physical_available')))}</b> of"
-                   f" {esc(gb(mem.get('physical_total')))} GB</span>"
-                   f"<span>commit <b>{esc(gb(tot))}</b> of {esc(gb(lim))} GB ({esc(pct)})</span>"
-                   f"<span>CPU <b>{esc(cpu_pct + '%' if cpu_pct is not None else '-')}</b></span></div>")
-    out.append("<h3>Running jobs and reservations</h3>")
+        tech.append('<div class="stats">'
+                    f"<span>sample <b>{esc(text(s.get('t')))}</b></span>"
+                    f"<span>commit <b>{esc(gb(tot))}</b> of {esc(gb(lim))} GB ({esc(pct)})</span></div>")
+    tech.append("<h4>Running jobs and reservations</h4>")
     rows = []
     for e in v["running"]:
         if e.get("unreadable"):
@@ -1455,17 +1507,19 @@ def machine_html(m):
         rows.append((text(e.get("job")), text(e.get("repo")), text(e.get("holder")),
                      text(e.get("class")), ("reservation, stale", "warn") if e.get("stale")
                      else "reservation", text(e.get("started"))))
-    out.append(table(["job", "repo", "job / holder", "class", "kind", "started"], rows[:ROWS])
-               + more(min(len(rows), ROWS), len(rows), "entries") if rows
-               else nodata("no running job and no reservation"))
-    out.append("<h3>Queue</h3>")
+    tech.append(table(["job", "repo", "job / holder", "class", "kind", "started"], rows[:ROWS])
+                + more(min(len(rows), ROWS), len(rows), "entries") if rows
+                else nodata("no running job and no reservation"))
+    tech.append("<h4>Queue</h4>")
     q = v["queue"]
-    out.append(table(["#", "job", "repo", "job", "class", "priority", "waited", "reason"],
-                     [(i, text(e.get("job")), text(e.get("repo")), text(e.get("job_name")),
-                       text(e.get("class")), text(e.get("priority")) or "none",
-                       ago(e.get("waited_s")), text(e.get("reason")))
-                      for i, e in enumerate(q[:ROWS], 1)]) + more(min(len(q), ROWS), len(q), "waiters")
-               if q else nodata("nobody waits"))
+    tech.append(table(["#", "job", "repo", "job", "class", "priority", "waited", "reason"],
+                      [(i, text(e.get("job")), text(e.get("repo")), text(e.get("job_name")),
+                        text(e.get("class")), text(e.get("priority")) or "none",
+                        ago(e.get("waited_s")), text(e.get("reason")))
+                       for i, e in enumerate(q[:ROWS], 1)]) + more(min(len(q), ROWS), len(q), "waiters")
+                if q else nodata("nobody waits"))
+    out.append('<details class="tech" id="machine-tech"><summary>Hub jobs and queue</summary>'
+               + "".join(tech) + "</details>")
     return out
 
 
@@ -1500,25 +1554,43 @@ def sessions_html(rec):
     return out
 
 
-def needs_html(rec):
-    out = ['<h2 id="needs">Needs you</h2>',
-           '<details class="tech"><summary>what counts</summary>'
-           f'<p class="muted">DECISION and BLOCKED (plan items, lane and chunk states, current'
-           f" reports), stall (lipok.py stall-check's rule: no progress line for the window, or an item past the"
-           f" attempts; each project's progress_window_h and max_attempts from its project.json, else"
-           f" {esc(STALL_H)} h and {esc(MAX_ATTEMPTS)}), lost session (stale past"
-           f" {esc(rec['stale_min'])} minutes), finished (every item merged, the task open), idle"
-           f" (items left, no lane holds a chunk, no session of the task active); closed tasks left"
-           f" out. A CI failure or a failed gate is the worker's to fix: it shows on its lane</p></details>"]
+# The pill of each "Needs you" kind: its word and colour (the mockup's: stopped red, waiting amber,
+# idle grey).
+NEED_PILL = {"DECISION": ("decision", "p-warn"), "BLOCKED": ("blocked", "p-stop"),
+             "stall": ("stalled", "p-warn"), "lost session": ("lost", "p-stop"),
+             "finished": ("finished", "p-idle"), "idle": ("idle", "p-idle")}
+
+
+def needs_html(rec, places):
+    """"Needs you": one plain sentence per entry - its pill, the project and task (a link to the
+    task's card), what happened and since when, and the answer it waits for. `places` maps a
+    task's anchor to (project name, task, filter classes)."""
+    out = ['<h2 id="needs">Needs you</h2>']
     n = rec["needs"]
     if not n:
-        return out + ['<p class="ok">nothing needs you</p>']
-    out.append(table(["what", "where", "detail", "since", "waits for"],
-                     [((x["kind"], "bad" if x["kind"] in ("BLOCKED", "lost session") else "warn"),
-                       ("<a>", x["where"], x["href"]), x["what"],
-                       f"{ago(x['age'])} ago ({x['at']})" if x["age"] is not None else (x["at"] or "-"),
-                       x["answer"])
-                      for x in n[:ROWS]]) + more(min(len(n), ROWS), len(n), "entries"))
+        out.append('<p class="ok">nothing needs you</p>')
+    else:
+        rows = []
+        for x in n[:ROWS]:
+            word, pill = NEED_PILL.get(x["kind"], (x["kind"], "p-idle"))
+            name, t, cls = places.get(x["href"], (None, None, ""))
+            where = (f'<b>{esc(name)}</b> — <a href="#{esc(x["href"])}">{esc(t["title"] or t["id"])}</a>'
+                     f' <span class="muted">{esc(t["id"])}</span>' if t is not None else f"<b>{esc(x['where'])}</b>")
+            when = f" · since {ago(x['age'])} ago" if x["age"] is not None else (f" · since {x['at']}" if x["at"] else "")
+            # a row of a task takes its filter classes; one of no task on the page (a lost
+            # session of a task not shown) none, so no filter hides it
+            rows.append(f'<div class="need{" t " + cls if cls else ""}"><span class="pill {pill}">{esc(word)}</span>'
+                        f'<div class="what">{where}<div class="why">{esc(x["what"] + when)}</div></div>'
+                        f'<div class="act">{esc(x["answer"])}</div></div>')
+        out.append('<div class="needs">' + "".join(rows) + "</div>" + more(min(len(n), ROWS), len(n), "entries"))
+    out.append('<details class="tech" id="needs-tech"><summary>what counts</summary>'
+               f'<p class="muted">DECISION and BLOCKED (plan items, lane and chunk states, current'
+               f" reports), stall (lipok.py stall-check's rule: no progress line for the window, or an item past the"
+               f" attempts; each project's progress_window_h and max_attempts from its project.json, else"
+               f" {esc(STALL_H)} h and {esc(MAX_ATTEMPTS)}), lost session (stale past"
+               f" {esc(rec['stale_min'])} minutes), finished (every item merged, the task open), idle"
+               f" (items left, no lane holds a chunk, no session of the task active); closed tasks left"
+               f" out. A CI failure or a failed gate is the worker's to fix: it shows on its lane</p></details>")
     return out
 
 
@@ -1577,12 +1649,142 @@ def tree_html(t, items):
 STATE_CSS = {"Running": "ok", "Waiting for CI": "c1", "Waiting for resources": "c1",
              "Waiting for review": "c1", "Idle": "muted", "Blocked": "bad", "Stale": "warn",
              "Completed": "ok", "Unknown": "muted"}
+# The pill of a task or lane state, in the mockup's colours: running green, waiting amber,
+# blocked and stale red, the rest grey.
+STATE_PILL = {"Running": "p-run", "Waiting for CI": "p-warn", "Waiting for resources": "p-warn",
+              "Waiting for review": "p-warn", "Idle": "p-idle", "Blocked": "p-stop", "Stale": "p-stop",
+              "Completed": "p-idle", "Unknown": "p-idle"}
+# The pill of a person's state on "Who is working" (a session's view, a report's STATUS, a
+# watcher's state); anything else grey.
+WHO_PILL = {"active": "p-run", "live": "p-run", "WORKING": "p-run", "paused": "p-warn",
+            "DECISION": "p-warn", "lost": "p-stop", "stale": "p-stop", "dead": "p-stop",
+            "BLOCKED": "p-stop"}
+# A plan item's mark in the tree: merged, in hand (handed out, working, ready), waiting on the
+# user (decision, blocked), dropped; anything else (pending) not started.
+MARK = {"merged": ("x", "✓"), "handed_out": ("w", "●"), "working": ("w", "●"), "ready": ("w", "●"),
+        "decision": ("s", "!"), "blocked": ("s", "!"), "dropped": ("o", "–")}
+RUNNING_NOW = IN_FLIGHT   # the task states shown under "Running now"; other open tasks below it
 
 
-def board_html(t):
-    """The task's board: state and why, "Now:", progress, the lanes (chips) and who is working."""
-    out = [f'<p class="board"><b>state</b> <span class="{esc(STATE_CSS.get(t["state"], ""))}">{esc(t["state"])}</span>'
-           f' <span class="muted">({esc(t["why"])})</span></p>', f'<p><b>Now:</b> {esc(t["now"])}</p>']
+def link(url, label):
+    """A link out of the page (a PR on GitHub): no referrer is sent."""
+    return f'<a href="{esc(url)}" rel="noreferrer">{esc(label)}</a>'
+
+
+def project_name(p):
+    """A project as the page names it: the repository's name (OWNER/NAME's NAME) a task.json of
+    it gives, else its folder."""
+    for t in p["tasks"]:
+        if t["repo"] and REPO_RE.fullmatch(t["repo"]):
+            return t["repo"].split("/", 1)[1]
+    return p["folder"]
+
+
+def pill(state, extra=""):
+    return f'<span class="pill {STATE_PILL.get(state, "p-idle")}">{esc(state + extra)}</span>'
+
+
+def stale_note(t):
+    """" · n lanes stale" when a lane of the task is Stale and the task's own state, which a
+    Blocked or Running lane outranks, says otherwise; else ""."""
+    n = sum(c["state"] == "Stale" for c in t["chips"])
+    if not n or t["state"] == "Stale":
+        return ""
+    return f" · {n} lane{'s' if n > 1 else ''} stale"
+
+
+def progress_html(pg):
+    if pg is None:
+        return f'<div class="prog"><span class="pt">progress {esc(NA)}</span></div>'
+    w = round(100 * pg["done"] / pg["total"]) if pg["total"] else 0
+    return (f'<div class="prog"><div class="bar"><i style="width:{max(0, min(100, w))}%"></i></div>'
+            f'<span class="pt">{esc(pg["done"])} of {esc(pg["total"])}</span></div>')
+
+
+def chip_html(c):
+    """A lane chip: lane, chunk, its PR (a link), the stage it is at and the lane's state."""
+    bits = [f"<b>Lane {esc(c['lane'])}</b>"]
+    if c["chunk"]:
+        bits.append(esc(c["chunk"]))
+    if c["pr"] is not None:
+        bits.append(link(c["pr_url"], f"PR #{c['pr']}") if c["pr_url"] else esc(f"PR #{c['pr']}"))
+    bits.append(esc(c["stage"]))
+    bits.append(f'<span class="sc {STATE_PILL.get(c["state"], "p-idle")}">{esc(c["state"])}</span>')
+    return '<span class="lane">' + " · ".join(bits) + "</span>"
+
+
+def tree_list_html(t):
+    """The plan tree of a card: every item (at most ITEM_ROWS, in tree order) indented by its
+    depth, with its mark, id and title, "added during the run", the deps not merged yet, its PR (a
+    link) and, for an item with sub-items, how many of them are merged, and its status."""
+    nodes = t["tree"]
+    if not nodes:
+        return [nodata("no plan items" if t["plan"] is not None else
+                       "a task from before the state engine: its plan is in its chunks' marks")]
+    rows = []
+    for n in nodes[:ITEM_ROWS]:
+        m, ch = MARK.get(n["status"], ("o", "○"))
+        cls = " cur" if n["status"] in ("handed_out", "working", "ready", "decision", "blocked") else \
+            " drop" if n["status"] == "dropped" else ""
+        right = ([link(n["pr_url"], f"#{n['pr']}") if n["pr_url"] else esc(f"#{n['pr']}")]
+                 if n["pr"] is not None else [])
+        if not n["leaf"]:
+            right.append(f'{esc(n["merged"])} of {esc(n["live"])}')
+        right.append(esc(n["status"] or "?"))
+        rows.append(f'<li class="d{min(n["depth"], 8)}{cls}"><span class="m {m}">{ch}</span>'
+                    f'<span class="it"><span class="muted">{esc(n["id"])}</span> {esc(n["title"])}'
+                    + (' <span class="tag">added during the run</span>' if n["added"] else "")
+                    + (f' <span class="dep">after {esc(", ".join(n["open_deps"]))}</span>' if n["open_deps"] else "")
+                    + f'</span><span class="pr">{" · ".join(right)}</span></li>')
+    return ['<ul class="tree">' + "".join(rows) + "</ul>", more(min(len(nodes), ITEM_ROWS), len(nodes), "items")]
+
+
+def who_html(t):
+    """"Who is working": the Manager, the workers, the executors and the Unified Watcher, apart."""
+    w = t["who"]
+
+    def agent(head, who, state, line):
+        return (f'<div class="agent"><b>{esc(head)}</b> · {esc(who)}'
+                f' <span class="sc {WHO_PILL.get(state, "p-idle")}">{esc(state)}</span>'
+                f'<div class="r">{esc(line)}</div></div>')
+
+    def seen(x):
+        if x.get("age") is not None:
+            return f" · seen {ago(x['age'])} ago"
+        return f" · seen {x['seen']}" if x.get("seen") else ""
+    out = ['<div class="who"><h3>Who is working</h3>', "<h4>Manager</h4>"]
+    out += [agent("Manager", x["who"], x["state"], x["why"] + seen(x)) for x in w["manager"][:ROWS]] or \
+        [nodata("task.json names no Manager")]
+    out.append("<h4>Workers</h4>")
+    out += [agent(f"Lane {x['lane']}", x["who"], x["state"], f"{x['doing']} · {x['why']}{seen(x)}")
+            for x in w["workers"][:ROWS]] or [nodata("no lane names a worker")]
+    out.append("<h4>Executors</h4>")
+    out += [agent(f"Lane {x['lane']}", x["who"], x["state"], x["why"] + seen(x))
+            for x in w["executors"][:ROWS]] or [nodata("no lane holds an item")]
+    out.append("<h4>Unified Watcher</h4>")
+    if w["watchers"] is None:
+        out.append(nodata(f"{NA} ({w['watchers_why']})"))
+    elif not w["watchers"]:
+        out.append(nodata("no watcher in the registry for this task"))
+    for x in (w["watchers"] or [])[:ROWS]:
+        out.append(agent("Watcher", x["who"], x["state"], " · ".join(v for v in (
+            x["session"] and f"for {x['session']}",
+            f"RSS {gb(x['rss_bytes'])} GB" if x["rss_bytes"] is not None else "RSS " + NA,
+            f"CPU {x['cpu_s']} s" if x["cpu_s"] is not None else "CPU " + NA,
+            f"last tick {x['last_tick']}" if x["last_tick"] else "") if v)))
+    return out + ["</div>"]
+
+
+def tech_html(t):
+    """A task's technical details, folded at the end of its card: its status line, state and the
+    rule that gave it, progress, the lanes with the rule of each, the plan's counts, the plan as
+    nested <details> with each item's events, roles, active and merged items, executor attempts,
+    lanes and chunks, the task's sessions and their events, the history; last, folded again, where
+    the plan came from, the log's counts and the stall rule."""
+    out = [f'<p class="muted">status {esc(t["status"] or "-")}, created {esc(t["created"] or "-")}'
+           + (f', repo {esc(t["repo"])}' if t["repo"] else "") + "</p>",
+           f'<p class="board"><b>state</b> <span class="{esc(STATE_CSS.get(t["state"], ""))}">{esc(t["state"])}</span>'
+           f' <span class="muted">({esc(t["why"])})</span></p>']
     pg = t["progress"]
     out.append("<p>progress " + (f'<b>{esc(pg["done"])} of {esc(pg["total"])}</b> <span class="muted">('
                                  f'{esc(pg["source"])}, dropped {esc(pg["dropped"])} left out)</span>'
@@ -1593,36 +1795,7 @@ def board_html(t):
                            ("<url>", f"#{c['pr']}", c["pr_url"]) if c["pr"] is not None else "-",
                            c["stage"], (c["state"], STATE_CSS.get(c["state"], "")), c["why"])
                           for c in t["chips"][:ROWS]]))
-    w = t["who"]
-    rows = []
-    for group, title in (("manager", "Manager"), ("workers", "Worker"), ("executors", "Executor")):
-        for x in w[group][:ROWS]:
-            rows.append((title + (f", lane {x['lane']}" if x.get("lane") else ""), x["who"],
-                         (x["state"], STATUS_CSS.get(x["state"], "")), x.get("doing") or x["why"],
-                         f"{ago(x['age'])} ago" if x["age"] is not None else (x["seen"] or "-")))
-    if w["watchers"] is None:
-        rows.append(("Unified Watcher", "-", (NA, "muted"), w["watchers_why"], "-"))
-    elif not w["watchers"]:
-        rows.append(("Unified Watcher", "-", ("none", "muted"), "no watcher in the registry for this task", "-"))
-    for x in (w["watchers"] or [])[:ROWS]:
-        rows.append(("Unified Watcher", x["who"], (x["state"], STATUS_CSS.get(x["state"], "")),
-                     ", ".join(v for v in (x["session"] and f"for {x['session']}",
-                                           f"RSS {gb(x['rss_bytes'])} GB" if x["rss_bytes"] is not None else "RSS " + NA,
-                                           f"CPU {x['cpu_s']} s" if x["cpu_s"] is not None else "CPU " + NA) if v),
-                     x["last_tick"] or "-"))
-    out.append("<h4>Who is working</h4>" + table(["role", "who", "state", "doing", "since"], rows))
-    return out
-
-
-def task_html(t):
-    title = t["title"] or "(no title)"
-    out = [f'<section class="task" id="{esc(t["anchor"])}"><h3>{esc(t["id"])} — {esc(title)}</h3>',
-           f'<p class="muted">status {esc(t["status"] or "-")}, created {esc(t["created"] or "-")}'
-           + (f', repo {esc(t["repo"])}' if t["repo"] else "") + "</p>"]
-    out += board_html(t)
     p, s = t["plan"], t["stats"]
-    # the technical lines, folded at the end of the section: where the plan came from, the log's
-    # counts, the events applied, the stall rule
     tech = [f'<p class="muted">stall rule {esc(t["rule"][0])} h, {esc(t["rule"][1])} attempts'
             f' ({esc(t["rule"][2])})</p>']
     if not t["has_state"]:
@@ -1732,51 +1905,210 @@ def task_html(t):
                           for e in t["history"]]) + more(len(t["history"]), t["history_total"], "events"))
     else:
         out.append(nodata("no event"))
-    out.append('<details class="tech"><summary>technical details</summary>' + "".join(tech) + "</details>")
-    out.append("</section>")
+    out.append('<details class="tech"><summary>plan source, log counts, stall rule</summary>'
+               + "".join(tech) + "</details>")
     return out
 
 
+def card_body(t):
+    """What a task opens into: its plan tree and who is working side by side, then its technical
+    details, folded."""
+    return ('<div class="body"><div class="plan"><h3>Plan</h3>' + "".join(tree_list_html(t)) + "</div>"
+            + "".join(who_html(t)) + "</div>"
+            + f'<details class="tech more" id="{esc(t["anchor"])}-tech"><summary>Technical details</summary>'
+            + "".join(tech_html(t)) + "</details>")
+
+
+def card_html(t, name, cls):
+    """A task's card (a <details>, closed): project and task, title, state, progress "n of m",
+    "Now:", a chip per lane holding a chunk; it opens into card_body."""
+    held = [c for c in t["chips"] if c["held"]]
+    return (f'<details class="card t {cls}" id="{esc(t["anchor"])}"><summary><div class="top"><div>'
+            f'<div class="proj">{esc(name)} · {esc(t["id"])}</div>'
+            f'<div class="title">{esc(t["title"] or "(no title)")}</div>'
+            f"</div>{pill(t['state'], stale_note(t))}</div>" + progress_html(t["progress"])
+            + f'<div class="now"><span class="k">Now:</span> {esc(t["now"])}</div>'
+            + ('<div class="lanes">' + "".join(chip_html(c) for c in held[:ROWS]) + "</div>" if held else "")
+            + '<div class="open-hint">Open for the plan ▸</div></summary>' + card_body(t) + "</details>")
+
+
+def done_html(t, name, cls):
+    """A completed task in one line (a <details>: it opens into card_body too)."""
+    pg, closed = t["progress"], t["closed"]
+    when = closed[:10] if TS_RE.fullmatch(closed or "") else (closed or "(date not recorded)")
+    tail = ", ".join(x for x in (pg and f"{pg['done']} of {pg['total']}", f"closed {when}") if x)
+    return (f'<details class="done t {cls}" id="{esc(t["anchor"])}"><summary><span><b>{esc(name)}</b> —'
+            f' {esc(t["title"] or "(no title)")} <span class="muted">{esc(t["id"])}</span></span>'
+            f'<span class="muted">{esc(tail)}</span></summary>' + card_body(t) + "</details>")
+
+
+def filters(rec, names, index):
+    """The filters by project and by task state: radio inputs ahead of the page (no script: the
+    page's CSS hides every .t element without the chosen class: only a card, a completed line and
+    a "Needs you" row carry the class t), their labels in a bar. Classes
+    and ids are indexes (p<i> the project of index[i], its place by folder name; s<j> the j-th
+    of STATES): no file value reaches the CSS. Returns (inputs, bar, css)."""
+    counts = [len(p["tasks"]) for p in rec["projects"]]
+    states = {}
+    for p in rec["projects"]:
+        for t in p["tasks"]:
+            states[t["state"]] = states.get(t["state"], 0) + 1
+    present = [(j, s) for j, s in enumerate(STATES) if s in states]
+    inputs = ['<input class="f" type="radio" name="fp" id="fp" checked="">']
+    inputs += [f'<input class="f" type="radio" name="fp" id="fp{i}">' for i in index]
+    inputs += ['<input class="f" type="radio" name="fs" id="fs" checked="">']
+    inputs += [f'<input class="f" type="radio" name="fs" id="fs{j}">' for j, _ in present]
+    bar = ['<div class="filters" id="filters"><span class="fl">Project</span><label for="fp">All</label>']
+    bar += [f'<label for="fp{index[k]}">{esc(n)} <span class="c">{esc(counts[k])}</span></label>' for k, n in enumerate(names)]
+    bar += ['<span class="fl">State</span><label for="fs">All</label>']
+    bar += [f'<label for="fs{j}">{esc(s)} <span class="c">{esc(states[s])}</span></label>' for j, s in present]
+    bar.append("</div>")
+    ids = ["fp"] + [f"fp{i}" for i in index] + ["fs"] + [f"fs{j}" for j, _ in present]
+    css = [f"#fp{i}:checked~.wrap .t:not(.p{i}){{display:none}}" for i in index]
+    css += [f"#fs{j}:checked~.wrap .t:not(.s{j}){{display:none}}" for j, _ in present]
+    css += [",".join(f"#{x}:checked~.wrap label[for={x}]" for x in ids)
+            + "{background:var(--ink);color:var(--bg);border-color:var(--ink)}",
+            ",".join(f"#{x}:focus-visible~.wrap label[for={x}]" for x in ids)
+            + "{outline:2px solid var(--accent);outline-offset:1px}"]
+    return "".join(inputs), "".join(bar), "\n".join(css)
+
+
 CSS = """
-:root{--bg:#ffffff;--fg:#1c2128;--muted:#5d6672;--line:#d8dde3;--head:#f3f5f7;--c1:#2463d1;
---bad:#b42318;--warn:#a15c07;--ok:#127a5b;--hl:#fff4c2}
-@media (prefers-color-scheme: dark){:root{--bg:#121519;--fg:#e4e7eb;--muted:#9aa3ad;
---line:#2d333b;--head:#1b2027;--c1:#6ea2ff;--bad:#ff8a7a;--warn:#f0b35a;--ok:#4fc79f;
---hl:#3a3216}}
+:root{--bg:#f6f5f2;--panel:#ffffff;--ink:#1d1d1b;--muted:#6b6a65;--line:#e4e2dc;
+--run:#2f7d4f;--run-bg:#e6f2ea;--warn:#a15c00;--warn-bg:#fbf0de;--stop:#b3261e;--stop-bg:#fbe7e5;
+--idle:#5a5f73;--idle-bg:#ebecf1;--bar:#e9e7e1;--accent:#2f7d4f;--link:#1f5fbf;--head:#f1efea;--hl:#fff4c2}
+@media (prefers-color-scheme: dark){:root{--bg:#151513;--panel:#1f1f1c;--ink:#ecebe6;--muted:#9a998f;
+--line:#2f2e2a;--run:#7cc79a;--run-bg:#1c2e22;--warn:#e5ad5c;--warn-bg:#33281a;--stop:#ef8a82;
+--stop-bg:#3a1f1c;--idle:#a9adbf;--idle-bg:#25262d;--bar:#2c2b27;--accent:#7cc79a;--link:#8ab4f8;
+--head:#262622;--hl:#3a3216}}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.45 system-ui,-apple-system,
-"Segoe UI",Roboto,sans-serif}
-main{max-width:1200px;margin:0 auto;padding:16px}
-a{color:var(--c1)}
-h1{font-size:22px;margin:8px 0 2px}h2{font-size:18px;margin:28px 0 8px;padding-top:12px;
-border-top:1px solid var(--line)}h3{font-size:16px;margin:20px 0 6px}h4{font-size:14px;margin:14px 0 6px}
-.muted,.nodata{color:var(--muted)}.nodata{font-style:italic}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,-apple-system,"Segoe UI",
+Roboto,sans-serif}
+a{color:var(--link)}
+.wrap{max-width:1100px;margin:0 auto;padding:20px 16px 48px}
+header{display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap}
+h1{font-size:20px;margin:0}
+.upd{color:var(--muted);font-size:13px}.upd b{color:var(--run);font-weight:600}
+.summary{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px;margin:16px 0 14px}
+.stat{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
+.stat .n{font-size:26px;font-weight:650;line-height:1.1}.stat .l{color:var(--muted);font-size:13px}
+.stat.alert{border-color:var(--warn);background:var(--warn-bg)}.stat.alert .n{color:var(--warn)}
+input.f{position:absolute;opacity:0;pointer-events:none}
+.filters{display:flex;flex-wrap:wrap;gap:6px;align-items:center;font-size:13px}
+.filters .fl{color:var(--muted);margin:0 2px 0 8px}.filters .fl:first-child{margin-left:0}
+.filters label{border:1px solid var(--line);background:var(--panel);border-radius:99px;padding:2px 10px;
+cursor:pointer;white-space:nowrap}
+.filters .c{opacity:.7}
+h2{font-size:14px;color:var(--muted);font-weight:600;margin:26px 0 10px;letter-spacing:.01em}
+h3{font-size:13px;color:var(--muted);margin:0 0 8px;font-weight:600}
+h4{font-size:13px;margin:14px 0 6px}
+.needs{background:var(--panel);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.need{display:flex;gap:12px;align-items:flex-start;padding:12px 14px;border-top:1px solid var(--line)}
+.need:first-child{border-top:0}
+.need .what{flex:1;min-width:0}.need .what b{font-weight:600}
+.need .why{color:var(--muted);font-size:13px;overflow-wrap:anywhere}
+.need .act{font-size:13px;color:var(--muted)}
+.pill{display:inline-block;font-size:12px;font-weight:600;padding:2px 8px;border-radius:99px;white-space:nowrap}
+.p-run{color:var(--run);background:var(--run-bg)}.p-warn{color:var(--warn);background:var(--warn-bg)}
+.p-stop{color:var(--stop);background:var(--stop-bg)}.p-idle{color:var(--idle);background:var(--idle-bg)}
+.sc{font-size:12px;font-weight:600;padding:0 6px;border-radius:99px;white-space:nowrap}
+.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:12px}
+details.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;min-width:0}
+details.card[open]{grid-column:1/-1}
+details.card>summary,details.done>summary{list-style:none;cursor:pointer}
+details.card>summary{padding:14px 16px}
+details.card>summary::-webkit-details-marker,details.done>summary::-webkit-details-marker{display:none}
+details.card:target,details.done:target{outline:2px solid var(--accent)}
+.top{display:flex;justify-content:space-between;gap:10px;align-items:flex-start}
+.proj{font-size:13px;color:var(--muted)}.title{font-weight:620;font-size:16px;margin-top:1px;overflow-wrap:anywhere}
+.prog{display:flex;align-items:center;gap:10px;margin:12px 0 8px}
+.bar{flex:1;height:8px;background:var(--bar);border-radius:99px;overflow:hidden}
+.bar i{display:block;height:100%;background:var(--accent);border-radius:99px}.bar i.hot{background:var(--warn)}
+.prog .pt{font-size:13px;color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums}
+.now{font-size:13.5px;overflow-wrap:anywhere}.now .k{color:var(--muted)}
+.lanes{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
+.lane{font-size:12.5px;border:1px solid var(--line);border-radius:8px;padding:3px 8px;color:var(--muted);
+overflow-wrap:anywhere}
+.lane b{color:var(--ink);font-weight:600}
+.open-hint{font-size:12.5px;color:var(--muted);margin-top:10px}
+details[open]>summary .open-hint{display:none}
+.body{border-top:1px solid var(--line);padding:14px 16px 16px;display:grid;grid-template-columns:1.4fr 1fr;gap:20px}
+.body>div{min-width:0}
+ul.tree{list-style:none;margin:0;padding:0}
+ul.tree li{display:flex;gap:10px;padding:5px 0;border-bottom:1px dashed var(--line);font-size:14px}
+ul.tree li:last-child{border-bottom:0}
+ul.tree .d1{padding-left:18px}ul.tree .d2{padding-left:36px}ul.tree .d3{padding-left:54px}
+ul.tree .d4{padding-left:72px}ul.tree .d5{padding-left:90px}ul.tree .d6{padding-left:108px}
+ul.tree .d7{padding-left:126px}ul.tree .d8{padding-left:144px}
+.m{width:20px;text-align:center;flex:none}
+.m.x{color:var(--run)}.m.w{color:var(--warn)}.m.s{color:var(--stop);font-weight:700}.m.o{color:var(--muted)}
+ul.tree .it{min-width:0;overflow-wrap:anywhere}
+ul.tree .pr{margin-left:auto;color:var(--muted);font-size:12.5px;white-space:nowrap}
+ul.tree li.cur{font-weight:600}ul.tree li.drop .it{text-decoration:line-through;color:var(--muted)}
+.tag,.dep{font-size:12px;font-weight:400;color:var(--muted);border:1px solid var(--line);border-radius:6px;padding:0 5px}
+.who h4{color:var(--muted);font-weight:600;margin:10px 0 6px}.who h4:first-of-type{margin-top:0}
+.agent{border:1px solid var(--line);border-radius:10px;padding:8px 12px;margin-bottom:8px;font-size:13.5px;
+overflow-wrap:anywhere}
+.agent .r{color:var(--muted);font-size:12.5px}
+details.tech{font-size:13px;color:var(--muted)}
+details.tech>summary{cursor:pointer;padding:2px 0}
+details.more{border-top:1px solid var(--line);padding:8px 16px 12px;color:var(--ink)}
+details.more>summary{color:var(--muted)}
+.machine{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px;
+display:flex;gap:14px 28px;flex-wrap:wrap;align-items:flex-start}
+.gauge{min-width:200px;flex:1}
+.gauge .l{font-size:13px;color:var(--muted);display:flex;justify-content:space-between;gap:10px}
+.gauge .l span:last-child{color:var(--ink);text-align:right}
+.gauge .bar{margin-top:4px}
+.done-list{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:6px 14px}
+details.done{border-top:1px solid var(--line)}details.done:first-child{border-top:0}
+details.done>summary{display:flex;justify-content:space-between;gap:10px;padding:7px 0;font-size:14px}
+details.done>summary>span:last-child{color:var(--muted);font-size:13px;white-space:nowrap}
+details.done>.body,details.done>details.more{padding-left:0;padding-right:0}
+.note{margin-top:28px;font-size:12.5px;color:var(--muted);border-top:1px solid var(--line);padding-top:12px;
+overflow-wrap:anywhere}
+.muted,.nodata{color:var(--muted)}.small{font-size:12.5px;margin:6px 0}.nodata{font-style:italic;font-size:13px}
 .scroll{overflow-x:auto}
-table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums}
+table{border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums;font-size:13px}
 th,td{text-align:left;padding:4px 8px;border-bottom:1px solid var(--line);vertical-align:top}
 th{background:var(--head);font-weight:600;white-space:nowrap}
-.bad{color:var(--bad);font-weight:600}.warn{color:var(--warn)}.ok{color:var(--ok)}.c1{color:var(--c1)}
+.bad{color:var(--stop);font-weight:600}.warn{color:var(--warn)}.ok{color:var(--run)}.c1{color:var(--link)}
 .stats{display:flex;flex-wrap:wrap;gap:6px 20px;margin:6px 0}.stats b{font-weight:600}
-section.task{border:1px solid var(--line);border-radius:6px;padding:4px 12px 12px;margin:12px 0}
 ul.sessions{list-style:none;padding:0;margin:0}
 li.session{padding:6px 8px;border-left:3px solid transparent;margin:4px 0}
-li.session:target{background:var(--hl);border-left-color:var(--c1)}
-section.task:target{border-color:var(--c1)}
-ul.notes{color:var(--muted);margin:4px 0;padding-left:20px}
-details.item{margin:2px 0 2px 0}details.item details.item{margin-left:18px}
-details.item>summary,details.group>summary,details.tech>summary{cursor:pointer;padding:2px 0}
-details.tech>summary{color:var(--muted)}
+li.session:target{background:var(--hl);border-left-color:var(--link)}
+ul.notes{color:var(--muted);margin:4px 0;padding-left:20px;font-size:13px}
+details.item{margin:2px 0}details.item details.item{margin-left:18px}
+details.item>summary,details.group>summary{cursor:pointer;padding:2px 0}
 details.item>table,details.item>p,details.item>.scroll{margin-left:18px}
-nav ul{margin:4px 0;padding-left:20px}
+@media (max-width:760px){.summary{grid-template-columns:repeat(2,minmax(0,1fr))}
+.body{grid-template-columns:1fr}.need{display:grid;grid-template-columns:auto minmax(0,1fr)}
+.need .act{grid-column:2}.cards{grid-template-columns:minmax(0,1fr)}}
 """
 
 
-# The served page's one script. It opens the event stream at the page's own address (the token
-# taken from it, so the script's text, and its hash in the policy, never change) with the
-# watcher's generation the page was built at (the <html> element's data-g), and reloads the page
-# when the server says a watched file changed.
-LIVE_JS = ('new EventSource("events"+location.search+"&g="+document.documentElement.dataset.g)'
-           '.addEventListener("changed",function(){location.reload()});')
+# The served page's one script. It keeps what the reader opened, chose and scrolled to across
+# the reloads: before the page goes (pagehide) it keeps the open state of every <details> with an
+# id, the filters chosen and the scroll position in sessionStorage, and puts them back when the
+# page loads; with nothing kept, it opens the <details> around the address's #target. It opens the
+# event stream at the page's own address (the token taken from it, so the script's text, and its
+# hash in the policy, never change) with the watcher's generation the page was built at (the
+# <html> element's data-g), and reloads the page when the server says a watched file changed.
+LIVE_JS = ('(function(){var d=document,k="lipok-dashboard",s=null;'
+           'try{s=JSON.parse(sessionStorage.getItem(k))}catch(e){}'
+           'if("scrollRestoration" in history)history.scrollRestoration="manual";'
+           'function reveal(){var e=null,t;try{e=location.hash?d.getElementById(decodeURIComponent(location.hash.slice(1))):null}catch(x){}t=e;'
+           'for(;e;e=e.parentElement)if(e.tagName=="DETAILS")e.open=true;if(t)t.scrollIntoView()}'
+           'if(s){(s.o||[]).forEach(function(x){var e=d.getElementById(x[0]);if(e&&e.tagName=="DETAILS")e.open=!!x[1]});'
+           '(s.c||[]).forEach(function(x){var e=d.getElementById(x);if(e&&e.type=="radio")e.checked=true});'
+           'scrollTo(0,+s.y||0)}else reveal();'
+           'addEventListener("hashchange",reveal);'
+           'addEventListener("pagehide",function(){var o=[],c=[];'
+           'd.querySelectorAll("details[id]").forEach(function(e){o.push([e.id,e.open])});'
+           'd.querySelectorAll("input.f:checked").forEach(function(e){c.push(e.id)});'
+           'try{sessionStorage.setItem(k,JSON.stringify({o:o,c:c,y:scrollY}))}catch(e){}});'
+           'new EventSource("events"+location.search+"&g="+document.documentElement.dataset.g)'
+           '.addEventListener("changed",function(){location.reload()})})();')
 LIVE_HASH = base64.b64encode(hashlib.sha256(LIVE_JS.encode("ascii")).digest()).decode("ascii")
 
 
@@ -1791,63 +2123,82 @@ def csp(live=False):
 
 
 def page(rec, live=False, gen=0):
-    """The HTML page of a build() record; `live` (the served page) adds the script that reloads it
-    when a watched file changes, its policy, and `gen` (the watcher's generation it was built
-    at) as the <html> element's data-g."""
+    """The HTML page of a build() record, in the approved layout: the summary bar, the filters,
+    "Needs you", "Running now" (the cards of the tasks in IN_FLIGHT), the other open tasks'
+    cards, "Machine", "Completed" (one line per closed task), then the sessions. Every card and
+    line opens into its plan tree, who is working and its technical details. `live` (the served
+    page) adds the script that keeps the open cards, the filters and the scroll position across
+    the reloads it makes when a watched file changes, its policy, and `gen` (the watcher's
+    generation it was built at) as the <html> element's data-g."""
     filt = ", ".join(x for x in (rec["repo"] and f"repo {rec['repo']}",
                                  rec["task"] and f"task {rec['task']}") if x)
     ntasks = sum(len(p["tasks"]) for p in rec["projects"])
+    names = [project_name(p) for p in rec["projects"]]
+    # a project's filter index is its place by folder name, not on the page (projects with an
+    # active session come first there): a filter the served page keeps across a reload names the
+    # same project after a session starts or ends
+    fix = {f: k for k, f in enumerate(sorted(p["folder"] for p in rec["projects"]))}
+    places, cards, other, done = {}, [], [], []
+    for i, p in enumerate(rec["projects"]):
+        for t in p["tasks"]:
+            cls = f"p{fix[p['folder']]} s{STATES.index(t['state']) if t['state'] in STATES else STATES.index('Unknown')}"
+            places[t["anchor"]] = (names[i], t, cls)
+            for x in t["sessions"]:   # a lost session's entry links to the session, in its task
+                places.setdefault(x["anchor"], (names[i], t, cls))
+            try:
+                if t["state"] == "Completed":
+                    done.append(done_html(t, names[i], cls))
+                else:
+                    (cards if t["state"] in RUNNING_NOW else other).append(card_html(t, names[i], cls))
+            except Exception as e:   # a file of a shape no check foresaw: this task only
+                (done if t["state"] == "Completed" else other).append(
+                    f'<div class="card t {cls}" id="{esc(t["anchor"])}"><b>{esc(names[i])} {esc(t["id"])}</b>'
+                    + nodata(f"cannot be shown: {type(e).__name__}: {e}") + "</div>")
+    inputs, bar, fcss = filters(rec, names, [fix[p["folder"]] for p in rec["projects"]])
     sm = rec["summary"]
-    out = ["<h1>Lipok dashboard</h1>",
-           f'<p class="muted">{esc(rec["t"])} from {esc(rec["home"])}'
-           + (f" ({esc(filt)})" if filt else "")
-           + f": {esc(len(rec['projects']))} projects, {esc(ntasks)} tasks,"
-             f" {esc(len(rec['sessions']))} sessions</p>",
-           '<div class="stats" id="summary">' + "".join(
-               f"<span>{esc(label)} <b>{esc(sm[k])}</b></span>" for k, label in (
+    out = ['<header><h1>Lipok</h1><div class="upd">'
+           + ("<b>● live</b> · updated " if live else "static page · built ")
+           + f'{esc(rec["t"][11:16])} UTC · {esc(len(rec["projects"]))} projects · {esc(ntasks)} tasks'
+           + (f" · {esc(filt)}" if filt else "") + "</div></header>",
+           '<div class="summary" id="summary">' + "".join(
+               f'<div class="stat{" alert" if k == "need_you" and sm[k] else ""}"><div class="n">{esc(sm[k])}</div>'
+               f'<div class="l">{esc(label)}</div></div>' for k, label in (
                    ("tasks_running", "tasks running"), ("agents_working", "agents working"),
                    ("prs_in_progress", "PRs in progress"), ("ready_to_merge", "ready to merge"),
-                   ("need_you", "need you"))) + "</div>"]
+                   ("need_you", "need you"))) + "</div>", bar]
     if rec["notes"]:
         out.append('<ul class="notes">' + "".join(f"<li>{esc(n)}</li>" for n in rec["notes"][:ROWS])
                    + "</ul>" + more(min(len(rec["notes"]), ROWS), len(rec["notes"]), "notes"))
     try:
-        out += needs_html(rec)
+        out += needs_html(rec, places)
     except Exception as e:   # a file of a shape no check foresaw: this panel only
         out.append('<h2 id="needs">Needs you</h2>' + nodata(f"cannot be shown: {type(e).__name__}: {e}"))
-    out.append('<nav><ul><li><a href="#needs">Needs you</a></li><li><a href="#sessions">Sessions'
-               '</a></li><li><a href="#machine">Machine</a></li><li><a href="#projects">Projects</a><ul>'
-               + "".join(f'<li><a href="#{esc(p["anchor"])}">{esc(p["folder"])}</a>: '
-                         + ", ".join(f'<a href="#{esc(t["anchor"])}">{esc(t["id"])}</a>'
-                                     for t in p["tasks"]) + "</li>" for p in rec["projects"])
-               + "</ul></li></ul></nav>")
-    for part, title, anchor_ in ((sessions_html, "Sessions", "sessions"),
-                                 (machine_html, "Machine", "machine")):
-        try:
-            out += part(rec["machine"] if part is machine_html else rec)
-        except Exception as e:   # a file of a shape no check foresaw: this panel only
-            out.append(f'<h2 id="{anchor_}">{title}</h2>'
-                       + nodata(f"cannot be shown: {type(e).__name__}: {e}"))
-    out.append('<h2 id="projects">Projects</h2><p class="muted">projects with an active session'
-               ' first</p>')
+    out.append('<h2 id="running">Running now</h2>')
+    out.append('<div class="cards">' + "".join(cards) + "</div>" if cards else nodata("no task running"))
+    if other:
+        out.append('<h2 id="open">Other open tasks</h2><div class="cards">' + "".join(other) + "</div>")
     if not rec["projects"]:
         out.append(nodata("no project with a task"))
-    for p in rec["projects"]:
-        out.append(f'<h3 class="project" id="{esc(p["anchor"])}">{esc(p["folder"])}</h3>')
-        if not p["tasks"]:
-            out.append(nodata("no task"))
-        for t in p["tasks"]:
-            try:
-                out += task_html(t)
-            except Exception as e:   # a file of a shape no check foresaw: this task only
-                out.append(f'<section class="task" id="{esc(t["anchor"])}"><h3>{esc(t["id"])}</h3>'
-                           + nodata(f"cannot be shown: {type(e).__name__}: {e}") + "</section>")
+    try:
+        out += machine_html(rec["machine"])
+    except Exception as e:   # a file of a shape no check foresaw: this panel only
+        out.append('<h2 id="machine">Machine</h2>' + nodata(f"cannot be shown: {type(e).__name__}: {e}"))
+    out.append('<h2 id="completed">Completed</h2>')
+    out.append('<div class="done-list">' + "".join(done) + "</div>" if done else nodata("no completed task"))
+    try:
+        out += sessions_html(rec)
+    except Exception as e:   # a file of a shape no check foresaw: this panel only
+        out.append('<h2 id="sessions">Sessions</h2>' + nodata(f"cannot be shown: {type(e).__name__}: {e}"))
+    out.append(f'<div class="note">built {esc(rec["t"])} from {esc(rec["home"])}.'
+               + (" It refreshes by itself when a file it reads changes; open cards, filters and the"
+                  " scroll position stay." if live else " A static page: it does not refresh.")
+               + " Read-only: nothing on it changes a task.</div>")
     return ("<!doctype html>\n<html lang=\"en\""
             + (f' data-g="{int(gen)}"' if live else "") + "><head><meta charset=\"utf-8\">"
             f"<meta http-equiv=\"Content-Security-Policy\" content=\"{csp(live)}\">"
             "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
-            f"<title>Lipok dashboard</title><style>{CSS}</style></head><body><main>"
-            + "\n".join(out) + "</main>" + (f"<script>{LIVE_JS}</script>" if live else "")
+            f"<title>Lipok dashboard</title><style>{CSS}{fcss}</style></head><body>{inputs}<div class=\"wrap\">"
+            + "\n".join(out) + "</div>" + (f"<script>{LIVE_JS}</script>" if live else "")
             + "</body></html>\n")
 
 
