@@ -46,8 +46,10 @@ Commands (each prints its result; the last line is the one to read):
                                                MERGED, CHUNK_DONE), clears death-turn, does the
                                                late check (LATE ... exit 4, logged to events.log)
                                                and opens the decision wait on DECISION/BLOCKED;
-                                               TYPE ANSWERED (the Manager's own mark when it
-                                               sends the user's answer) closes that wait
+                                               CHUNK_DONE records the chunk done in the task's
+                                               log (Execution state); TYPE ANSWERED (the
+                                               Manager's own mark when it sends the user's
+                                               answer) closes that wait
   book  <lanes/N/state.md> <pr> --repo R      the Manager, on a merge: confirms it on GitHub,
                                                sets booked=<pr> pr=none pr-status=none and adds
                                                the merge wait: BOOKED <pr> <sha> <date> |
@@ -143,15 +145,20 @@ only those commands load: task-new (task.created, then the import of the plan ta
 stored as an absolute path), task-close (task.closed), chunk (chunk.handed_out; item.handed_out
 for the items its brief.md names, recorded by item when the brief comes later), item and bump
 (item.started, attempt N from the lane state), verify-pr --lane on VERIFY OK (pr.verified,
-item.ready), book on BOOKED (pr.merged, item.merged) and gate-run (gate.passed / gate.failed,
+item.ready), book on BOOKED (pr.merged, item.merged), line CHUNK_DONE (chunk.done; item.merged
+for each brief item whose sub-items are all finished) and gate-run (gate.passed / gate.failed,
 in the repository's active task). Each event carries an idempotency key from what makes it
 unique (task-new:<task>, chunk:<chunk key>[:<id>], item:<item key>, verify:<pr>:<sha>,
-ready:<pr>:<sha>, book:<pr>[:item], task-close:<task>, gate:<job>), so a command run again
-records nothing twice. A lane item is the plan item its chunk's sub-items name by slug; else,
-when the brief names several items, the one whose title stands whole in its line. When the brief
-names one item, the lane item is only ever a sub-item of it: item and bump add one when it has
-none (item.added, key item-added:<chunk key>/<slug>, and its item.handed_out). One that maps to
-none records its history events only. A task without plan.json ran before its log
+ready:<pr>:<sha>, book:<pr>[:item], chunk-done:<chunk key>[:<id>], task-close:<task>,
+gate:<job>), so a command run again records nothing twice. A lane item is a sub-item of the
+brief's item it works: the brief's one item, or, of several, the one whose title stands whole
+in its line. item and bump add the sub-item when it has none (item.added, key
+item-added:<chunk key>/<slug>, and its item.handed_out), so its merged PR finishes that piece
+only; the brief's item is merged at CHUNK_DONE, once every sub-item of it is merged or dropped
+(an item with one still open stays, and one STATE line names it). A lane item of a several-item
+brief in flight with no sub-item (a 1.1.0 task's migration) gets one, and is started, by
+verify-pr --lane or book. One
+that maps to none records its history events only. A task without plan.json ran before its log
 existed (Lipok 1.1.0) and is migrated once, on its first touch. The engine never decides a
 result: its refusal or error is one `STATE <what>: <reason>` line on stderr (as is the one-time
 `STATE migrated: ...`), and the command's stdout and exit code stay what they were. task.json,
@@ -646,7 +653,7 @@ def plan_entries(plan):
     synth = set((plan.get("writer") or {}).get("synthesized") or ())
     return [{"id": i.get("id"), "title": i.get("title") or "", "synthesized": i.get("id") in synth,
              "chunk": i.get("chunk"), "lane": i.get("lane"), "status": i.get("status"),
-             "pr": i.get("pr")}
+             "pr": i.get("pr"), "sha": i.get("sha")}
             for i in plan.get("items") or () if isinstance(i, dict)]
 
 
@@ -673,11 +680,12 @@ def brief_ids(log, chunk):
 SLUG_LEAD = re.compile("(?:#[0-9]+ +[0-9a-f]{7,40} +)?([a-z0-9][a-z0-9_-]*)(?: +[(][^)]*[)])? +— ")
 
 
-def sub_items(log, chunk, slug, ids):
+def sub_items(log, chunk, slug, ids, parent=None):
     """The sub-items of chunk `chunk` that can be the lane item `slug`, as (own, named): items at
-    any depth under one of `ids`, the brief's items, that this chunk holds, or, when the brief
-    names one item, that no chunk holds yet (the lines of its plan.md a migration added, nested
-    ones included, and the lane items `item` and `bump` added). `own`: those whose title is led
+    any depth under one of `ids`, the brief's items, that this chunk holds, or that no chunk holds
+    yet under `parent`, the brief's item the lane item works (brief_parent: the brief's one item,
+    or the one of several its line names) — the plan's own lines under it, the lines of a chunk's
+    plan.md a migration added, nested ones included, and the lane items `item` and `bump` added. `own`: those whose title is led
     by the slug (SLUG_LEAD), as `item` titles a sub-item and a chunk's plan.md writes a lane
     item's line, and, unless this chunk holds it, not finished (a merged line no chunk holds is
     an earlier piece of work, never a new lane item's). `named`: the rest that the slug's word may name, as a migration reads a lane
@@ -688,7 +696,8 @@ def sub_items(log, chunk, slug, ids):
     if plan is None:
         return [], []
     entries = plan_entries(plan)
-    held = (chunk, None) if len(ids) == 1 else (chunk,)
+    if parent is None and len(ids) == 1:
+        parent = ids[0]
     leads = {}
     for e in entries:
         m = SLUG_LEAD.match(e["title"])
@@ -696,7 +705,9 @@ def sub_items(log, chunk, slug, ids):
     own, named = [], []
     for e in entries:
         i = e["id"]
-        if i in ids or e["chunk"] not in held or not any(i.startswith(b + ".") for b in ids):
+        if i in ids or not any(i.startswith(b + ".") for b in ids) or not (
+                e["chunk"] == chunk or (e["chunk"] is None and parent is not None
+                                        and i.startswith(parent + "."))):
             continue
         if leads[i] == slug:
             if e["chunk"] is not None or e["status"] not in ("merged", "dropped"):
@@ -737,12 +748,12 @@ def started_slugs(log):
     return log._started
 
 
-def sub_item(log, chunk, slug, ids):
+def sub_item(log, chunk, slug, ids, parent=None):
     """The plan entry of the lane item `slug` among its chunk's sub-items (sub_items), or None,
     never guessed: the one whose title is led by the slug (of several, the one this chunk
     holds, else none); else, when none is, the one of the others whose title names the slug,
     as a migration reads a lane state (lipok_state._slug_line)."""
-    own, named = sub_items(log, chunk, slug, ids)
+    own, named = sub_items(log, chunk, slug, ids, parent)
     if len(own) > 1:
         own = [e for e in own if e["chunk"] == chunk]
         return own[0] if len(own) == 1 else None
@@ -753,26 +764,44 @@ def sub_item(log, chunk, slug, ids):
 
 
 def item_id(log, chunk, slug, line):
-    """The plan id of the lane item `slug` of chunk `chunk` (its line `line`), never guessed:
-    its sub-item (sub_item); else, when the brief names several items, the one whose title
-    stands whole in the item's line. When the brief names one item, the lane item is only ever
-    its sub-item (item and bump add it, record_sub_item): the brief's item itself is never
-    taken, or its first merged PR would finish it. None when no rule gives exactly one. Neither
-    set changes when the brief's items are handed out, so item, bump, verify-pr and book give
-    one lane item the same id."""
-    plan = log.plan()
-    if plan is None:
+    """The plan id of the lane item `slug` of chunk `chunk` (its line `line`), never guessed: its
+    sub-item (sub_item; item and bump add it, record_sub_item) under the brief's item it works
+    (brief_parent). The brief's item itself is never taken, or its first merged PR would finish
+    it; it is merged when its chunk is done (record_chunk_done). None when no rule gives exactly
+    one. Neither set changes when the brief's items are handed out, so item, bump, verify-pr and
+    book give one lane item the same id."""
+    if log.plan() is None:
         return None
     ids = brief_ids(log, chunk)
-    sub = sub_item(log, chunk, slug, ids)
-    if sub is not None:
-        return sub["id"]
+    sub = sub_item(log, chunk, slug, ids, brief_parent(log, ids, line))
+    return sub["id"] if sub is not None else None
+
+
+def brief_parent(log, ids, line):
+    """The brief's item a lane item with line `line` works: the brief's one item, or, of several
+    (`ids`), the one whose title stands whole in the line; None when not exactly one does."""
     if len(ids) == 1:
-        return None
-    titles = {e["id"]: e["title"] for e in plan_entries(plan)}
+        return ids[0]
+    titles = {e["id"]: e["title"] for e in plan_entries(log.plan() or {})}
     named = [i for i in ids if titles.get(i) and re.search(
         r"(?<!\w)" + re.escape(titles[i]) + r"(?!\w)", line or "")]
     return named[0] if len(named) == 1 else None
+
+
+def lane_item_id(log, f):
+    """item_id of the lane item `f` (a lane-state.md's fields) for verify-pr and book; when it has
+    no sub-item yet in a brief of several items (in flight since before this version: a 1.1.0
+    task's migration makes sub-items only for a one-item brief), it gets one and is started at
+    the lane's attempt first (record_item_started), so its PR merges that piece, never the
+    brief's item."""
+    iid = item_id(log, f["chunk"], f["slug"], f.get("item", ""))
+    ids = brief_ids(log, f["chunk"]) if iid is None else []
+    if len(ids) > 1 and f.get("key") not in (None, "", "none") and f.get("attempt", "").isdigit() \
+            and f.get("task") and f.get("lane") and brief_parent(log, ids, f.get("item", "")) is not None:
+        record_item_started(log, f)
+        log._plan = None
+        iid = item_id(log, f["chunk"], f["slug"], f.get("item", ""))
+    return iid
 
 
 def record_handout(log, chunk, lane, owner, ckey):
@@ -802,7 +831,7 @@ def record(log, what, fn, *args):
 
 
 def record_item_started(log, f):
-    """The lane item's sub-item when its chunk's brief names one item (record_sub_item), then
+    """The lane item's sub-item under the brief's item it works (record_sub_item), then
     item.started for the lane item `f` (a lane-state.md's fields) at its attempt, key
     item:<item key>; one STATE line when no plan item is that item. A brief that cannot be read
     is item.started's one STATE line; a sub-item that cannot be recorded is one `STATE
@@ -1070,29 +1099,34 @@ def record_item(log, f):
 
 
 def record_sub_item(log, f, ckey, owner):
-    """A chunk whose brief names one item is that item, worked as several lane items, each with
-    its own PR: each lane item becomes a sub-item of it, as a migration makes the lines of such a
-    chunk's plan.md (docs/state/schema.md, "What migrate reads"), so that its first merged PR does
-    not finish the whole item. When the lane item has no sub-item (sub_item), lipok_state.add
+    """A lane item is one piece of a brief's item, with its own PR: it becomes a sub-item of that
+    item, as a migration makes the lines of a chunk's plan.md (docs/state/schema.md, "What
+    migrate reads"), so that its merged PR finishes only that piece and the brief's item is
+    merged when its chunk is done (record_chunk_done). The brief's item is its one item, or, of
+    several, the one whose title stands whole in the lane item's line (brief_parent); with
+    none of them, nothing is added. When the lane item has no sub-item (sub_item), lipok_state.add
     one (key item-added:<item key without the attempt>; add raises plan_version), titled by the
     item's line led by the slug ("<slug> — <line>" when the line does not start so); then
     item.handed_out to the chunk and lane for a sub-item no chunk holds yet, so a hand-out an
     earlier run could not write is written by the next."""
     chunk, slug = f["chunk"], f["slug"]
     ids = brief_ids(log, chunk)
-    if log.plan() is None or len(ids) != 1:
+    if log.plan() is None or not ids:
         return
-    sub = sub_item(log, chunk, slug, ids)
+    parent = brief_parent(log, ids, f.get("item", ""))
+    if parent is None:
+        return
+    sub = sub_item(log, chunk, slug, ids, parent)
     if sub is None:
-        if sub_items(log, chunk, slug, ids)[0]:
+        if sub_items(log, chunk, slug, ids, parent)[0]:
             return   # several lines led by the slug, none of them the one: not one more
         line = f.get("item", "")
         lead = SLUG_LEAD.match(line)
         title = line if lead is not None and lead.group(1) == slug else f"{slug} — {line or slug}"
-        log.st.add(log.repo, log.task, ids[0], title, role=log.role, home=log.home,
+        log.st.add(log.repo, log.task, parent, title, role=log.role, home=log.home,
                    key=f"item-added:{ckey}/{slug}")
         log._plan = None   # read again: the new sub-item, or the one an earlier run added
-        sub = sub_item(log, chunk, slug, ids)
+        sub = sub_item(log, chunk, slug, ids, parent)
         if sub is None:
             return
     if sub["chunk"] is None:
@@ -1312,7 +1346,53 @@ def cmd_line(args):
         if kind in ("DECISION", "BLOCKED") and f.get("wait-kind", "none") in ("", "none"):
             f["wait-since"], f["wait-kind"] = t, "decision"
         write_fields(path, f)
+    if kind == "CHUNK_DONE":   # the only line that loads the engine; a late one returned above
+        ck = "/".join(key.split("/")[:3]) if key else f.get("chunk-key", "none")
+        parts = ck.split("/")
+        if len(parts) == 3 and re.fullmatch(r"K[0-9]+", parts[2]):
+            record(state_log(task_dir_of(path), "manager", "line"), "chunk.done", record_chunk_done,
+                   parts[2], f.get("lane", "none"), ck)
+        else:
+            state_warn("chunk.done", f"no chunk key ({ck!r})")
     print(f"LINE {kind} {t}")
+
+
+def record_chunk_done(log, chunk, lane, ck):
+    """chunk.done for chunk `chunk` (key chunk-done:<chunk key>) unless the plan has it done
+    already (a migration read its done.md), then item.merged (key chunk-done:<chunk key>:<id>)
+    for each item its brief names whose sub-items are all final (merged or dropped), one of them
+    at least merged with a PR: the event carries the PR (and sha) of the highest-numbered one.
+    When chunk.done is refused or fails (its STATE line), nothing is merged.
+    A brief item with an unfinished sub-item, or with no merged one, stays as it is; one STATE
+    line names each such item and why. Sent again once those sub-items are finished, the line
+    merges it then (the chunk.done already recorded is not written twice)."""
+    plan = log.plan()
+    if plan is None:
+        return
+    if ((plan.get("chunks") or {}).get(chunk) or {}).get("status") != "done":
+        log.emit("chunk.done", f"chunk-done:{ck}", chunk=chunk, lane=str(lane))
+        log._plan = None
+        plan = log.plan()
+        if plan is None or ((plan.get("chunks") or {}).get(chunk) or {}).get("status") != "done":
+            return   # refused or failed (its STATE line): no item is merged in a chunk not done
+    entries = plan_entries(plan)
+    status = {e["id"]: e["status"] for e in entries}
+    left = []
+    for i in brief_ids(log, chunk):
+        if status.get(i) in ("merged", "dropped"):
+            continue
+        subs = [e for e in entries if e["id"].startswith(i + ".") and not e["synthesized"]]
+        open_ = [e["id"] for e in subs if e["status"] not in ("merged", "dropped")]
+        merged = [e for e in subs if e["status"] == "merged" and e["pr"] is not None]
+        if open_:
+            left.append(f"{i} stays {status.get(i)} (sub-items not finished: {', '.join(open_)})")
+        elif not merged:
+            left.append(f"{i} stays {status.get(i)} (no merged sub-item with a PR)")
+        else:
+            last = max(merged, key=lambda e: e["pr"])
+            log.emit("item.merged", f"chunk-done:{ck}:{i}", id=i, pr=last["pr"], sha=last["sha"])
+    if left:
+        state_warn("item.merged", "; ".join(left))
 
 
 def cmd_book(args):
@@ -1374,7 +1454,7 @@ def record_booked(log, pr, sha, item):
     ids = [e["id"] for e in plan_entries(plan) if e["pr"] == pr and e["status"] not in ("merged", "dropped")]
     iid = ids[0] if len(ids) == 1 else None
     if iid is None and not ids and item.get("pr") == str(pr) and item.get("chunk") and item.get("slug"):
-        iid = item_id(log, item["chunk"], item["slug"], item.get("item", ""))
+        iid = lane_item_id(log, item)
     if iid is None:
         if plan_items(log):
             state_warn("item.merged", f"PR #{pr} is no item of the plan")
@@ -1518,7 +1598,7 @@ def record_verified(log, pr, head, report, f):
     without such an item of the plan, pr.verified alone and a STATE line."""
     ls, rp = lane_item(f), pathlib.Path(report)
     if ls.get("slug") == rp.stem and ls.get("chunk"):
-        iid = item_id(log, ls["chunk"], ls["slug"], ls.get("item", ""))
+        iid = lane_item_id(log, ls)
     else:
         iid = item_id(log, rp.parent.parent.name, rp.stem, "")
     log.emit("pr.verified", f"verify:{pr}:{head}", pr=pr, sha=head, verdict="OK", id=iid)
