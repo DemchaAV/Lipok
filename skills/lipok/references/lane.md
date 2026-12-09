@@ -253,7 +253,7 @@ The watcher's other lines:
 | Line | What to do |
 |---|---|
 | `WATCH END stopped`, `WATCH END hours <H>`, `WATCH END once` | nothing to act on: re-arm (`--resume`), unless you stopped it to pause or close the task |
-| `ERROR duplicate <id> pid=<pid> …` | a live watcher holds this task and session. `$W list`: its `session=` is your own id (an earlier watcher of this session whose end you never saw) → arm again with `--adopt`. Not your id → the `--session` you passed is wrong: fix it; never adopt |
+| `ERROR duplicate <id> pid=<pid> …` | a live watcher holds this task and session. `$W list`: its `session=` is your own id (an earlier watcher of this session whose end you never saw) → arm again with the same flags plus `--adopt`. Not your id → the `--session` you passed is wrong: fix it; never adopt |
 | `ERROR ack-old <seq>: …`, `ERROR ack-unknown <seq>: …` | a wrong seq: re-arm with `--resume` alone; a pending batch is printed again |
 | `ERROR unreadable <path>: …` | a lane file could not be read: re-arm once; again → tell the user with the path |
 | `ERROR cursor-broken <path>: …` | tell the user; on their yes remove that one file and re-arm — the next start rebuilds it from the task log |
