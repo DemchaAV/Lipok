@@ -1,8 +1,8 @@
 """lipok_dashboard.py - Lipok's dashboard page. Run with
 `python -I lipok_dashboard.py --html --out FILE [--repo OWNER/NAME] [--task t<n>]`, or
 `python -I lipok_dashboard.py --serve [--idle-min N] [--max-hours N] [--port-file FILE]
-[--repo OWNER/NAME] [--task t<n>]`, or as `lipok_hub.py dashboard ...` (lipok.py hub dashboard ...) with the same
-arguments.
+[--repo OWNER/NAME] [--task t<n>]`, or as `lipok_hub.py dashboard ...` (lipok.py hub dashboard
+...) with the same arguments.
 
 It reads <LIPOK_HOME> (the environment variable, else ~/.lipok) and writes one static HTML page
 (--html), or serves it (--serve, below); it starts no process and never changes or creates a
@@ -2566,10 +2566,9 @@ class Watcher:
 class Server(http.server.ThreadingHTTPServer):
     """127.0.0.1 only, one thread per connection (daemon threads: an open event stream never
     keeps the process alive). enter() and leave() bracket every GET or HEAD request past the Host
-    and token checks but the event stream (a page, or a 404); idle_for() is how long none has been open (0
-    while one is): a tab that only holds its stream is idle. One
-    watcher thread polls while an event stream is open and raises `gen` on a change; every
-    stream waits on `cond` for it."""
+    and token checks but the event stream (a page, or a 404); idle_for() is how long none has been
+    open (0 while one is): a tab that only holds its stream is idle. One watcher thread polls while
+    an event stream is open and raises `gen` on a change; every stream waits on `cond` for it."""
     daemon_threads = True
     allow_reuse_address = False   # port 0 is a fresh port; SO_REUSEADDR on Windows lets others share it
 
@@ -2785,7 +2784,8 @@ class Closure:
     every one is - task.json's status "closed" - after one of them was seen open at an earlier or
     this look (a page of tasks all closed from the start, or of none, never turns True). A
     task.json is read again only when its (size, mtime, inode) changed; a task without one, or
-    with one that cannot be read, is open. Reads only."""
+    with one that cannot be read, is open. A tasks/ folder that cannot be listed (not missing)
+    raises: its tasks cannot be told closed. Reads only."""
 
     def __init__(self, home, repo=None, task=None):
         self.home, self.repo, self.task = pathlib.Path(home), repo, task
@@ -2805,8 +2805,8 @@ class Closure:
             tdir = self.home / "projects" / folder / "tasks"
             try:
                 tids = os.listdir(tdir)
-            except OSError:
-                continue
+            except FileNotFoundError:   # a project without tasks
+                continue   # any other error raises: its tasks are not known closed
             for tid in tids:
                 if (not TASK_RE.fullmatch(tid) or (self.task is not None and tid != self.task)
                         or not (tdir / tid).is_dir()):
@@ -2844,7 +2844,7 @@ def until(srv, closure, idle_sec, max_sec):
             look_at = now + CLOSED_SEC
             try:
                 done = closure.look()
-            except Exception:   # a folder that cannot be read (EACCES): not closed, the server goes on
+            except Exception:   # a tasks/ folder that cannot be listed: not closed, it goes on
                 done = False
             if done:
                 return "closed"

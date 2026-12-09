@@ -1661,6 +1661,24 @@ try:
         tj("a-b", "t2", {"status": "active"})            # another task open: not t3's page's business
         assert t3.look() is True
         assert m.Closure(h, task="t9").look() is False    # a task that is not there: nothing to close
+        # a tasks/ folder that cannot be listed: its tasks are not known closed - the look raises
+        # (until() counts it as not closed), never True over the other project's closed tasks
+        both = m.Closure(h)
+        assert both.look() is False and both.seen_open   # a-b t2 open; everything else closed
+        real_ls = m.os.listdir
+        def denied(p):
+            if os.path.normcase(str(p)).endswith(os.path.normcase(os.path.join("a-b", "tasks"))):
+                raise PermissionError("denied")
+            return real_ls(p)
+        m.os.listdir = denied
+        try:
+            try:
+                both.look()
+                raise AssertionError("a tasks/ folder that cannot be listed passed as closed")
+            except PermissionError:
+                pass
+        finally:
+            m.os.listdir = real_ls
         m.read_json = real
 
     elif check == "until":   # the stop rule on a pinned clock: no real wait
