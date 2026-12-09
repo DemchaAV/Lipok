@@ -663,7 +663,10 @@ def brief_ids(log, chunk):
     return list(dict.fromkeys(log.st._brief_ids(read_text(brief), plan_entries(plan))))
 
 
-SLUG_LEAD = re.compile(r"([a-z0-9][a-z0-9_-]*) — ")   # "<slug> — ...": a lane item's line
+# A lane item's line, as a chunk's plan.md and `item` write it: "<slug> — ...", the slug after a
+# "#<pr> <sha> " or before a " (#<pr> ...)" of a merged line ("#12 b2c3d4e layout — ...",
+# "colors (#13, merge c3d4e5f) — ...")
+SLUG_LEAD = re.compile("(?:#[0-9]+ +[0-9a-f]{7,40} +)?([a-z0-9][a-z0-9_-]*)(?: +[(][^)]*[)])? +— ")
 
 
 def sub_item(log, chunk, slug, ids):
@@ -671,8 +674,10 @@ def sub_item(log, chunk, slug, ids):
     the one of `ids`, the brief's items, that this chunk holds or that no chunk holds yet: the
     lines of its plan.md a migration added, or the lane items `item` added), or None: the one
     whose title names the slug, as a migration reads a lane state (lipok_state._slug_line). A
-    title led by another lane item's slug ("docs — update the api docs") is that item's, never
-    the one of a slug it merely names ("api")."""
+    title led by another lane item's slug (SLUG_LEAD: "docs — update the api docs") is that
+    item's, never the one of a slug it merely names ("api"); and a finished one (merged or
+    dropped) is only ever the item its own lead names: a new lane item is never taken for a
+    finished line that mentions its slug."""
     plan = log.plan()
     if plan is None:
         return None
@@ -681,8 +686,11 @@ def sub_item(log, chunk, slug, ids):
         if e["id"] in ids or e["id"].rpartition(".")[0] not in ids or e["chunk"] not in (chunk, None):
             continue
         lead = SLUG_LEAD.match(e["title"])
-        if lead is None or lead.group(1) == slug:
-            subs.append(e)
+        if lead is not None and lead.group(1) != slug:
+            continue
+        if e["status"] in ("merged", "dropped") and lead is None:
+            continue
+        subs.append(e)
     n = log.st._slug_line(slug, subs)
     return subs[n] if n is not None else None
 
