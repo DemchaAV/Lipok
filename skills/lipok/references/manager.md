@@ -95,7 +95,8 @@ Read the state and answer in a few lines, one per lane, then what waits on the u
      this is the user's turn (`lane.md`, "Replace a worker").
   3. For each lane with `pr-status: READY`: `gh pr view` — merged → "When a PR is merged";
      closed → ask; open → `verify-pr` again.
-  4. Arm the watcher (`lane.md`, "Supervision"; `--resume`: a batch it printed and you never
+  4. A lane whose `stall-watch` is not `none` still names an older per-lane watch: `TaskStop` it
+     and the one `worker-watch` names, and set both to `none`. Then arm the watcher (`lane.md`, "Supervision"; `--resume`: a batch it printed and you never
      acknowledged comes again). For each lane whose chunk is not `DONE`/`DROPPED`: send
      `RESUME <key>` with a note "restart: re-arm your PR watch if your item waits on CI before READY, check the PR against GitHub, continue from lane-state". `pending` names a timer that is gone → act as on its exit.
   5. `lipok.py lock show`. `lock run`'s self-reclaim on proof of death wins: `lock break
