@@ -1,7 +1,7 @@
 """lipok_dashboard.py - Lipok's dashboard page. Run with
 `python -I lipok_dashboard.py --html --out FILE [--repo OWNER/NAME] [--task t<n>]`, or
-`python -I lipok_dashboard.py --serve [--idle-min N] [--port-file FILE] [--repo OWNER/NAME]
-[--task t<n>]`, or as `lipok_hub.py dashboard ...` (lipok.py hub dashboard ...) with the same
+`python -I lipok_dashboard.py --serve [--idle-min N] [--max-hours N] [--port-file FILE]
+[--repo OWNER/NAME] [--task t<n>]`, or as `lipok_hub.py dashboard ...` (lipok.py hub dashboard ...) with the same
 arguments.
 
 It reads <LIPOK_HOME> (the environment variable, else ~/.lipok) and writes one static HTML page
@@ -68,7 +68,13 @@ records count as not judged.)
             files, or without lipok_hub.py, the panel says "no hub data". Above it the figures
             (machine_figures): Lipok's overhead (the live watchers' own RSS and CPU), the hub's
             builds, its Docker and WSL jobs (from the ledger: no docker or wsl is started), and
-            the free disk under LIPOK_HOME; each Not available where nothing records it
+            the free disk under LIPOK_HOME; each Not available where nothing records it.
+            Below them the watchers (watchers_panel): one row per record of
+            lipok_watch.list_watchers (the records of the tasks on the page with --repo or
+            --task; a broken record, which names no task, only without them) - its id, project
+            and task, state (live, dead, unknown, broken), started, last tick and its age, RSS,
+            CPU, notifications (its counters' batches: this run's) and seq (the next
+            notification's number), only as the record carries them, else Not available
 A log's torn, glued, invalid and other-schema lines are counted on the page and never stop it;
 a file that cannot be read is named in the page's notes. Of a report only its header's STATUS,
 KEY, TURN, PR, BRANCH/HEAD, CI, GATE and TESTS are shown, of a lane state the fields named above:
@@ -97,8 +103,13 @@ Options: one of --html and --serve. --html and --out FILE go together; --repo OW
 the page to one project (its folder name, matched exactly, case included); --task t<n> to that
 task (in every project, or in --repo's).
 
---serve: an HTTP server on 127.0.0.1 only, on a port the system picks, read-only, until Ctrl-C or
---idle-min N minutes (default 30) with no request open (an open page keeps its event stream open).
+--serve: an HTTP server on 127.0.0.1 only, on a port the system picks, read-only, until the first
+of: Ctrl-C; --idle-min N minutes (default 30) with no request open and none ended in that time,
+the event stream not counted (an open tab that only holds its stream, with nothing changing, is
+idle); --max-hours N hours since it started (default 12), whatever it serves; and every task the
+page shows closed (task.json status "closed", looked at about every CLOSED_SEC, each task.json
+read again only when it changes) once one of them was seen open - a page of tasks that were all
+closed when it started stops only by the other rules, and an empty one shows no task to close.
 It prints `DASHBOARD SERVE http://127.0.0.1:<port>/?t=<token>` once it listens, and writes the
 same line's URL to --port-file FILE when given (atomically, as --out). The token is random
 (secrets.token_urlsafe) and is the session's secret: every request needs it as t=<token> (else
@@ -118,14 +129,17 @@ page's build gives that time, "wake"); other ages on it ("seen ... ago") move on
 Cache-Control: no-store and Referrer-Policy: no-referrer. The port file is created owner-only
 (0600 on POSIX) and removed on stop. Agents never talk to the server, and tasks run the same with
 it running, stopped or killed. --idle-sec N (for tests) is the idle limit in seconds instead of
---idle-min.
+--idle-min, and --max-sec N the lifetime in seconds instead of --max-hours. The watcher also
+looks at the names in <LIPOK_HOME>/watchers/ (a watcher started or gone reloads the page; a
+record's own periodic rewrite does not).
 
 Exit codes (Lipok's): 0 done, 1 the page could not be written (--serve: cannot listen, or the port
 file cannot be written), 2 usage, 4 refused (--out or --port-file is a folder, or inside
 <LIPOK_HOME>). The page is written to a temporary file beside FILE and moved over it, so FILE is
 never left half written. Last line: `DASHBOARD <FILE> tasks=<n> sessions=<m>` (the tasks and the
-session files on the page); --serve's `DASHBOARD STOPPED interrupt` (Ctrl-C) or
-`DASHBOARD STOPPED idle`.
+session files on the page); --serve's `DASHBOARD STOPPED interrupt` (Ctrl-C),
+`DASHBOARD STOPPED idle`, `DASHBOARD STOPPED lifetime` (--max-hours) or `DASHBOARD STOPPED
+closed` (every task it shows closed).
 """
 import base64
 import hashlib
@@ -848,6 +862,41 @@ def watchers_model(home, notes):
         return None, f"the registry cannot be read: {type(e).__name__}"
 
 
+def count(v):
+    """A whole number of a record (not a bool, not negative), or None."""
+    return v if type(v) is int and v >= 0 else None
+
+
+def watchers_panel(st, watchers, watchers_why, now, repo=None, task=None):
+    """The Watchers panel: {"rows": [...], "total": n} with one row per record of
+    lipok_watch.list_watchers - those of --repo's project and --task's task when given (a broken
+    record names no task: only without them) - in the registry's order, at most ROWS: id, project,
+    task, session, state, started, last_tick and its age at `now`, rss_bytes, cpu_s, notified (its
+    counters' batches: this run's notifications) and seq (the next one's number). Only what the
+    record carries: a field absent or of another shape is None (Not available), never measured.
+    Without the registry {"rows": None, "why": why}."""
+    if watchers is None:
+        return {"rows": None, "why": watchers_why or "no watcher registry"}
+    rows = []
+    for r in watchers:
+        proj, tk = r.get("project"), r.get("task")
+        if (repo is not None and proj != repo) or (task is not None and tk != task):
+            continue
+        lt = r.get("last_tick") if isinstance(r.get("last_tick"), str) else None
+        at = parse_ts(st, lt) if lt else None
+        c = r.get("counters") if isinstance(r.get("counters"), dict) else {}
+        rows.append({"id": text(r.get("id")), "project": proj if isinstance(proj, str) else None,
+                     "task": tk if isinstance(tk, str) else None,
+                     "session": r.get("session") if isinstance(r.get("session"), str) else None,
+                     "state": text(r.get("state")) or "unknown",
+                     "started": r.get("started") if isinstance(r.get("started"), str) else None,
+                     "last_tick": lt, "age": now - at if at is not None else None,
+                     "rss_bytes": count(r.get("rss_bytes")),
+                     "cpu_s": r.get("cpu_s") if num(r.get("cpu_s")) and r.get("cpu_s") >= 0 else None,
+                     "notified": count(c.get("batches")), "seq": count(r.get("seq"))})
+    return {"rows": rows[:ROWS], "total": len(rows)}
+
+
 FREE = ("none", "", "DONE", "DROPPED")   # a lane that holds no chunk
 NONE = (None, "", "none")
 # The answer each "Needs you" entry waits for.
@@ -1326,6 +1375,11 @@ def build(home, now, repo=None, task=None, hub=None, cache=None):
     projects.sort(key=lambda p: (p["folder"] not in active, p["folder"]))
     tasks = [t for p in projects for t in p["tasks"]]
     machine = machine_model(home, now, hub, hub_why, notes, watchers, watchers_why)
+    try:
+        machine["watchers"] = watchers_panel(st, watchers, watchers_why, now, repo, task)
+    except Exception as e:   # a record of a shape no check foresaw: this panel only
+        notes.append(f"the watcher records cannot be shown: {type(e).__name__}: {e}")
+        machine["watchers"] = {"rows": None, "why": f"cannot be read ({type(e).__name__})"}
     return {"t": datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "now": now, "home": str(home), "repo": repo, "task": task, "notes": notes,
             "sessions": sessions, "skipped": skipped, "stale_min": stale_min, "needs": needs,
@@ -1476,10 +1530,43 @@ def figures_html(m):
     return '<div class="machine" id="figures">' + "".join(out) + "</div>" + when
 
 
+def mb(v):
+    return f"{v / 1024 ** 2:.1f} MB"
+
+
+WATCHER_CSS = {"live": "ok", "dead": "bad", "broken": "warn"}   # unknown: grey
+
+
+def watchers_html(w):
+    """The Watchers panel (watchers_panel) of the Machine section: a table, one row per record,
+    each value Not available where the record does not carry it."""
+    out = ['<h3 id="watchers">Watchers</h3>']
+    if w["rows"] is None:
+        return out + [nodata(f"{NA} ({w['why']})")]
+    if not w["rows"]:
+        return out + [nodata("no watcher in the registry")]
+    rows = []
+    for x in w["rows"]:
+        tick = NA if x["last_tick"] is None else (
+            f"{x['last_tick']} ({ago(x['age'])} ago)" if x["age"] is not None else x["last_tick"])
+        rows.append((x["id"] or NA, " ".join(v for v in (x["project"], x["task"]) if v) or NA,
+                     x["session"] or NA, (x["state"], WATCHER_CSS.get(x["state"], "muted")),
+                     x["started"] or NA, tick,
+                     NA if x["rss_bytes"] is None else mb(x["rss_bytes"]),
+                     NA if x["cpu_s"] is None else f"{round(x['cpu_s'], 1)} s",
+                     NA if x["notified"] is None else x["notified"],
+                     NA if x["seq"] is None else x["seq"]))
+    return out + [table(["watcher", "task", "session", "state", "started", "last tick", "RSS",
+                         "CPU", "notifications (this run)", "next seq"], rows)
+                  + more(len(w["rows"]), w["total"], "watchers")]
+
+
 def machine_html(m):
-    """The Machine section: the gauges (figures_html), then the hub's running jobs, reservations
-    and queue folded under "Hub jobs and queue"."""
+    """The Machine section: the gauges (figures_html), the watchers (watchers_html), then the
+    hub's running jobs, reservations and queue folded under "Hub jobs and queue"."""
     out = ['<h2 id="machine">Machine</h2>', figures_html(m)]
+    if "watchers" in m:
+        out += watchers_html(m["watchers"])
     if m["empty"]:
         return out + [nodata(f"no hub data: {m['why']}")]
     v, s = m["view"], m["sample"]
@@ -2218,6 +2305,8 @@ POLL_SEC = 1.0          # how often the watcher looks at the watched files, whil
 KEEPALIVE_SEC = 15.0    # a comment line on a quiet event stream, so proxies and the browser keep it
 WAKE_SEC = 0.25         # how often the main thread looks at the idle clock
 IDLE_MIN = 30           # --idle-min's default
+MAX_HOURS = 12          # --max-hours's default: the server's lifetime, whatever it serves
+CLOSED_SEC = 2.0        # how often the main thread looks whether every task on the page is closed
 REQUEST_TIMEOUT = 30    # seconds a connection may take to send its request, or to take a write
 HOT_SEC = 3600          # a task with a file changed this recently is looked at on every poll
 COLD_EVERY = 60         # every other task on every COLD_EVERY-th poll (about once a minute)
@@ -2352,7 +2441,9 @@ class Cache:
 class Watcher:
     """The watched files, one stat pass per poll: every entry of every file in sessions/ (ended
     ones included), hub/ledger, hub/queue and hub/machine.json, the newest two day files of
-    hub/samples (the ones the page reads), projects/ and each project's project.json and tasks/
+    hub/samples (the ones the page reads), the names of the watcher registry's records
+    (watchers/*.json: a record is rewritten every minute or so, which alone reloads nothing),
+    projects/ and each project's project.json and tasks/
     (--repo's only) on every poll; and of each task folder (t<n>, --task's only) with its lanes/<N>/, chunks/<K>/ and
     chunks/<K>/reports/ - on every poll for a hot task (a file of it changed within HOT_SEC, or
     an open session file names it), on every COLD_EVERY-th poll for the others. A folder counts
@@ -2421,6 +2512,11 @@ class Watcher:
         self.entries(self.home / "sessions", top)
         for sub in ("ledger", "queue"):
             self.entries(self.home / "hub" / sub, top)
+        try:   # the watcher registry by name only: a record's periodic rewrite changes nothing
+            regs = sorted(n for n in os.listdir(self.home / "watchers") if n.endswith(".json"))
+        except OSError:
+            regs = []
+        top += [(os.path.join(self.home / "watchers", n), -1, 0) for n in regs]
         mj = self.home / "hub" / "machine.json"   # the queue's priorities
         self.stats += 1
         try:
@@ -2469,8 +2565,9 @@ class Watcher:
 
 class Server(http.server.ThreadingHTTPServer):
     """127.0.0.1 only, one thread per connection (daemon threads: an open event stream never
-    keeps the process alive). enter() and leave() bracket every accepted request (one past the
-    Host and token checks); idle_for() is how long none has been open (0 while one is). One
+    keeps the process alive). enter() and leave() bracket every GET or HEAD request past the Host
+    and token checks but the event stream (a page, or a 404); idle_for() is how long none has been open (0
+    while one is): a tab that only holds its stream is idle. One
     watcher thread polls while an event stream is open and raises `gen` on a change; every
     stream waits on `cond` for it."""
     daemon_threads = True
@@ -2613,6 +2710,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path is None:
             return
         srv = self.server
+        if path == "/events":   # not a request for the idle clock: an open tab holds it for ever
+            self.respond(200, ctype="text/event-stream")
+            if self.command == "GET":
+                self.stream()
+            return
         srv.enter()
         try:
             if path == "/":
@@ -2628,10 +2730,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
                     self.respond(500, f"cannot render: {type(e).__name__}\n".encode("utf-8"))
                     return
                 self.respond(200, body, "text/html; charset=utf-8", csp(live=True))
-            elif path == "/events":
-                self.respond(200, ctype="text/event-stream")
-                if self.command == "GET":
-                    self.stream()
             else:
                 self.respond(404, b"not found\n")
         finally:
@@ -2682,12 +2780,87 @@ class Handler(http.server.BaseHTTPRequestHandler):
             return True
 
 
-def serve(home, repo, task, hub, idle_sec, port_file):
-    """Serve the live page until Ctrl-C or `idle_sec` seconds with no accepted request open; the
-    last line is `DASHBOARD STOPPED interrupt|idle`, and the port file, when it still holds this
-    server's URL, is removed. 0; 1 when it cannot listen or cannot write the port file (then the
-    last line is the ERROR, and nothing was served). lipok_state and lipok_hub are loaded here,
-    before any request (without lipok_state there is no cache, and each page reads as --html)."""
+class Closure:
+    """Whether every task the page shows (--repo's and --task's) is closed: look() is True once
+    every one is - task.json's status "closed" - after one of them was seen open at an earlier or
+    this look (a page of tasks all closed from the start, or of none, never turns True). A
+    task.json is read again only when its (size, mtime, inode) changed; a task without one, or
+    with one that cannot be read, is open. Reads only."""
+
+    def __init__(self, home, repo=None, task=None):
+        self.home, self.repo, self.task = pathlib.Path(home), repo, task
+        self.memo = {}          # task.json path -> (stat_key, closed)
+        self.seen_open = False
+
+    def look(self):
+        memo, shown, closed = {}, 0, 0
+        want = self.repo.replace("/", "-") if self.repo is not None else None
+        try:
+            folders = os.listdir(self.home / "projects")
+        except OSError:
+            folders = []
+        for folder in folders:
+            if want is not None and folder != want:
+                continue
+            tdir = self.home / "projects" / folder / "tasks"
+            try:
+                tids = os.listdir(tdir)
+            except OSError:
+                continue
+            for tid in tids:
+                if (not TASK_RE.fullmatch(tid) or (self.task is not None and tid != self.task)
+                        or not (tdir / tid).is_dir()):
+                    continue
+                shown += 1
+                p = str(tdir / tid / "task.json")
+                k = stat_key(p)
+                old = self.memo.get(p)
+                if old is not None and old[0] == k:
+                    done = old[1]
+                else:
+                    info, _ = read_json(p) if k is not None else (None, "missing")
+                    done = isinstance(info, dict) and info.get("status") == "closed"
+                memo[p] = (k, done)
+                closed += done
+        self.memo = memo
+        if shown > closed:
+            self.seen_open = True
+            return False
+        return shown > 0 and self.seen_open
+
+
+def until(srv, closure, idle_sec, max_sec):
+    """Wait until the server should stop; the reason: "lifetime" (`max_sec` seconds since the
+    call), "closed" (closure.look(), about every CLOSED_SEC; a look that fails counts as not
+    closed) or "idle" (srv.idle_for() reaches
+    `idle_sec`), looked at in that order every WAKE_SEC. A Ctrl-C goes through to the caller."""
+    began = time.monotonic()
+    look_at = began
+    while True:
+        now = time.monotonic()
+        if now - began >= max_sec:
+            return "lifetime"
+        if now >= look_at:
+            look_at = now + CLOSED_SEC
+            try:
+                done = closure.look()
+            except Exception:   # a folder that cannot be read (EACCES): not closed, the server goes on
+                done = False
+            if done:
+                return "closed"
+        if srv.idle_for() >= idle_sec:
+            return "idle"
+        time.sleep(WAKE_SEC)
+
+
+def serve(home, repo, task, hub, idle_sec, port_file, max_sec=MAX_HOURS * 3600):
+    """Serve the live page until Ctrl-C, `idle_sec` seconds with no accepted request but the event
+    stream open or ended, `max_sec` seconds since it started, or every task it shows closed
+    (until, Closure); the last line is `DASHBOARD STOPPED interrupt|idle|lifetime|closed`, and the
+    port file, when it still holds this server's URL, is removed. 0; 1 when it cannot listen or
+    cannot write the port file (then the last line is the ERROR, and nothing was served).
+    lipok_state and lipok_hub are loaded here, before any request (without lipok_state there is no
+    cache, and each page reads as --html)."""
     st, _ = load_module("lipok_state")
     if hub is None:
         hub, _ = load_module("lipok_hub")
@@ -2714,9 +2887,7 @@ def serve(home, repo, task, hub, idle_sec, port_file):
         started = True
         threads[1].start()
         print(f"DASHBOARD SERVE {url}", flush=True)
-        while srv.idle_for() < idle_sec:
-            time.sleep(WAKE_SEC)
-        reason = "idle"
+        reason = until(srv, Closure(home, repo, task), idle_sec, max_sec)
     except KeyboardInterrupt:
         reason = "interrupt"
     finally:
@@ -2737,8 +2908,9 @@ def serve(home, repo, task, hub, idle_sec, port_file):
 # --- command line ----------------------------------------------------------------------------
 
 USE = ("lipok_dashboard.py --html --out FILE [--repo OWNER/NAME] [--task t<n>]"
-       " | --serve [--idle-min N] [--port-file FILE] [--repo OWNER/NAME] [--task t<n>]")
-VALUED = ("--out", "--repo", "--task", "--idle-min", "--idle-sec", "--port-file")
+       " | --serve [--idle-min N] [--max-hours N] [--port-file FILE] [--repo OWNER/NAME] [--task t<n>]")
+VALUED = ("--out", "--repo", "--task", "--idle-min", "--idle-sec", "--max-hours", "--max-sec",
+          "--port-file")
 
 
 def parse(argv):
@@ -2772,15 +2944,16 @@ def parse(argv):
     if o["--html"]:
         if o["--out"] is None:
             raise Usage("--html and --out FILE go together, and are required")
-        for k in ("--idle-min", "--idle-sec", "--port-file"):
+        for k in ("--idle-min", "--idle-sec", "--max-hours", "--max-sec", "--port-file"):
             if o[k] is not None:
                 raise Usage(f"{k} goes with --serve")
     else:
         if o["--out"] is not None:
             raise Usage("--out goes with --html")
-        if o["--idle-min"] is not None and o["--idle-sec"] is not None:
-            raise Usage("--idle-min and --idle-sec exclude each other")
-        for k in ("--idle-min", "--idle-sec"):
+        for a, b in (("--idle-min", "--idle-sec"), ("--max-hours", "--max-sec")):
+            if o[a] is not None and o[b] is not None:
+                raise Usage(f"{a} and {b} exclude each other")
+        for k in ("--idle-min", "--idle-sec", "--max-hours", "--max-sec"):
             if o[k] is not None:
                 if not re.fullmatch(r"[1-9][0-9]{0,5}", o[k]):
                     raise Usage(f"{k} must be a whole number from 1, not {o[k]!r}")
@@ -2853,8 +3026,9 @@ def main(argv, hub=None):
             return 4
     if o["--serve"]:
         idle = o["--idle-sec"] if o["--idle-sec"] is not None else 60 * (o["--idle-min"] or IDLE_MIN)
+        life = o["--max-sec"] if o["--max-sec"] is not None else 3600 * (o["--max-hours"] or MAX_HOURS)
         return serve(home, o["--repo"], o["--task"], hub, idle,
-                     out if o["--port-file"] else None)
+                     out if o["--port-file"] else None, life)
     rec = build(home, time.time(), o["--repo"], o["--task"], hub)
     ntasks = sum(len(p["tasks"]) for p in rec["projects"])
     for n in rec["notes"]:
