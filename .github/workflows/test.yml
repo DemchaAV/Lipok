@@ -31,6 +31,7 @@ jobs:
           python -I -m py_compile skills/lipok/scripts/lipok.py skills/lipok/scripts/crlf-replace.py skills/lipok/scripts/lipok_runner.py skills/lipok/scripts/lipok_hub.py skills/lipok/scripts/lipok_hub_report.py skills/lipok/scripts/lipok_state.py
           if [ -f skills/lipok/scripts/lipok_dashboard.py ]; then python -I -m py_compile skills/lipok/scripts/lipok_dashboard.py; fi
           if [ -f skills/lipok/scripts/lipok_watch.py ]; then python -I -m py_compile skills/lipok/scripts/lipok_watch.py; fi
+          if [ -f tests/bench/bench.py ]; then python -I -m py_compile tests/bench/bench.py tests/bench/fakegh.py; bash -n tests/bench/run.sh; fi
           bash -n skills/lipok/scripts/wait-pr.sh skills/lipok/scripts/watch-session.sh install.sh
           node --check bin/lipok.js
       - name: Script tests
@@ -124,4 +125,14 @@ jobs:
             T="$RUNNER_TEMP/lipok-watch-tests"
           fi
           rc=0; out=$(bash tests/watch.sh "$PY" "$T" 2>&1) || rc=$?; echo "$out"
+          [ "$rc" = 0 ] && echo "$out" | tail -1 | grep -q ' FAIL=0$'
+      - name: Watch bench smoke
+        run: |
+          # the bench's own tests, then watch alone over the scripted timeline (1 project, compressed
+          # x30, about a minute); the full bench against the 1.1.0 watchers (about 20 minutes) is
+          # run by hand: bash tests/bench/run.sh
+          if [ ! -f tests/bench/run.sh ]; then echo "no bench yet: skipped"; exit 0; fi
+          rc=0; out=$(bash tests/bench/run.sh --self-test 2>&1) || rc=$?; echo "$out"
+          [ "$rc" = 0 ] && echo "$out" | tail -1 | grep -q ' FAIL=0$' || exit 1
+          rc=0; out=$(bash tests/bench/run.sh --smoke 2>&1) || rc=$?; echo "$out"
           [ "$rc" = 0 ] && echo "$out" | tail -1 | grep -q ' FAIL=0$'
