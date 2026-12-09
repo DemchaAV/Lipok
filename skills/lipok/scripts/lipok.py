@@ -147,9 +147,11 @@ item.ready), book on BOOKED (pr.merged, item.merged) and gate-run (gate.passed /
 in the repository's active task). Each event carries an idempotency key from what makes it
 unique (task-new:<task>, chunk:<chunk key>[:<id>], item:<item key>, verify:<pr>:<sha>,
 ready:<pr>:<sha>, book:<pr>[:item], task-close:<task>, gate:<job>), so a command run again
-records nothing twice. A lane item is the plan item its chunk's sub-items name by slug, else the
-one of its brief's items whose title stands whole in its line, else the brief's only item; one
-that maps to none records its history events only. A task without plan.json ran before its log
+records nothing twice. A lane item is the plan item its chunk's sub-items name by slug; else,
+when the brief names several items, the one whose title stands whole in its line. When the brief
+names one item, the lane item is only ever a sub-item of it: item and bump add one when it has
+none (item.added, key item-added:<chunk key>/<slug>, and its item.handed_out). One that maps to
+none records its history events only. A task without plan.json ran before its log
 existed (Lipok 1.1.0) and is migrated once, on its first touch. The engine never decides a
 result: its refusal or error is one `STATE <what>: <reason>` line on stderr (as is the one-time
 `STATE migrated: ...`), and the command's stdout and exit code stay what they were. task.json,
@@ -670,9 +672,10 @@ SLUG_LEAD = re.compile("(?:#[0-9]+ +[0-9a-f]{7,40} +)?([a-z0-9][a-z0-9_-]*)(?: +
 
 
 def sub_item(log, chunk, slug, ids):
-    """The plan entry of the lane item `slug` among the sub-items of chunk `chunk` (items under
-    the one of `ids`, the brief's items, that this chunk holds or that no chunk holds yet: the
-    lines of its plan.md a migration added, or the lane items `item` added), or None: the one
+    """The plan entry of the lane item `slug` among the sub-items of chunk `chunk` (items at any
+    depth under one of `ids`, the brief's items, that this chunk holds or that no chunk holds
+    yet: the lines of its plan.md a migration added, nested ones included, or the lane items
+    `item` and `bump` added), or None: the one
     whose title names the slug, as a migration reads a lane state (lipok_state._slug_line). A
     title led by another lane item's slug (SLUG_LEAD: "docs — update the api docs") is that
     item's, never the one of a slug it merely names ("api"); and a finished one (merged or
@@ -683,7 +686,8 @@ def sub_item(log, chunk, slug, ids):
         return None
     subs = []
     for e in plan_entries(plan):
-        if e["id"] in ids or e["id"].rpartition(".")[0] not in ids or e["chunk"] not in (chunk, None):
+        if e["id"] in ids or e["chunk"] not in (chunk, None) \
+                or not any(e["id"].startswith(i + ".") for i in ids):
             continue
         lead = SLUG_LEAD.match(e["title"])
         if lead is not None and lead.group(1) != slug:
@@ -751,7 +755,7 @@ def record_item_started(log, f):
     is item.started's one STATE line; a sub-item that cannot be recorded is one `STATE
     item.added` line, and nothing is started in its place."""
     owner = lane_worker(log.tdir, f["lane"])
-    brief_ids(log, f["chunk"])
+    brief_ids(log, f["chunk"])   # an unreadable brief raises here: item.started's STATE line
     try:
         record_sub_item(log, f, f"{f['task']}/L{f['lane']}/{f['chunk']}", owner)
     except Exception as e:

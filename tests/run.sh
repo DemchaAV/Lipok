@@ -1397,16 +1397,21 @@ t se-sub-add-fails-sub 0 "1" -- Q "$ST6/events.jsonl" item.added id=1.1 parent=1
 t se-sub-add-fails-sub-started 0 "1" -- Q "$ST6/events.jsonl" item.started id=1.1 attempt=2 key=item:t6/L1/K3/y#2
 # a new lane item is never taken for a finished line that mentions its slug, nor for a line led by
 # another slug after a merged line's "#<pr> <sha>": each gets a sub-item of its own
-printf '# P\n## Progress\n- [ ] 1. Renderer\n  - [x] Design notes\n  - [ ] #14 d4e5f6a fonts — font loading\n' > "$SE/plans/REND.md"
+printf '# P\n## Progress\n- [ ] 1. Renderer\n  - [x] Design notes\n  - [ ] #14 d4e5f6a fonts — font loading\n  - [ ] Layout\n    - [ ] grid — the grid\n' > "$SE/plans/REND.md"
 SA task-close --repo o/r >/dev/null 2>&1
 ST7="$SE/home/projects/o-r/tasks/$(SA task-new --repo o/r --title Rend --plan "$SE/plans/REND.md" 2>/dev/null | tr -d '\r' | sed -n 's/^TASK \([^ ]*\).*/\1/p')"; SLS7="$ST7/chunks/K1/lane-state.md"
 SA chunk "$ST7/lanes/1/state.md" --chunk K1 >/dev/null 2>&1
 printf 'CHUNK: K1\nITEMS:\n- [ ] 1. Renderer\nAREA: x\n' > "$ST7/chunks/K1/brief.md"
 t se-sub-final 0 "0:" -- lines item "$SLS7" --chunk K1 --slug notes --item "notes — release notes"
-t se-sub-final-own 0 "1" -- Q "$ST7/events.jsonl" item.started id=1.3 key=item:$(basename "$ST7")/L1/K1/notes#1
+t se-sub-final-own 0 "1" -- Q "$ST7/events.jsonl" item.started id=1.4 key=item:$(basename "$ST7")/L1/K1/notes#1
 SA set "$SLS7" status=MERGED >/dev/null
 t se-sub-pr-lead 0 "0:" -- lines item "$SLS7" --chunk K1 --slug loading --item "loading — lazy loading"
-t se-sub-pr-lead-own 0 "1" -- Q "$ST7/events.jsonl" item.started id=1.4 key=item:$(basename "$ST7")/L1/K1/loading#1
+t se-sub-pr-lead-own 0 "1" -- Q "$ST7/events.jsonl" item.started id=1.5 key=item:$(basename "$ST7")/L1/K1/loading#1
+# a lane item a nested line of the plan names is that line, not a new sub-item beside it
+SA set "$SLS7" status=MERGED >/dev/null
+t se-sub-nested 0 "0:" -- lines item "$SLS7" --chunk K1 --slug grid --item "grid — the grid"
+t se-sub-nested-own 0 "1" -- Q "$ST7/events.jsonl" item.started id=1.3.1 key=item:$(basename "$ST7")/L1/K1/grid#1
+t se-sub-nested-none 0 "0" -- Q "$ST7/events.jsonl" item.added key=item-added:$(basename "$ST7")/L1/K1/grid
 # no __pycache__ beside the scripts after a recording command and a hub command
 mkdir -p "$SE/clean"; for f in lipok.py lipok_state.py lipok_hub.py lipok_runner.py; do cp "$(dirname "$PY")/$f" "$SE/clean/$f"; done
 LIPOK_HOME="$SE/home" python -I "$SE/clean/lipok.py" bump "$SLS3" >/dev/null 2>&1
