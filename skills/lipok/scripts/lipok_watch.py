@@ -170,15 +170,19 @@ is reported), GH_SLOW_S (300 s) otherwise, and at once when a lane names a PR th
 not hold (unless a backoff holds reads back). A failed read waits the interval times
 2^<failures in a row>, at most GH_BACKOFF_MAX_S (900 s), and says the last answer again
 meanwhile; the last events, the failures in a row and the time before which no read is made are
-kept in the cursor, so a re-arm neither forgets nor reads early. One call waits at most 20 s.
+kept in the cursor, so a re-arm forgets nothing and keeps a backoff or a rate-limit wait (it
+reads at once otherwise: the answer itself is not kept). One call waits at most 8 s (less than
+`stop`'s grace; on Windows a gh that leaves a child holding its pipes can hold it longer).
 Under 100 points left, the next read waits for the limit's reset (at most an hour). An error on
 one PR's part of the answer keeps that PR's last events and the others' new ones. What stops
 GitHub from being read is reported, not fatal - the local sources go on - as the standing event
-`github:ERROR <reason>`: no-gh (gh cannot be started), repository-not-found, reads-failing (10
-failed reads in a row, wait-pr.sh's count; a rate-limit failure is not counted), and
-profile-unreadable (a READY PR's CI cannot be judged without the profile's required_checks;
-wait-pr.sh never reads that as "none"); it ends with the next good read. Per PR, subject
-`pr<N>`, wait-pr.sh's events and counting:
+`github:ERROR <reason>`: no-gh (gh cannot be started), auth (gh is not signed in or its token is
+refused: said at the first such read), repository-not-found, reads-failing (10 failed reads in a
+row or failed reads for 30 minutes, wait-pr.sh's 10 reads of 3 minutes; a rate-limit failure is
+not counted), and profile-unreadable (a READY PR's CI cannot be judged without the profile's
+required_checks - wait-pr.sh never reads that as "none" - so its last CI events stand; merges
+and closes are still read); it ends with the next good read. Per PR, subject `pr<N>`, wait-pr.sh's
+events and counting (checks past the first 100 count as running, never as green):
 
     MERGED [<merge sha> | -]  merged, GH_SETTLE_S (60 s) after the merge (GitHub's mergedAt or
         when first seen, the earlier): a merge the Manager made books it within that time, and
@@ -194,7 +198,7 @@ and for a READY PR only - the worker's own wait-pr.sh answers for its PR until i
     CI-MISSING [<head, 9>]    nothing failed or runs, but a required check has not registered
         for GH_MISSING_S (20 minutes) on that head.
 Latency with the defaults and reads that succeed: a CI change or a merge of a READY PR is seen
-within GH_FAST_S + one poll + the call + the coalescing (about 95 s); of another PR within
+within GH_FAST_S + one poll + the call + the coalescing (at most about 105 s); of another PR within
 GH_SLOW_S + the same. Test-only variables replace these windows: LIPOK_WATCH_GH_FAST_S,
 LIPOK_WATCH_GH_SLOW_S, LIPOK_WATCH_GH_BACKOFF_MAX_S, LIPOK_WATCH_GH_SETTLE_S,
 LIPOK_WATCH_GH_MISSING_S.
@@ -1711,13 +1715,15 @@ def local_sources(home, repo, task, lanes=()):
 # What the 1.1.0 watches read with one `gh pr view` per PR every 3 minutes (wait-pr.sh, one process
 # per lane), read here for every open PR of the task's lanes in one `gh api graphql` call.
 
-GH_MAX_FAILS = 10             # wait-pr.sh: 10 failed reads in a row are an error
+GH_MAX_FAILS = 10             # wait-pr.sh: 10 failed reads in a row are an error...
+GH_FAIL_S = 1800.0            # ...as are failed reads for 30 minutes (wait-pr.sh's 10 x 3 min)
 GH_RATE_LOW = 100             # fewer points left than this: no read before the rate limit resets
 GH_RATE_WAIT_MAX_S = 3600.0   # the longest wait for a reset
-GH_TIMEOUT_S = 20             # one call's limit (the loop sees no stop request meanwhile)
+GH_TIMEOUT_S = 8              # one call's limit: below STOP_GRACE_S (no stop request is seen meanwhile)
+AUTH_RE = re.compile(r"http 401|bad credentials|gh auth login|authentication required", re.I)
 FAILED_CONCLUSIONS = {"FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"}
 PR_FIELDS = ("number state mergedAt mergeCommit{oid} headRefOid commits(last:1){nodes{commit{"
-             "statusCheckRollup{contexts(first:100){nodes{__typename ... on CheckRun{name status "
+             "statusCheckRollup{contexts(first:100){totalCount nodes{__typename ... on CheckRun{name status "
              "conclusion} ... on StatusContext{context state}}}}}}}")
 REPORT_HEAD_RE = re.compile(r"(?:^|\s)HEAD:\s*([0-9a-f]{7,40})\b")
 
@@ -1733,14 +1739,17 @@ def gh_query(numbers):
 def rollup(pr):
     """(checks, pending, failed names, every name) of a PR node's statusCheckRollup, counted as
     wait-pr.sh counts them: a check run not COMPLETED or a status PENDING or EXPECTED pends; a
-    conclusion in FAILED_CONCLUSIONS or a status FAILURE or ERROR failed."""
-    nodes = []
+    conclusion in FAILED_CONCLUSIONS or a status FAILURE or ERROR failed. Checks past the first
+    100 are not read: they count as pending, never as green."""
+    nodes, total = [], 0
     try:
         commit = pr["commits"]["nodes"][-1]["commit"]
-        nodes = ((commit.get("statusCheckRollup") or {}).get("contexts") or {}).get("nodes") or []
+        ctx = (commit.get("statusCheckRollup") or {}).get("contexts") or {}
+        nodes = ctx.get("nodes") or []
+        total = ctx.get("totalCount") if type(ctx.get("totalCount")) is int else 0
     except (KeyError, IndexError, TypeError, AttributeError):
         pass
-    pending, failed, names = 0, [], []
+    pending, failed, names = (1 if total > len(nodes) else 0), [], []
     for c in nodes:
         if not isinstance(c, dict):
             continue
@@ -1780,7 +1789,8 @@ class GitHubSource:
         self.wait_until = None   # no read before this (a backoff or a rate limit)
         self.fails = 0           # failed reads in a row
         self.hard = 0            # of them, the ones that were not the rate limit
-        self.error = None        # why GitHub cannot be read (github:ERROR <reason>), or None
+        self.first_fail = None   # when the first of them was made
+        self.error = None       # why GitHub cannot be read (github:ERROR <reason>), or None
         self._prof = None
 
     def restore(self, state):
@@ -1794,8 +1804,9 @@ class GitHubSource:
                                   if isinstance(e, list) and len(e) == 3 and all(isinstance(x, str) for x in e)]
         r = state.get("reads")
         if isinstance(r, dict):
-            if type(r.get("wait_until")) in (int, float):
-                self.wait_until = r["wait_until"]
+            for k in ("wait_until", "first_fail"):
+                if type(r.get(k)) in (int, float):
+                    setattr(self, k, r[k])
             for k in ("fails", "hard"):
                 if type(r.get(k)) is int and r[k] >= 0:
                     setattr(self, k, r[k])
@@ -1805,7 +1816,7 @@ class GitHubSource:
     def save(self):
         d = json.loads(json.dumps(self.state))
         d["reads"] = {"wait_until": self.wait_until, "fails": self.fails, "hard": self.hard,
-                      "error": self.error}
+                      "first_fail": self.first_fail, "error": self.error}
         return d
 
     # what to read
@@ -1854,7 +1865,9 @@ class GitHubSource:
             return self._prof[1] if self._prof else None
         except ValueError:
             return None
-        req = d.get("required_checks") if isinstance(d, dict) else None
+        if not isinstance(d, dict):
+            return None
+        req = d.get("required_checks")
         if req is not None and not isinstance(req, list):
             return None
         req = [x.strip() for x in req or [] if isinstance(x, str) and x.strip()]
@@ -1872,8 +1885,6 @@ class GitHubSource:
             self.state.update(spoiled={}, missing={}, merged={}, last=[])
             return []
         req = self.required() if any(r for r, _h in prs.values()) else []
-        if req is None:   # the CI of a READY PR cannot be judged: what was said stands
-            return self._last({f"pr{n}" for n in prs}) + [("github", "ERROR", "profile-unreadable")]
         interval = self.w["gh_fast"] if any(r for r, _h in prs.values()) else self.w["gh_slow"]
         due = self.cache is None or not set(prs) <= set(self.cache[0]) \
             or self.read_at is None or now >= self.read_at + interval
@@ -1882,11 +1893,16 @@ class GitHubSource:
         if due:
             self._read(sorted(prs), now, interval)
         tail = [("github", "ERROR", self.error)] if self.error else []
+        if req is None:   # a READY PR's CI cannot be judged without the profile
+            tail.append(("github", "ERROR", "profile-unreadable"))
         if self.cache is None:   # no read has worked yet: what was reported before stands
             return self._last({f"pr{n}" for n in prs}) + tail
         events = []
         for n in sorted(prs):
             node = self.cache[1].get(n, _Keep)
+            if node is not _Keep and req is None and prs[n][0] and isinstance(node, dict) \
+                    and node.get("state") == "OPEN":
+                node = _Keep   # its CI events: what was said stands
             if node is _Keep:
                 events += self._last({f"pr{n}"})
             else:
@@ -1900,11 +1916,15 @@ class GitHubSource:
     def _fail(self, now, interval, msg, rate=False, error=None):
         """A failed read: the backoff, the count, and the standing error once it is one."""
         self.fails += 1
+        if self.first_fail is None:
+            self.first_fail = now
         if not rate:
             self.hard += 1
         if error:
             self.error = error
-        elif self.hard >= GH_MAX_FAILS:
+        elif AUTH_RE.search(msg):
+            self.error = "auth"   # gh is not signed in, or its token was refused: no retry mends it
+        elif self.hard >= GH_MAX_FAILS or (self.hard and now - self.first_fail >= GH_FAIL_S):
             self.error = "reads-failing"
         self.wait_until = now + min(interval * 2 ** min(self.fails, 30),
                                     max(self.w["gh_backoff_max"], interval))
@@ -1957,6 +1977,7 @@ class GitHubSource:
                     nodes[n] = repo.get(f"p{n}")
             self.cache = (list(numbers), nodes)
             self.read_at, self.wait_until, self.fails, self.hard, self.error = now, None, 0, 0, None
+            self.first_fail = None
             rl = data.get("rateLimit") if isinstance(data.get("rateLimit"), dict) else {}
             left, reset = rl.get("remaining"), parse_stamp(rl.get("resetAt")) if rl.get("resetAt") else None
             if type(left) is int and left < GH_RATE_LOW and reset is not None:

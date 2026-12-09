@@ -4,16 +4,16 @@ one line per call to $FAKE_GH_LOG: `call <the PR numbers asked, joined by ",">`.
 
 The answer comes from the JSON file $FAKE_GH_CASE, read at each call (a test rewrites it to make
 GitHub change):
-  {"mode": "ok" | "fail" | "rate" | "garbage" | "norepo",
+  {"mode": "ok" | "fail" | "auth" | "rate" | "garbage" | "norepo",
    "remaining": <points left, default 5000>, "reset_in": <seconds to the reset, default 3600>,
    "prs": {"<N>": {"state": "OPEN" | "MERGED" | "CLOSED", "head": "<hex>", "merge": "<hex>",
                    "merged_ago": <seconds>, "checks": [[name, status, conclusion], ...],
-                   "statuses": [[context, state], ...]}},
+                   "statuses": [[context, state], ...], "total": <checks GitHub has>}},
    "missing": [<N>, ...], "forbidden": [<N>, ...]}
 A PR not listed is OPEN with head a1a1... and no checks; one in "missing" does not exist (its
 alias null and a NOT_FOUND error, exit 1, as gh does); one in "forbidden" fails alone (its alias
 null and a FORBIDDEN error on its path). "fail": a transport error on stderr, exit
-1; "rate": the rate-limit error; "garbage": text that is no JSON; "norepo": the repository does
+1; "auth": gh's answer to a refused token; "rate": the rate-limit error; "garbage": text that is no JSON; "norepo": the repository does
 not exist.
 """
 import datetime
@@ -46,6 +46,10 @@ def stamp(ago):
 
 if mode == "fail":
     print("HTTP 502: Bad Gateway (https://api.github.com/graphql)", file=sys.stderr)
+    sys.exit(1)
+if mode == "auth":
+    print("HTTP 401: Bad credentials (https://api.github.com/graphql)\n"
+          "Try authenticating with:  gh auth login", file=sys.stderr)
     sys.exit(1)
 if mode == "garbage":
     print("<html>busy</html>")
@@ -84,7 +88,8 @@ for n in nums:
         "mergedAt": stamp(spec.get("merged_ago", 0)) if state == "MERGED" else None,
         "mergeCommit": {"oid": spec["merge"]} if spec.get("merge") else None,
         "headRefOid": head,
-        "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {"nodes": contexts}}
+        "commits": {"nodes": [{"commit": {"statusCheckRollup": {"contexts": {
+            "totalCount": spec.get("total", len(contexts)), "nodes": contexts}}
                                           if contexts else None}}]}}
 out = {"data": {"rateLimit": rate, "repository": repo}}
 if errors:

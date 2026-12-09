@@ -1101,7 +1101,7 @@ s = open(sys.argv[1], encoding="utf-8").read().split("\"\"\"")[1]
 for w in ("MERGED", "CLOSED", "NOT-FOUND", "CI-FAIL", "CI-GREEN", "CI-MISSING", "LIPOK_WATCH_GH_FAST_S",
           "LIPOK_WATCH_GH_SLOW_S", "LIPOK_WATCH_GH_BACKOFF_MAX_S", "LIPOK_WATCH_GH_SETTLE_S",
           "LIPOK_WATCH_GH_MISSING_S", "gh api graphql", "booked", "github:ERROR",
-          "no-gh", "repository-not-found", "reads-failing", "profile-unreadable"):
+          "no-gh", "auth", "repository-not-found", "reads-failing", "profile-unreadable"):
     assert w in s, w
 print("OK")' "$M"
 
