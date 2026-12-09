@@ -203,8 +203,8 @@ that these phrases go to the Manager session (name it), and stop.
    - **`BLOCKED` after READY** (any cause): first `$A set $LS status=BLOCKED`, then `STATUS:
      BLOCKED` in the report with its `KEY` unchanged, then `BLOCKED <key> — <report>` — the
      Manager's watcher reads the files, so a lost line still reaches it. With the answer, set
-     both back: `REVIEWED` while the PR stands READY as it was, `WORKING` when a new attempt
-     starts (`$A bump` changes only `attempt` and `key`).
+     both back: `REVIEWED` while the PR stands READY as it was; an answer that puts you back on
+     the PR → `WORKING`, as the bullet above says (`$A bump` changes only `attempt` and `key`).
 6. **Pause and stop.** `TaskStop` every background task (executor, gate, watch) and kill your own
    survivors (SKILL.md, "Watches and background runs"); if a sabotage was
    running, make the tree safe (above); release every `lock acquire` lock this
