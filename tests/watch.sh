@@ -1112,12 +1112,22 @@ if [ -f "$WF" ]; then
   cat > "$T/ci.py" <<'PYEOF'
 import re, sys
 text = open(sys.argv[1], encoding="utf-8").read()
-runs = re.findall(r"bash (tests/\w+\.sh)", text)
-caps = re.findall(r"^ *(.*\$\(bash tests/\w+\.sh.*)$", text, re.M)
+# a run is a script under tests/, the bench's tests/bench/run.sh included
+runs = re.findall(r"bash (tests/[\w/]+\.sh)", text)
+caps = re.findall(r"^ *(.*\$\(bash tests/[\w/]+\.sh.*)$", text, re.M)
 assert len(runs) >= 7 and len(caps) == len(runs), (runs, caps)
 for c in caps:   # the output is kept when the script fails, printed, then judged
-    assert re.search(r'rc=0; out=\$\(bash tests/\w+\.sh "\$PY" "\$T" 2>&1\) \|\| rc=\$\?; echo "\$out"', c), c
-assert text.count('[ "$rc" = 0 ] && echo "$out" | tail -1 | grep -q \' FAIL=0$\'') == len(runs), "pass condition"
+    assert re.search(r'rc=0; out=\$\(bash tests/(\w+\.sh "\$PY" "\$T"|bench/run\.sh --[\w-]+) 2>&1\) \|\| rc=\$\?; echo "\$out"', c), c
+PC = '[ "$rc" = 0 ] && echo "$out" | tail -1 | grep -q \' FAIL=0$\''
+lines = text.splitlines()
+pcs = [i for i, l in enumerate(lines) if PC in l and not l.lstrip().startswith("#")]
+assert len(pcs) == len(runs), "pass condition"
+indent = lambda l: len(l) - len(l.lstrip())
+for i in pcs:   # a pass condition with more of its step after it must stop the step itself
+    run = next(l for l in reversed(lines[:i]) if l.strip().startswith("run: |"))
+    nxt = next((l for l in lines[i + 1:] if l.strip()), "")
+    if nxt and indent(nxt) > indent(run):
+        assert lines[i].rstrip().endswith("|| exit 1"), lines[i]
 assert "\t" not in text, "a tab in YAML"
 print("OK")
 PYEOF
