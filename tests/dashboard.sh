@@ -1047,6 +1047,16 @@ with open(sys.argv[1], 'w', newline='\\n') as f:
 " "$OST/events.jsonl"
 dp odd2 0 "DASHBOARD $T/out/odd2.html tasks=1 sessions=0" "$OS" -- "${D[@]}" --html --out "$T/out/odd2.html"
 t odd2-page 0 "OK" -- "${C[@]}" has "$T/out/odd2.html" '<div class="title">From the log</div>' "<span>CPU</span><span><b>Not available</b> <span class=\"muted\">(not in the hub sample)</span>" "<span>Memory in use</span><span><b>Not available</b>" "200 of 300 sessions shown, 100 more not shown"
+# a sample of NaN and Infinity (json reads them): Not available, never a failed Machine panel
+t odd2-nan 0 "OK" -- python -I -c "
+import importlib.util, sys
+sys.dont_write_bytecode = True
+s = importlib.util.spec_from_file_location('d', sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+f = {'lipok': {'na': 'x'}, 'builds': {'na': 'x'}, 'docker': {'na': 'x'}, 'wsl': {'na': 'x'}, 'disk': {'na': 'x'}}
+h = m.figures_html({'empty': False, 'figures': f, 'sample': {'t': 'x', 'memory': {'physical_total': float('nan'), 'physical_available': 1},
+                                                              'cpu': {'percent': float('inf')}}})
+assert h.count('(not in the hub sample)') == 2, h
+print('OK')" "$T/a b/lipok_dashboard.py"
 t odd2-capped 0 "OK" -- python -I -c "import sys; p=open(sys.argv[1],encoding='utf-8').read(); n=p.count('<li class=\"session\"'); assert n == 200, n; print('OK')" "$T/out/odd2.html"
 t odd2-anchors 0 "OK" -- "${C[@]}" anchors "$T/out/odd2.html" nolink
 

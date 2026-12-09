@@ -134,6 +134,7 @@ import html
 import http.server
 import importlib.util
 import json
+import math
 import os
 import pathlib
 import re
@@ -1418,7 +1419,7 @@ def gauge(label, value, pct=None, warn=False, gid=None):
     """One figure of the Machine panel: a label, its value (HTML, already escaped) and, when `pct`
     is a number, a bar filled that far (0-100)."""
     bar = ""
-    if isinstance(pct, (int, float)) and not isinstance(pct, bool):
+    if num(pct):
         w = max(0, min(100, round(pct)))
         hot = ' class="hot"' if warn else ""
         bar = f'<div class="bar"><i{hot} style="width:{w}%"></i></div>'
@@ -1432,7 +1433,9 @@ def na(fig):
 
 
 def num(v):
-    return isinstance(v, (int, float)) and not isinstance(v, bool)
+    """A number the page can draw: an int or float, not a bool, finite (a hub sample read by
+    json may hold NaN or Infinity)."""
+    return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
 
 
 def figures_html(m):
