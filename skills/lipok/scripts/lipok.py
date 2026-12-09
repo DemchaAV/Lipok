@@ -677,7 +677,8 @@ def sub_items(log, chunk, slug, ids):
     names one item, that no chunk holds yet (the lines of its plan.md a migration added, nested
     ones included, and the lane items `item` and `bump` added). `own`: those whose title is led
     by the slug (SLUG_LEAD), as `item` titles a sub-item and a chunk's plan.md writes a lane
-    item's line. `named`: the rest that the slug's word may name, as a migration reads a lane
+    item's line, and, unless this chunk holds it, not finished (a merged line no chunk holds is
+    an earlier piece of work, never a new lane item's). `named`: the rest that the slug's word may name, as a migration reads a lane
     state: not finished (merged or dropped), not led by a slug, and under no line led by one (a
     line led by another slug, "docs — update the api docs", and its children are that item's,
     never the ones of a slug they merely mention)."""
@@ -696,7 +697,8 @@ def sub_items(log, chunk, slug, ids):
         if i in ids or e["chunk"] not in held or not any(i.startswith(b + ".") for b in ids):
             continue
         if leads[i] == slug:
-            own.append(e)
+            if e["chunk"] is not None or e["status"] not in ("merged", "dropped"):
+                own.append(e)
             continue
         up = i.rpartition(".")[0]
         while up not in ids and leads.get(up) is None and "." in up:
@@ -709,13 +711,14 @@ def sub_items(log, chunk, slug, ids):
 def sub_item(log, chunk, slug, ids):
     """The plan entry of the lane item `slug` among its chunk's sub-items (sub_items), or None,
     never guessed: the one whose title is led by the slug (of several, the one this chunk
-    holds); else, when none is, the one of the others whose title names the slug, as a
-    migration reads a lane state (lipok_state._slug_line)."""
+    holds, else none); else, when none is, the one of the others whose title names the slug,
+    as a migration reads a lane state (lipok_state._slug_line)."""
     own, named = sub_items(log, chunk, slug, ids)
     if len(own) > 1:
         own = [e for e in own if e["chunk"] == chunk]
-    if own:
         return own[0] if len(own) == 1 else None
+    if own:
+        return own[0]
     n = log.st._slug_line(slug, named)
     return named[n] if n is not None else None
 

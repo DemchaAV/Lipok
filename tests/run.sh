@@ -1397,7 +1397,7 @@ t se-sub-add-fails-sub 0 "1" -- Q "$ST6/events.jsonl" item.added id=1.1 parent=1
 t se-sub-add-fails-sub-started 0 "1" -- Q "$ST6/events.jsonl" item.started id=1.1 attempt=2 key=item:t6/L1/K3/y#2
 # a new lane item is never taken for a finished line that mentions its slug, nor for a line led by
 # another slug after a merged line's "#<pr> <sha>": each gets a sub-item of its own
-printf '# P\n## Progress\n- [ ] 1. Renderer\n  - [x] Design notes\n  - [ ] #14 d4e5f6a fonts — font loading\n  - [ ] Layout\n    - [ ] grid — the grid\n' > "$SE/plans/REND.md"
+printf '# P\n## Progress\n- [ ] 1. Renderer\n  - [x] Design notes\n  - [ ] #14 d4e5f6a fonts — font loading\n  - [ ] Layout\n    - [ ] grid — the grid\n      - [x] cache — v1 cache (#5)\n' > "$SE/plans/REND.md"
 SA task-close --repo o/r >/dev/null 2>&1
 ST7="$SE/home/projects/o-r/tasks/$(SA task-new --repo o/r --title Rend --plan "$SE/plans/REND.md" 2>/dev/null | tr -d '\r' | sed -n 's/^TASK \([^ ]*\).*/\1/p')"; SLS7="$ST7/chunks/K1/lane-state.md"
 SA chunk "$ST7/lanes/1/state.md" --chunk K1 >/dev/null 2>&1
@@ -1412,9 +1412,13 @@ SA set "$SLS7" status=MERGED >/dev/null
 t se-sub-nested 0 "0:" -- lines item "$SLS7" --chunk K1 --slug grid --item "grid — the grid"
 t se-sub-nested-own 0 "1" -- Q "$ST7/events.jsonl" item.started id=1.3.1 key=item:$(basename "$ST7")/L1/K1/grid#1
 t se-sub-nested-none 0 "0" -- Q "$ST7/events.jsonl" item.added key=item-added:$(basename "$ST7")/L1/K1/grid
+# a finished line led by the slug that no chunk holds is earlier work: the lane item gets a sub-item
+SA set "$SLS7" status=MERGED >/dev/null
+t se-sub-final-lead 0 "0:" -- lines item "$SLS7" --chunk K1 --slug cache --item "cache — v2 cache"
+t se-sub-final-lead-own 0 "1" -- Q "$ST7/events.jsonl" item.started id=1.6 key=item:$(basename "$ST7")/L1/K1/cache#1
 # a line led by the slug is the lane item's, though a child of it names the slug too; a child of a
 # line led by another slug is that line's, never a lane item's of a slug it mentions
-printf '# P\n## Progress\n- [ ] 1. Renderer\n  - [ ] layout — boxes\n    - [ ] layout tests\n  - [ ] docs — update docs\n    - [ ] api reference\n  - [ ] dup — one\n  - [ ] dup — two\n' > "$SE/plans/LEAD.md"
+printf '# P\n## Progress\n- [ ] 1. Renderer\n  - [ ] layout — boxes\n    - [ ] layout tests\n  - [ ] docs — update docs\n    - [ ] api reference\n  - [ ] dup — one\n  - [ ] dup — two\n  - [ ] check dup handling\n' > "$SE/plans/LEAD.md"
 SA task-close --repo o/r >/dev/null 2>&1
 ST8="$SE/home/projects/o-r/tasks/$(SA task-new --repo o/r --title Lead --plan "$SE/plans/LEAD.md" 2>/dev/null | tr -d '\r' | sed -n 's/^TASK \([^ ]*\).*/\1/p')"; SLS8="$ST8/chunks/K1/lane-state.md"; K8="$(basename "$ST8")/L1/K1"
 SA chunk "$ST8/lanes/1/state.md" --chunk K1 >/dev/null 2>&1
@@ -1424,8 +1428,9 @@ t se-lead-own-id 0 "1" -- Q "$ST8/events.jsonl" item.started id=1.1 key=item:$K8
 t se-lead-own-none 0 "0" -- Q "$ST8/events.jsonl" item.added key=item-added:$K8/layout
 SA set "$SLS8" status=MERGED >/dev/null
 t se-lead-child 0 "0:" -- lines item "$SLS8" --chunk K1 --slug api --item "api — endpoints"
-t se-lead-child-own 0 "1" -- Q "$ST8/events.jsonl" item.started id=1.5 key=item:$K8/api#1
-# two lines led by the slug: neither is guessed, and no third is added
+t se-lead-child-own 0 "1" -- Q "$ST8/events.jsonl" item.started id=1.6 key=item:$K8/api#1
+# two lines led by the slug, none held: neither is guessed, nor a line that only names the slug,
+# and no third is added
 SA set "$SLS8" status=MERGED >/dev/null
 t se-lead-two 0 "1:STATE item.started: $K8/dup#1 names no item of the plan" -- lines item "$SLS8" --chunk K1 --slug dup --item "dup — three"
 t se-lead-two-none 0 "0" -- Q "$ST8/events.jsonl" item.added key=item-added:$K8/dup
