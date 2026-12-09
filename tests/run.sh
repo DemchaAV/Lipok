@@ -1490,7 +1490,7 @@ printf '# K1\n## Progress\n- [~] layout grid\n- [ ] font loading\n' > "$ST12/chu
 rm -f "$ST12/events.jsonl" "$ST12/plan.json"
 SA chunk "$ST12/lanes/1/state.md" --chunk K1 >/dev/null 2>&1   # refused (BRIEFED), but migrates first
 t se-mig-start 0 "1" -- Q "$ST12/events.jsonl" item.started id=1.1 key=migrate:item.started:1.1
-SA set "$SLS12" status=DROPPED >/dev/null
+SA set "$SLS12" status=CLOSED >/dev/null
 t se-mig-new 0 "0:" -- lines item "$SLS12" --chunk K1 --slug layout --item "layout — new layout engine"
 t se-mig-new-own 0 "1" -- Q "$ST12/events.jsonl" item.started id=1.3 key=item:$K12/layout#1
 SA set "$SLS12" slug=grid "item=layout grid" status=WORKING attempt=2 >/dev/null
@@ -1611,11 +1611,11 @@ t d6-refused-item 0 "0" -- Q "$DR/events.jsonl" item.merged id=1
 t d6-broken 0 "1:STATE chunk.done: RuntimeError: emit broken" -- bash -c "e=\$(SE_FAIL_EV=chunk.done LIPOK_HOME='$SE/home' python -I '$SE/stub2/lipok.py' line '$DR/lanes/1/state.md' CHUNK_DONE 2>&1 >/dev/null | tr -d '\r'); echo \"\$(printf '%s' \"\$e\" | grep -c .):\$e\""
 t d6-broken-rc 0 "LINE CHUNK_DONE" -- bash -c "SE_FAIL_EV=chunk.done LIPOK_HOME='$SE/home' python -I '$SE/stub2/lipok.py' line '$DR/lanes/1/state.md' CHUNK_DONE 2>/dev/null"
 # a Lipok 1.1.0 task (no events.jsonl, no plan.json) is migrated once by CHUNK_DONE, and its
-# migrated sub-items (the chunk's plan.md) merge the brief's item; the chunk its done.md shows
-# done is not recorded done again (no refusal)
+# migrated sub-items (the chunk's plan.md) merge the brief's item (a line left unticked under a
+# finished one finished with it); the chunk its done.md shows done is not recorded done again
 printf '# P\n## Progress\n- [ ] 1. Delta\n' > "$SE/plans/D6M.md"
 DM=$(newtask "$SE/plans/D6M.md" "1. Delta"); KM="$(basename "$DM")/L1/K1"
-printf '# K1\n## Progress\n- [x] one — first (#51)\n- [x] two — second (#52)\n' > "$DM/chunks/K1/plan.md"
+printf '# K1\n## Progress\n- [x] one — first (#51)\n  - [ ] a detail left unticked\n- [x] two — second (#52)\n' > "$DM/chunks/K1/plan.md"
 echo done > "$DM/chunks/K1/done.md"; rm -f "$DM/events.jsonl" "$DM/plan.json"
 t d6-migrate 0 "1:STATE migrated: $(basename "$DM") from its Lipok 1.1.0 files" -- lines line "$DM/lanes/1/state.md" CHUNK_DONE "$KM"
 t d6-migrate-item 0 "1" -- Q "$DM/events.jsonl" item.merged id=1 pr=52 key=chunk-done:$KM:1
@@ -1667,6 +1667,27 @@ SA set "$DO/chunks/K1/lane-state.md" status=MERGED >/dev/null
 printf 'CHUNK: K1\nITEMS:\n- [ ] 1. Base\nAREA: x\n' > "$DO/chunks/K1/brief.md"
 t d6-outside 0 "0:" -- lines item "$DO/chunks/K1/lane-state.md" --chunk K1 --slug x --item "x — 1. Base: more"
 t d6-outside-id 0 "1" -- Q "$DO/events.jsonl" item.started id=1.2 key=item:$KO/x#1
+# lane items dropped the protocol's way (the lane state's status=DROPPED): the next item drops the
+# old one's sub-item, CHUNK_DONE drops the chunk's last one, and the brief item is merged
+printf '# P\n## Progress\n- [ ] 1. Pi\n' > "$SE/plans/D6P.md"
+DP=$(newtask "$SE/plans/D6P.md" "1. Pi"); KP="$(basename "$DP")/L1/K1"; SLP="$DP/chunks/K1/lane-state.md"
+SA item "$SLP" --chunk K1 --slug a --item "a — first" >/dev/null 2>&1
+vpbook "$DP" a 95; SA set "$SLP" status=MERGED >/dev/null
+SA item "$SLP" --chunk K1 --slug b --item "b — second" >/dev/null 2>&1
+SA set "$SLP" status=DROPPED >/dev/null
+t d6-drop-next 0 "0:" -- lines item "$SLP" --chunk K1 --slug c --item "c — third"
+t d6-drop-next-ev 0 "1" -- Q "$DP/events.jsonl" item.dropped id=1.2 key=drop:$KP/b#1
+SA set "$SLP" status=DROPPED >/dev/null
+t d6-drop-last 0 "0:" -- lines line "$DP/lanes/1/state.md" CHUNK_DONE "$KP"
+t d6-drop-last-ev 0 "1" -- Q "$DP/events.jsonl" item.dropped id=1.3 key=drop:$KP/c#1
+t d6-drop-merged 0 "1:merged 1.1:merged 1.2:dropped 1.3:dropped" -- pst "$DP/plan.json" 1 1.1 1.2 1.3
+# a brief that names an item and its parent: one CHUNK_DONE merges the child, then the parent
+printf '# P\n## Progress\n- [ ] 1. Renderer\n  - [ ] layout grid\n' > "$SE/plans/D6N.md"
+DN=$(newtask "$SE/plans/D6N.md" "1. Renderer" "layout grid"); KN="$(basename "$DN")/L1/K1"
+SA item "$DN/chunks/K1/lane-state.md" --chunk K1 --slug grid --item "grid — layout grid" >/dev/null 2>&1
+vpbook "$DN" grid 97
+t d6-nested 0 "0:" -- lines line "$DN/lanes/1/state.md" CHUNK_DONE "$KN"
+t d6-nested-plan 0 "1:merged 1.1:merged 1.1.1:merged" -- pst "$DN/plan.json" 1 1.1 1.1.1
 # only CHUNK_DONE loads the engine: the other lines stay read-only for it
 rm -f "$SE/mark"
 for k in ALIVE PLAN READY MERGED; do SB line "$ST3/lanes/1/state.md" "$k" >/dev/null 2>&1; done
