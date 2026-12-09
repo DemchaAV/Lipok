@@ -41,7 +41,8 @@ they may use*, and *what their result is worth*.
   examples. Any agent or a human uses the same CLI.
 - **Reuse Lipok.** State is files under `~/.lipok`, written atomically under a lock, through
   `lipok.py`. Exclusive resources are Lipok's existing locks. Results reach GitHub as commit
-  statuses, which Lipok's `required_checks`, `verify-pr` and `wait-pr.sh` already read.
+  statuses, which Lipok's `required_checks`, `verify-pr`, `wait-pr.sh` and the Manager's watcher
+  already read.
 - **No daemon.** Every hub process is short-lived or is the parent of the job it runs. A
   waiting job waits in its own process. Nothing has to be running for the hub to be correct.
 - **Python standard library only** (plus `ctypes` on Windows). No new runtime dependency.
@@ -444,8 +445,8 @@ The route of a job follows from the two:
   or `PUBLISH FAILED …` (exit 1). The status vouches for the Lipok profile's gate at that commit,
   not for the hub.json job's `cmd`, and the job's ci route is not consulted. Only `gate-run`
   writes such a record (its `job_name` is `gate`); `hub run` writes none. Adding the context to
-  the profile's `required_checks` makes `verify-pr` and `wait-pr.sh` treat it like any other
-  check; that edit is the profile owner's.
+  the profile's `required_checks` makes `verify-pr`, `wait-pr.sh` and the Manager's watcher treat
+  it like any other check; that edit is the profile owner's.
 - **Retries.** Only with `ci` in hub.json. A run that ends `FAIL` or `RESULT MISMATCH` by its own
   exit (never `TIMEOUT`, `KILLED` or a run at its memory limit) has its output searched for each of
   the Lipok profile's `infra_failures`, as a plain substring. A match is an infrastructure
@@ -680,6 +681,9 @@ lipok.py hub config-check --repo R [--json]
 lipok.py hub ci plan  --repo R [--json]
 lipok.py hub publish-status <job> --repo R --record <gate-result.json or its folder> [--publish] [--json]
 lipok.py hub report   --html --out FILE [--days N] [--json]   # at least one of --html and --json
+lipok.py hub sessions [--all] [--stale-min N] [--json]         # the Lipok sessions and their state
+lipok.py hub dashboard --html --out FILE [--repo R] [--task T]
+lipok.py hub dashboard --serve [--idle-min N] [--max-hours N] [--port-file FILE] [--repo R] [--task T]
 ```
 
 Not built: `hub run --sha-check` and `--dirty` (a usage error, exit 2).
@@ -687,6 +691,11 @@ Not built: `hub run --sha-check` and `--dirty` (a usage error, exit 2).
 `hub report` is `lipok_hub_report.py` beside `lipok_hub.py`, given the arguments unchanged: its
 output, last line (`REPORT <path>`) and exit code (0 done, 1 the page could not be written, 2
 usage, 3 nothing to report, 4 refused) are the report's own.
+`hub dashboard` is `lipok_dashboard.py` beside it, given the arguments unchanged in the same way
+(last line `DASHBOARD <FILE> tasks=<n> sessions=<m>`, or with `--serve`
+`DASHBOARD STOPPED interrupt|idle|lifetime|closed`); it only reads. `hub sessions` reads
+`<LIPOK_HOME>/sessions` (last line `SESSIONS shown=<n> active=<a> stale=<s> ended=<e>
+skipped=<k> stale_after=<m>m`).
 
 Besides the refusals the docstring lists (2 usage, 3 `NO HUB CONFIG` / `NO JOB`, 4 `CONFIG FAIL`
 / `REFUSED` / did not start, 1 an unwritable ledger), `hub run` exits 0 for `PASS`, 4 for `FAIL`

@@ -99,7 +99,7 @@ you ── /lipok-task <plan> ──► Manager (the session you talk to)
   merge queue, and watches that every worker is alive and moving. It never writes code and never
   reads diffs or CI logs, only plans, notes and script verdicts.
 - **Worker** — leads one chunk in its own worktree: writes the chunk plan, gives every item to a
-  fresh executor, checks the report, runs the gate, watches CI and the merge.
+  fresh executor, checks the report, runs the gate, watches CI until the PR is ready.
 - **Executor** — one item, one fresh context, one pull request.
 
 ### No collisions between lanes
@@ -125,9 +125,25 @@ Background scripts cost nothing while they wait and end with one line that wakes
 
 | Script | Run by | Fires on |
 |---|---|---|
-| `wait-pr.sh` | the worker | `MERGED`, `CLOSED`, `CI-GREEN`, `CI-FAIL`, `CI-MISSING` (a required check never started) |
-| `watch-session.sh` | the Manager | a worker's turn died, went quiet, hit the usage limit, or vanished |
-| `lipok.py stall-check --watch` | the Manager | no progress for too long, or an item looping past its attempts |
+| `wait-pr.sh` | the worker, for its PR until it is ready | `MERGED`, `CLOSED`, `CI-GREEN`, `CI-FAIL`, `CI-MISSING` (a required check never started) |
+| `lipok_watch.py watch` | the Manager: one watcher per task, over every lane | a worker's turn died, went quiet, hit the usage limit, or vanished; no progress for too long, or an item looping past its attempts; a line the worker's files show but that never arrived; a PR merged or closed; CI changed on a ready PR |
+
+The watcher reads every lane's PRs from GitHub in one call, records each wake-up in the task log
+and prints it again if the Manager never acknowledged it. `watch-session.sh` and
+`lipok.py stall-check --watch`, the per-lane watches it replaces, still ship and still work, but
+the protocol no longer arms them.
+
+### Task state and the dashboard
+
+Each task keeps an append-only event log beside its files, and a `plan.json` snapshot replayed
+from it: every plan item's status, chunk, lane, PR and attempts. The `lipok.py` commands record
+what they change through `lipok_state.py`; a task started under 1.1.0 is migrated on first touch.
+
+`lipok.py hub dashboard --html --out FILE` writes one page of every project's tasks, plans,
+sessions and the machine, with what needs you first (decisions, blocks, stalled lanes, lost
+sessions, finished and idle tasks). `--serve` serves it live on 127.0.0.1 with a token, and stops
+on Ctrl-C, after 30 idle minutes, after 12 hours, or once every task it shows is closed (after
+one of them was seen open). It only reads.
 
 ### Only the human merges
 
@@ -190,17 +206,23 @@ skills/lipok/                    the core: SKILL.md, a reference per role, scrip
   references/project-profile.md  the project profile's fields
   scripts/lipok.py               state, keys, verify-pr, stall-check, cut-check, usage, locks,
                                  lock run, gate-run, and the `hub` entry
+  scripts/lipok_state.py         the task log, its plan.json snapshot, session files
+  scripts/lipok_watch.py         the Manager's watcher: lanes, PRs, its registry
+  scripts/lipok_dashboard.py     the dashboard page (`hub dashboard`)
   scripts/lipok_runner.py        the job runner: owned process trees, the gate result record
-  scripts/lipok_hub.py           the resource hub's commands
+  scripts/lipok_hub.py           the resource hub's commands, `hub sessions`
   scripts/lipok_hub_report.py    the hub's report page (`hub report`)
-  scripts/wait-pr.sh             the PR and CI watch
-  scripts/watch-session.sh       the worker liveness watch
+  scripts/wait-pr.sh             the worker's PR and CI watch, until READY
+  scripts/watch-session.sh       the 1.1.0 worker liveness watch (no longer armed)
   scripts/crlf-replace.py        exact edits to files with CRLF line ends
 skills/lipok-task/               the /lipok-task command
 bin/lipok.js, install.sh         installers
 tests/run.sh                     script tests (runner.sh: the job runner; hub.sh: the hub;
-                                 hub_report.sh: the report page)
+                                 hub_report.sh: the report page; state.sh: the task log;
+                                 watch.sh: the watcher; dashboard.sh: the dashboard)
+tests/bench/                     the watcher against the 1.1.0 watches
 docs/architecture.md             how Lipok works
+docs/state/schema.md             the task log, plan.json and session files
 docs/resource-hub/               the resource hub: architecture, plan, spikes, the cloud-first
                                  decision record
 docs/design-history.md           how it got there
