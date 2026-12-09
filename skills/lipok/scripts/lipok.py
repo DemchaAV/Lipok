@@ -671,32 +671,53 @@ def brief_ids(log, chunk):
 SLUG_LEAD = re.compile("(?:#[0-9]+ +[0-9a-f]{7,40} +)?([a-z0-9][a-z0-9_-]*)(?: +[(][^)]*[)])? +— ")
 
 
-def sub_item(log, chunk, slug, ids):
-    """The plan entry of the lane item `slug` among the sub-items of chunk `chunk` (items at any
-    depth under one of `ids`, the brief's items, that this chunk holds or that no chunk holds
-    yet: the lines of its plan.md a migration added, nested ones included, or the lane items
-    `item` and `bump` added), or None: the one
-    whose title names the slug, as a migration reads a lane state (lipok_state._slug_line). A
-    title led by another lane item's slug (SLUG_LEAD: "docs — update the api docs") is that
-    item's, never the one of a slug it merely names ("api"); and a finished one (merged or
-    dropped) is only ever the item its own lead names: a new lane item is never taken for a
-    finished line that mentions its slug."""
+def sub_items(log, chunk, slug, ids):
+    """The sub-items of chunk `chunk` that can be the lane item `slug`, as (own, named): items at
+    any depth under one of `ids`, the brief's items, that this chunk holds, or, when the brief
+    names one item, that no chunk holds yet (the lines of its plan.md a migration added, nested
+    ones included, and the lane items `item` and `bump` added). `own`: those whose title is led
+    by the slug (SLUG_LEAD), as `item` titles a sub-item and a chunk's plan.md writes a lane
+    item's line. `named`: the rest that the slug's word may name, as a migration reads a lane
+    state: not finished (merged or dropped), not led by a slug, and under no line led by one (a
+    line led by another slug, "docs — update the api docs", and its children are that item's,
+    never the ones of a slug they merely mention)."""
     plan = log.plan()
     if plan is None:
-        return None
-    subs = []
-    for e in plan_entries(plan):
-        if e["id"] in ids or e["chunk"] not in (chunk, None) \
-                or not any(e["id"].startswith(i + ".") for i in ids):
+        return [], []
+    entries = plan_entries(plan)
+    held = (chunk, None) if len(ids) == 1 else (chunk,)
+    leads = {}
+    for e in entries:
+        m = SLUG_LEAD.match(e["title"])
+        leads[e["id"]] = m.group(1) if m else None
+    own, named = [], []
+    for e in entries:
+        i = e["id"]
+        if i in ids or e["chunk"] not in held or not any(i.startswith(b + ".") for b in ids):
             continue
-        lead = SLUG_LEAD.match(e["title"])
-        if lead is not None and lead.group(1) != slug:
+        if leads[i] == slug:
+            own.append(e)
             continue
-        if e["status"] in ("merged", "dropped") and lead is None:
-            continue
-        subs.append(e)
-    n = log.st._slug_line(slug, subs)
-    return subs[n] if n is not None else None
+        up = i.rpartition(".")[0]
+        while up not in ids and leads.get(up) is None and "." in up:
+            up = up.rpartition(".")[0]
+        if leads[i] is None and up in ids and e["status"] not in ("merged", "dropped"):
+            named.append(e)
+    return own, named
+
+
+def sub_item(log, chunk, slug, ids):
+    """The plan entry of the lane item `slug` among its chunk's sub-items (sub_items), or None,
+    never guessed: the one whose title is led by the slug (of several, the one this chunk
+    holds); else, when none is, the one of the others whose title names the slug, as a
+    migration reads a lane state (lipok_state._slug_line)."""
+    own, named = sub_items(log, chunk, slug, ids)
+    if len(own) > 1:
+        own = [e for e in own if e["chunk"] == chunk]
+    if own:
+        return own[0] if len(own) == 1 else None
+    n = log.st._slug_line(slug, named)
+    return named[n] if n is not None else None
 
 
 def item_id(log, chunk, slug, line):
@@ -1030,9 +1051,11 @@ def record_sub_item(log, f, ckey, owner):
         return
     sub = sub_item(log, chunk, slug, ids)
     if sub is None:
+        if sub_items(log, chunk, slug, ids)[0]:
+            return   # several lines led by the slug, none of them the one: not one more
         line = f.get("item", "")
         lead = SLUG_LEAD.match(line)
-        title = line if lead is not None and lead.group(1) == slug else f"{slug} — {line}"
+        title = line if lead is not None and lead.group(1) == slug else f"{slug} — {line or slug}"
         log.st.add(log.repo, log.task, ids[0], title, role=log.role, home=log.home,
                    key=f"item-added:{ckey}/{slug}")
         log._plan = None   # read again: the new sub-item, or the one an earlier run added

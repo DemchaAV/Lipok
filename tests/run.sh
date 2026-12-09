@@ -1412,6 +1412,39 @@ SA set "$SLS7" status=MERGED >/dev/null
 t se-sub-nested 0 "0:" -- lines item "$SLS7" --chunk K1 --slug grid --item "grid — the grid"
 t se-sub-nested-own 0 "1" -- Q "$ST7/events.jsonl" item.started id=1.3.1 key=item:$(basename "$ST7")/L1/K1/grid#1
 t se-sub-nested-none 0 "0" -- Q "$ST7/events.jsonl" item.added key=item-added:$(basename "$ST7")/L1/K1/grid
+# a line led by the slug is the lane item's, though a child of it names the slug too; a child of a
+# line led by another slug is that line's, never a lane item's of a slug it mentions
+printf '# P\n## Progress\n- [ ] 1. Renderer\n  - [ ] layout — boxes\n    - [ ] layout tests\n  - [ ] docs — update docs\n    - [ ] api reference\n  - [ ] dup — one\n  - [ ] dup — two\n' > "$SE/plans/LEAD.md"
+SA task-close --repo o/r >/dev/null 2>&1
+ST8="$SE/home/projects/o-r/tasks/$(SA task-new --repo o/r --title Lead --plan "$SE/plans/LEAD.md" 2>/dev/null | tr -d '\r' | sed -n 's/^TASK \([^ ]*\).*/\1/p')"; SLS8="$ST8/chunks/K1/lane-state.md"; K8="$(basename "$ST8")/L1/K1"
+SA chunk "$ST8/lanes/1/state.md" --chunk K1 >/dev/null 2>&1
+printf 'CHUNK: K1\nITEMS:\n- [ ] 1. Renderer\nAREA: x\n' > "$ST8/chunks/K1/brief.md"
+t se-lead-own 0 "0:" -- lines item "$SLS8" --chunk K1 --slug layout --item "layout — boxes"
+t se-lead-own-id 0 "1" -- Q "$ST8/events.jsonl" item.started id=1.1 key=item:$K8/layout#1
+t se-lead-own-none 0 "0" -- Q "$ST8/events.jsonl" item.added key=item-added:$K8/layout
+SA set "$SLS8" status=MERGED >/dev/null
+t se-lead-child 0 "0:" -- lines item "$SLS8" --chunk K1 --slug api --item "api — endpoints"
+t se-lead-child-own 0 "1" -- Q "$ST8/events.jsonl" item.started id=1.5 key=item:$K8/api#1
+# two lines led by the slug: neither is guessed, and no third is added
+SA set "$SLS8" status=MERGED >/dev/null
+t se-lead-two 0 "1:STATE item.started: $K8/dup#1 names no item of the plan" -- lines item "$SLS8" --chunk K1 --slug dup --item "dup — three"
+t se-lead-two-none 0 "0" -- Q "$ST8/events.jsonl" item.added key=item-added:$K8/dup
+# a line led by the slug outside the brief's item (a later item of the plan) is never the lane item
+printf '# P\n## Progress\n- [ ] 1. Parser\n- [ ] 2. lexer — later work\n' > "$SE/plans/OUT.md"
+SA task-close --repo o/r >/dev/null 2>&1
+ST10="$SE/home/projects/o-r/tasks/$(SA task-new --repo o/r --title Out --plan "$SE/plans/OUT.md" 2>/dev/null | tr -d '\r' | sed -n 's/^TASK \([^ ]*\).*/\1/p')"
+SA chunk "$ST10/lanes/1/state.md" --chunk K1 >/dev/null 2>&1
+printf 'CHUNK: K1\nITEMS:\n- [ ] 1. Parser\nAREA: x\n' > "$ST10/chunks/K1/brief.md"
+t se-own-scope 0 "0:" -- lines item "$ST10/chunks/K1/lane-state.md" --chunk K1 --slug lexer --item "lexer — now"
+t se-own-scope-id 0 "1" -- Q "$ST10/events.jsonl" item.started id=1.1 key=item:$(basename "$ST10")/L1/K1/lexer#1
+# a brief of several items: a sibling's line no chunk holds yet is never the lane item
+printf '# P\n## Progress\n- [ ] 1. Docs\n  - [ ] api examples\n- [ ] 2. API endpoints\n' > "$SE/plans/SIB.md"
+SA task-close --repo o/r >/dev/null 2>&1
+ST9="$SE/home/projects/o-r/tasks/$(SA task-new --repo o/r --title Sib --plan "$SE/plans/SIB.md" 2>/dev/null | tr -d '\r' | sed -n 's/^TASK \([^ ]*\).*/\1/p')"
+SA chunk "$ST9/lanes/1/state.md" --chunk K1 >/dev/null 2>&1
+printf 'CHUNK: K1\nITEMS:\n- [ ] 1. Docs\n- [ ] 2. API endpoints\nAREA: x\n' > "$ST9/chunks/K1/brief.md"
+t se-sib 0 "0:" -- lines item "$ST9/chunks/K1/lane-state.md" --chunk K1 --slug api --item "api — API endpoints"
+t se-sib-id 0 "1" -- Q "$ST9/events.jsonl" item.started id=2 key=item:$(basename "$ST9")/L1/K1/api#1
 # no __pycache__ beside the scripts after a recording command and a hub command
 mkdir -p "$SE/clean"; for f in lipok.py lipok_state.py lipok_hub.py lipok_runner.py; do cp "$(dirname "$PY")/$f" "$SE/clean/$f"; done
 LIPOK_HOME="$SE/home" python -I "$SE/clean/lipok.py" bump "$SLS3" >/dev/null 2>&1
