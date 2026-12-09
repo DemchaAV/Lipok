@@ -167,7 +167,8 @@ check runs and status contexts (statusCheckRollup, the first 100), and the rate 
 No PR, no call. Between reads the last answer is the source's answer (a cache): a read is due
 GH_FAST_S (60 s) after the last one while a PR is READY in state.md (a merge is expected; its CI
 is reported), GH_SLOW_S (300 s) otherwise, and at once when a lane names a PR the last read did
-not hold (unless a backoff holds reads back). A failed read waits the interval times
+not hold or a PR became READY since it (unless a backoff holds reads back; a read made before a
+PR was READY is never taken as a sight of its CI). A failed read waits the interval times
 2^<failures in a row>, at most GH_BACKOFF_MAX_S (900 s), and says the last answer again
 meanwhile; the last events, the failures in a row and the time before which no read is made are
 kept in the cursor, so a re-arm forgets nothing and keeps a backoff or a rate-limit wait (it
@@ -178,8 +179,8 @@ one PR's part of the answer keeps that PR's last events and the others' new ones
 GitHub from being read is reported, not fatal - the local sources go on - as the standing event
 `github:ERROR <reason>`: no-gh (gh cannot be started), auth (gh is not signed in or its token is
 refused: said at the first such read), repository-not-found, reads-failing (10 failed reads in a
-row or failed reads for 30 minutes, wait-pr.sh's 10 reads of 3 minutes; a rate-limit failure is
-not counted), and profile-unreadable (a READY PR's CI cannot be judged without the profile's
+row, or 30 minutes since the first of them - a read is made when they are up - wait-pr.sh's 10
+reads of 3 minutes; a rate-limit failure neither counts nor starts the clock), and profile-unreadable (a READY PR's CI cannot be judged without the profile's
 required_checks - wait-pr.sh never reads that as "none" - so its last CI events stand; merges
 and closes are still read); it ends with the next good read. Per PR, subject `pr<N>`, wait-pr.sh's
 events and counting (checks past the first 100 count as running, never as green):
@@ -197,7 +198,7 @@ and for a READY PR only - the worker's own wait-pr.sh answers for its PR until i
         is the Manager's own finding; another head, or no head in the report, is news;
     CI-MISSING [<head, 9>]    nothing failed or runs, but a required check has not registered
         for GH_MISSING_S (20 minutes) on that head.
-Latency with the defaults and reads that succeed: a CI change or a merge of a READY PR is seen
+Latency with the defaults, reads that succeed and the rate limit not low: a CI change or a merge of a READY PR is seen
 within GH_FAST_S + one poll + the call + the coalescing (at most about 105 s); of another PR within
 GH_SLOW_S + the same. Test-only variables replace these windows: LIPOK_WATCH_GH_FAST_S,
 LIPOK_WATCH_GH_SLOW_S, LIPOK_WATCH_GH_BACKOFF_MAX_S, LIPOK_WATCH_GH_SETTLE_S,
@@ -1789,7 +1790,7 @@ class GitHubSource:
         self.wait_until = None   # no read before this (a backoff or a rate limit)
         self.fails = 0           # failed reads in a row
         self.hard = 0            # of them, the ones that were not the rate limit
-        self.first_fail = None   # when the first of them was made
+        self.first_fail = None   # when the first hard one was made
         self.error = None       # why GitHub cannot be read (github:ERROR <reason>), or None
         self._prof = None
 
@@ -1839,7 +1840,10 @@ class GitHubSource:
                 was = out.get(int(pr), (False, None))
                 head = was[1]
                 if ready and g is not None and g.get("pr") == pr and not _none(g.get("report")):
-                    r = self.fields.read(pathlib.Path(g["report"])) or {}
+                    try:
+                        r = self.fields.read(pathlib.Path(g["report"])) or {}
+                    except Broken:   # a report that cannot be read names no head: green is news
+                        r = {}
                     # `BRANCH: <b>   HEAD: <sha>` is one line of the report: its field is BRANCH
                     mt = REPORT_HEAD_RE.search(" ".join(f"{k}: {r[k]}" for k in ("BRANCH", "HEAD") if k in r))
                     head = mt.group(1) if mt else head
@@ -1886,12 +1890,14 @@ class GitHubSource:
             return []
         req = self.required() if any(r for r, _h in prs.values()) else []
         interval = self.w["gh_fast"] if any(r for r, _h in prs.values()) else self.w["gh_slow"]
-        due = self.cache is None or not set(prs) <= set(self.cache[0]) \
+        ready = {n for n, (r, _h) in prs.items() if r}
+        # due: a new PR, a PR READY since the last read (its CI is judged from now on), or the time
+        due = self.cache is None or not set(prs) <= set(self.cache[0]) or not ready <= self.cache[2] \
             or self.read_at is None or now >= self.read_at + interval
         if self.wait_until is not None and now < self.wait_until:
             due = False
         if due:
-            self._read(sorted(prs), now, interval)
+            self._read(sorted(prs), now, interval, ready)
         tail = [("github", "ERROR", self.error)] if self.error else []
         if req is None:   # a READY PR's CI cannot be judged without the profile
             tail.append(("github", "ERROR", "profile-unreadable"))
@@ -1906,7 +1912,7 @@ class GitHubSource:
             if node is _Keep:
                 events += self._last({f"pr{n}"})
             else:
-                events += self._events(n, node, prs[n], req, now)
+                events += self._events(n, node, prs[n], req, now, n in self.cache[2])
         for k in ("spoiled", "missing", "merged"):
             for key in [k2 for k2 in self.state[k] if not (k2.isdigit() and int(k2) in prs)]:
                 del self.state[k][key]
@@ -1916,10 +1922,10 @@ class GitHubSource:
     def _fail(self, now, interval, msg, rate=False, error=None):
         """A failed read: the backoff, the count, and the standing error once it is one."""
         self.fails += 1
-        if self.first_fail is None:
-            self.first_fail = now
         if not rate:
             self.hard += 1
+            if self.first_fail is None:
+                self.first_fail = now
         if error:
             self.error = error
         elif AUTH_RE.search(msg):
@@ -1928,10 +1934,13 @@ class GitHubSource:
             self.error = "reads-failing"
         self.wait_until = now + min(interval * 2 ** min(self.fails, 30),
                                     max(self.w["gh_backoff_max"], interval))
+        if self.first_fail is not None and not self.error and self.first_fail + GH_FAIL_S > now:
+            # the read that judges the 30 minutes comes when they are up, not a backoff later
+            self.wait_until = min(self.wait_until, self.first_fail + GH_FAIL_S)
         print(f"WATCH github read failed ({error or ('rate limit' if rate else self.hard)}): {msg}",
               file=sys.stderr)
 
-    def _read(self, numbers, now, interval):
+    def _read(self, numbers, now, interval, ready=frozenset()):
         """One `gh api graphql` call for every PR; the cache, or a backoff on failure. LIPOK_GH is
         split as a POSIX shell would (lipok.py's way): a Windows path in it takes forward slashes."""
         cmd = shlex.split(os.environ.get("LIPOK_GH", "gh")) + [
@@ -1975,7 +1984,7 @@ class GitHubSource:
                           file=sys.stderr)
                 else:
                     nodes[n] = repo.get(f"p{n}")
-            self.cache = (list(numbers), nodes)
+            self.cache = (list(numbers), nodes, set(ready))   # the PRs READY when read
             self.read_at, self.wait_until, self.fails, self.hard, self.error = now, None, 0, 0, None
             self.first_fail = None
             rl = data.get("rateLimit") if isinstance(data.get("rateLimit"), dict) else {}
@@ -1988,7 +1997,7 @@ class GitHubSource:
         rate = "rate limit" in msg.lower() or any(e.get("type") == "RATE_LIMITED" for e in others)
         self._fail(now, interval, msg, rate=rate)
 
-    def _events(self, n, pr, ready_head, req, now):
+    def _events(self, n, pr, ready_head, req, now, read_ready=True):
         """wait-pr.sh's events for one PR (subject pr<N>): MERGED and CLOSED for every PR, the CI
         events only for a READY one."""
         ready, verified = ready_head
@@ -2015,7 +2024,7 @@ class GitHubSource:
         checks, pending, failed, names = rollup(pr)
         missing = [r for r in req if r not in names]
         short = head[:9]
-        if not (checks > 0 and not pending and not failed and not missing):
+        if read_ready and not (checks > 0 and not pending and not failed and not missing):
             self.state["spoiled"][key] = head
         if missing and not failed and pending == 0:
             m = self.state["missing"].get(key)
