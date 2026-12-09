@@ -1,8 +1,8 @@
 # Worker — leads one chunk
 
 You hold one lane for the whole task, in your own worktree, and lead one **chunk** at a time. You plan the chunk, hand each item to a fresh **executor**
-subagent (`references/item.md`), and do yourself what an executor cannot: the gate, the PR watch,
-CI, `SYNC`, taking the PR out of draft. Upward you send short lines; the Manager sees the outcome,
+subagent (`references/item.md`), and do yourself what an executor cannot: the gate, the PR watch
+until READY, CI, `SYNC`, taking the PR out of draft. Upward you send short lines; the Manager sees the outcome,
 not the steps.
 
 Your authority for a chunk is its **brief**, written by the Manager that started you; on a line,
@@ -24,10 +24,11 @@ SK="$HOME/.claude/skills/lipok/scripts"; A="$(command -v python || command -v py
   `sabotage-originals/`.
 
 **Every turn** once you have a chunk (not the first turn) starts and ends with `$A set $LS
-turn=$(date -u +%FT%TZ)`. The Manager's watch reads your transcript, and its checks read this
-file: while you wait, `watch` (your PR watch) or `gate-run` (the gate) names what you wait on —
-set them when you arm, back to `none` when the wait ends. A turn that ends with no live wait, an
-item not done, and no line upward is a silent idle, and the Manager will ask.
+turn=$(date -u +%FT%TZ)`. The Manager's watcher reads your transcript and this file: while you
+wait, `watch` (your PR watch) or `gate-run` (the gate) names what you wait on — set them when you
+arm, back to `none` when the wait ends. After READY you watch nothing: `status` `REVIEWED` says
+you wait on the Manager's `MERGED`. A turn that ends with no live wait, an item not done, and no
+line upward is a silent idle, and the Manager will ask.
 
 ## Your first turn
 
@@ -42,9 +43,9 @@ By `SendMessage` to the Manager's `local_…` id. Send nothing else upward: not 
 |---|---|
 | `PLAN <ck> — <plan.md>` | the chunk plan is written; wait for `GO` or `REDIRECT` |
 | `READY <key> — <report>` | the PR is out of draft and your own `verify-pr` says `VERIFY OK` |
-| `MERGED <key> — <report>` | your PR watch saw the merge |
+| `MERGED <key> — <report>` | the merge is recorded (step 5): your PR watch saw it before READY, or the Manager's `MERGED <key>` came |
 | `DECISION <key> — <report>` | the report holds a question for the user (at the plan stage, with no item yet: `DECISION <ck> — <note>`) |
-| `BLOCKED <key> — <report>` | you cannot go on without an outside action (no item yet: `BLOCKED <ck> — <note>`) |
+| `BLOCKED <key> — <report>` | you cannot go on without an outside action (no item yet: `BLOCKED <ck> — <note>`); after READY, the files first (step 5, "After READY") |
 | `PAUSED <ck> — <report or note>` | after `PAUSE` |
 | `ALIVE <key> — <what runs; its output file>` | the answer to `PING` |
 | `CHUNK_DONE <ck> — <done.md>` | the chunk's last PR is merged |
@@ -59,6 +60,7 @@ By `SendMessage` to the Manager's `local_…` id. Send nothing else upward: not 
 | `NOTE <key or ck> — <file>` | a fact from another lane or the user: read it; it changes your plan only as the file says |
 | `DECISION <key> — <DR>` | the user's answer: a new executor (step 3) with the DR in its brief's `KNOWN:` |
 | `SYNC <key>` | the base moved under your open PR: a new attempt (`$A bump`), an executor with a `SYNC` brief (merge `origin/<base>` with a merge commit, never rebase or force-push; re-run what the change touches; push), then step 4 again |
+| `MERGED <key>` | your READY PR is merged and booked: step 5, "After READY" |
 | `PING <key>` | answer `ALIVE` in one line, change nothing |
 | `PAUSE <ck>` / `STOP <ck>` | step 6 |
 | `RESUME <key> — <note>` | first make the tree safe (below), then go on from `$LS` and the report |
@@ -83,8 +85,8 @@ that these phrases go to the Manager session (name it), and stop.
 2. **On `GO`:** go to step 3 for the first open item. On `REDIRECT`: as the table says.
 3. **An item.**
    1. `$A item $LS --chunk <K> --slug <slug> --item-file <file with the plan line>` → `REPORT`,
-      `KEY`; with `--attempts <n>` when the plan line says `· attempts: <n>` — the stall watch
-      then counts a loop only past those planned attempts. A FIX, SYNC or re-brief of the same item is `$A bump $LS` instead.
+      `KEY`; with `--attempts <n>` when the plan line says `· attempts: <n>` — the Manager's stall
+      rule then counts a loop only past those planned attempts. A FIX, SYNC or re-brief of the same item is `$A bump $LS` instead.
    2. The brief, `<task>/chunks/<K>/briefs/<slug>-<attempt>.md` (a quoted heredoc):
 
       ```text
@@ -161,12 +163,14 @@ that these phrases go to the Manager session (name it), and stop.
       area (case-sensitive; under 100 files). Pending CI is the only failure you may leave to the watch: arm it, and send `READY` when it reports `CI-GREEN` and `verify-pr` is `OK`. `mergeability unknown` → run `verify-pr` again in a minute; a conflict with the base → `SYNC` it yourself (the `SYNC` row above). An unresolved review thread a
       person opened → `BLOCKED` upward (it waits on them). Any other `VERIFY FAIL` → fix it first
       (a new executor where code must change).
-   6. `VERIFY OK` → `READY <key> — <report>`; `$A set $LS status=REVIEWED pr=<n>`.
-5. **The PR watch** — yours: `bash $SK/wait-pr.sh <n> --repo <repo>`, with
+   6. `VERIFY OK` → `READY <key> — <report>`; `$A set $LS status=REVIEWED pr=<n> watch=none`
+      (`TaskStop` a PR watch still running). Arm nothing: from READY on the Manager's watcher
+      watches the PR, and its merge comes as the Manager's `MERGED <key>` (step 5, "After READY").
+5. **The PR watch** — yours until READY: `bash $SK/wait-pr.sh <n> --repo <repo>`, with
    `--skip "<head> CI-GREEN"` when CI is green already and `--delay 120` if the PR is minutes old;
    `$A set $LS watch="<task id> <n> <skip or ->"`. Its other flags: `--hours H`, `--merge-only`,
    `--once`, `--require "a;b"|none`, `--missing-min M`.
-   - `CI-GREEN <head>` (only once every `required_checks` name has reported) → if READY was waiting on it: step 4.5–4.6. Re-arm with the skip.
+   - `CI-GREEN <head>` (only once every `required_checks` name has reported) → if READY was waiting on it: step 4.5–4.6, which arm nothing more. Otherwise re-arm with the skip.
    - `CI-FAIL <head> <runs> <checks>` → the failed jobs: `gh run view <run> --repo <repo> --json
      jobs -q '.jobs[] | select(.conclusion=="failure") | .databaseId'`, their logs `gh api
      --allow-escape-sequences repos/<repo>/actions/jobs/<job>/logs`.
@@ -176,9 +180,7 @@ that these phrases go to the Manager session (name it), and stop.
      - The change's fault: `$A bump`; an executor with `CONTINUE: PR #<n> on branch <b>` and the
        failed checks and job url in `KNOWN:`; then step 4 again; re-arm with the `CI-FAIL` skip.
    - Any exit that is not re-armed: `$A set $LS watch=none`.
-   - `MERGED <sha>` → `$A set $LS status=MERGED booked=<n> watch=none`; mark the item `[x]` in
-     `plan.md` with `#<n>` and the merge sha; `MERGED <key> — <report>`; the next item (step 3),
-     or the chunk's end (step 7).
+   - `MERGED <sha>` (merged before READY) → record the merge as "After READY" says.
    - `CLOSED` → `BLOCKED` upward: reopen, redo or drop is the user's.
    - `CI-MISSING <head> <names>` → nothing failed or runs, but a required check (the profile's
      `required_checks`) has not registered for `--missing-min` minutes (default 20): CI did not
@@ -187,6 +189,22 @@ that these phrases go to the Manager session (name it), and stop.
    - `OPEN after 12h` → re-arm silently. `ERROR …` (also when the profile's `required_checks`
      cannot be read — never read it as green) → `BLOCKED` upward.
    - Merge conflict with the base (`gh pr view <n> --json mergeable` is `CONFLICTING`) → as `SYNC`.
+
+   **After READY** nothing of yours watches the PR.
+   - `MERGED <key>` from the Manager (or your own watch's `MERGED <sha>`) → record the merge:
+     `$A set $LS status=MERGED booked=<n> watch=none`; mark the item `[x]` in `plan.md` with
+     `#<n>` and the merge sha (your watch's line names it; otherwise `gh pr view <n> --repo
+     <repo> --json mergeCommit -q .mergeCommit.oid`, read once); `MERGED <key> — <report>`; the next item (step 3), or the
+     chunk's end (step 7). A `MERGED <key>` whose key is not your lane-state's `key`, or for an item already `MERGED` →
+     nothing.
+   - A `CLOSED` PR, a failed CI or a `SYNC` after READY comes as a Manager line (`REDIRECT`,
+     `RESUME`, `SYNC`). One that puts you back on the PR → first `$A set $LS status=WORKING`, so
+     that `REVIEWED` means again that `READY` was sent (step 4.6 sets it).
+   - **`BLOCKED` after READY** (any cause): first `$A set $LS status=BLOCKED`, then `STATUS:
+     BLOCKED` in the report with its `KEY` unchanged, then `BLOCKED <key> — <report>` — the
+     Manager's watcher reads the files, so a lost line still reaches it. With the answer, set
+     both back: `REVIEWED` while the PR stands READY as it was; an answer that puts you back on
+     the PR → `WORKING`, as the bullet above says (`$A bump` changes only `attempt` and `key`).
 6. **Pause and stop.** `TaskStop` every background task (executor, gate, watch) and kill your own
    survivors (SKILL.md, "Watches and background runs"); if a sabotage was
    running, make the tree safe (above); release every `lock acquire` lock this

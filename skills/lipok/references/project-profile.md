@@ -16,7 +16,7 @@ list of names.
 | `main_checkout` | yes | the main checkout's absolute path |
 | `base_branch` | yes | where every PR goes |
 | `gate` | yes | the full local gate command; its last line is `GATE PASS` or `GATE FAIL: <steps>`; `<out>` is the output folder |
-| `quiet_window_min` | yes | the worker watch's quiet window, above the longest run (the gate) |
+| `quiet_window_min` | yes | the quiet window of the Manager's watcher on a worker's transcript, above the longest run (the gate) |
 | `gate_minutes` | | how long the gate takes, for the user and the quiet window |
 | `gate_resources` | | lock names `gate-run` takes with `lock run` around the gate (none: no lock) |
 | `gate_timeout_min` | | minutes (a fraction allowed) after which `gate-run` kills the gate: verdict `TIMEOUT`; `gate_minutes` stays the expected duration |
@@ -38,15 +38,15 @@ list of names.
 | `dashboard_html` | | where `plan_status.py --html` writes the plan's dashboard |
 | `ask_first` | | kinds of items the Manager asks about before handing out |
 | `infra_failures` | | CI failure signs that are not the change's fault (re-run once) |
-| `required_checks` | | names of the CI checks every PR must show (e.g. `["test", "deploy-preview"]`); `verify-pr` fails while one is not registered, `wait-pr.sh` says `CI-MISSING` instead of `CI-GREEN` |
+| `required_checks` | | names of the CI checks every PR must show (e.g. `["test", "deploy-preview"]`); `verify-pr` fails while one is not registered, `wait-pr.sh` and the Manager's watcher say `CI-MISSING` instead of `CI-GREEN` |
 | `resources` | | shared, indivisible resources (e.g. `word`); executors take them with `lipok.py lock run` around the command that needs them (`item.md`, "Shared resources") |
 | `long_run_process` | | a hint for finding a long run's process, e.g. `ps -W \| grep java`; it may match other projects, so the run's own output file decides |
 | `lane_env` | | per-lane environment templates, `{N}` = the lane number; `"3100+{N}"` adds |
 | `lane_setup` / `lane_teardown` | | commands run per lane at deployment / at the end, with `{N}` |
 | `item_profiles` | | `{ "<name>": "<path to the item profile>" }` |
 | `max_lanes`, `max_ready_prs` | | how many lanes at once; how many READY PRs may wait on the user. `max_lanes` defaults to 1 and `max_ready_prs` to `max_lanes`: without `max_lanes`, `cut-check` caps every cut at one lane (it prints a `NOTE`) |
-| `progress_window_h` | | the stall watch: hours without a progress line from the worker (`PLAN`, `READY`, `MERGED`, `CHUNK_DONE`; an `ALIVE` does not count) before the Manager asks (default 3) |
-| `max_attempts` | | the stall watch: attempts on one item before it counts as a loop (default 3) |
+| `progress_window_h` | | the stall rule (the Manager's watcher, `stall-check`): hours without a progress line from the worker (`PLAN`, `READY`, `MERGED`, `CHUNK_DONE`; an `ALIVE` does not count) before the Manager asks (default 3) |
+| `max_attempts` | | the stall rule: attempts on one item before it counts as a loop (default 3) |
 | `sabotages` | | `false` turns off `verify-pr`'s demand for caught sabotages on code changes (default `true`) |
 
 ## Item profile

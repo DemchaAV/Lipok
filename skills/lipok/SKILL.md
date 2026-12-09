@@ -1,6 +1,6 @@
 ---
 name: lipok
-description: Core of Lipok, the multi-agent development harness — the protocol, file formats and scripts shared by its roles. A Manager session (the one the user talks to, started by /lipok-task) is the task's interface — it cuts the task into chunks, hands each to a worker, checks the worker's plan against the whole picture, verifies what it calls ready and watches that it is alive; each worker holds one lane in its own worktree and leads its chunk itself, giving every item to a fresh executor subagent, up to PRs the human merges by hand. Read this file, then ONLY the reference for your role. Use when a brief or a message names the `lipok` skill and a role (manager, worker, executor); when /lipok-task has made this session the Manager; and when a Lipok event arrives — a line from a worker (`PLAN`, `READY`, `MERGED`, `DECISION`, `BLOCKED`, `CHUNK_DONE`, `ALIVE`, `LANE`), a watch's exit (`SESSION …`, `STALL …`, `MERGED`, `CI-GREEN`, `CI-FAIL`, `CI-MISSING`), or the user's "merged", "pause", "resume", "status", "stop task" (in any language).
+description: Core of Lipok, the multi-agent development harness — the protocol, file formats and scripts shared by its roles. A Manager session (the one the user talks to, started by /lipok-task) is the task's interface — it cuts the task into chunks, hands each to a worker, checks the worker's plan against the whole picture, verifies what it calls ready and watches that it is alive; each worker holds one lane in its own worktree and leads its chunk itself, giving every item to a fresh executor subagent, up to PRs the human merges by hand. Read this file, then ONLY the reference for your role. Use when a brief or a message names the `lipok` skill and a role (manager, worker, executor); when /lipok-task has made this session the Manager; and when a Lipok event arrives — a line from a worker (`PLAN`, `READY`, `MERGED`, `DECISION`, `BLOCKED`, `CHUNK_DONE`, `ALIVE`, `LANE`), a watch's exit (the Manager's watcher: `WATCH <seq> …`, `WATCH END …`; the worker's PR watch: `MERGED`, `CI-GREEN`, `CI-FAIL`, `CI-MISSING`), or the user's "merged", "pause", "resume", "status", "stop task" (in any language).
 ---
 
 # Lipok — core
@@ -28,7 +28,7 @@ needed to run.
 
 | What | Where |
 |---|---|
-| Scripts | `SK="$HOME/.claude/skills/lipok/scripts"`, `A="$(command -v python || command -v python3) -I $SK/lipok.py"` (bash; Git Bash on Windows) |
+| Scripts | `SK="$HOME/.claude/skills/lipok/scripts"`, `A="$(command -v python || command -v python3) -I $SK/lipok.py"` (bash; Git Bash on Windows); the Manager's watcher: `W="$(command -v python || command -v python3) -I $SK/lipok_watch.py"` |
 | Project profile | `~/.lipok/projects/<owner>-<repo>/project.json` |
 | Item profiles | `~/.lipok/projects/<owner>-<repo>/item-profiles/<name>.md` |
 | Active task | `$A task-active --repo <owner/repo>` → `<task>` |
@@ -61,7 +61,8 @@ absolute path. Always pass absolute paths: a worktree has none of the main check
     (exit 4).
   - `verify-pr` — checks a PR against GitHub and its report: `VERIFY OK <pr> <sha>` or
     `VERIFY FAIL <pr>: <every failing point>`. `LIPOK_GH` replaces `gh` for tests.
-  - `stall-check` — `STALL OK | QUIET | LOOP | IDLE`.
+  - `stall-check` — `STALL OK | QUIET | LOOP | IDLE`; one check by hand (the watcher applies the
+    same rule to every lane).
   - `lock acquire|release|run|show|break` — machine-wide locks; a holder is `<repo>:<key>` without
     `#<attempt>`; `lock run` holds them only while one command runs.
   - `cut-check` — `CUT OK lanes=<n>` or `CUT FAIL <reasons>` (exit 4).
@@ -69,10 +70,17 @@ absolute path. Always pass absolute paths: a worktree has none of the main check
   - `hub …` — forwards to the resource hub (`lipok_hub.py`), off unless a repo's `hub.json`
     turns it on; when it does, long builds go through `hub run` (`references/item.md`, "Long
     builds through the hub").
-- `wait-pr.sh` — the worker's PR watch: `MERGED`, `CLOSED`, `CI-GREEN`, `CI-FAIL`, `CI-MISSING`,
-  `OPEN after <H>h`, `ERROR …` (exit 1).
-- `watch-session.sh` — the Manager's watch on a worker's transcript: `SESSION …`, `ERROR …`
-  (exit 2).
+- `lipok_watch.py` — the Manager's watcher (`$W`): ONE per Manager session and task, over every
+  lane and every PR the lanes name that is not booked. `watch --repo <owner/repo> --task <tid>
+  --session <the Manager's id> [--lanes 1,2] [--resume [--ack <seq>]] [--adopt]` ends on the first
+  poll with something to act on: `WATCH <seq> <subject>:<EVENT> <ref> · <subject>:<EVENT> <ref> …`
+  (exit 0); or `WATCH END stopped | hours <H> | once` (exit 0); or `ERROR <reason>` (exit 2).
+  `list` — `WATCHERS <n> live=<a> dead=<d>`; `stop --repo R --task T` — `STOPPED <n>
+  reclaimed=<m>` (exit 4 when one could not be stopped). lipok.py does not wire it yet.
+- `wait-pr.sh` — the worker's PR watch, until READY: `MERGED`, `CLOSED`, `CI-GREEN`, `CI-FAIL`,
+  `CI-MISSING`, `OPEN after <H>h`, `ERROR …` (exit 1).
+- `watch-session.sh` — a watch on one worker's transcript: `SESSION …`, `ERROR …` (exit 2). The
+  watcher applies its rules to every lane; the protocol no longer arms it.
 - `crlf-replace.py <file> <edits.json>` — exactly-once replacements that keep the file's line
   ends; writes nothing unless every edit applies.
 
@@ -136,7 +144,8 @@ reads it. Format: `references/item.md`, "The report".
 - **Public text.** Commits, branch names, PR titles and bodies describe the change only: no plan
   ids, slugs, `~/.lipok` or private paths, no review narration.
 - **CI.** Read it once (`gh pr checks <n>` — exit 0 pass, 8 pending, 1 fail). Never poll it and
-  never schedule a wakeup for it; the worker's `wait-pr.sh` is the one watch. Not in the first
+  never schedule a wakeup for it; the worker's `wait-pr.sh` watches its PR until READY, the
+  Manager's watcher every READY PR after it, and nothing else does. Not in the first
   minutes after `gh pr create`: the checks have not registered yet. Never turn on the app's CI
   monitor or Auto-fix, and never bind the PR.
 - **Watches and background runs** run only with `run_in_background`, never with `&` or `nohup` —
