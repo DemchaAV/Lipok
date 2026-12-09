@@ -1188,10 +1188,13 @@ t se-handout-2 0 "1" -- Q "$EV" item.handed_out id=2 key=chunk:t1/L1/K1:2
 # item / bump: item.started for the brief's item the line names, attempt N from the lane state
 SLS="$ST/chunks/K1/lane-state.md"
 t se-item 0 "KEY t1/L1/K1/parser#1" -- SA item "$SLS" --chunk K1 --slug parser --item "parser — 1. Parser · touches: src/p"
-t se-item-handout-once 0 "2" -- Q "$EV" item.handed_out
-t se-started 0 "1" -- Q "$EV" item.started id=1 attempt=1 owner=wk-1 key=item:t1/L1/K1/parser#1
+t se-item-handout-once 0 "3" -- Q "$EV" item.handed_out
+# (a brief of several items: the lane item is a sub-item of the item its line names, handed out once)
+t se-item-sub 0 "1" -- Q "$EV" item.added id=1.1 parent=1 key=item-added:t1/L1/K1/parser
+t se-item-sub-out 0 "1" -- Q "$EV" item.handed_out id=1.1 chunk=K1 lane=1 key=chunk:t1/L1/K1:1.1
+t se-started 0 "1" -- Q "$EV" item.started id=1.1 attempt=1 owner=wk-1 key=item:t1/L1/K1/parser#1
 t se-bump 0 "KEY t1/L1/K1/parser#2" -- SA bump "$SLS"
-t se-bumped 0 "1" -- Q "$EV" item.started id=1 attempt=2 key=item:t1/L1/K1/parser#2
+t se-bumped 0 "1" -- Q "$EV" item.started id=1.1 attempt=2 key=item:t1/L1/K1/parser#2
 # verify-pr --lane: pr.verified and item.ready on VERIFY OK, once per PR head; nothing on a FAIL
 mkdir -p "$ST/chunks/K1/reports"; SR="$ST/chunks/K1/reports/parser.md"
 printf 'STATUS: REVIEWED\nHEAD: abc1234\nTESTS: run 3, failed 0\nSABOTAGES: caught 1 of 1\nREVIEW: rounds 1, open majors 0\nBOTS: answered 0 of 0\nGATE: %s\n---\nu\n---\nPLAN-NOTE: n\n' "$G" > "$SR"
@@ -1202,14 +1205,14 @@ t se-vp-fail-ready 0 "0" -- Q "$EV" item.ready
 t se-vp-ok 0 "VERIFY OK 7 abc1234" -- env FAKE_GH_CASE=good LIPOK_HOME="$SE/home" $A verify-pr 7 --repo o/r --report "$SR" --lane "$SL"
 t se-vp-again 0 "VERIFY OK 7 abc1234" -- env FAKE_GH_CASE=good LIPOK_HOME="$SE/home" $A verify-pr 7 --repo o/r --report "$SR" --lane "$SL"
 t se-vp-last-line 0 "VERIFY OK 7 abc1234" -- bash -c "FAKE_GH_CASE=good LIPOK_HOME='$SE/home' python -I '$PY' verify-pr 7 --repo o/r --report '$SR' --lane '$SL' 2>&1 | tr -d '\r' | tail -n 1"
-t se-verified 0 "1" -- Q "$EV" pr.verified pr=7 sha=abc1234def5678 verdict=OK id=1 key=verify:7:abc1234def5678
-t se-ready 0 "1" -- Q "$EV" item.ready id=1 pr=7 sha=abc1234def5678 key=ready:7:abc1234def5678
+t se-verified 0 "1" -- Q "$EV" pr.verified pr=7 sha=abc1234def5678 verdict=OK id=1.1 key=verify:7:abc1234def5678
+t se-ready 0 "1" -- Q "$EV" item.ready id=1.1 pr=7 sha=abc1234def5678 key=ready:7:abc1234def5678
 # book: pr.merged and item.merged for the item carrying the PR; ALREADY BOOKED records nothing new
 t se-book 0 "BOOKED 7 fedcba9" -- env FAKE_GH_CASE=merged LIPOK_HOME="$SE/home" $A book "$SL" 7 --repo o/r
 t se-book-again 0 "ALREADY BOOKED 7" -- env FAKE_GH_CASE=merged LIPOK_HOME="$SE/home" $A book "$SL" 7 --repo o/r
 t se-pr-merged 0 "1" -- Q "$EV" pr.merged pr=7 sha=fedcba9 key=book:7 id=None
-t se-item-merged 0 "1" -- Q "$EV" item.merged id=1 pr=7 key=book:7:item
-t se-plan-merged 0 "merged" -- python -I -c "import json,sys; print([i['status'] for i in json.load(open(sys.argv[1]))['items'] if i['id']=='1'][0])" "$ST/plan.json"
+t se-item-merged 0 "1" -- Q "$EV" item.merged id=1.1 pr=7 key=book:7:item
+t se-plan-merged 0 "1.1:merged 1:handed_out" -- python -I -c "import json,sys; st={i['id']: i['status'] for i in json.load(open(sys.argv[1]))['items']}; print('1.1:%s 1:%s' % (st.get('1.1'), st.get('1')))" "$ST/plan.json"
 # a PR no item carries: pr.merged alone (history) and one STATE line; the booking stands
 SA set "$SL" pr=none pr-status=none >/dev/null
 export FAKE_GH_CASE=merged
@@ -1226,6 +1229,14 @@ t se-refused-line 0 "1:STATE item.started: transition:" -- lines bump "$SLS"
 SA set "$SLS" status=MERGED >/dev/null
 t se-noitem 0 "1:STATE item.started: t1/L1/K1/other#1 names no item of the plan" -- lines item "$SLS" --chunk K1 --slug other --item "other — tidy up"
 t se-noitem-none 0 "0" -- Q "$EV" item.started key=item:t1/L1/K1/other#1
+# line CHUNK_DONE: chunk.done, and item.merged for each brief item whose sub-items are all final;
+# an item with none merged stays, and one STATE line names it; sent again, nothing is recorded twice
+t se-chunk-done 0 "1:STATE item.merged: 2 stays handed_out (no merged sub-item with a PR)" -- lines line "$SL" CHUNK_DONE t1/L1/K1
+t se-chunk-done-again 0 "LINE CHUNK_DONE" -- SA line "$SL" CHUNK_DONE t1/L1/K1
+t se-chunk-done-ev 0 "1" -- Q "$EV" chunk.done chunk=K1 lane=1 key=chunk-done:t1/L1/K1
+t se-chunk-done-merged 0 "1" -- Q "$EV" item.merged id=1 pr=7 sha=fedcba9 key=chunk-done:t1/L1/K1:1
+t se-chunk-done-open 0 "0" -- Q "$EV" item.merged id=2
+t se-chunk-done-plan 0 "K1:done 1:merged 2:handed_out" -- python -I -c "import json,sys; p=json.load(open(sys.argv[1])); st={i['id']: i['status'] for i in p['items']}; print('K1:%s 1:%s 2:%s' % (p['chunks']['K1']['status'], st.get('1'), st.get('2')))" "$ST/plan.json"
 # a brief that names a merged item: only the live ones are handed out, and nothing is refused
 SA set "$SL" chunk-status=DONE >/dev/null
 mkdir -p "$ST/chunks/K2"; printf 'CHUNK: t1/L1/K2\nITEMS:\n- [ ] 1. Parser\n- [ ] 3. Fonts\nAREA: x\n' > "$ST/chunks/K2/brief.md"
@@ -1273,9 +1284,9 @@ ST4="$SE/home/projects/o-r/tasks/t4"; SLS4="$ST4/chunks/K1/lane-state.md"
 SA chunk "$ST4/lanes/1/state.md" --chunk K1 >/dev/null 2>&1
 printf 'CHUNK: t4/L1/K1\nITEMS:\n- [ ] 1. Add cache layer\n- [ ] 2. cache invalidation\nAREA: x\n' > "$ST4/chunks/K1/brief.md"
 SA item "$SLS4" --chunk K1 --slug cache --item "cache — 1. Add cache layer" >/dev/null 2>&1
-t se-handout-late 0 "2" -- Q "$ST4/events.jsonl" item.handed_out chunk=K1
+t se-handout-late 0 "3" -- Q "$ST4/events.jsonl" item.handed_out chunk=K1
 SA bump "$SLS4" >/dev/null 2>&1
-t se-slug-collide 0 "2 0" -- bash -c "echo \$(python -I '$SE/q.py' '$ST4/events.jsonl' item.started id=1) \$(python -I '$SE/q.py' '$ST4/events.jsonl' item.started id=2)"
+t se-slug-collide 0 "2 0" -- bash -c "echo \$(python -I '$SE/q.py' '$ST4/events.jsonl' item.started id=1.1) \$(python -I '$SE/q.py' '$ST4/events.jsonl' item.started id=2)"
 # a brief that cannot be read (not UTF-8): bump's result stands, one STATE line
 python -I -c "import sys; open(sys.argv[1], 'wb').write(b'ITEMS:\\n- [ ] \\xff\\n')" "$ST4/chunks/K1/brief.md"
 t se-brief-unreadable 0 "KEY t4/L1/K1/cache#3" -- SA bump "$SLS4"
@@ -1453,8 +1464,8 @@ ST9="$SE/home/projects/o-r/tasks/$(SA task-new --repo o/r --title Sib --plan "$S
 SA chunk "$ST9/lanes/1/state.md" --chunk K1 >/dev/null 2>&1
 printf 'CHUNK: K1\nITEMS:\n- [ ] 1. Docs\n- [ ] 2. API endpoints\nAREA: x\n' > "$ST9/chunks/K1/brief.md"
 t se-sib 0 "0:" -- lines item "$ST9/chunks/K1/lane-state.md" --chunk K1 --slug api --item "api — API endpoints"
-t se-sib-id 0 "1" -- Q "$ST9/events.jsonl" item.started id=2 key=item:$(basename "$ST9")/L1/K1/api#1
-# a line another lane item started (and dropped) is that item's: a slug it names gets its own sub-item
+t se-sib-id 0 "1" -- Q "$ST9/events.jsonl" item.started id=2.1 key=item:$(basename "$ST9")/L1/K1/api#1
+# a line another lane item started (and closed) is that item's: a slug it names gets its own sub-item
 printf '# P\n## Progress\n- [ ] 1. Renderer\n  - [ ] layout grid\n  - [ ] font loading\n' > "$SE/plans/TAKEN.md"
 SA task-close --repo o/r >/dev/null 2>&1
 ST11="$SE/home/projects/o-r/tasks/$(SA task-new --repo o/r --title Taken --plan "$SE/plans/TAKEN.md" 2>/dev/null | tr -d '\r' | sed -n 's/^TASK \([^ ]*\).*/\1/p')"; SLS11="$ST11/chunks/K1/lane-state.md"; K11="$(basename "$ST11")/L1/K1"
@@ -1464,7 +1475,7 @@ t se-taken-first 0 "0:" -- lines item "$SLS11" --chunk K1 --slug grid --item "gr
 t se-taken-first-id 0 "1" -- Q "$ST11/events.jsonl" item.started id=1.1 key=item:$K11/grid#1
 SA bump "$SLS11" >/dev/null 2>&1
 t se-taken-bump 0 "1" -- Q "$ST11/events.jsonl" item.started id=1.1 key=item:$K11/grid#2
-SA set "$SLS11" status=DROPPED >/dev/null
+SA set "$SLS11" status=CLOSED >/dev/null
 t se-taken 0 "0:" -- lines item "$SLS11" --chunk K1 --slug layout --item "layout — new layout engine"
 t se-taken-own 0 "1" -- Q "$ST11/events.jsonl" item.started id=1.3 key=item:$K11/layout#1
 # a line a migration started (the lane item then in flight) is kept for that lane item, never
@@ -1479,12 +1490,226 @@ printf '# K1\n## Progress\n- [~] layout grid\n- [ ] font loading\n' > "$ST12/chu
 rm -f "$ST12/events.jsonl" "$ST12/plan.json"
 SA chunk "$ST12/lanes/1/state.md" --chunk K1 >/dev/null 2>&1   # refused (BRIEFED), but migrates first
 t se-mig-start 0 "1" -- Q "$ST12/events.jsonl" item.started id=1.1 key=migrate:item.started:1.1
-SA set "$SLS12" status=DROPPED >/dev/null
+SA set "$SLS12" status=CLOSED >/dev/null
 t se-mig-new 0 "0:" -- lines item "$SLS12" --chunk K1 --slug layout --item "layout — new layout engine"
 t se-mig-new-own 0 "1" -- Q "$ST12/events.jsonl" item.started id=1.3 key=item:$K12/layout#1
 SA set "$SLS12" slug=grid "item=layout grid" status=WORKING attempt=2 >/dev/null
 t se-mig-kept 0 "0:" -- lines bump "$SLS12"
 t se-mig-kept-id 0 "1" -- Q "$ST12/events.jsonl" item.started id=1.1 key=item:$K12/grid#3
+# --- DR-006: a brief item is merged when its chunk is done, never by its first lane item's PR ---
+okrep() { printf 'STATUS: REVIEWED\nHEAD: abc1234\nTESTS: run 3, failed 0\nSABOTAGES: caught 1 of 1\nREVIEW: rounds 1, open majors 0\nBOTS: answered 0 of 0\nGATE: %s\n---\nu\n---\nPLAN-NOTE: n\n' "$G" > "$1"; }
+vpbook() { # vpbook <task dir> <slug> <pr>: verify-pr --lane, then book, both quiet
+  local d="$1"; mkdir -p "$d/chunks/K1/reports"; okrep "$d/chunks/K1/reports/$2.md"
+  FAKE_GH_CASE=good LIPOK_HOME="$SE/home" $A verify-pr "$3" --repo o/r --report "$d/chunks/K1/reports/$2.md" --lane "$d/lanes/1/state.md" >/dev/null 2>&1
+  FAKE_GH_CASE=merged LIPOK_HOME="$SE/home" $A book "$d/lanes/1/state.md" "$3" --repo o/r >/dev/null 2>&1; }
+pst() { python -I -c "import json,sys; p=json.load(open(sys.argv[1])); st={i['id']: i['status'] for i in p['items']}; print(' '.join('%s:%s' % (k, st.get(k)) for k in sys.argv[2:]))" "$@"; }
+newtask() { # newtask <plan file> <brief items...>: a task, chunk K1 on lane 1 with that brief; prints its folder
+  local plan="$1"; shift; SA task-close --repo o/r >/dev/null 2>&1
+  local d="$SE/home/projects/o-r/tasks/$(SA task-new --repo o/r --title D6 --plan "$plan" 2>/dev/null | tr -d '\r' | sed -n 's/^TASK \([^ ]*\).*/\1/p')"
+  SA chunk "$d/lanes/1/state.md" --chunk K1 >/dev/null 2>&1
+  { printf 'CHUNK: K1\nITEMS:\n'; for i in "$@"; do printf -- '- [ ] %s\n' "$i"; done; printf 'AREA: x\n'; } > "$d/chunks/K1/brief.md"
+  printf '%s\n' "$d"; }
+# a brief of one item, two lane items: the first PR merges its sub-item only; CHUNK_DONE with the
+# second still open records chunk.done and leaves the item (one STATE line); sent again once the
+# second is merged, it merges the item with the highest-numbered PR, and a third time records nothing
+printf '# P\n## Progress\n- [ ] 1. Engine\n- [ ] 2. Docs\n' > "$SE/plans/D6A.md"
+DA=$(newtask "$SE/plans/D6A.md" "1. Engine"); KA="$(basename "$DA")/L1/K1"
+SA item "$DA/chunks/K1/lane-state.md" --chunk K1 --slug core --item "core — the engine core" >/dev/null 2>&1
+vpbook "$DA" core 31
+t d6-one-first-pr 0 "1.1:merged 1:handed_out" -- pst "$DA/plan.json" 1.1 1
+SA set "$DA/chunks/K1/lane-state.md" status=MERGED >/dev/null
+SA item "$DA/chunks/K1/lane-state.md" --chunk K1 --slug api --item "api — the engine api" >/dev/null 2>&1
+t d6-one-open 0 "1:STATE item.merged: 1 stays handed_out (sub-items not finished: 1.2)" -- lines line "$DA/lanes/1/state.md" CHUNK_DONE "$KA"
+t d6-one-open-done 0 "1" -- Q "$DA/events.jsonl" chunk.done chunk=K1 key=chunk-done:$KA
+t d6-one-open-item 0 "0" -- Q "$DA/events.jsonl" item.merged id=1
+vpbook "$DA" api 32
+t d6-one-close 0 "0:" -- lines line "$DA/lanes/1/state.md" CHUNK_DONE "$KA"
+t d6-one-close-item 0 "1" -- Q "$DA/events.jsonl" item.merged id=1 pr=32 sha=fedcba9 key=chunk-done:$KA:1
+t d6-one-close-plan 0 "1:merged 1.1:merged 1.2:merged 2:pending" -- pst "$DA/plan.json" 1 1.1 1.2 2
+t d6-one-done-once 0 "1" -- Q "$DA/events.jsonl" chunk.done
+N0=$(grep -c . "$DA/events.jsonl")
+t d6-one-again 0 "0:" -- lines line "$DA/lanes/1/state.md" CHUNK_DONE "$KA"
+t d6-one-again-none 0 "$N0" -- grep -c . "$DA/events.jsonl"
+t d6-one-no-dup-keys 0 "0" -- Q "$DA/events.jsonl" dupkeys
+# the lane's chunk key stands in for a CHUNK_DONE sent without one
+printf '# P\n## Progress\n- [ ] 1. Solo\n' > "$SE/plans/D6K.md"
+DK=$(newtask "$SE/plans/D6K.md" "1. Solo")
+SA item "$DK/chunks/K1/lane-state.md" --chunk K1 --slug s --item "s — solo" >/dev/null 2>&1
+vpbook "$DK" s 35
+t d6-nokey 0 "LINE CHUNK_DONE" -- SA line "$DK/lanes/1/state.md" CHUNK_DONE
+t d6-nokey-item 0 "1" -- Q "$DK/events.jsonl" item.merged id=1 pr=35 key=chunk-done:$(basename "$DK")/L1/K1:1
+# a brief of several items, two lane items on item 1: the first book closes only its sub-item and
+# the second is started (no STATE line); item 1 is merged at CHUNK_DONE, item 2 (open) stays
+printf '# P\n## Progress\n- [ ] 1. Parser\n- [ ] 2. Renderer\n' > "$SE/plans/D6B.md"
+DB=$(newtask "$SE/plans/D6B.md" "1. Parser" "2. Renderer"); KB="$(basename "$DB")/L1/K1"; SLB="$DB/chunks/K1/lane-state.md"
+t d6-two-first 0 "0:" -- lines item "$SLB" --chunk K1 --slug lex --item "lex — 1. Parser: the lexer"
+t d6-two-first-sub 0 "1" -- Q "$DB/events.jsonl" item.started id=1.1 key=item:$KB/lex#1
+vpbook "$DB" lex 41
+t d6-two-first-pr 0 "1.1:merged 1:handed_out" -- pst "$DB/plan.json" 1.1 1
+SA set "$SLB" status=MERGED >/dev/null
+t d6-two-second 0 "0:" -- lines item "$SLB" --chunk K1 --slug ast --item "ast — 1. Parser: the tree"
+t d6-two-second-sub 0 "1" -- Q "$DB/events.jsonl" item.started id=1.2 key=item:$KB/ast#1
+t d6-two-second-parent 0 "0" -- Q "$DB/events.jsonl" item.started id=1
+vpbook "$DB" ast 42
+t d6-two-second-ready 0 "1" -- Q "$DB/events.jsonl" item.ready id=1.2 pr=42
+SA set "$SLB" status=MERGED >/dev/null
+SA item "$SLB" --chunk K1 --slug draw --item "draw — 2. Renderer" >/dev/null 2>&1
+t d6-two-done 0 "1:STATE item.merged: 2 stays handed_out (sub-items not finished: 2.1)" -- lines line "$DB/lanes/1/state.md" CHUNK_DONE "$KB"
+t d6-two-done-item 0 "1" -- Q "$DB/events.jsonl" item.merged id=1 pr=42 key=chunk-done:$KB:1
+t d6-two-done-plan 0 "1:merged 1.1:merged 1.2:merged 2:handed_out 2.1:working" -- pst "$DB/plan.json" 1 1.1 1.2 2 2.1
+# a dropped sub-item is final: alone, nothing was delivered and the item stays; with another
+# merged, the item is merged
+SA set "$SLB" status=DROPPED >/dev/null
+LIPOK_HOME="$SE/home" python -I -c "
+import importlib.util, sys; sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location('st', sys.argv[1]); st = importlib.util.module_from_spec(spec); spec.loader.exec_module(st)
+st.set_status('o/r', sys.argv[2], '2.1', 'dropped')" "$(dirname "$PY")/lipok_state.py" "$(basename "$DB")"
+t d6-two-dropped 0 "1:STATE item.merged: 2 stays handed_out (no merged sub-item with a PR)" -- lines line "$DB/lanes/1/state.md" CHUNK_DONE "$KB"
+SA item "$SLB" --chunk K1 --slug pix --item "pix — 2. Renderer pixels" >/dev/null 2>&1
+vpbook "$DB" pix 43
+t d6-two-dropped-merged 0 "0:" -- lines line "$DB/lanes/1/state.md" CHUNK_DONE "$KB"
+t d6-two-dropped-item 0 "1" -- Q "$DB/events.jsonl" item.merged id=2 pr=43 key=chunk-done:$KB:2
+SA set "$SLB" status=MERGED >/dev/null
+# a lane item whose line names none, or both, of the brief's items gets no sub-item and no start
+t d6-two-none 0 "1:STATE item.started: $KB/misc#1 names no item of the plan" -- lines item "$SLB" --chunk K1 --slug misc --item "misc — tidy up"
+t d6-two-none-added 0 "0" -- Q "$DB/events.jsonl" item.added key=item-added:$KB/misc
+SA set "$SLB" status=MERGED >/dev/null
+t d6-two-both 0 "1:STATE item.started: $KB/both#1 names no item of the plan" -- lines item "$SLB" --chunk K1 --slug both --item "both — Parser and Renderer"
+t d6-two-both-added 0 "0" -- Q "$DB/events.jsonl" item.added key=item-added:$KB/both
+# in a brief of several items, a sub-item whose hand-out and start failed is found again by the
+# next run of item, handed out and started; the brief's item is never started in its place
+printf '# P\n## Progress\n- [ ] 1. Alpha\n- [ ] 2. Beta\n' > "$SE/plans/D6C.md"
+DC=$(newtask "$SE/plans/D6C.md" "1. Alpha" "2. Beta"); KC="$(basename "$DC")/L1/K1"
+t d6-orphan 0 "STATE item.handed_out: RuntimeError: emit broken" -- bash -c "SE_FAIL_ID=2.1 SE_FAIL_EV='item.handed_out item.started' LIPOK_HOME='$SE/home' python -I '$SE/stub2/lipok.py' item '$DC/chunks/K1/lane-state.md' --chunk K1 --slug b --item 'b — Beta first' 2>&1 >/dev/null"
+t d6-orphan-out 0 "0" -- Q "$DC/events.jsonl" item.handed_out id=2.1
+t d6-orphan-rerun 0 "0:" -- lines item "$DC/chunks/K1/lane-state.md" --chunk K1 --slug b --item "b — Beta first" --force
+t d6-orphan-out2 0 "1" -- Q "$DC/events.jsonl" item.handed_out id=2.1 chunk=K1 key=chunk:$KC:2.1
+t d6-orphan-started 0 "1" -- Q "$DC/events.jsonl" item.started id=2.1 key=item:$KC/b#1
+t d6-orphan-one 0 "1" -- Q "$DC/events.jsonl" item.added parent=2
+t d6-orphan-parent 0 "0" -- Q "$DC/events.jsonl" item.started id=2
+# a late CHUNK_DONE (a chunk the lane has left, handed out and not done) is refused as before and
+# records nothing
+SA set "$DC/lanes/1/state.md" chunk-status=DONE >/dev/null; SA chunk "$DC/lanes/1/state.md" --chunk K2 >/dev/null 2>&1
+N0=$(grep -c . "$DC/events.jsonl")
+t d6-late 4 "LATE CHUNK_DONE" -- SA line "$DC/lanes/1/state.md" CHUNK_DONE "$KC"
+t d6-late-none 0 "$N0" -- grep -c . "$DC/events.jsonl"
+# an engine refusal (the chunk's hand-out was never recorded) and an engine error: one STATE line,
+# the line's stdout and exit code stand
+printf '# P\n## Progress\n- [ ] 1. Gamma\n' > "$SE/plans/D6R.md"
+SA task-close --repo o/r >/dev/null 2>&1
+DR="$SE/home/projects/o-r/tasks/$(SA task-new --repo o/r --title D6R --plan "$SE/plans/D6R.md" 2>/dev/null | tr -d '\r' | sed -n 's/^TASK \([^ ]*\).*/\1/p')"; KR="$(basename "$DR")/L1/K1"
+SE_FAIL_EV=chunk.handed_out LIPOK_HOME="$SE/home" python -I "$SE/stub2/lipok.py" chunk "$DR/lanes/1/state.md" --chunk K1 >/dev/null 2>&1
+printf 'CHUNK: K1\nITEMS:\n- [ ] 1. Gamma\nAREA: x\n' > "$DR/chunks/K1/brief.md"
+SA item "$DR/chunks/K1/lane-state.md" --chunk K1 --slug g --item "g — gamma" >/dev/null 2>&1
+vpbook "$DR" g 61
+t d6-refused 0 "1:STATE chunk.done: transition: chunk K1 is not handed out" -- lines line "$DR/lanes/1/state.md" CHUNK_DONE "$KR"
+t d6-refused-stdout 0 "LINE CHUNK_DONE" -- sout line "$DR/lanes/1/state.md" CHUNK_DONE "$KR"
+t d6-refused-none 0 "0" -- Q "$DR/events.jsonl" chunk.done
+# (its sub-item is merged, but nothing is merged in a chunk that is not recorded done)
+t d6-refused-sub 0 "1.1:merged 1:handed_out" -- pst "$DR/plan.json" 1.1 1
+t d6-refused-item 0 "0" -- Q "$DR/events.jsonl" item.merged id=1
+t d6-broken 0 "1:STATE chunk.done: RuntimeError: emit broken" -- bash -c "e=\$(SE_FAIL_EV=chunk.done LIPOK_HOME='$SE/home' python -I '$SE/stub2/lipok.py' line '$DR/lanes/1/state.md' CHUNK_DONE 2>&1 >/dev/null | tr -d '\r'); echo \"\$(printf '%s' \"\$e\" | grep -c .):\$e\""
+t d6-broken-rc 0 "LINE CHUNK_DONE" -- bash -c "SE_FAIL_EV=chunk.done LIPOK_HOME='$SE/home' python -I '$SE/stub2/lipok.py' line '$DR/lanes/1/state.md' CHUNK_DONE 2>/dev/null"
+# a Lipok 1.1.0 task (no events.jsonl, no plan.json) is migrated once by CHUNK_DONE, and its
+# migrated sub-items (the chunk's plan.md) merge the brief's item (a line left unticked under a
+# finished one finished with it); the chunk its done.md shows done is not recorded done again
+printf '# P\n## Progress\n- [ ] 1. Delta\n' > "$SE/plans/D6M.md"
+DM=$(newtask "$SE/plans/D6M.md" "1. Delta"); KM="$(basename "$DM")/L1/K1"
+printf '# K1\n## Progress\n- [x] one — first (#51)\n  - [ ] a detail left unticked\n- [x] two — second (#52)\n' > "$DM/chunks/K1/plan.md"
+echo done > "$DM/chunks/K1/done.md"; rm -f "$DM/events.jsonl" "$DM/plan.json"
+t d6-migrate 0 "1:STATE migrated: $(basename "$DM") from its Lipok 1.1.0 files" -- lines line "$DM/lanes/1/state.md" CHUNK_DONE "$KM"
+t d6-migrate-item 0 "1" -- Q "$DM/events.jsonl" item.merged id=1 pr=52 key=chunk-done:$KM:1
+t d6-migrate-done 0 "1 1" -- bash -c "echo \$(python -I '$SE/q.py' '$DM/events.jsonl' chunk.done) \$(python -I '$SE/q.py' '$DM/events.jsonl' chunk.done key=migrate:chunk.done:K1)"
+t d6-migrate-not-again 0 "0:" -- lines line "$DM/lanes/1/state.md" CHUNK_DONE "$KM"
+t d6-migrate-once 0 "1" -- Q "$DM/events.jsonl" plan.imported
+# a brief of several items whose item has the plan's own lines under it: a lane item named by
+# one of them is that line (as in a one-item brief), so the item is merged once both are
+printf '# P\n## Progress\n- [ ] 1. Renderer\n  - [ ] layout grid\n  - [ ] font loading\n- [ ] 2. Docs\n' > "$SE/plans/D6L.md"
+DL=$(newtask "$SE/plans/D6L.md" "1. Renderer" "2. Docs"); KL="$(basename "$DL")/L1/K1"; SLL="$DL/chunks/K1/lane-state.md"
+t d6-lines-grid 0 "0:" -- lines item "$SLL" --chunk K1 --slug grid --item "grid — 1. Renderer: layout grid"
+t d6-lines-grid-id 0 "1" -- Q "$DL/events.jsonl" item.started id=1.1 key=item:$KL/grid#1
+vpbook "$DL" grid 71; SA set "$SLL" status=MERGED >/dev/null
+SA item "$SLL" --chunk K1 --slug font --item "font — 1. Renderer: font loading" >/dev/null 2>&1
+t d6-lines-font-id 0 "1" -- Q "$DL/events.jsonl" item.started id=1.2 key=item:$KL/font#1
+t d6-lines-none-added 0 "0 0" -- bash -c "echo \$(python -I '$SE/q.py' '$DL/events.jsonl' item.added key=item-added:$KL/grid) \$(python -I '$SE/q.py' '$DL/events.jsonl' item.added key=item-added:$KL/font)"
+vpbook "$DL" font 72
+t d6-lines-done 0 "1:STATE item.merged: 2 stays handed_out (no merged sub-item with a PR)" -- lines line "$DL/lanes/1/state.md" CHUNK_DONE "$KL"
+t d6-lines-merged 0 "1:merged 1.1:merged 1.2:merged" -- pst "$DL/plan.json" 1 1.1 1.2
+# a lane item in flight with no sub-item (a 1.1.0 task of a several-item brief, migrated): verify-pr
+# --lane gives it one and starts it, and book merges that sub-item, never the brief's item
+printf '# P\n## Progress\n- [ ] 1. Lexer\n- [ ] 2. Printer\n' > "$SE/plans/D6F.md"
+DF=$(newtask "$SE/plans/D6F.md" "1. Lexer" "2. Printer"); KF="$(basename "$DF")/L1/K1"; SLF="$DF/chunks/K1/lane-state.md"
+SA item "$SLF" --chunk K1 --slug tok --item "tok — 1. Lexer: tokens" >/dev/null 2>&1
+rm -f "$DF/events.jsonl" "$DF/plan.json"
+mkdir -p "$DF/chunks/K1/reports"; okrep "$DF/chunks/K1/reports/tok.md"
+FAKE_GH_CASE=good LIPOK_HOME="$SE/home" $A verify-pr 81 --repo o/r --report "$DF/chunks/K1/reports/tok.md" --lane "$DF/lanes/1/state.md" >/dev/null 2>&1
+t d6-flight-sub 0 "1" -- Q "$DF/events.jsonl" item.added id=1.1 parent=1 key=item-added:$KF/tok
+t d6-flight-started 0 "1" -- Q "$DF/events.jsonl" item.started id=1.1 attempt=1 key=item:$KF/tok#1
+t d6-flight-ready 0 "1" -- Q "$DF/events.jsonl" item.ready id=1.1 pr=81
+FAKE_GH_CASE=merged LIPOK_HOME="$SE/home" $A book "$DF/lanes/1/state.md" 81 --repo o/r >/dev/null 2>&1
+t d6-flight-merged 0 "1.1:merged 1:pending" -- pst "$DF/plan.json" 1.1 1
+SA set "$SLF" status=MERGED >/dev/null
+t d6-flight-next 0 "0:" -- lines item "$SLF" --chunk K1 --slug cmt --item "cmt — 1. Lexer: comments"
+t d6-flight-next-id 0 "1" -- Q "$DF/events.jsonl" item.started id=1.2 key=item:$KF/cmt#1
+# a brief item merged before (a checklist's [x]) is passed over at CHUNK_DONE, with no STATE line
+printf '# P\n## Progress\n- [x] 1. Done before\n- [ ] 2. Now\n' > "$SE/plans/D6X.md"
+DX=$(newtask "$SE/plans/D6X.md" "1. Done before" "2. Now"); KX="$(basename "$DX")/L1/K1"
+SA item "$DX/chunks/K1/lane-state.md" --chunk K1 --slug n --item "n — 2. Now" >/dev/null 2>&1
+vpbook "$DX" n 91
+t d6-final-skip 0 "0:" -- lines line "$DX/lanes/1/state.md" CHUNK_DONE "$KX"
+t d6-final-skip-item 0 "1" -- Q "$DX/events.jsonl" item.merged id=2 pr=91 key=chunk-done:$KX:2
+# a line the chunk holds outside the brief's items (the brief named it when it was handed out, and
+# no longer does) is never a lane item's sub-item, though led by its slug
+printf '# P\n## Progress\n- [ ] 1. Base\n- [ ] 2. x — later work\n' > "$SE/plans/D6O.md"
+DO=$(newtask "$SE/plans/D6O.md" "1. Base" "2. x — later work"); KO="$(basename "$DO")/L1/K1"
+SA item "$DO/chunks/K1/lane-state.md" --chunk K1 --slug first --item "first — 1. Base" >/dev/null 2>&1
+SA set "$DO/chunks/K1/lane-state.md" status=MERGED >/dev/null
+printf 'CHUNK: K1\nITEMS:\n- [ ] 1. Base\nAREA: x\n' > "$DO/chunks/K1/brief.md"
+t d6-outside 0 "0:" -- lines item "$DO/chunks/K1/lane-state.md" --chunk K1 --slug x --item "x — 1. Base: more"
+t d6-outside-id 0 "1" -- Q "$DO/events.jsonl" item.started id=1.2 key=item:$KO/x#1
+# lane items dropped the protocol's way (the lane state's status=DROPPED): the next item drops the
+# old one's sub-item, CHUNK_DONE drops the chunk's last one, and the brief item is merged
+printf '# P\n## Progress\n- [ ] 1. Pi\n' > "$SE/plans/D6P.md"
+DP=$(newtask "$SE/plans/D6P.md" "1. Pi"); KP="$(basename "$DP")/L1/K1"; SLP="$DP/chunks/K1/lane-state.md"
+SA item "$SLP" --chunk K1 --slug a --item "a — first" >/dev/null 2>&1
+vpbook "$DP" a 95; SA set "$SLP" status=MERGED >/dev/null
+SA item "$SLP" --chunk K1 --slug b --item "b — second" >/dev/null 2>&1
+SA set "$SLP" status=DROPPED >/dev/null
+t d6-drop-next 0 "0:" -- lines item "$SLP" --chunk K1 --slug c --item "c — third"
+t d6-drop-next-ev 0 "1" -- Q "$DP/events.jsonl" item.dropped id=1.2 key=drop:$KP/b#1
+SA set "$SLP" status=DROPPED >/dev/null
+t d6-drop-last 0 "0:" -- lines line "$DP/lanes/1/state.md" CHUNK_DONE "$KP"
+t d6-drop-last-ev 0 "1" -- Q "$DP/events.jsonl" item.dropped id=1.3 key=drop:$KP/c#1
+t d6-drop-merged 0 "1:merged 1.1:merged 1.2:dropped 1.3:dropped" -- pst "$DP/plan.json" 1 1.1 1.2 1.3
+# a brief that names an item and its parent: one CHUNK_DONE merges the child, then the parent
+printf '# P\n## Progress\n- [ ] 1. Renderer\n  - [ ] layout grid\n' > "$SE/plans/D6N.md"
+DN=$(newtask "$SE/plans/D6N.md" "1. Renderer" "layout grid"); KN="$(basename "$DN")/L1/K1"
+SA item "$DN/chunks/K1/lane-state.md" --chunk K1 --slug grid --item "grid — layout grid" >/dev/null 2>&1
+vpbook "$DN" grid 97
+t d6-nested 0 "0:" -- lines line "$DN/lanes/1/state.md" CHUNK_DONE "$KN"
+t d6-nested-plan 0 "1:merged 1.1:merged 1.1.1:merged" -- pst "$DN/plan.json" 1 1.1 1.1.1
+t d6-nested-pr 0 "1" -- Q "$DN/events.jsonl" item.merged id=1 pr=97 key=chunk-done:$KN:1
+# the plan's own lines under a merged plan line still count: the brief item stays
+printf '# P\n## Progress\n- [ ] 1. Renderer\n  - [ ] layout\n    - [ ] grid\n    - [ ] fonts\n' > "$SE/plans/D6Q.md"
+DQ=$(newtask "$SE/plans/D6Q.md" "1. Renderer"); KQ="$(basename "$DQ")/L1/K1"
+SA item "$DQ/chunks/K1/lane-state.md" --chunk K1 --slug layout --item "layout — the layout" >/dev/null 2>&1
+vpbook "$DQ" layout 98
+t d6-plan-own 0 "sub-items not finished: 1.1.1, 1.1.2" -- lines line "$DQ/lanes/1/state.md" CHUNK_DONE "$KQ"
+t d6-plan-own-plan 0 "1:handed_out 1.1:merged 1.1.1:pending" -- pst "$DQ/plan.json" 1 1.1 1.1.1
+# a dropped lane item's own line with detail under it: the detail is dropped first, then the line
+printf '# P\n## Progress\n- [ ] 1. Pi\n  - [ ] b — second\n    - [ ] detail\n' > "$SE/plans/D6R.md"
+DD=$(newtask "$SE/plans/D6R.md" "1. Pi"); KD="$(basename "$DD")/L1/K1"; SLD="$DD/chunks/K1/lane-state.md"
+SA item "$SLD" --chunk K1 --slug b --item "b — second" >/dev/null 2>&1
+SA set "$SLD" status=DROPPED >/dev/null
+t d6-drop-detail 0 "0:" -- lines item "$SLD" --chunk K1 --slug c --item "c — third"
+t d6-drop-detail-ev 0 "1" -- Q "$DD/events.jsonl" item.dropped id=1.1.1 key=drop:$KD/b#1:1.1.1
+t d6-drop-detail-plan 0 "1.1:dropped 1.1.1:dropped" -- pst "$DD/plan.json" 1.1 1.1.1
+# only CHUNK_DONE loads the engine: the other lines stay read-only for it
+rm -f "$SE/mark"
+for k in ALIVE PLAN READY MERGED; do SB line "$ST3/lanes/1/state.md" "$k" >/dev/null 2>&1; done
+t d6-lazy-lines 1 "" -- test -e "$SE/mark"
+SB line "$ST3/lanes/1/state.md" CHUNK_DONE >/dev/null 2>&1
+t d6-lazy-chunk-done 0 "loaded" -- cat "$SE/mark"
 # no __pycache__ beside the scripts after a recording command and a hub command
 mkdir -p "$SE/clean"; for f in lipok.py lipok_state.py lipok_hub.py lipok_runner.py; do cp "$(dirname "$PY")/$f" "$SE/clean/$f"; done
 LIPOK_HOME="$SE/home" python -I "$SE/clean/lipok.py" bump "$SLS3" >/dev/null 2>&1
