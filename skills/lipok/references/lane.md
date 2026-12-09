@@ -162,7 +162,7 @@ a `PLAN`, `READY`, `MERGED` or `CHUNK_DONE`), clears `death-turn`, opens the dec
   PR (a new attempt, a `REDIRECT`) also sets `$A set $L pr-status=REDIRECTED`: the PR comes back as
   `READY`, and meanwhile the stall rule and the worker's own PR watch apply again. The watcher
   takes `REDIRECTED` as an answer to the next `READY` of that PR, so a lost second `READY` shows
-  only as `SESSION-QUIET` (the lane's `STALL-QUIET` has usually been sent already and stands). An answer that leaves the PR `READY` as it was →
+  only as `SESSION-QUIET` (the lane's `STALL-QUIET` may have been sent already and stand, or come later). An answer that leaves the PR `READY` as it was →
   `verify-pr … --lane $L` again before calling it ready to merge: CI news that came meanwhile was
   set aside (the CI row below) and is not reported again. `VERIFY FAIL` → as the CI row's.
 - **`PAUSED`** — one chat line with what it stopped.

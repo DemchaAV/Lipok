@@ -198,7 +198,8 @@ that these phrases go to the Manager session (name it), and stop.
      chunk's end (step 7). A `MERGED <key>` whose key is not your lane-state's `key`, or for an item already `MERGED` →
      nothing.
    - A `CLOSED` PR, a failed CI or a `SYNC` after READY comes as a Manager line (`REDIRECT`,
-     `RESUME`, `SYNC`).
+     `RESUME`, `SYNC`). One that puts you back on the PR → first `$A set $LS status=WORKING`, so
+     that `REVIEWED` means again that `READY` was sent (step 4.6 sets it).
    - **`BLOCKED` after READY** (any cause): first `$A set $LS status=BLOCKED`, then `STATUS:
      BLOCKED` in the report with its `KEY` unchanged, then `BLOCKED <key> — <report>` — the
      Manager's watcher reads the files, so a lost line still reaches it. With the answer, set
