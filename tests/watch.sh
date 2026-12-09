@@ -1122,10 +1122,11 @@ PC = '[ "$rc" = 0 ] && echo "$out" | tail -1 | grep -q \' FAIL=0$\''
 lines = text.splitlines()
 pcs = [i for i, l in enumerate(lines) if PC in l and not l.lstrip().startswith("#")]
 assert len(pcs) == len(runs), "pass condition"
+indent = lambda l: len(l) - len(l.lstrip())
 for i in pcs:   # a pass condition with more of its step after it must stop the step itself
+    run = next(l for l in reversed(lines[:i]) if l.strip().startswith("run: |"))
     nxt = next((l for l in lines[i + 1:] if l.strip()), "")
-    ind = len(lines[i]) - len(lines[i].lstrip())
-    if len(nxt) - len(nxt.lstrip()) >= ind:
+    if nxt and indent(nxt) > indent(run):
         assert lines[i].rstrip().endswith("|| exit 1"), lines[i]
 assert "\t" not in text, "a tab in YAML"
 print("OK")
