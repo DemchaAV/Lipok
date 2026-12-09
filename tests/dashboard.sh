@@ -23,8 +23,10 @@
 # --serve (serve.py below drives each server as its own child and kills it by its own handle on
 # every path): bound to 127.0.0.1; the token on every path (403), the Host header (400), GET and
 # HEAD only (405), the headers and the script's hash; the event stream's `changed` after a watched
-# file changes and none for an unwatched one; the idle stop, held off by an open stream; Ctrl-C;
-# and tasks unaffected - the same state commands give byte-identical files and outputs with no
+# file changes and none for an unwatched one, a watcher record coming or going but not its
+# rewrite; the stops: idle (held off by page requests, not by an open stream), lifetime
+# (--max-sec), every task shown closed (Closure), their order on a pinned clock (until), Ctrl-C;
+# the Watchers panel of the Machine section (board-watchers); and tasks unaffected - the same state commands give byte-identical files and outputs with no
 # server, with one running, one killed hard and one stopped, and the server leaves nothing behind.
 # Usage: bash tests/dashboard.sh <path to lipok_dashboard.py> <empty test dir>
 # (on Windows the test dir in drive-letter form, `cygpath -m`: paths the scripts print compare to it)
@@ -80,7 +82,7 @@ cp "$SRC/lipok_hub.py" "$T/nohub/lipok_hub.py"   # the hub without the dashboard
 D=(python -I "$T/a b/lipok_dashboard.py")
 HD=(python -I "$T/a b/lipok_hub.py" dashboard)
 LD=(python -I "$T/a b/lipok.py" hub dashboard)
-USE="USAGE lipok_dashboard.py --html --out FILE [--repo OWNER/NAME] [--task t<n>] | --serve [--idle-min N] [--port-file FILE] [--repo OWNER/NAME] [--task t<n>]"
+USE="USAGE lipok_dashboard.py --html --out FILE [--repo OWNER/NAME] [--task t<n>] | --serve [--idle-min N] [--max-hours N] [--port-file FILE] [--repo OWNER/NAME] [--task t<n>]"
 
 # chk.py <check> <page> [args]: prints "OK" or fails with the reason.
 #   has <page> <text>...     every text is in the page
@@ -151,6 +153,13 @@ t usage-idle-zero 2 "$USE" -- "${D[@]}" --serve --idle-min 0
 t usage-idle-word 2 "$USE" -- "${D[@]}" --serve --idle-min=x
 t usage-idle-neg 2 "$USE" -- "${D[@]}" --serve --idle-sec -1
 t usage-idle-both 2 "$USE" -- "${D[@]}" --serve --idle-min 1 --idle-sec 1
+t usage-max-zero 2 "$USE" -- "${D[@]}" --serve --max-hours 0
+t usage-max-word 2 "$USE" -- "${D[@]}" --serve --max-hours=x
+t usage-max-sec-neg 2 "$USE" -- "${D[@]}" --serve --max-sec -1
+t usage-max-both 2 "$USE" -- "${D[@]}" --serve --max-hours 1 --max-sec 1
+t usage-max-both-said 0 "USAGE --max-hours and --max-sec exclude each other" -- sh -c '"$@" | head -1' _ "${D[@]}" --serve --max-hours 1 --max-sec 1
+t usage-html-max 2 "$USE" -- "${D[@]}" --html --out "$T/out/x.html" --max-hours 5
+t usage-html-max-said 0 "USAGE --max-sec goes with --serve" -- sh -c '"$@" | head -1' _ "${D[@]}" --html --out "$T/out/x.html" --max-sec 5
 t usage-port-empty 2 "$USE" -- "${D[@]}" --serve --port-file=
 t usage-html-only 2 "$USE" -- "${D[@]}" --html
 t usage-out-only 2 "$USE" -- "${D[@]}" --out "$T/out/x.html"
@@ -586,7 +595,8 @@ def fixture(home):
     w = {"schema": 1, "pid_space": watch.pid_space(), "session": "local_m9", "project": "b/oard", "task": "t9",
          "lanes": ["1"], "started": ts(H), "last_tick": ts(20), "every_s": 30, "hours": 12, "seq": 3,
          "took_over": [], "rss_bytes": 20 * 1024 ** 2, "rss_peak_bytes": 21 * 1024 ** 2, "cpu_s": 1.5}
-    write(f"{home}/watchers/w-live.json", dict(w, id="w-live", pid=ME["pid"], pid_start=ME["pid_start"]))
+    write(f"{home}/watchers/w-live.json", dict(w, id="w-live", pid=ME["pid"], pid_start=ME["pid_start"],
+                                              counters={"ticks": 9, "batches": 2}))
     write(f"{home}/watchers/w-dead.json", dict(w, id="w-dead", pid=ME["pid"], pid_start=ME["pid_start"] + 1, rss_bytes=10 ** 9))
     # the hub: a docker job and a wsl job running, a reservation, a waiter
     job = {"schema": 1, "repo": "b/oard", "job_name": "gate", "class": "build-gate", "started": ts(60),
@@ -695,6 +705,74 @@ elif check == "machine":
     du = shutil.disk_usage(home)
     assert f["disk"]["total"] == du.total and abs(f["disk"]["free"] - du.free) < 1 << 30, f["disk"]
 
+elif check == "watchers":   # the Watchers panel: every record, only what it carries
+    w = rec["machine"]["watchers"]
+    rows = [(x["id"], x["project"], x["task"], x["session"], x["state"], x["started"], x["last_tick"],
+             x["age"], x["rss_bytes"], x["cpu_s"], x["notified"], x["seq"]) for x in w["rows"]]
+    assert w["total"] == 2 and rows == [
+        ("w-dead", "b/oard", "t9", "local_m9", "dead", ts(H), ts(20), 20, 10 ** 9, 1.5, None, 3),
+        ("w-live", "b/oard", "t9", "local_m9", "live", ts(H), ts(20), 20, 20 * 1024 ** 2, 1.5, 2, 3)], rows
+    page = m.page(rec)
+    mach, comp = page.index('<h2 id="machine">'), page.index('<h2 id="completed">')
+    at = page.index('<h3 id="watchers">Watchers</h3>')
+    assert mach < at < comp and at < page.index('<details class="tech" id="machine-tech">'), (mach, at, comp)
+    for s in ('<th>watcher</th><th>task</th><th>session</th><th>state</th><th>started</th><th>last tick</th>'
+              '<th>RSS</th><th>CPU</th><th>notifications (this run)</th><th>next seq</th>',
+              '<tr><td>w-dead</td><td>b/oard t9</td><td>local_m9</td><td class="bad">dead</td><td>%s</td>'
+              '<td>%s (20s ago)</td><td>953.7 MB</td><td>1.5 s</td><td>Not available</td><td>3</td></tr>' % (ts(H), ts(20)),
+              '<tr><td>w-live</td><td>b/oard t9</td><td>local_m9</td><td class="ok">live</td><td>%s</td>'
+              '<td>%s (20s ago)</td><td>20.0 MB</td><td>1.5 s</td><td>2</td><td>3</td></tr>' % (ts(H), ts(20))):
+        assert s in page, "missing: " + s
+    # --repo and --task: only their tasks' watchers
+    assert m.build(home, NOW, repo="b/oard", task="t9")["machine"]["watchers"]["total"] == 2
+    for kw in ({"repo": "x/y"}, {"task": "t8"}):
+        r = m.build(home, NOW, **kw)
+        assert r["machine"]["watchers"] == {"rows": [], "total": 0}, (kw, r["machine"]["watchers"])
+        assert '<h3 id="watchers">Watchers</h3>\n<p class="nodata">no watcher in the registry</p>' in m.page(r)
+    # no registry that can be judged: Not available with the reason
+    real = m.can_judge
+    m.can_judge = lambda: False
+    try:
+        r = m.build(home, NOW)
+    finally:
+        m.can_judge = real
+    assert r["machine"]["watchers"] == {"rows": None, "why": "judging a watcher by its identity would start ps on this system"}
+    assert '<h3 id="watchers">Watchers</h3>\n<p class="nodata">Not available (judging a watcher' in m.page(r)
+    # a panel that fails is a note, never a failed page
+    real = m.watchers_panel
+    def broken(*a):
+        raise KeyError("odd")
+    m.watchers_panel = broken
+    try:
+        r = m.build(home, NOW)
+    finally:
+        m.watchers_panel = real
+    assert r["machine"]["watchers"] == {"rows": None, "why": "cannot be read (KeyError)"}
+    assert any("the watcher records cannot be shown: KeyError" in n for n in r["notes"]), r["notes"]
+    # capped at ROWS, the rest counted; another pid space is unknown, a broken file broken
+    many = os.path.join(ROOT, "many")
+    shutil.rmtree(many, ignore_errors=True)
+    os.makedirs(many + "/projects")
+    for i in range(m.ROWS + 5):
+        write(f"{many}/watchers/w-{i:03d}.json", {"id": f"w-{i:03d}", "pid": 1, "pid_start": 1, "pid_space": "elsewhere",
+                                                  "project": "o/r", "task": "t1"})
+    write(f"{many}/watchers/w-zzz.json", "{torn")
+    r = m.build(many, NOW)
+    w = r["machine"]["watchers"]
+    assert len(w["rows"]) == m.ROWS and w["total"] == m.ROWS + 6, (len(w["rows"]), w["total"])
+    assert {x["state"] for x in w["rows"]} == {"unknown"}
+    assert "%d of %d watchers shown" % (m.ROWS, m.ROWS + 6) in m.page(r)
+    r = m.build(many, NOW, task="t1")   # the broken one names no task: left out with --task
+    assert r["machine"]["watchers"]["total"] == m.ROWS + 5
+    shutil.rmtree(many + "/watchers")
+    write(f"{many}/watchers/w-zzz.json", "{torn")
+    w = m.build(many, NOW)["machine"]["watchers"]
+    got = [(x["id"], x["state"], x["project"], x["last_tick"], x["rss_bytes"], x["notified"]) for x in w["rows"]]
+    assert got == [("w-zzz", "broken", None, None, None, None)], got
+    na6 = "<td>Not available</td>" * 6   # started, last tick, RSS, CPU, notifications, next seq
+    assert ('<tr><td>w-zzz</td><td>Not available</td><td>Not available</td><td class="warn">broken</td>'
+            + na6 + "</tr>") in m.render(many, NOW)
+
 elif check == "summary":
     assert rec["summary"] == {"tasks_running": 9, "agents_working": 8, "prs_in_progress": 3,
                               "ready_to_merge": 2, "need_you": 12}, rec["summary"]
@@ -763,6 +841,10 @@ elif check == "odd":   # records of the wrong shapes: counted out or Unknown, ne
     assert r["machine"]["figures"]["builds"]["running"] == 4, r["machine"]["figures"]["builds"]
     assert [c["pr"] for c in t["t11"]["chips"]] == [None, None], t["t11"]["chips"]
     assert page.startswith("<!doctype html>")
+    odd = [x for x in r["machine"]["watchers"]["rows"] if x["id"] in ("w-odd", "w-odd2")]
+    assert len(odd) == 2 and all(x["project"] is x["task"] is x["rss_bytes"] is x["cpu_s"] is x["seq"] is None
+                                 for x in odd), odd
+    assert '<tr><td>w-odd</td><td>Not available</td><td>Not available</td><td class="warn">broken</td>' in page
 
 elif check == "deterministic":
     a, b = m.build(home, NOW), m.build(home, NOW)
@@ -838,7 +920,7 @@ else:
 print("OK")
 PYEOF
 mkdir -p "$T/board"
-for c in states needs now progress old-progress who machine summary unknown odd deterministic page; do
+for c in states needs now progress old-progress who machine watchers summary unknown odd deterministic page; do
   t "board-$c" 0 "OK" -- python -I "$T/board.py" "$c" "$T/a b/lipok_dashboard.py" "$T/board"
 done
 t board-anchors 0 "OK" -- "${C[@]}" anchors "$T/board/board.html"
@@ -1432,20 +1514,35 @@ try:
         assert {x for x in new if not x.startswith("file projects/acme-widgets/tasks/t1/events.jsonl")} == made, sorted(new)
         print("sse: changed after %s s" % ", ".join("%.1f" % x for x in took), file=sys.stderr)
 
-    elif check == "idle":
+    elif check == "idle":   # page requests hold the idle stop off; a tab that only holds its stream does not
         p, url, port, tok = start(HOME, "--idle-sec", "2")
         s = Stream(port, tok)
-        time.sleep(4.5)
-        assert p.poll() is None, "stopped with a stream open: " + finish(p, kill=False)
-        s.close()
-        t0 = time.monotonic()
+        end = time.monotonic() + 3.5
+        while time.monotonic() < end:   # a request every 0.5 s: never 2 s without one
+            assert req(port, "GET", "/?t=" + tok)[0] == 200
+            time.sleep(0.5)
+        assert p.poll() is None, "stopped while pages were requested: " + finish(p, kill=False)
+        t0 = time.monotonic()   # from here only the stream stays open
         try:
             p.wait(WAIT)
         except subprocess.TimeoutExpired:
-            raise AssertionError("not stopped %ds after the last client" % WAIT)
+            raise AssertionError("an open stream alone held the server %ds" % WAIT)
+        held = time.monotonic() - t0
+        assert 1.0 < held < 10, held
         out = finish(p, kill=False)
         lines = out.strip().split("\n")
         assert p.returncode == 0 and lines == ["DASHBOARD SERVE " + url, "DASHBOARD STOPPED idle"], (p.returncode, out)
+        s.s.settimeout(5)   # the stop ends the stream too
+        try:
+            while s.s.recv(65536):
+                pass
+            ended = True
+        except socket.timeout:
+            ended = False
+        except OSError:   # reset: ended as well
+            ended = True
+        assert ended, "the stream stays open after the stop"
+        s.close()
         assert refused(port), "still answers after the stop"
         assert not os.path.exists(last_pf), "the port file stays after the stop"
         p2, url2, port2, tok2 = start(HOME, "--idle-sec", "1")   # no client at all
@@ -1454,7 +1551,202 @@ try:
         out2 = finish(p2, kill=False)
         assert p2.returncode == 0 and out2.strip().split("\n")[-1] == "DASHBOARD STOPPED idle", out2
         assert time.monotonic() - t1_ < 10 and tok2 != tok
-        print("idle: stopped %.1fs after its last client" % (time.monotonic() - t0), file=sys.stderr)
+        print("idle: stopped %.1fs after its last page request, its stream open" % held, file=sys.stderr)
+
+    elif check == "lifetime":   # --max-sec stops it however busy it is
+        p, url, port, tok = start(HOME, "--max-sec", "2")
+        t0 = time.monotonic()
+        s = Stream(port, tok)
+        while p.poll() is None and time.monotonic() - t0 < WAIT:
+            try:
+                req(port, "GET", "/?t=" + tok)
+            except OSError:   # the stop came between the poll and the request
+                break
+            time.sleep(0.2)
+        p.wait(WAIT)
+        took = time.monotonic() - t0
+        s.close()
+        out = finish(p, kill=False)
+        lines = out.strip().split("\n")
+        assert p.returncode == 0 and lines == ["DASHBOARD SERVE " + url, "DASHBOARD STOPPED lifetime"], (p.returncode, out)
+        assert 1.5 < took < 10, took
+        assert refused(port) and not os.path.exists(last_pf)
+        m = load()   # the defaults: 12 hours and 30 minutes
+        assert m.MAX_HOURS == 12 and m.parse(["--serve"])["--max-hours"] is None
+        assert m.parse(["--serve", "--max-hours", "2"])["--max-hours"] == 2
+        assert m.parse(["--serve", "--max-sec=5"])["--max-sec"] == 5
+        assert m.serve.__defaults__ == (12 * 3600,), m.serve.__defaults__
+        seen = []
+        m.serve = lambda *a: seen.append(a) or 0
+        os.environ["LIPOK_HOME"] = HOME
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert m.main(["d", "--serve"]) == 0 and m.main(["d", "--serve", "--max-hours", "3", "--idle-min", "2"]) == 0
+            assert m.main(["d", "--serve", "--max-sec", "7", "--idle-sec", "4"]) == 0
+        assert [(a[4], a[6]) for a in seen] == [(1800, 43200), (120, 10800), (4, 7)], [(a[4], a[6]) for a in seen]
+
+    elif check == "closed":   # every task the page shows closed: it stops by itself
+        t1 = os.path.join(HOME, "projects", "acme-widgets", "tasks", "t1")
+        t2 = os.path.join(HOME, "projects", "acme-widgets", "tasks", "t2")
+        os.makedirs(t2)
+        tj = lambda d, status: open(os.path.join(d, "task.json"), "w", encoding="utf-8").write(json.dumps({"title": "x", "status": status}))
+        tj(t2, "active")
+        # --task t1: closing t1 stops it, t2 open or not
+        p, url, port, tok = start(HOME, "--task", "t1", "--idle-sec", "60")
+        time.sleep(0.5)
+        assert p.poll() is None
+        t0 = time.monotonic()
+        tj(t1, "closed")
+        p.wait(WAIT)
+        took = time.monotonic() - t0
+        out = finish(p, kill=False)
+        assert p.returncode == 0 and out.strip().split("\n") == ["DASHBOARD SERVE " + url, "DASHBOARD STOPPED closed"], out
+        assert took < 10 and refused(port) and not os.path.exists(last_pf), took
+        # every task: t1 closed already, t2 open - it runs; t2 closed - it stops
+        p, url, port, tok = start(HOME, "--idle-sec", "60")
+        time.sleep(3)   # past a look at the tasks
+        assert p.poll() is None, "stopped with t2 open: " + finish(p, kill=False)
+        assert req(port, "GET", "/?t=" + tok)[0] == 200
+        tj(t2, "closed")
+        p.wait(WAIT)
+        out = finish(p, kill=False)
+        assert out.strip().split("\n")[-1] == "DASHBOARD STOPPED closed", out
+        # every task closed from the start: the page stays up (the idle stop ends it)
+        p, url, port, tok = start(HOME, "--idle-sec", "6")
+        time.sleep(3)
+        assert p.poll() is None, "a page of closed tasks stopped at once: " + finish(p, kill=False)
+        p.wait(WAIT)
+        out = finish(p, kill=False)
+        assert out.strip().split("\n")[-1] == "DASHBOARD STOPPED idle", out
+
+    elif check == "closure":   # Closure, in this process: what counts, and each task.json read once per change
+        m = load()
+        h = os.path.join(WORK, "closure-home")
+        shutil.rmtree(h, ignore_errors=True)
+        def tj(folder, tid, data):
+            d = os.path.join(h, "projects", folder, "tasks", tid)
+            os.makedirs(d, exist_ok=True)
+            if data is not None:
+                open(os.path.join(d, "task.json"), "w", encoding="utf-8").write(data if isinstance(data, str) else json.dumps(data))
+        assert m.Closure(h).look() is False   # no home at all
+        os.makedirs(os.path.join(h, "projects"))
+        assert m.Closure(h).look() is False   # no task: nothing to close
+        tj("a-b", "t1", {"status": "closed"})
+        tj("a-b", "t2", None)                  # no task.json: open
+        tj("c-d", "t1", "{not json")           # unreadable: open
+        os.makedirs(os.path.join(h, "projects", "a-b", "tasks", "notes"))   # not a task
+        reads = []
+        real = m.read_json
+        m.read_json = lambda p: reads.append(os.path.basename(os.path.dirname(p))) or real(p)
+        c = m.Closure(h)
+        assert c.look() is False and c.seen_open
+        assert sorted(reads) == ["t1", "t1"], reads   # a-b t1 and c-d t1; t2 has none
+        reads.clear()
+        assert c.look() is False and reads == [], reads   # nothing changed: nothing read
+        tj("c-d", "t1", {"status": "closed"})
+        assert c.look() is False and reads == ["t1"], reads   # t2 still has no task.json
+        tj("a-b", "t2", {"status": "closed "})          # not the word: open
+        assert c.look() is False
+        tj("a-b", "t2", {"status": "closed"})
+        assert c.look() is True
+        # filtered: --repo and --task see only their tasks
+        tj("a-b", "t3", {"status": "active"})
+        assert m.Closure(h, repo="c/d").look() is False   # c-d all closed from its first look
+        cd = m.Closure(h, repo="c/d")
+        cd.seen_open = True
+        assert cd.look() is True
+        t3 = m.Closure(h, repo="a/b", task="t3")
+        assert t3.look() is False and t3.seen_open
+        tj("a-b", "t3", {"status": "closed"})
+        assert t3.look() is True
+        tj("a-b", "t2", {"status": "active"})            # another task open: not t3's page's business
+        assert t3.look() is True
+        assert m.Closure(h, task="t9").look() is False    # a task that is not there: nothing to close
+        # a tasks/ folder that cannot be listed: its tasks are not known closed - the look raises
+        # (until() counts it as not closed), never True over the other project's closed tasks
+        both = m.Closure(h)
+        assert both.look() is False and both.seen_open   # a-b t2 open; everything else closed
+        real_ls = m.os.listdir
+        def denied(p):
+            if os.path.normcase(str(p)).endswith(os.path.normcase(os.path.join("a-b", "tasks"))):
+                raise PermissionError("denied")
+            return real_ls(p)
+        m.os.listdir = denied
+        try:
+            try:
+                both.look()
+                raise AssertionError("a tasks/ folder that cannot be listed passed as closed")
+            except PermissionError:
+                pass
+        finally:
+            m.os.listdir = real_ls
+        m.read_json = real
+
+    elif check == "until":   # the stop rule on a pinned clock: no real wait
+        m = load()
+        class Clock:
+            def __init__(self):
+                self.t = 1000.0
+            def monotonic(self):
+                return self.t
+            def sleep(self, secs):
+                self.t += secs
+                assert self.t < 1000 + 3600, "until() never returned"   # a broken stop fails, never hangs
+            def __getattr__(self, k):
+                return getattr(time, k)
+        class Srv:
+            def __init__(self, idle_at):
+                self.idle_at = idle_at
+            def idle_for(self):
+                return max(0.0, clock.t - self.idle_at)
+        class Cl:
+            def __init__(self, at=None):
+                self.at, self.looks = at, []
+            def look(self):
+                self.looks.append(clock.t)
+                return self.at is not None and clock.t >= self.at
+        real = m.time
+        clock = m.time = Clock()
+        try:
+            c = Cl()
+            assert m.until(Srv(10 ** 9), c, 60, 30) == "lifetime" and clock.t - 1000 == 30, clock.t
+            gaps = {round(b - a, 6) for a, b in zip(c.looks, c.looks[1:])}
+            assert c.looks[0] == 1000 and gaps == {m.CLOSED_SEC}, (c.looks[:3], gaps)
+            clock.t = 1000.0
+            assert m.until(Srv(1000.0), Cl(), 5, 30) == "idle" and clock.t - 1000 == 5, clock.t
+            clock.t = 1000.0
+            assert m.until(Srv(1000.0), Cl(1003.0), 60, 30) == "closed" and clock.t - 1000 == 4, clock.t
+            clock.t = 1000.0   # due together: lifetime first, then closed, then idle
+            assert m.until(Srv(990.0), Cl(1000.0), 5, 0) == "lifetime"
+            clock.t = 1000.0
+            assert m.until(Srv(990.0), Cl(1000.0), 5, 30) == "closed"
+            class Bad(Cl):   # a look that fails (a task folder that cannot be read): not closed
+                def look(self):
+                    self.looks.append(clock.t)
+                    raise PermissionError("denied")
+            clock.t, b = 1000.0, Bad()
+            assert m.until(Srv(10 ** 9), b, 60, 10) == "lifetime" and len(b.looks) == 5, b.looks
+        finally:
+            m.time = real
+
+    elif check == "registry":   # the serve watcher sees a watcher come and go, not its record's rewrite
+        m = load()
+        h = os.path.join(WORK, "registry-home")
+        shutil.rmtree(h, ignore_errors=True)
+        os.makedirs(os.path.join(h, "projects"))
+        w = m.Watcher(h)
+        assert w.poll() is False   # the first poll only looks
+        os.makedirs(os.path.join(h, "watchers"))
+        rec = os.path.join(h, "watchers", "w-1.json")
+        open(rec, "w").write('{"id": "w-1"}')
+        assert w.poll() is True, "a new watcher record not seen"
+        open(rec, "w").write('{"id": "w-1", "last_tick": "later", "rss_bytes": 12345}')
+        os.utime(rec, (time.time() + 5, time.time() + 5))
+        assert w.poll() is False, "a record's rewrite reloads the page"
+        open(os.path.join(h, "watchers", "registry.lock"), "w").write("x")
+        open(os.path.join(h, "watchers", "o-r.t1.s.cursor"), "w").write("{}")
+        assert w.poll() is False, "the lock or a cursor reloads the page"
+        os.remove(rec)
+        assert w.poll() is True, "a watcher gone not seen"
 
     elif check == "interrupt":
         m = load()
@@ -1803,6 +2095,12 @@ t serve-token 0 "OK" -- "${SV[@]}" token "$SD" "$SH/home" "$SH/work"
 t serve-host 0 "OK" -- "${SV[@]}" host "$SD" "$SH/home" "$SH/work"
 t serve-method 0 "OK" -- "${SV[@]}" method "$SD" "$SH/home" "$SH/work"
 t serve-idle 0 "OK" -- "${SV[@]}" idle "$SD" "$SH/home" "$SH/work"
+t serve-lifetime 0 "OK" -- "${SV[@]}" lifetime "$SD" "$SH/home" "$SH/work"
+mkdir -p "$SH/closed"; cp -R "$FX" "$SH/closed/home"
+t serve-closed 0 "OK" -- "${SV[@]}" closed "$SD" "$SH/closed/home" "$SH/work"
+t serve-closure 0 "OK" -- "${SV[@]}" closure "$SD" "$SH/home" "$SH/work"
+t serve-until 0 "OK" -- "${SV[@]}" until "$SD" "$SH/home" "$SH/work"
+t serve-registry 0 "OK" -- "${SV[@]}" registry "$SD" "$SH/home" "$SH/work"
 t serve-interrupt 0 "OK" -- "${SV[@]}" interrupt "$SD" "$SH/home" "$SH/work"
 t serve-via-hub 0 "OK" -- "${SV[@]}" via-hub "$SD" "$SH/home" "$SH/work"
 t serve-home-unchanged 0 "" -- test "$before" = "$(snap "$SH/home")"
