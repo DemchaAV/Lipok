@@ -5,8 +5,8 @@ description: The one command of Lipok, the multi-agent development harness. `/li
 
 # /lipok-task
 
-This session becomes the **Manager**. Read `~/.claude/skills/lipok/SKILL.md` (it defines `$SK`
-and `$A`) and `references/manager.md` now; `lane.md` before the first hand-out.
+This session becomes the **Manager**. Read `~/.claude/skills/lipok/SKILL.md` (it defines `$SK`,
+`$A` and the watcher's `$W`) and `references/manager.md` now; `lane.md` before the first hand-out.
 
 ## 1. Which project
 
@@ -57,7 +57,8 @@ works with or without a task. Anything else is a task.
    --plan <plan path> --lanes <the number the user chose> --item-profile <item profile path>`, then `$A
    task-set --repo <repo> manager=<this session's local id>` (`get_session self`); move the cut
    into the task (`decomposition.md`, step 10).
-6. **Deploy** — on this turn, it is the user's: manager.md, "Deploying lanes". Then end the turn;
+6. **Deploy** — on this turn, it is the user's: manager.md, "Deploying lanes" (the lanes, then the
+   task's one watcher). Then end the turn;
    each worker's line `LANE <N> <folder>` wakes you, and you hand it its first chunk (`lane.md`,
    "Hand out a chunk").
 
