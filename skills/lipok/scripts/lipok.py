@@ -689,10 +689,12 @@ def sub_item(log, chunk, slug, ids):
 
 def item_id(log, chunk, slug, line):
     """The plan id of the lane item `slug` of chunk `chunk` (its line `line`), never guessed:
-    its sub-item (sub_item); else, of the items the brief names, the one whose title stands
-    whole in the item's line; else the brief's only item (the chunk is that item). None when
-    none of these gives exactly one. Neither set changes when the brief's items are handed out,
-    so item and bump give one item the same id."""
+    its sub-item (sub_item); else, when the brief names several items, the one whose title
+    stands whole in the item's line. When the brief names one item, the lane item is only ever
+    its sub-item (item and bump add it, record_sub_item): the brief's item itself is never
+    taken, or its first merged PR would finish it. None when no rule gives exactly one. Neither
+    set changes when the brief's items are handed out, so item, bump, verify-pr and book give
+    one lane item the same id."""
     plan = log.plan()
     if plan is None:
         return None
@@ -700,12 +702,12 @@ def item_id(log, chunk, slug, line):
     sub = sub_item(log, chunk, slug, ids)
     if sub is not None:
         return sub["id"]
+    if len(ids) == 1:
+        return None
     titles = {e["id"]: e["title"] for e in plan_entries(plan)}
     named = [i for i in ids if titles.get(i) and re.search(
         r"(?<!\w)" + re.escape(titles[i]) + r"(?!\w)", line or "")]
-    if len(named) == 1:
-        return named[0]
-    return ids[0] if len(ids) == 1 else None
+    return named[0] if len(named) == 1 else None
 
 
 def record_handout(log, chunk, lane, owner, ckey):
@@ -735,15 +737,25 @@ def record(log, what, fn, *args):
 
 
 def record_item_started(log, f):
-    """item.started for the lane item `f` (a lane-state.md's fields) at its attempt, key
-    item:<item key>; one STATE line when no plan item is that item."""
+    """The lane item's sub-item when its chunk's brief names one item (record_sub_item), then
+    item.started for the lane item `f` (a lane-state.md's fields) at its attempt, key
+    item:<item key>; one STATE line when no plan item is that item. A brief that cannot be read
+    is item.started's one STATE line; a sub-item that cannot be recorded is one `STATE
+    item.added` line, and nothing is started in its place."""
+    owner = lane_worker(log.tdir, f["lane"])
+    brief_ids(log, f["chunk"])
+    try:
+        record_sub_item(log, f, f"{f['task']}/L{f['lane']}/{f['chunk']}", owner)
+    except Exception as e:
+        state_warn("item.added", e)
+        return
     iid = item_id(log, f["chunk"], f["slug"], f.get("item", ""))
     if iid is None:
         if plan_items(log):   # a plan with no items (none was given) has nothing to name
             state_warn("item.started", f"{f['key']} names no item of the plan")
         return
     log.emit("item.started", f"item:{f['key']}", id=iid, attempt=int(f["attempt"]),
-             chunk=f["chunk"], lane=f["lane"], owner=lane_worker(log.tdir, f["lane"]))
+             chunk=f["chunk"], lane=f["lane"], owner=owner)
 
 
 def cmd_root(args):
@@ -984,12 +996,10 @@ def cmd_item(args):
 
 def record_item(log, f):
     """The chunk's hand-out, when `chunk` ran before its brief was written (the same keys:
-    recorded once), the lane item's sub-item (record_sub_item), then item.started at attempt 1.
-    A sub-item that cannot be recorded is a STATE line of its own; item.started still runs."""
+    recorded once), then item.started at attempt 1 (record_item_started, with the lane item's
+    sub-item)."""
     ckey = f"{f['task']}/L{f['lane']}/{f['chunk']}"
-    owner = lane_worker(log.tdir, f["lane"])
-    record_handout(log, f["chunk"], f["lane"], owner, ckey)
-    record(log, "item.added", record_sub_item, f, ckey, owner)
+    record_handout(log, f["chunk"], f["lane"], lane_worker(log.tdir, f["lane"]), ckey)
     record_item_started(log, f)
 
 

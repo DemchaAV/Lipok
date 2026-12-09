@@ -1261,7 +1261,10 @@ SA item "$SLS3" --chunk K1 --slug only --item "only" >/dev/null 2>&1
 SA set "$SLS3" attempt=5 >/dev/null
 rm -f "$ST3/events.jsonl" "$ST3/plan.json"
 SA bump "$SLS3" >/dev/null 2>&1
-t se-attempt-lane 0 "1" -- Q "$ST3/events.jsonl" item.started id=1 attempt=6 migrated=None
+t se-attempt-lane 0 "1" -- Q "$ST3/events.jsonl" item.started id=1.1 attempt=6 migrated=None
+# (the brief names one item, and the migration found no sub-item for the lane item: bump adds it)
+t se-attempt-lane-sub 0 "1" -- Q "$ST3/events.jsonl" item.added id=1.1 parent=1 key=item-added:t3/L1/K1/only
+t se-attempt-lane-parent 0 "0" -- Q "$ST3/events.jsonl" item.started id=1
 # titles that share the slug's word: item and bump give the lane item one id (the one its line names)
 printf '# P\n## Progress\n- [ ] 1. Add cache layer\n- [ ] 2. cache invalidation\n' > "$SE/plans/CACHE.md"
 SA task-close --repo o/r >/dev/null 2>&1
@@ -1376,12 +1379,22 @@ t se-sub-orphan-rerun 0 "KEY t6/L1/K2/x#1" -- SA item "$SLS6" --chunk K2 --slug 
 t se-sub-orphan-out2 0 "1" -- Q "$ST6/events.jsonl" item.handed_out id=2.1 chunk=K2 key=chunk:t6/L1/K2:2.1
 t se-sub-orphan-started 0 "1" -- Q "$ST6/events.jsonl" item.started id=2.1 key=item:t6/L1/K2/x#1
 t se-sub-orphan-parent 0 "0" -- Q "$ST6/events.jsonl" item.started id=2
-# an add that fails is a STATE line of its own, and item.started is still recorded
+# an add that fails is a STATE line of its own; the brief's one item is never started in its place
+# (its first merged PR would finish it), and the next bump adds the sub-item and starts it
 SA set "$SLS6" status=MERGED >/dev/null; SA set "$ST6/lanes/1/state.md" chunk-status=DONE >/dev/null
 SA chunk "$ST6/lanes/1/state.md" --chunk K3 >/dev/null 2>&1
 printf 'CHUNK: K3\nITEMS:\n- [ ] 1. One\nAREA: x\n' > "$ST6/chunks/K3/brief.md"
 t se-sub-add-fails 0 "STATE item.added: RuntimeError: add broken" -- bash -c "SE_FAIL_ADD=1 LIPOK_HOME='$SE/home' python -I '$SE/stub2/lipok.py' item '$ST6/chunks/K3/lane-state.md' --chunk K3 --slug y --item 'y first' 2>&1 >/dev/null"
-t se-sub-add-fails-started 0 "1" -- Q "$ST6/events.jsonl" item.started id=1 key=item:t6/L1/K3/y#1
+t se-sub-add-fails-started 0 "0" -- Q "$ST6/events.jsonl" item.started id=1
+# verify-pr on a lane item with no sub-item: pr.verified (history), no item.ready on the brief's item
+mkdir -p "$ST6/chunks/K3/reports"
+printf 'STATUS: REVIEWED\nHEAD: abc1234\nTESTS: run 3, failed 0\nSABOTAGES: caught 1 of 1\nREVIEW: rounds 1, open majors 0\nBOTS: answered 0 of 0\nGATE: %s\n---\nu\n---\nPLAN-NOTE: n\n' "$G" > "$ST6/chunks/K3/reports/y.md"
+t se-sub-none-verify 0 "VERIFY OK 21" -- env FAKE_GH_CASE=good LIPOK_HOME="$SE/home" $A verify-pr 21 --repo o/r --report "$ST6/chunks/K3/reports/y.md" --lane "$ST6/lanes/1/state.md"
+t se-sub-none-verified 0 "1" -- Q "$ST6/events.jsonl" pr.verified pr=21 id=None
+t se-sub-none-ready 0 "0" -- Q "$ST6/events.jsonl" item.ready
+t se-sub-add-fails-bump 0 "KEY t6/L1/K3/y#2" -- SA bump "$ST6/chunks/K3/lane-state.md"
+t se-sub-add-fails-sub 0 "1" -- Q "$ST6/events.jsonl" item.added id=1.1 parent=1 key=item-added:t6/L1/K3/y
+t se-sub-add-fails-sub-started 0 "1" -- Q "$ST6/events.jsonl" item.started id=1.1 attempt=2 key=item:t6/L1/K3/y#2
 # no __pycache__ beside the scripts after a recording command and a hub command
 mkdir -p "$SE/clean"; for f in lipok.py lipok_state.py lipok_hub.py lipok_runner.py; do cp "$(dirname "$PY")/$f" "$SE/clean/$f"; done
 LIPOK_HOME="$SE/home" python -I "$SE/clean/lipok.py" bump "$SLS3" >/dev/null 2>&1
@@ -1390,7 +1403,7 @@ t se-clean-recorded 0 "1" -- Q "$ST3/events.jsonl" item.started key=item:t3/L1/K
 t se-no-pycache 1 "" -- test -e "$SE/clean/__pycache__"
 # one lock implementation: lipok.py locks and writes task.json with lipok_state.py's functions
 t se-one-lock 0 "ONE LOCK" -- python -I -c "
-import importlib.util, os, sys
+import importlib.util, os, sys; sys.dont_write_bytecode = True   # no __pycache__ beside the script
 spec = importlib.util.spec_from_file_location('lipok', sys.argv[1]); L = importlib.util.module_from_spec(spec); spec.loader.exec_module(L)
 st = L.load_state(); calls = []
 real_lock, real_write = st.file_lock, st.write_atomic
