@@ -1450,6 +1450,19 @@ SA chunk "$ST9/lanes/1/state.md" --chunk K1 >/dev/null 2>&1
 printf 'CHUNK: K1\nITEMS:\n- [ ] 1. Docs\n- [ ] 2. API endpoints\nAREA: x\n' > "$ST9/chunks/K1/brief.md"
 t se-sib 0 "0:" -- lines item "$ST9/chunks/K1/lane-state.md" --chunk K1 --slug api --item "api — API endpoints"
 t se-sib-id 0 "1" -- Q "$ST9/events.jsonl" item.started id=2 key=item:$(basename "$ST9")/L1/K1/api#1
+# a line another lane item started (and dropped) is that item's: a slug it names gets its own sub-item
+printf '# P\n## Progress\n- [ ] 1. Renderer\n  - [ ] layout grid\n  - [ ] font loading\n' > "$SE/plans/TAKEN.md"
+SA task-close --repo o/r >/dev/null 2>&1
+ST11="$SE/home/projects/o-r/tasks/$(SA task-new --repo o/r --title Taken --plan "$SE/plans/TAKEN.md" 2>/dev/null | tr -d '\r' | sed -n 's/^TASK \([^ ]*\).*/\1/p')"; SLS11="$ST11/chunks/K1/lane-state.md"; K11="$(basename "$ST11")/L1/K1"
+SA chunk "$ST11/lanes/1/state.md" --chunk K1 >/dev/null 2>&1
+printf 'CHUNK: K1\nITEMS:\n- [ ] 1. Renderer\nAREA: x\n' > "$ST11/chunks/K1/brief.md"
+t se-taken-first 0 "0:" -- lines item "$SLS11" --chunk K1 --slug grid --item "grid — fix grid gaps"
+t se-taken-first-id 0 "1" -- Q "$ST11/events.jsonl" item.started id=1.1 key=item:$K11/grid#1
+SA bump "$SLS11" >/dev/null 2>&1
+t se-taken-bump 0 "1" -- Q "$ST11/events.jsonl" item.started id=1.1 key=item:$K11/grid#2
+SA set "$SLS11" status=DROPPED >/dev/null
+t se-taken 0 "0:" -- lines item "$SLS11" --chunk K1 --slug layout --item "layout — new layout engine"
+t se-taken-own 0 "1" -- Q "$ST11/events.jsonl" item.started id=1.3 key=item:$K11/layout#1
 # no __pycache__ beside the scripts after a recording command and a hub command
 mkdir -p "$SE/clean"; for f in lipok.py lipok_state.py lipok_hub.py lipok_runner.py; do cp "$(dirname "$PY")/$f" "$SE/clean/$f"; done
 LIPOK_HOME="$SE/home" python -I "$SE/clean/lipok.py" bump "$SLS3" >/dev/null 2>&1

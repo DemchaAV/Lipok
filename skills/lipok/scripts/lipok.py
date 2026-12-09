@@ -705,7 +705,30 @@ def sub_items(log, chunk, slug, ids):
             up = up.rpartition(".")[0]
         if leads[i] is None and up in ids and e["status"] not in ("merged", "dropped"):
             named.append(e)
+    busy = {e["id"] for e in named if e["status"] not in ("pending", "handed_out")}
+    if busy:   # a line a lane item started is that lane item's, never another slug's
+        by = started_slugs(log, busy)
+        named = [e for e in named if e["id"] not in busy
+                 or (by is not None and by.get(e["id"], {slug}) <= {slug})]
     return own, named
+
+
+def started_slugs(log, ids):
+    """id -> the slugs of the lane items whose item.started (key item:<lane key>/<slug>#<n>)
+    names one of `ids`, read from the task's log; None after a STATE line when it cannot be
+    read. A line started under no such key (a migrated one) has no entry."""
+    try:
+        recs = log.st.read_events(log.st.events_path(log.repo, log.task, log.home))[0]
+    except Exception as e:
+        state_warn("item.started", e)
+        return None
+    out = {}
+    for r in recs:
+        k = r.get("key")
+        if r.get("event") == "item.started" and r.get("id") in ids and isinstance(k, str) \
+                and k.startswith("item:"):
+            out.setdefault(r["id"], set()).add(k[5:].rpartition("#")[0].rpartition("/")[2])
+    return out
 
 
 def sub_item(log, chunk, slug, ids):
