@@ -389,7 +389,8 @@ nothing.
 | `STALL-LOOP` | `PAUSE <ck>` and tell the user; if they say go on, `loop-ack=<key>` and `RESUME` |
 | `UNSEEN-…` | the line was lost: stamp it with `lipok.py line` and act as on the line itself |
 | `pr<N>:MERGED` | book the merge ("Lifecycle of an item", step 8) |
-| `pr<N>:CLOSED`, `pr<N>:NOT-FOUND` | before READY the worker's PR watch answers; after it, the user decides (reopen, redo or drop); a wrong number is corrected in the lane state |
+| `pr<N>:CLOSED` | before READY the worker's PR watch answers it with `BLOCKED`; after it, the user decides (reopen, redo or drop) |
+| `pr<N>:NOT-FOUND` | a lane names a wrong PR number: the Manager corrects its own lane state, or sends the worker a `NOTE` to correct its lane state |
 | `pr<N>:CI-…` | CI changed under a READY PR: `verify-pr --lane` again; `VERIFY FAIL` → `REDIRECT` |
 | `github:ERROR` | tell the user (`no-gh`, `auth`: until `gh` works, a merge is booked on the user's "merged") |
 | `ALIVE` (a line) | read against the facts; the same fix over and over, or work outside the chunk → `REDIRECT` or a decision |
@@ -478,7 +479,7 @@ creates a file under `~/.lipok`, and never writes `plan.json`; agents never talk
 ## Cost
 
 The Manager wakes only on events — a worker's line or a watch's exit — and reads a few lines each
-time; watches cost nothing while they wait. On a bench of 10 projects × 5 lanes the one watcher
+time; watches cost no tokens while they wait. On a bench of 10 projects × 5 lanes the one watcher
 per task (with the workers' `wait-pr.sh` up to READY) used under a third of the memory and a sixth
 of the CPU of the per-lane watches it replaced, and woke the Manager only with news
 (`tests/bench/run.sh`). Workers spend their turns on coordination. Executors do the bulk of the

@@ -46,8 +46,8 @@ on its first touch. Design: [docs/architecture.md](docs/architecture.md); the lo
 
 ### The Manager's watcher
 - `lipok_watch.py watch --repo R --task T --session S [--lanes 1,2] [--resume [--ack <seq>]]
-  [--adopt] [--every S] [--hours H] [--once]`: one watcher per Manager session and task, run in
-  the background. It ends on the first poll with something to act on, with one line
+  [--adopt] [--every S] [--hours H] [--record-every S] [--once]`: one watcher per Manager session
+  and task, run in the background. It ends on the first poll with something to act on, with one line
   `WATCH <seq> <subject>:<EVENT> <ref> · …` (exit 0), or `WATCH END stopped | hours <H> | once`,
   or `ERROR <reason>` (exit 2).
 - Subjects: `lane<N>` — the worker's transcript and its subagents' (`SESSION-LIMIT`,
@@ -114,8 +114,8 @@ on its first touch. Design: [docs/architecture.md](docs/architecture.md); the lo
   shown goes through a redaction filter for secret-looking text.
 - The page: a summary bar, filters by project and state, task cards that open into their plan
   tree, completed tasks one line each, light and dark, nothing loaded from outside.
-- `--serve [--idle-min N] [--max-hours N] [--port-file FILE]` serves the page on 127.0.0.1 with a
-  random token (`DASHBOARD SERVE http://127.0.0.1:<port>/?t=<token>`; 403 without it, 400 for
+- `--serve [--idle-min N] [--max-hours N] [--port-file FILE] [--repo R] [--task T]` serves the
+  page on 127.0.0.1 with a random token (`DASHBOARD SERVE http://127.0.0.1:<port>/?t=<token>`; 403 without it, 400 for
   another Host, 405 for another method) and reloads it when the files it reads change. It stops on
   Ctrl-C, after `--idle-min` minutes (default 30) with no page request — an open tab that only
   holds its event stream is idle —, after `--max-hours` (default 12), or once every task it shows
