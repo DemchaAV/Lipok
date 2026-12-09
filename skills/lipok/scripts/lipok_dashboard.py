@@ -6,7 +6,9 @@ arguments.
 
 It reads <LIPOK_HOME> (the environment variable, else ~/.lipok) and writes one static HTML page
 (--html), or serves it (--serve, below); it starts no process and never changes or creates a
-file under <LIPOK_HOME>.
+file under <LIPOK_HOME>. (A process that a lock or watcher record names is judged by its
+identity only on Windows and on Linux with /proc, where that starts nothing; elsewhere those
+records count as not judged.)
   projects  projects/<owner>-<repo>/, each with its tasks
   tasks     projects/<owner>-<repo>/tasks/t<n>/: task.json (title, status, created, read with
             .get; without a title, the title of the log's first task.created), and its state files read through lipok_state.py beside this file (loaded by
@@ -14,16 +16,30 @@ file under <LIPOK_HOME>.
             the records read_events gives for events.jsonl; otherwise the log is replayed in
             memory (replay), and plan.json is never written. A task with neither file (one from
             before the state engine) shows only its lanes and chunks
-  needs     first on the page, "Needs you": plan items in decision or blocked; a chunk whose
+  summary   at the top: tasks running, agents working, PRs in progress, ready to merge, need
+            you (summary_model)
+  needs     first on the page, "Needs you", each with the answer it waits for: plan items in
+            decision or blocked; a chunk whose
             lane-state.md, or the report of its current key, says DECISION or BLOCKED; a lane
-            whose chunk-status says so; a CI failure (the CI line of a current key's report with
-            failures, or the last gate run of an item or of the task failed); a stalled lane
+            whose chunk-status says so; a stalled lane
             (lipok.py stall-check's rule from the files: not paused, idle or waiting on a READY
             PR, and no progress-line, else last-line, for the window, or its item past the
             attempts plus its planned ones; the window and the attempts are the project's
             project.json progress_window_h and max_attempts, else lipok.py's defaults STALL_H
-            and MAX_ATTEMPTS); a lost session. A closed task adds nothing; with nothing,
-            "nothing needs you"
+            and MAX_ATTEMPTS); a lost session; a finished task (every live plan leaf merged, no lane
+            holding a chunk, the task open); an idle one (items left, no lane holding a chunk, no session of the task
+            active). A CI failure or a failed gate is the worker's to fix and shows on its lane.
+            A closed task adds nothing; with nothing, "nothing needs you"
+  board     each task's state (lane_view and board_task: Running, Waiting for CI, Waiting for
+            resources, Waiting for review, Idle, Blocked, Stale, Completed, else Unknown), the
+            rule that gave it, its "Now:" text, a chip per lane (chunk, PR and its link, stage,
+            state), progress over the plan's leaves (dropped ones out of the total; a task without
+            a plan over its chunk plans' marks), the plan tree with sub-items, open deps and the
+            items added during the run, and who is working: Manager, workers, executors (the
+            current keys' reports) and the Unified Watcher (lipok_watch.list_watchers, loaded by
+            path). Stale only from a session file (lipok_state.session_state); a live lock run or
+            lock-queue ticket of the lane (<LIPOK_HOME>/locks, judged by its process identity)
+            makes it Running or Waiting for resources; what the files cannot tell is Unknown
   plan      the items as a tree of <details> (an item with open sub-items opens by itself), each
             with its sub-items' progress (merged of the live ones below it), PR, sha, last gate
             run and pr.verified, and its own events (item.*, pr.*, gate.* naming it, newest
@@ -49,7 +65,10 @@ file under <LIPOK_HOME>.
             over): the running jobs, reservations and queue of ledger_view (owner liveness is
             not judged: no process is started), and the newest machine sample in
             hub/samples/ (physical memory, commit against its limit, CPU). Without the hub's
-            files, or without lipok_hub.py, the panel says "no hub data"
+            files, or without lipok_hub.py, the panel says "no hub data". Above it the figures
+            (machine_figures): Lipok's overhead (the live watchers' own RSS and CPU), the hub's
+            builds, its Docker and WSL jobs (from the ledger: no docker or wsl is started), and
+            the free disk under LIPOK_HOME; each Not available where nothing records it
 A log's torn, glued, invalid and other-schema lines are counted on the page and never stop it;
 a file that cannot be read is named in the page's notes. Of a report only its header's STATUS,
 KEY, TURN, PR, BRANCH/HEAD, CI, GATE and TESTS are shown, of a lane state the fields named above:
@@ -111,6 +130,7 @@ import pathlib
 import re
 import secrets
 import select
+import shutil
 import socket
 import socketserver
 import stat
@@ -151,8 +171,9 @@ CI_FAIL_RE = re.compile(r"(?<![-.])\b[1-9][0-9]*[ \t]+(?:failed|failing|failures
                         r"|\b(?:failed|failing|failures?|fail)\b[ \t]*[=:]?[ \t]*[1-9]"
                         r"|\bCI-FAIL\b|^[ \t]*(?:failed|failing|failure|fail)\b(?![ \t]*[=:]?[ \t]*[0-9])",
                         re.I)
-NEEDS = ("DECISION", "BLOCKED", "CI failure", "stall", "lost session")
+NEEDS = ("DECISION", "BLOCKED", "stall", "lost session", "finished", "idle")
 DIGITS = re.compile(r"[0-9]+")   # ASCII digits only: str.isdigit() takes "²", which int() refuses
+TS_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z")   # lipok_state's stamp
 
 
 class Usage(Exception):
@@ -399,7 +420,8 @@ def lanes_model(d, notes):
         chunks.append({"chunk": k, "plan": plan is not None, "marks": counts,
                        "status": ls.get("status"), "key": ls.get("key"),
                        "attempt": ls.get("attempt"), "pr": ls.get("pr"), "turn": ls.get("turn"),
-                       "planned": ls.get("planned-attempts")})
+                       "planned": ls.get("planned-attempts"), "watch": ls.get("watch"),
+                       "gate-run": ls.get("gate-run")})
     return lanes, chunks
 
 
@@ -468,7 +490,7 @@ def task_model(st, home, folder, tid, sessions, notes, every=(), now=0, rule=DEF
     t = {"folder": folder, "id": tid, "anchor": anchor("task", folder, tid),
          "title": text(info.get("title")), "status": text(info.get("status")),
          "created": text(info.get("created")), "repo": text(info.get("repo")),
-         "manager": text(info.get("manager")),
+         "manager": text(info.get("manager")), "closed": text(info.get("closed")),
          "has_state": (d / "events.jsonl").exists() or (d / "plan.json").exists(),
          "plan": None, "source": None, "stats": None, "history": [], "history_total": 0,
          "attempts": [], "attempts_total": 0, "started": {}, "sessions": [], "rule": rule}
@@ -544,10 +566,6 @@ def task_model(st, home, folder, tid, sessions, notes, every=(), now=0, rule=DEF
     t["item_events"] = {iid: (len(idx), [event_row(records[i]) for i in idx[:-ITEM_EVENTS - 1:-1]])
                         for iid, idx in by_item.items()}
     t["checks"] = {k: checks_text(records, gates.get(k), verified.get(k)) for k in set(gates) | set(verified)}
-    t["gate_failed"] = sorted((k, records[i]) for k, i in gates.items() if k is not None
-                              and records[i].get("event") == "gate.failed")
-    if gates.get(None) is not None and records[gates[None]].get("event") == "gate.failed":
-        t["gate_failed"].insert(0, (None, records[gates[None]]))
     paused = {ln["lane"] for ln in t["lanes"] if ln.get("paused") == "yes"}
     for s in rows:
         s["view"] = view_of(s["state"], s.get("lane") in paused and s.get("task") == tid)
@@ -696,16 +714,18 @@ def needs_model(st, t, now):
     """What needs the user in this task (none when task.json says closed): plan items in decision
     or blocked; a chunk whose lane-state.md, or the report of its current key, says DECISION or
     BLOCKED (a chunk a lane holds, its chunk-status not none, DONE or DROPPED); a lane whose
-    chunk-status says so (its chunk not counted already); a CI failure (a
-    current key's report CI with failures, or an item's or the task's last gate run failed); a
-    stalled lane (stall)."""
+    chunk-status says so (its chunk not counted already); a stalled lane (stall). A CI failure or
+    a failed gate is not here: the worker fixes it (a new attempt, a re-run), and it reaches the
+    user only as the BLOCKED it sends when it cannot; the lane's stage shows it (lane_view). The
+    task-level situations (finished, idle) are board_task's. Each entry carries the answer it
+    waits for (ANSWERS)."""
     if t["status"] == "closed":
         return []
     out = []
     def add(kind, what, at, age=None):
         if age is None and at is not None:
             age = since(st, now, at)[1]
-        out.append({"kind": kind, "what": what, "at": at, "age": age})
+        out.append({"kind": kind, "what": what, "at": at, "age": age, "answer": ANSWERS[kind]})
     items = [i for i in (t["plan"] or {}).get("items", []) if isinstance(i, dict)]
     for i in items:
         s = text(i.get("status"))
@@ -726,8 +746,6 @@ def needs_model(st, t, now):
                 add(status, f"chunk {c['chunk']}, {c['key']} ({src})", at)
                 waiting.add(c["chunk"])
                 break
-        if r and r["ci"] and CI_FAIL_RE.search(r["ci"]):
-            add("CI failure", f"chunk {c['chunk']}, {c['key']}: CI {r['ci']}", r["when"])
     chunks = {c["chunk"]: c for c in t["chunks"]}
     for ln in t["lanes"]:
         if ln.get("chunk-status") in WAITS and ln.get("chunk") not in waiting:
@@ -737,13 +755,355 @@ def needs_model(st, t, now):
         if why:
             at, age = since(st, now, ln.get("progress-line"), ln.get("last-line"))
             add("stall", f"lane {ln['lane']}, chunk {ln.get('chunk') or '-'}: {why}", at, age)
-    status = {text(i.get("id")): text(i.get("status")) for i in items}
-    for k, r in t["gate_failed"]:
-        if status.get(k) in ("merged", "dropped"):
-            continue
-        add("CI failure", (f"item {k}: " if k else "") + f"gate failed {text(r.get('verdict')) or ''}".rstrip(),
-            text(r.get("ts")))
     return out
+
+
+# --- the board: each task's state, "Now:", lanes, progress, tree and who is working ------------
+
+def can_judge():
+    """True where a process can be judged by its identity without starting one (Windows; Linux
+    with /proc): elsewhere lipok_runner.process_start asks `ps`, and the page starts no process."""
+    return sys.platform == "win32" or os.path.isdir("/proc/self")
+
+
+def prober(hub):
+    """A function alive(record, owner=False) giving 'alive', 'dead' or 'unknown' for a record's
+    {pid, pid_start, pid_space}, with lipok_runner.process_start as the clock: a queue ticket by
+    lipok_hub.liveness, a lock's meta.json (owner=True) by lipok_hub.owner_state (the lock run or
+    its command alive), as lipok.py judges them; or None: on a system where judging starts a
+    process (can_judge), or without lipok_hub.py or lipok_runner.py."""
+    if not can_judge() or hub is None or not all(callable(getattr(hub, n, None))
+                                                 for n in ("liveness", "owner_state", "pid_space")):
+        return None
+    runner, _ = load_module("lipok_runner")
+    if runner is None:
+        return None
+    space = hub.pid_space()
+
+    def alive(m, owner=False):
+        return hub.owner_state(m, runner, space)[0] if owner else hub.liveness(m, runner, space)
+    return alive
+
+
+HOLDER_RE = re.compile(r"([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+):(t[1-9][0-9]*)/L([0-9]+)/(\S+)")
+
+
+def locks_model(home, alive, notes):
+    """The live lock-run holders and lock-queue waiters of <home>/locks that name a lane: a held
+    lock (<res>/holder and its meta.json) and a ticket (.queue/<res>/<stamp>) whose process is
+    proven alive by its identity (alive: a held lock's run or its command). Each {res, kind ('holds' or 'waits'), folder (the
+    holder's repository as a project folder), task, lane, key}. A lock taken by lock acquire has
+    no process to judge (no meta.json) and is not counted; without `alive` (prober) nothing is."""
+    out = []
+    if alive is None:
+        return out
+    locks = home / "locks"
+    def add(res, kind, holder):
+        m = HOLDER_RE.fullmatch((holder or "").split(" since ")[0].strip())
+        if m:
+            out.append({"res": res, "kind": kind, "folder": m[1].replace("/", "-"), "task": m[2],
+                        "lane": str(int(m[3])), "key": f"{m[2]}/L{m[3]}/{m[4]}"})
+    for res in listdir(locks, notes):
+        if res.startswith(".") or not (locks / res).is_dir():
+            continue
+        meta, _ = read_json(locks / res / "meta.json")
+        if meta is not None and alive(meta, owner=True) == "alive":
+            add(res, "holds", read_head(locks / res / "holder", 4096))
+    queue = locks / ".queue"
+    for res in listdir(queue, notes):
+        if not (queue / res).is_dir():
+            continue
+        for n in listdir(queue / res, notes)[:ROWS]:
+            if n.endswith(".tmp"):
+                continue
+            ticket, _ = read_json(queue / res / n)
+            if ticket is not None and alive(ticket) == "alive":
+                add(res, "waits", text(ticket.get("holder")))
+    return out
+
+
+def watchers_model(home, notes):
+    """(the registry's records as lipok_watch.list_watchers gives them, None), or (None, why):
+    where judging a record would start a process (can_judge), without lipok_watch.py, or when the
+    registry cannot be read."""
+    if not can_judge():
+        return None, "judging a watcher by its identity would start ps on this system"
+    w, why = load_module("lipok_watch")
+    if w is None:
+        return None, f"lipok_watch.py: {why}"
+    try:
+        return [r for r in w.list_watchers(home) if isinstance(r, dict)], None
+    except Exception as e:   # an unreadable folder, or a reader that fails: the page goes on
+        notes.append(f"the watcher registry cannot be read: {type(e).__name__}: {e}")
+        return None, f"the registry cannot be read: {type(e).__name__}"
+
+
+FREE = ("none", "", "DONE", "DROPPED")   # a lane that holds no chunk
+NONE = (None, "", "none")
+# The answer each "Needs you" entry waits for.
+ANSWERS = {"DECISION": "your decision", "BLOCKED": "what unblocks it",
+           "lost session": "resume the session, or close the task?",
+           "stall": "look at the lane: resume it or stop it?",
+           "finished": "close the task?", "idle": "hand out the next chunk, or close the task?"}
+# A task's state is the first of these its lanes have (a task with a blocked plan item is
+# Blocked); with no lane holding a chunk it is Idle; a closed task is Completed.
+LANE_ORDER = ("Blocked", "Running", "Stale", "Unknown", "Waiting for resources", "Waiting for CI",
+              "Waiting for review", "Idle")
+STATES = LANE_ORDER + ("Completed",)
+IN_FLIGHT = ("Running", "Waiting for resources", "Waiting for CI", "Waiting for review")
+
+
+def pr_url(repo, pr):
+    return f"https://github.com/{repo}/pull/{pr}" if repo and pr else None
+
+
+def lane_view(ln, c, report, session, locks, repo):
+    """One lane's chip: {lane, chunk, key, pr, pr_url, held, stage, state, why}. The state, the
+    first rule that holds:
+      Idle                   it holds no chunk (chunk-status none, DONE, DROPPED), or is paused
+      Blocked                its chunk-status, its chunk's lane-state.md or the current key's
+                             report says DECISION or BLOCKED
+      Waiting for review     pr-status READY: its PR waits on the merge
+      Waiting for resources  a live lock-queue ticket of this lane (locks_model)
+      Stale                  its worker's session file says ended, or stale past the threshold
+                             (lipok_state.session_state), and no live lock run of this lane
+      Running                a live lock run of this lane holds a lock
+      Waiting for CI         its chunk's lane-state.md names a PR watch (watch)
+      Running                its worker's session file says active
+      Unknown                otherwise: no worker named, or no session file for it (a quiet lane is
+                             never taken for a dead one)
+    The stage is the step it is at, in words, from the same files."""
+    status = ln.get("chunk-status") or "none"
+    chunk = ln.get("chunk") if ln.get("chunk") not in NONE else None
+    pr = next((v for v in (ln.get("pr"), c and c.get("pr")) if v and DIGITS.fullmatch(v)), None)
+    key = c.get("key") if c and c.get("key") not in NONE else None
+    v = {"lane": ln["lane"], "chunk": chunk, "key": key, "pr": int(pr) if pr else None,
+         "pr_url": pr_url(repo, int(pr) if pr else None), "held": status not in FREE}
+    def done(state, stage, why):
+        v.update(state=state, stage=stage, why=why)
+        return v
+    if not v["held"]:
+        return done("Idle", "no chunk" if chunk is None or status in NONE else f"chunk {chunk} {status.lower()}",
+                    f"chunk-status {status}")
+    if ln.get("paused") == "yes":
+        return done("Idle", "paused", "its state.md says paused: yes")
+    for s, src in ((status, "chunk-status"), (c and c.get("status"), "its chunk's lane-state.md"),
+                   (report and report["status"], "the current report")):
+        if s in WAITS:
+            return done("Blocked", "waits on a decision" if s == "DECISION" else "blocked", f"{src} says {s}")
+    if ln.get("pr-status") == "READY":
+        return done("Waiting for review", f"PR #{pr} ready to merge" if pr else "ready to merge",
+                    "pr-status READY: the PR waits on the merge")
+    if status == "PLAN":
+        stage = "plan sent, waits for GO"
+    elif status == "BRIEFED":
+        stage = "chunk briefed, no plan yet"
+    elif key:
+        a = (c.get("attempt") or "") if c else ""
+        stage = f"item {key.rsplit('/', 1)[-1].split('#')[0]}" + (f", attempt {a}" if DIGITS.fullmatch(a) else "")
+        if report and report["status"]:
+            stage += f", report {report['status']}"
+    else:
+        stage = f"chunk {chunk or '-'} {status.lower()}"
+    if c and c.get("gate-run") not in NONE:
+        stage += ", gate running"
+    if c and c.get("watch") not in NONE:
+        stage += ", PR watch armed"
+    if report and report["ci"] and CI_FAIL_RE.search(report["ci"]):
+        stage += f", CI failed ({report['ci']})"
+    wait = next((x for x in locks if x["kind"] == "waits"), None)
+    if wait:
+        return done("Waiting for resources", f"{stage}, waits for the lock {wait['res']}",
+                    f"a live lock-queue ticket of {wait['key']}")
+    hold = next((x for x in locks if x["kind"] == "holds"), None)
+    w = ln.get("worker")
+    if session is not None and session["state"] in ("ended", "stale") and hold is None:
+        return done("Stale", stage, f"worker {w}'s session file says {session['state']}")
+    if hold:
+        return done("Running", f"{stage}, holds the lock {hold['res']}", f"a live lock run of {hold['key']}")
+    if c and c.get("watch") not in NONE:
+        return done("Waiting for CI", stage, "its chunk's lane-state.md names a PR watch")
+    if session is not None and session["state"] == "active":
+        return done("Running", stage, f"worker {w}'s session file says active")
+    return done("Unknown", stage, "no worker named in its state.md" if w in NONE
+                else f"no session file for worker {w}")
+
+
+def tree_model(t, items, repo):
+    """The plan as a list of nodes in tree order (an item, then its sub-items): {id, title,
+    status, depth, parent, leaf, deps, open_deps (deps not merged or dropped), added (True for
+    an item added after the plan's import, by its added_at against the plan's imported_at; None
+    when either is not a time), pr, pr_url, merged and live (merged and not dropped items at any
+    depth below it), open (it has a sub-item not merged or dropped)}. An item whose parent is not
+    in the plan is at the top. Built without recursion (ids may nest deep)."""
+    ids = {text(i.get("id")) for i in items}
+    status = {text(i.get("id")): text(i.get("status")) for i in items}
+    kids, top = {}, []
+    for i in items:
+        par = text(i.get("parent"))
+        (kids.setdefault(par, []) if par in ids and par != text(i.get("id")) else top).append(i)
+    # stamps compared as text: in the one format the engine writes (TS_RE), text order is time
+    # order, and no stamp is parsed per item
+    imported = (t["plan"] or {}).get("imported_at")
+    imported = imported if isinstance(imported, str) and TS_RE.fullmatch(imported) else None
+    below, order = {}, []
+    stack = [(i, 0, False) for i in reversed(top)]
+    seen = set()
+    while stack:   # pre-order for the list, post-order for the counts below each item
+        i, depth, back = stack.pop()
+        k = text(i.get("id"))
+        if back:
+            m = n = 0
+            for c in kids.get(k, []):
+                cm, cn = below.get(text(c.get("id")), (0, 0))
+                m += cm + (status.get(text(c.get("id"))) == "merged")
+                n += cn + (status.get(text(c.get("id"))) != "dropped")
+            below[k] = (m, n)
+            continue
+        if k in seen:
+            continue
+        seen.add(k)
+        order.append((i, depth))
+        stack.append((i, depth, True))
+        stack += [(c, depth + 1, False) for c in reversed(kids.get(k, []))]
+    nodes = []
+    for i, depth in order:
+        k = text(i.get("id")) or "?"
+        sub = kids.get(k, [])
+        deps = [x for x in (i.get("deps") if isinstance(i.get("deps"), list) else []) if isinstance(x, str)]
+        added = i.get("added_at") if isinstance(i.get("added_at"), str) and TS_RE.fullmatch(i["added_at"]) else None
+        pr = i["pr"] if type(i.get("pr")) is int else None
+        m, n = below.get(k, (0, 0))
+        nodes.append({"id": k, "title": text(i.get("title")), "status": text(i.get("status")),
+                      "depth": depth, "parent": text(i.get("parent")), "leaf": not sub,
+                      "deps": deps, "open_deps": [d for d in deps if status.get(d) not in ("merged", "dropped")],
+                      "added": None if added is None or imported is None else added > imported,
+                      "pr": pr, "pr_url": pr_url(repo, pr), "merged": m, "live": n,
+                      "open": any(text(c.get("status")) not in ("merged", "dropped") for c in sub)})
+    return nodes
+
+
+def progress_model(t, nodes):
+    """{done, total, dropped, source} or None: over the plan's leaves (an item with no sub-item),
+    a dropped one out of the total; for a task without a plan, over its chunk plans' marks ([x]
+    of every mark)."""
+    if nodes:
+        leaves = [n for n in nodes if n["leaf"]]
+        dropped = sum(n["status"] == "dropped" for n in leaves)
+        return {"done": sum(n["status"] == "merged" for n in leaves), "total": len(leaves) - dropped,
+                "dropped": dropped, "source": "plan leaves"}
+    marks = [c["marks"] for c in t["chunks"] if c["plan"]]
+    if t["plan"] is None and marks:
+        return {"done": sum(m["x"] for m in marks), "total": sum(sum(m.values()) for m in marks),
+                "dropped": 0, "source": "chunk plan marks"}
+    return None
+
+
+def board_task(st, t, every, locks, watchers, watchers_why, now):
+    """The task's board fields: chips (lane_view per lane), state and why, now (the "Now:" text),
+    progress, tree, who {manager, workers, executors, watchers, watchers_why}; and its task-level
+    "Needs you" entries appended to t["needs"] (finished: every live leaf merged; idle: no lane
+    holds a chunk, items are left, and no session of the task is active). Read only."""
+    repo = t["repo"] if t["repo"] and REPO_RE.fullmatch(t["repo"]) else None
+    paused = {ln["lane"] for ln in t["lanes"] if ln.get("paused") == "yes"}
+    by_id = {s["id"]: dict(s, view=view_of(s["state"], s["lane"] in paused and s["task"] == t["id"]
+                                           and (s["project"] or "").replace("/", "-") == t["folder"]))
+             for s in every}
+    chunks = {c["chunk"]: c for c in t["chunks"]}
+    reports = {a["key"]: a for a in t["attempts"] if a["source"] == "report" and a["key"]}
+    mine = [x for x in locks if x["folder"] == t["folder"] and x["task"] == t["id"]]
+    chips = []
+    for ln in t["lanes"]:
+        c = chunks.get(ln.get("chunk") or "")
+        key = c.get("key") if c and c.get("key") not in NONE else None
+        w = ln.get("worker")
+        chips.append(lane_view(ln, c, reports.get(key) if key else None,
+                               by_id.get(w) if w not in NONE else None,
+                               [x for x in mine if x["lane"] == ln["lane"]], repo))
+    items = [i for i in (t["plan"] or {}).get("items", []) if isinstance(i, dict)]
+    nodes = tree_model(t, items, repo)
+    progress = progress_model(t, nodes)
+    held = [c for c in chips if c["held"]]
+    stuck = [i for i in items if text(i.get("status")) in ("decision", "blocked")]
+    finished = (progress is not None and progress["source"] == "plan leaves" and progress["total"] > 0
+                and progress["done"] == progress["total"])
+    if t["status"] == "closed":
+        state, why = "Completed", "task.json says closed" + (f" ({t['closed']})" if t["closed"] else "")
+    elif stuck:
+        state, why = "Blocked", f"item {text(stuck[0].get('id'))} is in {text(stuck[0].get('status'))}"
+    elif held:
+        best = min(held, key=lambda c: LANE_ORDER.index(c["state"]))
+        state, why = best["state"], f"lane {best['lane']}: {best['why']}"
+    else:
+        state = "Idle"
+        why = ("no lane holds a chunk" + (f"; all {progress['total']} items merged" if finished else "")
+               + ("" if t["lanes"] else " (no lane)"))
+    # "Now:": the titles of the items being worked on, else of those handed out, else the
+    # current items of the lanes, else what the state says
+    def titles(s):
+        return [f"{x['title'] or x['id']}" for x in nodes if x["status"] == s and x["leaf"]]
+    work = titles("working") or titles("handed_out") or [
+        f"item {c['key'].rsplit('/', 1)[-1].split('#')[0]}" for c in held if c["key"]]
+    if state == "Completed":
+        now_ = "closed" + (f" {t['closed']}" if t["closed"] else "")
+    elif work:
+        now_ = " · ".join(work[:3]) + (f" · +{len(work) - 3} more" if len(work) > 3 else "")
+    elif state == "Blocked":
+        now_ = "waits on you"
+    elif finished:
+        now_ = "every item merged"
+    elif state == "Idle":
+        now_ = "nothing in progress"
+    else:
+        now_ = held[0]["stage"] if held else "nothing in progress"
+    # who is working
+    def person(sid, role):
+        s = by_id.get(sid)
+        return {"role": role, "who": sid, "state": s["view"] if s else "Unknown",
+                "why": f"its session file says {s['state']}" if s else "no session file",
+                "seen": s["last_seen"] if s else None, "age": s["age"] if s else None}
+    manager = [person(t["manager"], "manager")] if t["manager"] else []
+    workers = []
+    for ln, c in zip(t["lanes"], chips):
+        if ln.get("worker") in NONE:
+            continue
+        workers.append(dict(person(ln["worker"], "worker"), lane=ln["lane"], doing=c["stage"]))
+    executors = []
+    for c in held:
+        if not c["key"]:
+            continue
+        r, ch = reports.get(c["key"]), chunks.get(c["chunk"] or "")
+        at, age = since(st, now, r and r["when"], ch and ch.get("turn"))
+        executors.append({"role": "executor", "lane": c["lane"], "who": c["key"],
+                          "state": (r and r["status"]) or (ch and ch.get("status")) or "Unknown",
+                          "why": "its report's STATUS" if r and r["status"] else
+                          ("its chunk's lane-state.md" if ch and ch.get("status") else "no report"),
+                          "seen": at, "age": age})
+    if watchers is None:
+        mw = None
+    else:
+        mw = [{"role": "watcher", "who": text(r.get("id")), "state": text(r.get("state")),
+               "session": text(r.get("session")), "last_tick": text(r.get("last_tick")),
+               "rss_bytes": r.get("rss_bytes") if type(r.get("rss_bytes")) is int else None,
+               "cpu_s": r.get("cpu_s") if isinstance(r.get("cpu_s"), (int, float))
+               and not isinstance(r.get("cpu_s"), bool) else None,
+               "seq": r.get("seq") if type(r.get("seq")) is int else None}
+              for r in watchers if isinstance(r.get("project"), str)
+              and r["project"].replace("/", "-") == t["folder"] and r.get("task") == t["id"]]
+    t.update(chips=chips, state=state, why=why, now=now_, progress=progress, tree=nodes,
+             who={"manager": manager, "workers": workers, "executors": executors,
+                  "watchers": mw, "watchers_why": watchers_why if watchers is None else None})
+    if t["status"] == "closed":
+        return
+    if finished and not held:
+        t["needs"].append({"kind": "finished", "what": f"all {progress['total']} items merged; the task is still open",
+                           "at": None, "age": None, "answer": ANSWERS["finished"]})
+    elif state == "Idle" and progress is not None and progress["done"] < progress["total"] \
+            and not any(s["view"] == "active" for s in t["sessions"]) \
+            and not any(ln.get("paused") == "yes" for ln in t["lanes"]):
+        t["needs"].append({"kind": "idle", "what": f"{progress['done']} of {progress['total']} done;"
+                           " no lane holds a chunk and no session of the task is active",
+                           "at": None, "age": None, "answer": ANSWERS["idle"]})
 
 
 def event_row(r):
@@ -785,27 +1145,97 @@ def latest_sample(folder, notes):
     return None
 
 
-def machine_model(home, now, hub, hub_why, notes):
+def machine_model(home, now, hub, hub_why, notes, watchers=None, watchers_why=None):
+    """The Machine panel: the hub's ledger view and newest sample ("empty" with why without
+    them), and on every path its figures (machine_figures)."""
+    view, sample, out = None, None, None
     if hub is None:
-        return {"empty": True, "why": f"lipok_hub.py: {hub_why}"}
-    hubdir = home / "hub"
-    if not hubdir.is_dir():
-        return {"empty": True, "why": f"no hub folder ({hubdir})"}
-    view = {"running": [], "reservations": [], "queue": []}
+        out = {"empty": True, "why": f"lipok_hub.py: {hub_why}"}
+    elif not (home / "hub").is_dir():
+        out = {"empty": True, "why": f"no hub folder ({home / 'hub'})"}
+    else:
+        view = {"running": [], "reservations": [], "queue": []}
+        try:
+            view = hub.ledger_view(home, now)
+        except Exception as e:   # a reader that fails: the panel degrades, the page goes on
+            notes.append(f"hub ledger cannot be read: {type(e).__name__}: {e}")
+            view = None
+        sample = latest_sample(home / "hub" / "samples", notes)
+        if not (view and (view["running"] or view["reservations"] or view["queue"])) and sample is None:
+            out = {"empty": True, "why": "no ledger entry, queue entry or sample"}
+        else:
+            out = {"empty": False, "view": view or {"running": [], "reservations": [], "queue": []},
+                   "sample": sample}
     try:
-        view = hub.ledger_view(home, now)
-    except Exception as e:   # a reader that fails: the panel degrades, the page goes on
-        notes.append(f"hub ledger cannot be read: {type(e).__name__}: {e}")
-    sample = latest_sample(hubdir / "samples", notes)
-    if not (view["running"] or view["reservations"] or view["queue"]) and sample is None:
-        return {"empty": True, "why": "no ledger entry, queue entry or sample"}
-    return {"empty": False, "view": view, "sample": sample}
+        out["figures"] = machine_figures(home, hub, view, watchers, watchers_why, notes)
+    except Exception as e:   # a file of a shape no check foresaw: the figures only
+        notes.append(f"the machine figures cannot be read: {type(e).__name__}: {e}")
+        out["figures"] = {k: {"na": f"cannot be read ({type(e).__name__})"}
+                          for k in ("lipok", "builds", "docker", "wsl", "disk")}
+    return out
+
+
+NA = "Not available"
+
+
+def machine_figures(home, hub, view, watchers, watchers_why, notes):
+    """What the page can say about the machine without measuring anything itself; each figure a
+    dict of numbers, or {"na": why} (shown as Not available):
+      lipok    Lipok's own processes that measure themselves: the live watchers (their registry
+               records' rss_bytes and cpu_s, added); the agent sessions record no cost
+      builds   the hub ledger's running jobs and reservations and the hub queue's waiters
+      docker   the running hub jobs of that backend (their ledger entries' backend_limit) and
+      wsl      their memory limits added; what Docker or WSL itself uses is not recorded
+      disk     free and total bytes of the disk LIPOK_HOME is on (shutil.disk_usage)
+    No process is started (GO: never docker or wsl to measure)."""
+    f = {}
+    if watchers is None:
+        f["lipok"] = {"na": watchers_why or "no watcher registry"}
+    else:
+        live = [r for r in watchers if r.get("state") == "live"]
+        rss = [r["rss_bytes"] for r in live if type(r.get("rss_bytes")) is int]
+        cpu = [r["cpu_s"] for r in live if isinstance(r.get("cpu_s"), (int, float)) and not isinstance(r.get("cpu_s"), bool)]
+        f["lipok"] = {"watchers": len(live), "rss_bytes": sum(rss) if rss else None,
+                      "cpu_s": round(sum(cpu), 1) if cpu else None}
+    if view is None:
+        f["builds"] = f["docker"] = f["wsl"] = {"na": "no hub data"}
+    else:
+        running = [e for e in view["running"] if not e.get("unreadable")]
+        f["builds"] = {"running": len(running), "reserved": len(view["reservations"]),
+                       "queued": len(view["queue"])}
+        backends = {"docker": [], "wsl": []}
+        reserved = getattr(hub, "is_reservation", None)
+        for path in sorted((home / "hub" / "ledger").glob("*.json")):
+            rec, _ = read_json(path)
+            if rec is None or (reserved(rec) if callable(reserved) else rec.get("reservation") is True):
+                continue
+            bl = rec.get("backend_limit") if isinstance(rec.get("backend_limit"), dict) else {}
+            b = next((x for x in (bl.get("backend"), rec.get("backend")) if isinstance(x, str) and x in backends), None)
+            if b is not None:
+                m = bl.get("memory_bytes")
+                backends[b].append(m if type(m) is int else None)
+        for b, mems in backends.items():
+            known = [m for m in mems if m is not None]
+            f[b] = {"jobs": len(mems), "memory_limit_bytes": sum(known) if known else None}
+    p = home
+    while not p.exists() and p.parent != p:
+        p = p.parent
+    try:
+        du = shutil.disk_usage(p)
+        f["disk"] = {"free": du.free, "total": du.total}
+    except OSError as e:
+        f["disk"] = {"na": f"cannot be read ({type(e).__name__})"}
+    return f
 
 
 def build(home, now, repo=None, task=None, hub=None, cache=None):
-    """The page's record: {t, home, filters, notes, sessions, skipped, stale_min, machine,
-    projects [{folder, tasks}]}. Reads only; with `cache` (the server's Cache) the task logs,
-    plans, replays and session files come from it."""
+    """The page's record: {t, home, filters, notes, sessions, skipped, stale_min, needs, wake,
+    summary, build_s, machine, projects [{folder, tasks}]}, each task with its board fields
+    (board_task). Reads only; with `cache` (the server's Cache) the task logs, plans, replays and
+    session files come from it. Deterministic: the same files and `now` give the same record
+    (build_s, the time the build took, and the liveness of the processes the lock and watcher
+    records name aside)."""
+    began = time.perf_counter()
     home = pathlib.Path(home)
     notes = []
     st, st_why = load_module("lipok_state")
@@ -821,6 +1251,12 @@ def build(home, now, repo=None, task=None, hub=None, cache=None):
         stale_min = STALE_MIN
     sessions, skipped = sessions_model(st, home, now, stale_min, notes)
     every = list(sessions)
+    try:
+        locks = locks_model(home, prober(hub), notes)
+    except Exception as e:   # a record of a shape no check foresaw: no lock is counted
+        notes.append(f"the lock records cannot be read: {type(e).__name__}: {e}")
+        locks = []
+    watchers, watchers_why = watchers_model(home, notes)
     if repo is not None:
         sessions = [s for s in sessions if s["project"] == repo]
     if task is not None:
@@ -839,6 +1275,16 @@ def build(home, now, repo=None, task=None, hub=None, cache=None):
             projects.append({"folder": folder, "anchor": anchor("p", folder), "rule": rule,
                              "tasks": [task_model(st, home, folder, n, sessions, notes, every, now, rule)
                                        for n in tids]})
+    for p in projects:
+        for t in p["tasks"]:
+            try:
+                board_task(st, t, every, locks, watchers, watchers_why, now)
+            except Exception as e:   # a file of a shape no check foresaw: this task's board only
+                notes.append(f"{p['folder']} {t['id']}: its state cannot be told: {type(e).__name__}: {e}")
+                t.update(chips=[], state="Unknown", why=f"cannot be told: {type(e).__name__}",
+                         now="Unknown", progress=None, tree=[],
+                         who={"manager": [], "workers": [], "executors": [], "watchers": None,
+                              "watchers_why": "cannot be told"})
     places = {(p["folder"], t["id"]): t for p in projects for t in p["tasks"]}
     needs = []
     for s in sessions:
@@ -851,7 +1297,7 @@ def build(home, now, repo=None, task=None, hub=None, cache=None):
             needs.append({"kind": "lost session", "href": s["href"], "where": f"{t['folder'] if t else (s['project'] or '-')} {s['task'] or '-'}",
                           "what": f"{s['role'] or 'session'} {s['id']}" + (f", lane {s['lane']}" if s["lane"] else "")
                           + f": no sign of life for more than {stale_min} minutes",
-                          "at": s["last_seen"], "age": s["age"]})
+                          "at": s["last_seen"], "age": s["age"], "answer": ANSWERS["lost session"]})
     for p in projects:
         for t in p["tasks"]:
             needs += [dict(n, href=t["anchor"], where=f"{p['folder']} {t['id']}") for n in t["needs"]]
@@ -868,11 +1314,43 @@ def build(home, now, repo=None, task=None, hub=None, cache=None):
                     turns.append(now + t["rule"][0] * 3600 - at)
     active = {(s["project"] or "").replace("/", "-") for s in sessions if s["view"] == "active"}
     projects.sort(key=lambda p: (p["folder"] not in active, p["folder"]))
+    tasks = [t for p in projects for t in p["tasks"]]
+    machine = machine_model(home, now, hub, hub_why, notes, watchers, watchers_why)
     return {"t": datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "now": now, "home": str(home), "repo": repo, "task": task, "notes": notes,
             "sessions": sessions, "skipped": skipped, "stale_min": stale_min, "needs": needs,
             "wake": min((x for x in turns if x > now), default=None),
-            "machine": machine_model(home, now, hub, hub_why, notes), "projects": projects}
+            "summary": summary_model(tasks, sessions, needs), "machine": machine,
+            "projects": projects, "build_s": time.perf_counter() - began}
+
+
+def summary_model(tasks, sessions, needs):
+    """The counts at the top of the page:
+      tasks_running    tasks in Running, Waiting for resources, Waiting for CI or Waiting for
+                       review (IN_FLIGHT)
+      agents_working   Manager and worker sessions on the page whose session file says active
+                       (an executor has no session file: not counted)
+      prs_in_progress  the PRs of open tasks' lanes holding a chunk, and of plan items handed out,
+                       working, blocked or in decision, not ready to merge: each (task, PR) once
+      ready_to_merge   the PRs of lanes with pr-status READY and of plan items ready: each once
+      need_you         the "Needs you" entries"""
+    ready, going = set(), set()
+    for t in tasks:
+        if t["status"] == "closed":
+            continue
+        k = (t["folder"], t["id"])
+        for c in t.get("chips", []):
+            if c["pr"] is not None:
+                (ready if c["state"] == "Waiting for review" and c["held"] else going if c["held"] else set()).add(k + (c["pr"],))
+        for n in t.get("tree", []):
+            if n["pr"] is not None and n["status"] == "ready":
+                ready.add(k + (n["pr"],))
+            elif n["pr"] is not None and n["status"] in ("handed_out", "working", "blocked", "decision"):
+                going.add(k + (n["pr"],))
+    return {"tasks_running": sum(t.get("state") in IN_FLIGHT for t in tasks),
+            "agents_working": sum(s["view"] == "active" for s in sessions),
+            "prs_in_progress": len(going - ready), "ready_to_merge": len(ready),
+            "need_you": len(needs)}
 
 
 # --- the page --------------------------------------------------------------------------------
@@ -885,10 +1363,12 @@ def esc(v):
 
 
 def table(headers, rows):
-    """A table; a cell given as (value, css class) gets that class; ("<a>", text, href) a link."""
+    """A table; a cell given as (value, css class) gets that class; ("<a>", text, anchor) a link
+    within the page, ("<url>", text, url) a link to the url."""
     def cell(c):
         if isinstance(c, tuple) and len(c) == 3:
-            return f'<td><a href="#{esc(c[2])}">{esc(c[1])}</a></td>' if c[2] else f"<td>{esc(c[1])}</td>"
+            href = (f"#{esc(c[2])}" if c[0] == "<a>" else esc(c[2])) if c[2] else None
+            return f'<td><a href="{href}">{esc(c[1])}</a></td>' if href else f"<td>{esc(c[1])}</td>"
         if isinstance(c, tuple):
             return f'<td class="{esc(c[1])}">{esc(c[0])}</td>' if c[1] else f"<td>{esc(c[0])}</td>"
         return f"<td>{esc(c)}</td>"
@@ -911,7 +1391,8 @@ def more(shown, total, what):
 
 STATUS_CSS = {"merged": "ok", "ready": "ok", "working": "c1", "handed_out": "c1",
               "blocked": "bad", "decision": "warn", "dropped": "muted", "active": "ok",
-              "stale": "warn", "ended": "muted", "lost": "bad", "paused": "warn"}
+              "stale": "warn", "ended": "muted", "lost": "bad", "paused": "warn", "live": "ok",
+              "dead": "bad"}
 
 
 def gb(v):
@@ -923,8 +1404,27 @@ def sec(rec, key):
     return v if isinstance(v, dict) and v.get("available") is not False else {}
 
 
+def figures_html(f):
+    """The machine figures (machine_figures), each Not available with its reason where it is."""
+    def one(name, fig, say):
+        return f"<span>{esc(name)} <b>{esc(NA)}</b> ({esc(fig['na'])})</span>" if "na" in fig else \
+            f"<span>{esc(name)} {say(fig)}</span>"
+    lip = f["lipok"]
+    parts = [one("Lipok overhead", lip, lambda x: f"<b>{esc(x['watchers'])}</b> live watchers, RSS <b>"
+                 + esc(f"{gb(x['rss_bytes'])} GB" if x["rss_bytes"] is not None else NA) + "</b>, CPU <b>"
+                 + esc(f"{x['cpu_s']} s" if x["cpu_s"] is not None else NA) + "</b>"),
+             one("builds", f["builds"], lambda x: f"<b>{esc(x['running'])}</b> running,"
+                 f" {esc(x['reserved'])} reserved, {esc(x['queued'])} queued")]
+    for b in ("docker", "wsl"):
+        parts.append(one(b.capitalize() if b == "docker" else "WSL", f[b], lambda x: f"<b>{esc(x['jobs'])}</b> hub jobs"
+                         + (f", limits {esc(gb(x['memory_limit_bytes']))} GB" if x["memory_limit_bytes"] is not None else "")
+                         + f", own use {NA}"))
+    parts.append(one("disk", f["disk"], lambda x: f"<b>{esc(gb(x['free']))}</b> of {esc(gb(x['total']))} GB free"))
+    return '<div class="stats" id="figures">' + "".join(parts) + "</div>"
+
+
 def machine_html(m):
-    out = ['<h2 id="machine">Machine</h2>']
+    out = ['<h2 id="machine">Machine</h2>', figures_html(m["figures"])]
     if m["empty"]:
         return out + [nodata(f"no hub data: {m['why']}")]
     v, s = m["view"], m["sample"]
@@ -1004,18 +1504,20 @@ def needs_html(rec):
     out = ['<h2 id="needs">Needs you</h2>',
            '<details class="tech"><summary>what counts</summary>'
            f'<p class="muted">DECISION and BLOCKED (plan items, lane and chunk states, current'
-           f" reports), CI failure (a current report's CI with failures, a failed last gate run),"
-           f" stall (lipok.py stall-check's rule: no progress line for the window, or an item past the"
+           f" reports), stall (lipok.py stall-check's rule: no progress line for the window, or an item past the"
            f" attempts; each project's progress_window_h and max_attempts from its project.json, else"
            f" {esc(STALL_H)} h and {esc(MAX_ATTEMPTS)}), lost session (stale past"
-           f" {esc(rec['stale_min'])} minutes); closed tasks left out</p></details>"]
+           f" {esc(rec['stale_min'])} minutes), finished (every item merged, the task open), idle"
+           f" (items left, no lane holds a chunk, no session of the task active); closed tasks left"
+           f" out. A CI failure or a failed gate is the worker's to fix: it shows on its lane</p></details>"]
     n = rec["needs"]
     if not n:
         return out + ['<p class="ok">nothing needs you</p>']
-    out.append(table(["what", "where", "detail", "since"],
-                     [((x["kind"], "bad" if x["kind"] in ("BLOCKED", "CI failure", "lost session") else "warn"),
+    out.append(table(["what", "where", "detail", "since", "waits for"],
+                     [((x["kind"], "bad" if x["kind"] in ("BLOCKED", "lost session") else "warn"),
                        ("<a>", x["where"], x["href"]), x["what"],
-                       f"{ago(x['age'])} ago ({x['at']})" if x["age"] is not None else (x["at"] or "-"))
+                       f"{ago(x['age'])} ago ({x['at']})" if x["age"] is not None else (x["at"] or "-"),
+                       x["answer"])
                       for x in n[:ROWS]]) + more(min(len(n), ROWS), len(n), "entries"))
     return out
 
@@ -1034,70 +1536,82 @@ OPEN = ' open=""'
 
 
 def tree_html(t, items):
-    """The plan as nested <details>: an item's summary holds its id, title, status, its
-    sub-items' progress (merged of the live ones below it, at any depth), chunk, lane, owner, PR,
-    sha and last checks; its body its deps and its own events (ITEM_EVENTS, newest first), then
-    its sub-items. An item opens by itself when it has sub-items and one of them is not merged or
-    dropped. Built without recursion (ids may nest deep); an item whose parent is not in the plan
-    is shown at the top."""
-    ids = {text(i.get("id")) for i in items}
-    kids, top = {}, []
-    for i in items:
-        par = text(i.get("parent"))
-        (kids.setdefault(par, []) if par in ids and par != text(i.get("id")) else top).append(i)
-    below = {}   # id -> (merged, live) over every item below it
-    def count(i):
-        stack, done = [(i, False)], {}
-        while stack:
-            x, back = stack.pop()
-            k = text(x.get("id"))
-            if k in done:
-                continue
-            if not back:
-                stack.append((x, True))
-                stack += [(c, False) for c in kids.get(k, []) if text(c.get("id")) not in done]
-                continue
-            m = n = 0
-            for c in kids.get(k, []):
-                cm, cn = done.get(text(c.get("id")), (0, 0))
-                st_ = text(c.get("status"))
-                m += cm + (st_ == "merged")
-                n += cn + (st_ != "dropped")
-            done[k] = (m, n)
-        return done
-    for i in top:
-        below.update(count(i))
-    out, stack = ['<div class="tree">'], [(i, 0) for i in reversed(top)]
-    while stack:
-        i, close = stack.pop()
-        if close:
+    """The plan as nested <details>, from the board's tree (tree_model): an item's summary holds
+    its id, title, status, its sub-items' progress (merged of the live ones below it, at any
+    depth), chunk, lane, owner, PR, sha, last checks and whether it was added during the run;
+    its body its deps (those not merged yet named) and its own events (ITEM_EVENTS, newest
+    first), then its sub-items. An item opens by itself when one of its sub-items is not merged
+    or dropped. At most ITEM_ROWS items, in tree order."""
+    by_id = {text(i.get("id")) or "?": i for i in items}
+    out, depths = ['<div class="tree">'], []
+    for node in t["tree"][:ITEM_ROWS]:
+        while depths and depths[-1] >= node["depth"]:
+            depths.pop()
             out.append("</details>")
-            continue
-        k, st_ = text(i.get("id")) or "?", text(i.get("status"))
-        m, n = below.get(k, (0, 0))
-        sub = kids.get(k, [])
-        pr = f"#{i['pr']}" if type(i.get("pr")) is int else None
+        i, k, st_ = by_id.get(node["id"], {}), node["id"], node["status"]
+        pr = f"#{node['pr']}" if node["pr"] is not None else None
         bits = [x for x in (text(i.get("chunk")) and f"chunk {text(i.get('chunk'))}",
                             text(i.get("lane")) and f"lane {text(i.get('lane'))}",
                             text(i.get("owner")) and f"owner {text(i.get('owner'))}",
                             pr and f"PR {pr}", text(i.get("sha")) and f"sha {text(i.get('sha'))}",
                             t["checks"].get(k)) if x]
-        opened = bool(sub) and any(text(c.get("status")) not in ("merged", "dropped") for c in sub)
-        out.append(f'<details class="item"{OPEN if opened else ""}><summary><b>{esc(k)}</b> {esc(text(i.get("title")))}'
+        out.append(f'<details class="item"{OPEN if node["open"] else ""}><summary><b>{esc(k)}</b> {esc(node["title"])}'
                    f' <span class="{esc(STATUS_CSS.get(st_, ""))}">{esc(st_)}</span>'
-                   + (f' <span class="muted">sub-items merged {esc(m)} of {esc(n)}</span>' if sub else "")
-                   + (f' <span class="muted">{esc(", ".join(bits))}</span>' if bits else "") + "</summary>")
-        deps = [x for x in (i.get("deps") if isinstance(i.get("deps"), list) else []) if isinstance(x, str)]
-        if deps:
-            out.append(f'<p class="muted">deps {esc(", ".join(deps))}</p>')
+                   + (f' <span class="muted">sub-items merged {esc(node["merged"])} of {esc(node["live"])}</span>'
+                      if not node["leaf"] else "")
+                   + (f' <span class="muted">{esc(", ".join(bits))}</span>' if bits else "")
+                   + (' <span class="muted">added during the run</span>' if node["added"] else "") + "</summary>")
+        if node["deps"]:
+            out.append(f'<p class="muted">deps {esc(", ".join(node["deps"]))}'
+                       + (f'; not merged yet: {esc(", ".join(node["open_deps"]))}' if node["open_deps"] else "")
+                       + "</p>")
         total, evs = t["item_events"].get(k, (0, []))
         if evs:
             out.append(table(["when", "event", "session", "what"],
                              [(e["ts"], e["event"], e["session"] or "-", e["what"]) for e in evs])
                        + more(len(evs), total, "events"))
-        stack.append((i, 1))
-        stack += [(c, 0) for c in reversed(sub)]
-    return out + ["</div>"]
+        depths.append(node["depth"])
+    return out + ["</details>"] * len(depths) + ["</div>"]
+
+
+STATE_CSS = {"Running": "ok", "Waiting for CI": "c1", "Waiting for resources": "c1",
+             "Waiting for review": "c1", "Idle": "muted", "Blocked": "bad", "Stale": "warn",
+             "Completed": "ok", "Unknown": "muted"}
+
+
+def board_html(t):
+    """The task's board: state and why, "Now:", progress, the lanes (chips) and who is working."""
+    out = [f'<p class="board"><b>state</b> <span class="{esc(STATE_CSS.get(t["state"], ""))}">{esc(t["state"])}</span>'
+           f' <span class="muted">({esc(t["why"])})</span></p>', f'<p><b>Now:</b> {esc(t["now"])}</p>']
+    pg = t["progress"]
+    out.append("<p>progress " + (f'<b>{esc(pg["done"])} of {esc(pg["total"])}</b> <span class="muted">('
+                                 f'{esc(pg["source"])}, dropped {esc(pg["dropped"])} left out)</span>'
+                                 if pg else f"<b>{NA}</b>") + "</p>")
+    if t["chips"]:
+        out.append(table(["lane", "chunk", "PR", "stage", "state", "why"],
+                         [(c["lane"], c["chunk"] or "-",
+                           ("<url>", f"#{c['pr']}", c["pr_url"]) if c["pr"] is not None else "-",
+                           c["stage"], (c["state"], STATE_CSS.get(c["state"], "")), c["why"])
+                          for c in t["chips"][:ROWS]]))
+    w = t["who"]
+    rows = []
+    for group, title in (("manager", "Manager"), ("workers", "Worker"), ("executors", "Executor")):
+        for x in w[group][:ROWS]:
+            rows.append((title + (f", lane {x['lane']}" if x.get("lane") else ""), x["who"],
+                         (x["state"], STATUS_CSS.get(x["state"], "")), x.get("doing") or x["why"],
+                         f"{ago(x['age'])} ago" if x["age"] is not None else (x["seen"] or "-")))
+    if w["watchers"] is None:
+        rows.append(("Unified Watcher", "-", (NA, "muted"), w["watchers_why"], "-"))
+    elif not w["watchers"]:
+        rows.append(("Unified Watcher", "-", ("none", "muted"), "no watcher in the registry for this task", "-"))
+    for x in (w["watchers"] or [])[:ROWS]:
+        rows.append(("Unified Watcher", x["who"], (x["state"], STATUS_CSS.get(x["state"], "")),
+                     ", ".join(v for v in (x["session"] and f"for {x['session']}",
+                                           f"RSS {gb(x['rss_bytes'])} GB" if x["rss_bytes"] is not None else "RSS " + NA,
+                                           f"CPU {x['cpu_s']} s" if x["cpu_s"] is not None else "CPU " + NA) if v),
+                     x["last_tick"] or "-"))
+    out.append("<h4>Who is working</h4>" + table(["role", "who", "state", "doing", "since"], rows))
+    return out
 
 
 def task_html(t):
@@ -1105,6 +1619,7 @@ def task_html(t):
     out = [f'<section class="task" id="{esc(t["anchor"])}"><h3>{esc(t["id"])} — {esc(title)}</h3>',
            f'<p class="muted">status {esc(t["status"] or "-")}, created {esc(t["created"] or "-")}'
            + (f', repo {esc(t["repo"])}' if t["repo"] else "") + "</p>"]
+    out += board_html(t)
     p, s = t["plan"], t["stats"]
     # the technical lines, folded at the end of the section: where the plan came from, the log's
     # counts, the events applied, the stall rule
@@ -1135,7 +1650,7 @@ def task_html(t):
                         f' ignored {esc(p.get("ignored"))}, unknown {esc(p.get("unknown"))}</p>')
         out.append("<h4>Plan</h4>")
         if items:
-            out += tree_html(t, items[:ITEM_ROWS])
+            out += tree_html(t, items)
             out.append(more(min(len(items), ITEM_ROWS), len(items), "items"))
         else:
             out.append(nodata("no items"))
@@ -1282,11 +1797,17 @@ def page(rec, live=False, gen=0):
     filt = ", ".join(x for x in (rec["repo"] and f"repo {rec['repo']}",
                                  rec["task"] and f"task {rec['task']}") if x)
     ntasks = sum(len(p["tasks"]) for p in rec["projects"])
+    sm = rec["summary"]
     out = ["<h1>Lipok dashboard</h1>",
            f'<p class="muted">{esc(rec["t"])} from {esc(rec["home"])}'
            + (f" ({esc(filt)})" if filt else "")
            + f": {esc(len(rec['projects']))} projects, {esc(ntasks)} tasks,"
-             f" {esc(len(rec['sessions']))} sessions</p>"]
+             f" {esc(len(rec['sessions']))} sessions</p>",
+           '<div class="stats" id="summary">' + "".join(
+               f"<span>{esc(label)} <b>{esc(sm[k])}</b></span>" for k, label in (
+                   ("tasks_running", "tasks running"), ("agents_working", "agents working"),
+                   ("prs_in_progress", "PRs in progress"), ("ready_to_merge", "ready to merge"),
+                   ("need_you", "need you"))) + "</div>"]
     if rec["notes"]:
         out.append('<ul class="notes">' + "".join(f"<li>{esc(n)}</li>" for n in rec["notes"][:ROWS])
                    + "</ul>" + more(min(len(rec["notes"]), ROWS), len(rec["notes"]), "notes"))

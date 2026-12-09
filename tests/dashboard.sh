@@ -9,10 +9,13 @@
 # nowhere under LIPOK_HOME; the machine panel from the hub's ledger and newest sample, and "no
 # hub data" without them; --repo and --task; `lipok_hub.py dashboard` and `lipok.py hub
 # dashboard` forward to it; without lipok_state.py or lipok_hub.py the page still renders.
-# The views: "Needs you" first (decisions, blocks, CI failures, stalls, lost sessions; closed
-# tasks, old reports, READY lanes and fixed gates left out), sessions as active / paused / lost /
-# ended, projects with an active session first, the nested plan tree with sub-item progress and
-# item history, roles; no secret, token or chat text on the static or the served page.
+# The views: "Needs you" first (decisions, blocks, stalls, lost sessions, finished and idle
+# tasks, each with its answer; closed tasks, old reports, READY lanes and CI failures left out),
+# sessions as active / paused / lost / ended, projects with an active session first, the nested
+# plan tree with sub-item progress and item history, roles; the board at a pinned clock (every
+# task state and every Unknown / Not available path, "Now:", lane chips, progress over leaves,
+# who is working, the machine's figures, the summary counts); no secret, token or chat text on
+# the static or the served page.
 # --serve (serve.py below drives each server as its own child and kills it by its own handle on
 # every path): bound to 127.0.0.1; the token on every path (403), the Host header (400), GET and
 # HEAD only (405), the headers and the script's hash; the event stream's `changed` after a watched
@@ -67,7 +70,7 @@ FX="$(cd "$(dirname "$0")/fixtures/state/home" && pwd)"
 if command -v cygpath >/dev/null 2>&1; then FX=$(cygpath -m "$FX"); fi
 # The commands run on copies in a folder whose name has a space; "alone" holds the dashboard only.
 mkdir -p "$T/a b" "$T/alone" "$T/out" "$T/nohub"
-for f in lipok_dashboard.py lipok_state.py lipok_hub.py lipok.py; do cp "$SRC/$f" "$T/a b/$f"; done
+for f in lipok_dashboard.py lipok_state.py lipok_hub.py lipok.py lipok_watch.py lipok_runner.py; do cp "$SRC/$f" "$T/a b/$f"; done
 cp "$PY" "$T/alone/lipok_dashboard.py"
 cp "$SRC/lipok_hub.py" "$T/nohub/lipok_hub.py"   # the hub without the dashboard beside it
 D=(python -I "$T/a b/lipok_dashboard.py")
@@ -353,11 +356,12 @@ t views-needs 0 "OK" -- "${C[@]}" has "$T/out/views.html" \
   '<td class="warn">DECISION</td><td><a href="#task-z.2d.busy-t1">z-busy t1</a></td><td>item 2 Waits on a decision</td><td>1d19h ago' \
   '<td class="bad">BLOCKED</td><td><a href="#task-z.2d.busy-t1">z-busy t1</a></td><td>item 3 Blocked one</td>' \
   '<td>chunk K2, z/L2/K2/b#1 (report)</td>' '<td>lane 3, chunk K3</td><td>2h00m ago' \
-  '<td>chunk K1, z/L1/K1/a#2: CI 1 passed, 2 failed</td>' '<td>item 4: gate failed FAIL</td>' \
+  '<td>0 of 1 done; no lane holds a chunk and no session of the task is active</td><td>-</td><td>hand out the next chunk, or close the task?</td>' \
   '<td>lane 1, chunk K1: no progress line for 5h00m' '<td>lane 4, chunk K4: a loop: z/L4/K4/d#5 is at attempt 5, past 4</td>' \
   '<td>worker local_w9, lane 9: no sign of life for more than 360 minutes</td>'
-t views-needs-not 0 "OK" -- "${C[@]}" needs-lacks "$T/out/views.html" "z/L1/K1/old#1" "item 5: gate" "item 1 Closed decision" "worker local_w2" "chunk K7" "chunk K4, z/L4/K4/d#5: CI" "chunk K1, z/L1/K1/a#2 (report)" "worker local_c" "lane 5, chunk K5" "lane 2, chunk K2"
-t views-needs-count 0 "OK" -- python -I -c "import re,sys; p=open(sys.argv[1],encoding='utf-8').read(); s=p[p.index('<h2 id=\"needs\">'):p.index('<nav>')]; n=s.count('<tr>')-1; assert n == 9, n; print('OK')" "$T/out/views.html"
+t views-needs-not 0 "OK" -- "${C[@]}" needs-lacks "$T/out/views.html" "z/L1/K1/old#1" "item 5: gate" "item 4: gate" "CI 1 passed" "item 1 Closed decision" "worker local_w2" "chunk K7" "chunk K4, z/L4/K4/d#5: CI" "chunk K1, z/L1/K1/a#2 (report)" "worker local_c" "lane 5, chunk K5" "lane 2, chunk K2"
+t views-needs-count 0 "OK" -- python -I -c "import re,sys; p=open(sys.argv[1],encoding='utf-8').read(); s=p[p.index('<h2 id=\"needs\">'):p.index('<nav>')]; n=s.count('<tr>')-1; assert n == 8, n; print('OK')" "$T/out/views.html"
+t views-ci-on-lane 0 "OK" -- "${C[@]}" has "$T/out/views.html" '<tr><td>1</td><td>K1</td><td>#7</td><td>item a, attempt 2, report WORKING, CI failed (1 passed, 2 failed)</td>'
 t views-sessions 0 "OK" -- "${C[@]}" has "$T/out/views.html" '<details class="group" open=""><summary>Active <b>2</b></summary>' "<summary>Paused (its lane&#x27;s state says paused: yes) <b>1</b></summary>" "<summary>Lost (stale past the threshold) <b>2</b></summary>" '<details class="group"><summary>Ended <b>1</b></summary>' '<b>local_w2</b> <span class="warn">stale</span> <span class="warn">paused</span>'
 t views-paused-group 0 "OK" -- "${C[@]}" before "$T/out/views.html" "<summary>Paused (its lane" '<a href="#s-z.2d.busy-t1-local_w2">local_w2</a>'
 t views-projects-active-first 0 "OK" -- "${C[@]}" before "$T/out/views.html" '<h3 class="project" id="p-z.2d.busy">' '<h3 class="project" id="p-a.2d.quiet">'
@@ -432,6 +436,335 @@ for lane, chunk in (({'chunk-status': 'WORKING'}, {'key': 'k#1', 'attempt': '\u0
 assert m.stall(None, {'chunk-status': 'WORKING'}, {'key': 'k#5', 'attempt': '5', 'planned': '\u00b2'}, 0)
 print('OK')" "$T/a b/lipok_dashboard.py"
 t empty-nothing-needs 0 "OK" -- "${C[@]}" has "$T/out/empty.html" '<p class="ok">nothing needs you</p>'
+
+# --- the board: each task's state, "Needs you" with its answer, "Now:", lane chips, progress over
+# leaves, the tree, who is working, the machine's figures and the summary counts; on fixtures at a
+# pinned clock (board.py writes its own home per check: the live lock and watcher records name the
+# checking process itself, the dead and foreign ones the same pid with another start or pid space)
+cat > "$T/board.py" <<'PYEOF'
+import importlib.util, json, os, re, shutil, sys, time
+sys.dont_write_bytecode = True
+check, DASH, ROOT = sys.argv[1:4]
+NOW = 1796000000   # the pinned clock: every stamp below is relative to it, never to today
+H = 3600
+spec = importlib.util.spec_from_file_location("lipok_dashboard", DASH)
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+hub = m.load_module("lipok_hub")[0]
+runner = m.load_module("lipok_runner")[0]
+watch = m.load_module("lipok_watch")[0]
+ME = {"pid": os.getpid(), "pid_start": runner.process_start(os.getpid()), "pid_space": hub.pid_space()}
+
+
+def ts(ago):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(NOW - ago))
+
+
+def write(path, data):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w", encoding="utf-8", newline="\n") as f:
+        f.write(data if isinstance(data, str) else json.dumps(data))
+
+
+def fixture(home):
+    """One project, b/oard, a task per case; live records name this process (its pid is alive
+    while the build below runs), dead and foreign ones name it with another start or pid space."""
+    shutil.rmtree(home, ignore_errors=True)
+    def task(tid, info=None, events=(), lanes=None, chunks=None):
+        d = f"{home}/projects/b-oard/tasks/{tid}"
+        write(d + "/task.json", dict({"title": f"Task {tid}", "status": "active", "repo": "b/oard"}, **(info or {})))
+        if events:
+            write(d + "/events.jsonl", "".join(json.dumps(dict({"schema": 1, "ts": ts(50 * H), "task": tid,
+                                                                "role": "manager", "session": None}, **e)) + "\n"
+                                               for e in events))
+        for n, kv in (lanes or {}).items():
+            write(f"{d}/lanes/{n}/state.md", "".join("%s: %s\n" % x for x in kv.items()))
+        for k, (ls, reports) in (chunks or {}).items():
+            write(f"{d}/chunks/{k}/lane-state.md", "".join("%s: %s\n" % x for x in ls.items()))
+            for name, body in reports.items():
+                write(f"{d}/chunks/{k}/reports/{name}.md", body)
+    def session(sid, tid, lane, seen, role="worker", ended=None):
+        write(f"{home}/sessions/{sid}.json", {"schema": 1, "id": sid, "role": role, "project": "b/oard",
+                                              "task": tid, "lane": lane, "folder": "/w", "registered": ts(60 * H),
+                                              "last_seen": seen, "ended": ended})
+    def lane(worker="none", status="WORKING", **kv):
+        return dict({"chunk": "K1", "chunk-status": status, "worker": worker, "paused": "no"},
+                    **{k.replace("_", "-"): v for k, v in kv.items()})
+    add = lambda i, title, **kv: dict({"event": "item.added", "id": i, "title": title}, **kv)
+    task("t1", {"status": "closed", "closed": ts(H)}, [add("1", "Done"), {"event": "item.merged", "id": "1", "pr": 3}])
+    task("t2", events=[add("1", "Waits"), {"event": "item.decision", "id": "1"}])
+    task("t3", lanes={"1": lane("local_w3", "BLOCKED")})
+    task("t4", lanes={"1": lane("local_w4", pr="12", pr_status="READY")})
+    session("local_w4", "t4", "1", ts(60))
+    task("t5", lanes={"1": lane("local_w5")})
+    session("local_w5", "t5", "1", ts(60))
+    write(f"{home}/locks/.queue/gate/00000000000000000001-1", dict(ME, holder="b/oard:t5/L1/K1/x#1", since=ts(60), poll=10))
+    task("t6", lanes={"1": lane("local_w6")})
+    session("local_w6", "t6", "1", ts(7 * H))
+    task("t7", lanes={"1": lane("local_w7")})
+    session("local_w7", "t7", "1", ts(7 * H))
+    write(f"{home}/locks/build/holder", "b/oard:t7/L1/K1/y#2 since %s\n" % ts(60))
+    write(f"{home}/locks/build/meta.json", dict(ME, holder="b/oard:t7/L1/K1/y#2", since=ts(60)))
+    task("t8", lanes={"1": lane("local_w8")},
+         chunks={"K1": ({"key": "t8/L1/K1/z#1", "status": "WORKING", "attempt": "1", "pr": "15", "watch": "t8 15 -"}, {})})
+    task("t9", {"manager": "local_m9"},
+         [add("1", "Build the thing", chunk="K1", lane="1"), {"event": "item.started", "id": "1", "attempt": 2}],
+         {"1": lane("local_w9", pr="16")},
+         {"K1": ({"key": "t9/L1/K1/build#2", "status": "WORKING", "attempt": "2", "turn": ts(600)},
+                 {"build": "STATUS: WORKING\nKEY: t9/L1/K1/build#2\nTURN: %s\nPR: #16\nCI: 1 failed\n---\n" % ts(300)})})
+    session("local_w9", "t9", "1", ts(60))
+    session("local_m9", "t9", None, ts(30), role="manager")
+    task("t10", lanes={"1": lane("local_w10")})
+    task("t11", lanes={"1": lane()})
+    task("t12", events=[add("1", "One"), add("2", "Two"), {"event": "item.merged", "id": "1", "pr": 4}])
+    task("t13", events=[add("1", "Parent"), add("1.1", "Child"), {"event": "item.merged", "id": "1.1", "pr": 5}])
+    task("t14", events=[add("1", "One")], lanes={"1": lane("local_w14", paused="yes")})
+    task("t15", lanes={"1": lane()})
+    write(f"{home}/locks/.queue/gate/00000000000000000002-2", dict(ME, pid_start=ME["pid_start"] + 1, holder="b/oard:t15/L1/K1/d#1", since=ts(60), poll=10))
+    task("t16", lanes={"1": lane()})
+    write(f"{home}/locks/.queue/gate/00000000000000000003-3", dict(ME, pid_space="elsewhere", holder="b/oard:t16/L1/K1/f#1", since=ts(60), poll=10))
+    task("t17", events=[add("1", "Parent"), add("1.1", "Merged child"), add("1.2", "Dropped child"),
+                        add("2", "Needs one", deps=["1"]), {"event": "plan.imported", "items": 4, "source": "PLAN.md", "ts": ts(49 * H)},
+                        add("3", "Added later", ts=ts(10 * H)), {"event": "item.merged", "id": "1.1", "pr": 6},
+                        {"event": "item.dropped", "id": "1.2"}])
+    task("t18", lanes={"1": lane("local_w18a", pr="30", pr_status="READY"), "2": lane("local_w18b", chunk="K2"),
+                       "3": lane("local_w18c", chunk="K3")})
+    session("local_w18b", "t18", "2", ts(60))
+    session("local_w18c", "t18", "3", ts(8 * H))
+    task("t19")
+    task("t21", {"manager": "local_m21"}, [add("1", "Left")])   # idle, but its Manager is active
+    session("local_m21", "t21", None, ts(60), role="manager")
+    # the order of the lane rules, pair by pair
+    task("t22", lanes={"1": lane("local_w22", "BLOCKED", pr="40", pr_status="READY")})   # Blocked before READY
+    task("t23", lanes={"1": lane("local_w23")})   # a live wait before a stale session
+    session("local_w23", "t23", "1", ts(7 * H))
+    write(f"{home}/locks/.queue/gate/00000000000000000004-4", dict(ME, holder="b/oard:t23/L1/K1/q#1", since=ts(60), poll=10))
+    watched = ({"key": "x/L1/K1/w#1", "status": "WORKING", "attempt": "1", "watch": "x 9 -"}, {})
+    task("t24", lanes={"1": lane("local_w24")}, chunks={"K1": watched})   # a stale session before a PR watch
+    session("local_w24", "t24", "1", ts(7 * H))
+    task("t25", lanes={"1": lane("local_w25")}, chunks={"K1": watched})   # a PR watch before an active session
+    session("local_w25", "t25", "1", ts(60))
+    task("t26", lanes={"1": lane("local_w26")})   # an ended session is Stale too
+    session("local_w26", "t26", "1", ts(60), ended=ts(30))
+    task("t27", lanes={"1": lane("local_w27", "BLOCKED", paused="yes")})   # paused before Blocked
+    task("t28", events=[add("1", "Done"), {"event": "item.merged", "id": "1", "pr": 7}],
+         lanes={"1": lane("local_w28")})   # every item merged, a lane still working: not "finished"
+    session("local_w28", "t28", "1", ts(60))
+    # the watcher registry: a live watcher of t9 (this process), a dead one
+    w = {"schema": 1, "pid_space": watch.pid_space(), "session": "local_m9", "project": "b/oard", "task": "t9",
+         "lanes": ["1"], "started": ts(H), "last_tick": ts(20), "every_s": 30, "hours": 12, "seq": 3,
+         "took_over": [], "rss_bytes": 20 * 1024 ** 2, "rss_peak_bytes": 21 * 1024 ** 2, "cpu_s": 1.5}
+    write(f"{home}/watchers/w-live.json", dict(w, id="w-live", pid=ME["pid"], pid_start=ME["pid_start"]))
+    write(f"{home}/watchers/w-dead.json", dict(w, id="w-dead", pid=ME["pid"], pid_start=ME["pid_start"] + 1, rss_bytes=10 ** 9))
+    # the hub: a docker job and a wsl job running, a reservation, a waiter
+    job = {"schema": 1, "repo": "b/oard", "job_name": "gate", "class": "build-gate", "started": ts(60),
+           "heartbeat": ts(30), "owner": {"pid": None}, "admitted": True}
+    write(f"{home}/hub/ledger/h-1.json", dict(job, job="h-1", backend_limit={"backend": "docker", "memory_bytes": 2 * 1024 ** 3, "cpus": 2}))
+    write(f"{home}/hub/ledger/h-2.json", dict(job, job="h-2", backend_limit={"backend": "wsl", "distro": "d", "memory_bytes": None, "cpus": None}))
+    write(f"{home}/hub/ledger/h-3.json", dict(job, job="h-3"))
+    write(f"{home}/hub/queue/h-4.json", {"schema": 1, "job": "h-4", "repo": "b/oard", "job_name": "tests",
+                                         "class": "build-gate", "enqueued": ts(60), "reason": "waits"})
+
+
+home = os.path.join(ROOT, check)
+fixture(home)
+rec = m.build(home, NOW)
+tasks = {t["id"]: t for p in rec["projects"] for t in p["tasks"]}
+state = {k: t["state"] for k, t in tasks.items()}
+
+if check == "states":
+    want = {"t1": "Completed", "t2": "Blocked", "t3": "Blocked", "t4": "Waiting for review",
+            "t5": "Waiting for resources", "t6": "Stale", "t7": "Running", "t8": "Waiting for CI",
+            "t9": "Running", "t10": "Unknown", "t11": "Unknown", "t12": "Idle", "t13": "Idle",
+            "t14": "Idle", "t15": "Unknown", "t16": "Unknown", "t17": "Idle", "t18": "Running", "t19": "Idle", "t21": "Idle",
+            "t22": "Blocked", "t23": "Waiting for resources", "t24": "Stale", "t25": "Waiting for CI",
+            "t26": "Stale", "t27": "Idle", "t28": "Running"}
+    assert state == want, {k: (state[k], want[k]) for k in want if state.get(k) != want[k]}
+    assert set(want.values()) == set(m.STATES), set(m.STATES) - set(want.values())
+    why = {k: t["why"] for k, t in tasks.items()}
+    assert why["t1"] == "task.json says closed (%s)" % ts(H), why["t1"]
+    assert why["t5"] == "lane 1: a live lock-queue ticket of t5/L1/K1/x#1", why["t5"]
+    assert why["t6"] == "lane 1: worker local_w6's session file says stale", why["t6"]
+    assert why["t7"] == "lane 1: a live lock run of t7/L1/K1/y#2", why["t7"]
+    assert why["t10"] == "lane 1: no session file for worker local_w10", why["t10"]
+    assert why["t11"] == "lane 1: no worker named in its state.md", why["t11"]
+    assert why["t15"] == why["t16"] == "lane 1: no worker named in its state.md", (why["t15"], why["t16"])
+    assert why["t13"] == "no lane holds a chunk; all 1 items merged (no lane)", why["t13"]
+    assert why["t14"] == "lane 1: its state.md says paused: yes", why["t14"]
+    assert [c["state"] for c in tasks["t18"]["chips"]] == ["Waiting for review", "Running", "Stale"]
+
+elif check == "needs":
+    got = sorted((n["kind"], n["where"], n["answer"]) for n in rec["needs"])
+    want = sorted([("DECISION", "b-oard t2", "your decision"), ("BLOCKED", "b-oard t3", "what unblocks it"),
+                   ("lost session", "b-oard t6", m.ANSWERS["lost session"]),
+                   ("lost session", "b-oard t7", m.ANSWERS["lost session"]),
+                   ("lost session", "b-oard t18", m.ANSWERS["lost session"]),
+                   ("BLOCKED", "b-oard t22", "what unblocks it"), ("BLOCKED", "b-oard t27", "what unblocks it"),
+                   ("lost session", "b-oard t23", m.ANSWERS["lost session"]),
+                   ("lost session", "b-oard t24", m.ANSWERS["lost session"]),
+                   ("idle", "b-oard t12", "hand out the next chunk, or close the task?"),
+                   ("idle", "b-oard t17", "hand out the next chunk, or close the task?"),
+                   ("finished", "b-oard t13", "close the task?")])
+    assert got == want, got
+    assert not [n for n in rec["needs"] if "CI" in n["what"] or n["kind"] == "CI failure"], rec["needs"]
+    assert [n["kind"] for n in rec["needs"]] == sorted((n["kind"] for n in rec["needs"]), key=m.NEEDS.index)
+
+elif check == "now":
+    t9 = tasks["t9"]
+    assert t9["now"] == "Build the thing", t9["now"]
+    c = t9["chips"][0]
+    assert c["pr"] == 16 and c["pr_url"] == "https://github.com/b/oard/pull/16", c
+    assert c["stage"] == "item build, attempt 2, report WORKING, CI failed (1 failed)", c["stage"]
+    assert tasks["t4"]["chips"][0]["stage"] == "PR #12 ready to merge"
+    assert tasks["t8"]["chips"][0]["stage"] == "item z, attempt 1, PR watch armed", tasks["t8"]["chips"][0]["stage"]
+    assert tasks["t8"]["now"] == "item z", tasks["t8"]["now"]
+    assert tasks["t1"]["now"] == "closed " + ts(H)
+    assert tasks["t2"]["now"] == "waits on you" and tasks["t12"]["now"] == "nothing in progress"
+    assert tasks["t13"]["now"] == "every item merged"
+    assert tasks["t5"]["chips"][0]["stage"] == "chunk K1 working, waits for the lock gate"
+    assert tasks["t7"]["chips"][0]["stage"] == "chunk K1 working, holds the lock build"
+
+elif check == "progress":
+    assert tasks["t17"]["progress"] == {"done": 1, "total": 3, "dropped": 1, "source": "plan leaves"}, tasks["t17"]["progress"]
+    assert tasks["t13"]["progress"]["done"] == tasks["t13"]["progress"]["total"] == 1
+    assert tasks["t3"]["progress"] is None
+    tree = {n["id"]: n for n in tasks["t17"]["tree"]}
+    assert [n["id"] for n in tasks["t17"]["tree"]] == ["1", "1.1", "1.2", "2", "3"]
+    assert [n["depth"] for n in tasks["t17"]["tree"]] == [0, 1, 1, 0, 0]
+    assert (tree["1"]["leaf"], tree["1"]["merged"], tree["1"]["live"], tree["1"]["open"]) == (False, 1, 1, False), tree["1"]
+    assert tree["3"]["added"] is True and tree["2"]["added"] is False and tree["1.1"]["added"] is False
+    assert tree["2"]["deps"] == ["1"] and tree["2"]["open_deps"] == ["1"], tree["2"]
+    assert all(n["added"] is None for n in tasks["t12"]["tree"]), "no plan.imported: added cannot be told"
+
+elif check == "old-progress":   # a task from before the state engine: its chunk plans' marks
+    d = f"{home}/projects/b-oard/tasks/t20"
+    write(d + "/task.json", {"title": "Old"})
+    write(d + "/chunks/K1/plan.md", "- [x] a\n- [x] b\n- [ ] c\n  - [~] d\n")
+    t = {t["id"]: t for p in m.build(home, NOW)["projects"] for t in p["tasks"]}["t20"]
+    assert t["progress"] == {"done": 2, "total": 4, "dropped": 0, "source": "chunk plan marks"}, t["progress"]
+
+elif check == "who":
+    w = tasks["t9"]["who"]
+    assert [(x["who"], x["state"]) for x in w["manager"]] == [("local_m9", "active")], w["manager"]
+    assert [(x["who"], x["lane"], x["state"], x["doing"]) for x in w["workers"]] == \
+        [("local_w9", "1", "active", "item build, attempt 2, report WORKING, CI failed (1 failed)")], w["workers"]
+    assert [(x["who"], x["state"], x["seen"]) for x in w["executors"]] == [("t9/L1/K1/build#2", "WORKING", ts(300))], w["executors"]
+    assert [(x["who"], x["state"], x["rss_bytes"], x["cpu_s"], x["seq"]) for x in w["watchers"]] == \
+        [("w-dead", "dead", 10 ** 9, 1.5, 3), ("w-live", "live", 20 * 1024 ** 2, 1.5, 3)], w["watchers"]
+    assert tasks["t10"]["who"]["workers"][0]["state"] == "Unknown" and tasks["t10"]["who"]["watchers"] == []
+    assert tasks["t6"]["who"]["workers"][0]["state"] == "lost"
+    assert tasks["t14"]["who"]["workers"][0]["state"] == "Unknown"
+
+elif check == "machine":
+    f = rec["machine"]["figures"]
+    assert f["lipok"] == {"watchers": 1, "rss_bytes": 20 * 1024 ** 2, "cpu_s": 1.5}, f["lipok"]
+    assert f["builds"] == {"running": 3, "reserved": 0, "queued": 1}, f["builds"]
+    assert f["docker"] == {"jobs": 1, "memory_limit_bytes": 2 * 1024 ** 3} and f["wsl"] == {"jobs": 1, "memory_limit_bytes": None}, f
+    du = shutil.disk_usage(home)
+    assert f["disk"]["total"] == du.total and abs(f["disk"]["free"] - du.free) < 1 << 30, f["disk"]
+
+elif check == "summary":
+    assert rec["summary"] == {"tasks_running": 9, "agents_working": 8, "prs_in_progress": 3,
+                              "ready_to_merge": 2, "need_you": 12}, rec["summary"]
+
+elif check == "unknown":   # every path that cannot tell: Not available, never a guess
+    bare = os.path.join(ROOT, "bare")
+    shutil.rmtree(bare, ignore_errors=True)
+    os.makedirs(bare + "/projects/b-oard/tasks/t1")
+    write(bare + "/projects/b-oard/tasks/t1/task.json", {"title": "Bare"})
+    f = m.build(bare, NOW)["machine"]["figures"]
+    assert f["builds"] == f["docker"] == f["wsl"] == {"na": "no hub data"}, f
+    assert f["lipok"] == {"watchers": 0, "rss_bytes": None, "cpu_s": None}, f["lipok"]
+    real_judge, real_du = m.can_judge, m.shutil.disk_usage
+    def refuse(p):
+        raise PermissionError("refused")
+    m.can_judge, m.shutil.disk_usage = (lambda: False), refuse
+    try:
+        r = m.build(home, NOW)
+    finally:
+        m.can_judge, m.shutil.disk_usage = real_judge, real_du
+    t = {t["id"]: t for p in r["projects"] for t in p["tasks"]}
+    f = r["machine"]["figures"]
+    assert f["lipok"] == {"na": "judging a watcher by its identity would start ps on this system"}, f["lipok"]
+    assert f["disk"] == {"na": "cannot be read (PermissionError)"}, f["disk"]
+    assert t["t9"]["who"]["watchers"] is None and "start ps" in t["t9"]["who"]["watchers_why"]
+    assert t["t5"]["state"] == "Running" and t["t7"]["state"] == "Stale", (t["t5"]["state"], t["t7"]["state"])
+    sys.modules.pop("lipok_watch")
+    real = m.load_module
+    m.load_module = lambda n: (None, "cannot load lipok_watch.py: FileNotFoundError") if n == "lipok_watch" else real(n)
+    try:
+        r = m.build(home, NOW)
+    finally:
+        m.load_module = real
+    assert r["machine"]["figures"]["lipok"] == {"na": "lipok_watch.py: cannot load lipok_watch.py: FileNotFoundError"}
+    real_tree = m.tree_model
+    def broken(*a):
+        raise KeyError("odd")
+    m.tree_model = broken
+    try:
+        r = m.build(home, NOW)
+    finally:
+        m.tree_model = real_tree
+    t = {t["id"]: t for p in r["projects"] for t in p["tasks"]}
+    assert t["t9"]["state"] == "Unknown" and t["t9"]["now"] == "Unknown", t["t9"]["state"]
+    assert any("t9: its state cannot be told: KeyError" in n for n in r["notes"]), r["notes"]
+    page = m.page(r)
+    assert "Not available" in page and "cannot be told" in page
+
+elif check == "odd":   # records of the wrong shapes: counted out or Unknown, never a failed page
+    write(f"{home}/hub/ledger/h-odd.json", {"schema": 1, "job": "h-odd", "backend": ["docker"],
+                                            "backend_limit": {"backend": {"x": 1}, "memory_bytes": "x"}})
+    write(f"{home}/hub/ledger/h-odd2.json", ["not", "an", "object"])
+    write(f"{home}/watchers/w-odd.json", {"id": ["x"], "pid": "1", "project": ["b/oard"], "task": 9, "rss_bytes": "x"})
+    write(f"{home}/watchers/w-odd2.json", "[1, 2]")
+    write(f"{home}/locks/.queue/gate/00000000000000000009-9", "[1]")
+    write(f"{home}/locks/.queue/gate/00000000000000000010-9", dict(ME, pid="x", holder=["b/oard:t10/L1/K1/a#1"]))
+    write(f"{home}/locks/odd/meta.json", dict(ME, child_pid="x"))
+    write(f"{home}/locks/odd/holder", "b/oard:t11/L1/K1/b#1 since now\n")
+    write(f"{home}/locks/odd2/meta.json", "[]")
+    write(f"{home}/projects/b-oard/tasks/t11/lanes/2/state.md", "chunk: K9\nchunk-status: WORKING\nworker: none\npaused: no\npr: x\n")
+    r = m.build(home, NOW)
+    page = m.page(r)
+    t = {t["id"]: t for p in r["projects"] for t in p["tasks"]}
+    assert t["t9"]["state"] == "Running" and t["t10"]["state"] == "Unknown", (t["t9"]["state"], t["t10"]["state"])
+    assert r["machine"]["figures"]["docker"] == {"jobs": 1, "memory_limit_bytes": 2 * 1024 ** 3}, r["machine"]["figures"]
+    assert r["machine"]["figures"]["builds"]["running"] == 4, r["machine"]["figures"]["builds"]
+    assert [c["pr"] for c in t["t11"]["chips"]] == [None, None], t["t11"]["chips"]
+    assert page.startswith("<!doctype html>")
+
+elif check == "deterministic":
+    a, b = m.build(home, NOW), m.build(home, NOW)
+    for x in (a, b):
+        x.pop("build_s")
+        x["machine"]["figures"].pop("disk")
+    assert a == b
+    free = re.compile(r"<b>[0-9.]+</b> of [0-9.]+ GB free")   # the disk moves with the machine's writes
+    pa, pb = (free.sub("", m.render(home, NOW)) for _ in range(2))
+    assert pa == pb
+
+elif check == "page":
+    page = m.page(rec)
+    for s in ('<span>tasks running <b>9</b></span>', '<span>need you <b>12</b></span>',
+              '<th>waits for</th>', '<td>close the task?</td>',
+              '<b>state</b> <span class="c1">Waiting for review</span>',
+              '<b>Now:</b> Build the thing', 'progress <b>1 of 3</b>',
+              '<a href="https://github.com/b/oard/pull/12">#12</a>',
+              '<span class="muted">added during the run</span>', 'deps 1; not merged yet: 1',
+              '<td>Unified Watcher</td><td>w-live</td><td class="ok">live</td>',
+              'Lipok overhead <b>1</b> live watchers', 'Docker <b>1</b> hub jobs, limits 2.00 GB, own use Not available',
+              '<h4>Who is working</h4>', 'progress <b>Not available</b>'):
+        assert s in page, "missing: " + s
+    open(os.path.join(ROOT, "board.html"), "w", encoding="utf-8").write(page)
+
+else:
+    raise SystemExit("unknown check " + check)
+print("OK")
+PYEOF
+mkdir -p "$T/board"
+for c in states needs now progress old-progress who machine summary unknown odd deterministic page; do
+  t "board-$c" 0 "OK" -- python -I "$T/board.py" "$c" "$T/a b/lipok_dashboard.py" "$T/board"
+done
+t board-anchors 0 "OK" -- "${C[@]}" anchors "$T/board/board.html"
+t board-noscript 0 "OK" -- "${C[@]}" noscript "$T/board/board.html"
 
 # --- no secret, token or chat content on the page: planted in report bodies and headers, briefs,
 # notes, lane and chunk states, events, session files, task.json, the ledger; scan.py looks with its
@@ -834,7 +1167,9 @@ try:
         def clean(s):
             for h in homes:
                 s = s.replace(h, "<HOME>")
-            return re.sub(r"seen \S+ ago", "seen ? ago", s.replace("\r\n", "\n"))
+            s = re.sub(r"seen \S+ ago", "seen ? ago", s.replace("\r\n", "\n"))
+            # the free disk moves with any write on the machine: not the state's
+            return re.sub(r"<b>[0-9.]+</b> of [0-9.]+ GB free", "<b>?</b> of ? GB free", s)
         for cmd in ([PY, "-I", os.path.join(SRC, "lipok_state.py"), "events", ev],
                     [PY, "-I", os.path.join(SRC, "lipok_state.py"), "sessions"],
                     [PY, "-I", os.path.join(SRC, "lipok_hub.py"), "sessions", "--all"],
@@ -1404,6 +1739,7 @@ assert not any(k.startswith("lipok_") for k in sys.modules if k != "lipok_dashbo
 page = m.render(home, time.time())
 assert page.startswith("<!doctype html>") and "Widgets 2.0" in page and page.endswith("</html>\n")
 assert "lipok_state" in sys.modules and "lipok_hub" in sys.modules   # loaded by path when rendering
+assert "lipok_watch" in sys.modules or not m.can_judge()
 print("OK")
 PYEOF
 t module 0 "OK" -- python -I "$T/mod.py" "$T/a b/lipok_dashboard.py" "$K/home"
