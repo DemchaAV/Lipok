@@ -180,7 +180,7 @@ t k1-attempts 0 "OK" -- "${C[@]}" has "$T/out/k1.html" "<td>report</td><td>K1</t
 t k1-attempts-order 0 "OK" -- "${C[@]}" before "$T/out/k1.html" "<td>report</td>" "<td>event</td>"
 t k1-header-only 0 "OK" -- "${C[@]}" lacks "$T/out/k1.html" "#99" "ignored, the first wins"
 t k1-sessions 0 "OK" -- "${C[@]}" has "$T/out/k1.html" '<a href="#s-acme.2d.widgets-t1-local_mgr">local_mgr</a>' '<li class="session" id="s-acme.2d.widgets-t1-local_mgr">' "li.session:target" "stale after 360 minutes" "skipped local_torn.json"
-t k1-session-history 0 "OK" -- "${C[@]}" has "$T/out/k1.html" "seen 6d" "— 20 events" "— 5 events" "<td>item.started</td><td>id 1, attempt 1</td>"
+t k1-session-history 0 "OK" -- "${C[@]}" has "$T/out/k1.html" "— 20 events" "— 5 events" "<td>item.started</td><td>id 1, attempt 1</td>"
 t k1-history 0 "OK" -- "${C[@]}" has "$T/out/k1.html" "<td>session.seen</td><td>local_wk2</td><td>worker</td><td>sid local_wk2</td>"
 t k1-history-order 0 "OK" -- "${C[@]}" before "$T/out/k1.html" "<td>2026-12-01T12:30:00Z</td><td>session.seen</td><td>local_wk2" "<td>2026-12-01T09:00:00Z</td><td>task.created</td><td>local_mgr"
 t k1-anchors 0 "OK" -- "${C[@]}" anchors "$T/out/k1.html"

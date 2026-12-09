@@ -1,0 +1,2 @@
+{"type":"user","message":{"role":"user","content":"Go on."},"uuid":"u1"}
+{"type":"assistant","isApiErrorMessage":true,"message":{"role":"assistant","content":[{"type":"text","text":"Usage limit reached: rate limit 429, retry later"}]},"uuid":"a1"}
