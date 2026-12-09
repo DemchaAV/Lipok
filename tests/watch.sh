@@ -42,6 +42,11 @@ PY="${1:?usage: bash tests/watch.sh <lipok_watch.py> <empty test dir>}"
 T="${2:?usage: bash tests/watch.sh <lipok_watch.py> <empty test dir>}"
 mkdir -p "$T"
 export LIPOK_HOME="$T/home"   # never the real ~/.lipok
+# never the real gh: every watch below reads GitHub through the fake (tests/fixtures/watch/fakegh.py),
+# which answers from $FAKE_GH_CASE (none: every PR open, no checks) and logs each call
+FG="$(cd "$(dirname "$0")" && pwd)/fixtures/watch/fakegh.py"
+if command -v cygpath >/dev/null 2>&1; then FG=$(cygpath -m "$FG"); fi
+export LIPOK_GH="python -I $FG" FAKE_GH_CASE="$T/gh-none.json" FAKE_GH_LOG="$T/gh-calls.log"
 ok() { PASS=$((PASS+1)); }
 no() { FAIL=$((FAIL+1)); FAILED="$FAILED $1"; echo "FAIL $1: ${2:-}"; }
 # t <name> <expected exit> <expected last line, or a glob when it holds *> -- cmd...
@@ -58,7 +63,7 @@ if command -v cygpath >/dev/null 2>&1; then SRC=$(cygpath -m "$SRC"); fi
 # holds the module only.
 mkdir -p "$T/a b" "$T/alone"
 cp "$PY" "$T/a b/lipok_watch.py"
-for f in lipok_state.py lipok_runner.py; do cp "$SRC/$f" "$T/a b/$f"; done
+for f in lipok_state.py lipok_runner.py lipok_hub.py; do cp "$SRC/$f" "$T/a b/$f"; done
 cp "$PY" "$T/alone/lipok_watch.py"
 M="$T/a b/lipok_watch.py"
 W=(python -I "$M")
@@ -140,6 +145,7 @@ elif cmd == "mkrec":
     print("OK")
 PYEOF
 export WATCH_MODULE="$M" WATCH_PIDS="$T/pids"
+export LIPOK_WATCH_COALESCE_S=0   # test-only: a batch goes out on the poll that finds it (coalescing: its own tests)
 P=(python -I "$T/proc.py")
 pp() { "${P[@]}" "$@" | tr -d '\r'; }   # a value to capture: no CR from Windows
 # a process that ignores SIGTERM and stop files: only the end after --grace stops it
@@ -734,6 +740,370 @@ assert a.got is None and b.got == {"n": a.n} and a.n >= 2, (a.got, b.got, a.n)
 print("OK")
 PYEOF
 t cursor-module 0 "OK" -- python -I "$T/cursor.py" "$M" "$T/curhome"
+
+# --- the local sources: transcripts, the stall rule, live reasons, unseen lines, coalescing ------
+# tests/fixtures/watch/local.py writes each scene: a lane's state.md and lane-state.md, a report,
+# synthetic transcripts (transcripts/*.jsonl: normal, a usage limit, an API error, a rate limit
+# that names a limit, an error quoted by later turns), a hub ledger entry and a lock run's lock
+# naming a process of this test. The windows are shortened through their test-only variables.
+unset WATCH_LEVEL WATCH_TAIL
+LF="$(cd "$(dirname "$0")" && pwd)/fixtures/watch/local.py"
+if command -v cygpath >/dev/null 2>&1; then LF=$(cygpath -m "$LF"); fi
+LX=(python -I "$LF")
+lx() { "${LX[@]}" "$@" | tr -d '\r'; }
+# scene <name>: a fresh home and transcript root (each scene its own cursor)
+scene() { SC="$T/L/$1"; H="$SC/home"; PJ="$SC/projects"; TD="$H/projects/o-r/tasks/t1"; mkdir -p "$TD" "$PJ"; }
+# lw [VAR=value ...] -- <watch args>: the CLI on the scene, Manager session m
+lw() { local e=(); while [ "$1" != "--" ]; do e+=("$1"); shift; done; shift
+  env LIPOK_HOME="$H" LIPOK_PROJECTS_DIR="$PJ" "${e[@]}" "${W[@]}" watch --repo o/r --task t1 --session m "$@"; }
+lane() { lx lane "$H" o/r t1 "$@" >/dev/null; }
+lstate() { lx lanestate "$H" o/r t1 "$@" >/dev/null; }
+now_ms() { python -I -c 'import time; print(int(time.time() * 1000))'; }
+# within <name> <max ms> <start ms>: the elapsed time since <start> is at most <max>
+within() { local d=$(( $(now_ms) - $3 )); if [ "$d" -le "$2" ]; then ok; else no "$1" "took ${d} ms, more than $2"; fi; }
+STILL=(LIPOK_WATCH_ERROR_STILL_S=0)
+
+# session events, watch-session.sh's rules
+scene limit; lane 1 worker-dir=wk1; lstate; lx transcript "$PJ/wk1" limit s1 300 >/dev/null
+t local-limit 0 "WATCH 0 lane1:SESSION-LIMIT s1@*" -- lw -- --once
+scene error; lane 1 worker-dir=wk1; lstate; lx transcript "$PJ/wk1" error s1 300 >/dev/null
+t local-error 0 "WATCH 0 lane1:SESSION-ERROR s1@*" -- lw -- --once
+scene rate; lane 1 worker-dir=wk1; lstate; lx transcript "$PJ/wk1" rate s1 300 >/dev/null
+t local-rate-is-error 0 "WATCH 0 lane1:SESSION-ERROR s1@*" -- lw -- --once
+scene fresh-error; lane 1 worker-dir=wk1; lstate; lx transcript "$PJ/wk1" error s1 >/dev/null
+t local-error-still-2min 0 "WATCH END once" -- lw -- --once
+t local-error-still-1s 0 "WATCH 0 lane1:SESSION-ERROR s1@*" -- lw LIPOK_WATCH_ERROR_STILL_S=0 -- --once
+scene quoted; lane 1 worker-dir=wk1; lstate; lx transcript "$PJ/wk1" quoted s1 300 >/dev/null
+t local-quoted-error 0 "WATCH END once" -- lw -- --once
+scene normal; lane 1 worker-dir=wk1; lstate; lx transcript "$PJ/wk1" normal s1 300 >/dev/null
+t local-normal 0 "WATCH END once" -- lw -- --once
+# the error's ref is its record's end: records after it (system, summary) do not make it new
+scene error-ref; lane 1 worker-dir=wk1; lstate; F=$(lx transcript "$PJ/wk1" error s1 300)
+t local-error-ref-1 0 "WATCH 0 lane1:SESSION-ERROR s1@*" -- lw -- --once
+lx append "$F" system; lx age "$F" 300
+t local-error-ref-stable 0 "WATCH END once" -- lw -- --resume --ack 0 --once
+# the newest transcript of the folder counts; an error that a later turn ended is gone
+scene newest; lane 1 worker-dir=wk1; lstate; lx transcript "$PJ/wk1" error old 600 >/dev/null; lx transcript "$PJ/wk1" normal new 300 >/dev/null
+t local-newest 0 "WATCH END once" -- lw -- --once
+scene cleared; lane 1 worker-dir=wk1; lstate; F=$(lx transcript "$PJ/wk1" error s1 300)
+t local-cleared-1 0 "WATCH 0 lane1:SESSION-ERROR s1@*" -- lw -- --once
+lx append "$F" normal; lx age "$F" 300
+t local-cleared-2 0 "WATCH END once" -- lw -- --resume --ack 0 --once
+# a worker-dir given as a path, and as the session's working directory
+scene bypath; lx transcript "$PJ/C--w-x" limit s1 300 >/dev/null; lane 1 "worker-dir=$PJ/C--w-x"; lstate
+t local-dir-path 0 "WATCH 0 lane1:SESSION-LIMIT s1@*" -- lw -- --once
+scene bycwd; lx transcript "$PJ/C--w-x" limit s1 300 >/dev/null; lane 1 "worker-dir=C:/w/x"; lstate
+t local-dir-cwd 0 "WATCH 0 lane1:SESSION-LIMIT s1@*" -- lw -- --once
+
+# quiet: from the later of the last write (the transcript or a subagent's) and the arming
+scene quiet; lane 1 worker-dir=wk1; lstate; lx transcript "$PJ/wk1" normal s1 3000 >/dev/null
+t local-quiet-armed 0 "WATCH END once" -- lw LIPOK_WATCH_QUIET_S=60 -- --once
+S0=$(now_ms)
+t local-quiet 0 "WATCH 0 lane1:SESSION-QUIET s1@*" -- lw LIPOK_WATCH_QUIET_S=1 -- --every 0.2 --hours 0.01
+within local-quiet-latency 6000 "$S0"   # the quiet window + one poll (+ start-up)
+# a restarted watcher keeps each lane's arming: it does not restart the quiet clock
+scene quiet-restart; lane 1 worker-dir=wk1; lstate; lx transcript "$PJ/wk1" normal s1 3000 >/dev/null
+t local-quiet-rearm-first 0 "WATCH END once" -- lw LIPOK_WATCH_QUIET_S=60 -- --once
+sleep 2.5
+t local-quiet-kept-arming 0 "WATCH 0 lane1:SESSION-QUIET s1@*" -- lw LIPOK_WATCH_QUIET_S=2 -- --once
+# a subagent writing keeps the session from being quiet; once it stops, quiet comes
+scene sub; lane 1 worker-dir=wk1; lstate; lx transcript "$PJ/wk1" normal s1 3000 >/dev/null
+mkdir -p "$PJ/wk1/s1/subagents"
+read -r WPID WSTART < <(pp start "$T/sub.out" -- python -I -c 'import pathlib, sys, time
+p = pathlib.Path(sys.argv[1]); end = time.time() + float(sys.argv[2])
+while time.time() < end:
+    with open(p, "a") as f: f.write("{}\n")
+    time.sleep(0.2)' "$PJ/wk1/s1/subagents/agent-a.jsonl" 4)
+t local-sub-active 0 "WATCH END hours 0.0008" -- lw LIPOK_WATCH_QUIET_S=1.5 -- --every 0.2 --hours 0.0008
+t local-sub-writer-gone 0 "yes" -- pp wait-gone "$WPID" "$WSTART" 10
+t local-sub-quiet 0 "WATCH 0 lane1:SESSION-QUIET s1@*" -- lw LIPOK_WATCH_QUIET_S=1.5 -- --every 0.2 --hours 0.01
+# a lane that waits on the user or the merge, or is done, is not quiet
+for st in PLAN DECISION BLOCKED DONE; do
+  scene "idle-$st"; lane 1 worker-dir=wk1 "chunk-status=$st"; lstate; lx transcript "$PJ/wk1" normal s1 3000 >/dev/null
+  t "local-quiet-idle-$st" 0 "WATCH END hours 0.0004" -- lw LIPOK_WATCH_QUIET_S=0.3 -- --every 0.2 --hours 0.0004
+done
+scene idle-ready; lane 1 worker-dir=wk1 pr=7 pr-status=READY; lstate; lx transcript "$PJ/wk1" normal s1 3000 >/dev/null
+t local-quiet-idle-ready 0 "WATCH END hours 0.0004" -- lw LIPOK_WATCH_QUIET_S=0.3 -- --every 0.2 --hours 0.0004
+
+# gone: a transcript read before that vanished (nowhere else either); one moved is followed
+scene gone; lane 1 worker-dir=wk1; lstate; F=$(lx transcript "$PJ/wk1" normal s1)
+t local-gone-1 0 "WATCH END once" -- lw -- --once
+rm -f "$F"
+t local-gone 0 "WATCH 0 lane1:SESSION-GONE s1" -- lw -- --once
+scene moved; lane 1 worker-dir=wk1; lstate; F=$(lx transcript "$PJ/wk1" normal s1)
+t local-moved-1 0 "WATCH END once" -- lw -- --once
+mkdir -p "$PJ/other"; mv "$F" "$PJ/other/s1.jsonl"
+t local-moved 0 "WATCH END once" -- lw -- --once
+lx append "$PJ/other/s1.jsonl" limit; lx age "$PJ/other/s1.jsonl" 300
+t local-moved-read 0 "WATCH 0 lane1:SESSION-LIMIT s1@*" -- lw -- --once
+# a transcript folder that never appeared: gone only after the wait (watch-session.sh --wait-dir)
+scene nodir; lane 1 worker-dir=never; lstate
+t local-nodir-wait 0 "WATCH END once" -- lw -- --once
+t local-nodir 0 "WATCH 0 lane1:SESSION-GONE never" -- lw LIPOK_WATCH_WAIT_DIR_S=0 -- --once
+# the wait belongs to the folder: another worker-dir waits afresh
+scene nodir-switch; lane 1 worker-dir=never-a; lstate
+t local-nodir-switch-1 0 "WATCH END once" -- lw LIPOK_WATCH_WAIT_DIR_S=2 -- --once
+python -I -c "import time; time.sleep(2.5)"
+lane 1 worker-dir=never-b
+t local-nodir-switch 0 "WATCH END once" -- lw LIPOK_WATCH_WAIT_DIR_S=2 -- --once
+# a lane with no worker yet, or no state at all, reports nothing
+scene noworker; lane 1; lstate
+t local-noworker 0 "WATCH END once" -- lw -- --once
+t local-nolane 0 "WATCH END once" -- lw -- --lanes 3 --once
+t local-bad-window 2 "ERROR usage: LIPOK_WATCH_QUIET_S must be a number of seconds from 0, got 'x'" -- lw LIPOK_WATCH_QUIET_S=x -- --once
+
+# read once: a large transcript is read from its last 4 MiB once, then only what it gains
+scene big; lane 1 worker-dir=wk1; lstate; mkdir -p "$PJ/wk1"; lx big "$PJ/wk1/s1.jsonl" 9; lx append "$PJ/wk1/s1.jsonl" limit; lx age "$PJ/wk1/s1.jsonl" 300
+cat > "$T/reads.py" <<'PYEOF'
+import importlib.util, io, os, pathlib, sys, time
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("lipok_watch", sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+home, projects, fixture = sys.argv[2], sys.argv[3], sys.argv[4]
+os.environ["LIPOK_PROJECTS_DIR"] = projects
+read = [0]
+real = open
+class Counted:
+    def __init__(self, f): self.f = f
+    def __enter__(self): return self
+    def __exit__(self, *a): self.f.close()
+    def seek(self, *a): return self.f.seek(*a)
+    def read(self, n=-1):
+        b = self.f.read(n); read[0] += len(b); return b
+def counting(path, mode="r", *a, **k):
+    return Counted(real(path, mode, *a, **k))
+m.open = counting
+src = m.LocalSource(home, "o/r", "t1")
+got = src.poll(time.time())
+assert [e[1] for e in got] == ["SESSION-LIMIT"], got
+first = read[0]
+size = os.path.getsize(pathlib.Path(projects, "wk1", "s1.jsonl"))
+assert size > 9 * 2**20 and first <= 4 * 2**20, (size, first)
+read[0] = 0
+assert src.poll(time.time()) == got and read[0] == 0, read[0]   # unchanged: a stat, no read
+p = pathlib.Path(projects, "wk1", "s1.jsonl")
+add = pathlib.Path(fixture).read_bytes()
+with real(p, "ab") as f: f.write(add)
+t = time.time() - 300; os.utime(p, (t, t))
+got2 = src.poll(time.time())
+assert read[0] == len(add) and got2 == [], (read[0], len(add), got2)   # only the new bytes
+state = src.save()
+src2 = m.LocalSource(home, "o/r", "t1"); src2.restore(state); read[0] = 0
+assert src2.poll(time.time()) == [] and read[0] == 0, read[0]   # a new process goes on from the cursor
+with real(p, "ab") as f: f.write(b'{"type":"user","message":{"content":"half')   # a line being written
+t = time.time() - 300; os.utime(p, (t, t))
+assert src2.poll(time.time()) == [], "a cut line is not read"
+print("OK")
+PYEOF
+NORMAL="$(dirname "$LF")/local/transcripts/normal.jsonl"
+t local-read-once 0 "OK" -- python -I "$T/reads.py" "$M" "$H" "$PJ" "$NORMAL"
+
+# the stall rule: lipok.py stall-check's words, the profile's windows
+scene loop; lane 1; lstate attempt=4 "key=t1/L1/K1/x#4"
+t local-loop 0 "WATCH 0 lane1:STALL-LOOP t1/L1/K1/x#4" -- lw -- --once
+scene loop-ack; lane 1 "loop-ack=t1/L1/K1/x#4"; lstate attempt=6 "key=t1/L1/K1/x#6"
+t local-loop-acked 0 "WATCH END once" -- lw -- --once
+scene loop-ack2; lane 1 "loop-ack=t1/L1/K1/x#4"; lstate attempt=8 "key=t1/L1/K1/x#8"
+t local-loop-past-ack 0 "WATCH 0 lane1:STALL-LOOP t1/L1/K1/x#8" -- lw -- --once
+scene loop-planned; lane 1; lstate attempt=5 "key=t1/L1/K1/x#5" planned-attempts=3
+t local-loop-planned 0 "WATCH END once" -- lw -- --once
+scene loop-prof; lane 1; lstate attempt=4 "key=t1/L1/K1/x#4"; echo '{"max_attempts": 5}' > "$H/projects/o-r/project.json"
+t local-loop-profile 0 "WATCH END once" -- lw -- --once
+scene stall; lane 1 progress-line=ago:11000 last-line=ago:100; lstate
+t local-stall-quiet 0 "WATCH 0 lane1:STALL-QUIET 20*Z" -- lw -- --once
+t local-stall-dedup 0 "WATCH END once" -- lw -- --resume --ack 0 --once
+scene stall-env; lane 1 progress-line=ago:100; lstate
+t local-stall-progress-env 0 "WATCH 0 lane1:STALL-QUIET 20*Z" -- lw LIPOK_WATCH_PROGRESS_S=50 -- --once
+scene stall-prof; lane 1 progress-line=ago:11000; lstate; echo '{"progress_window_h": 4}' > "$H/projects/o-r/project.json"
+t local-stall-profile 0 "WATCH END once" -- lw -- --once
+scene stall-lastline; lane 1 progress-line=none last-line=ago:11000; lstate
+t local-stall-lastline 0 "WATCH 0 lane1:STALL-QUIET 20*Z" -- lw -- --once
+scene stall-paused; lane 1 progress-line=ago:11000 paused=yes; lstate attempt=9
+t local-stall-paused 0 "WATCH END once" -- lw -- --once
+scene stall-ready; lane 1 progress-line=ago:11000 pr=7 pr-status=READY; lstate
+t local-stall-ready 0 "WATCH END once" -- lw -- --once
+scene stall-bad; lane 1 progress-line=yesterday; lstate
+t local-stall-unreadable 0 "WATCH 0 lane1:STALL-QUIET unreadable-progress-line" -- lw -- --once
+
+# not a stall while a live process is the reason; a dead one is no reason
+read -r LPID LSTART < <(pp start "$T/live.out" -- python -I -c "import time; time.sleep(300)")
+read -r DPID DSTART < <(pp start "$T/dead.out" -- python -I -c "pass")
+t local-dead-proc 0 "yes" -- pp wait-gone "$DPID" "$DSTART" 10
+scene lock-live; lane 1 progress-line=ago:11000; lstate; lx lock "$H" build "o/r:t1/L1/K1/x" "$LPID" "$LSTART"
+t local-lock-live 0 "WATCH END once" -- lw -- --once
+scene lock-dead; lane 1 progress-line=ago:11000; lstate; lx lock "$H" build "o/r:t1/L1/K1/x" "$DPID" "$DSTART"
+t local-lock-dead 0 "WATCH 0 lane1:STALL-QUIET 20*Z" -- lw -- --once
+scene lock-other; lane 1 progress-line=ago:11000; lstate; lx lock "$H" build "o/r:t1/L2/K3/x" "$LPID" "$LSTART"
+t local-lock-other-lane 0 "WATCH 0 lane1:STALL-QUIET 20*Z" -- lw -- --once
+scene hub-live; lane 1 progress-line=ago:11000; lstate; lx ledger "$H" h-1 "$LPID" "$LSTART" "$TD/chunks/K1/work/x/hub/build.txt"
+t local-hub-live 0 "WATCH END once" -- lw -- --once
+scene hub-dead; lane 1 progress-line=ago:11000; lstate; lx ledger "$H" h-1 "$DPID" "$DSTART" "$TD/chunks/K1/work/x/hub/build.txt"
+t local-hub-dead 0 "WATCH 0 lane1:STALL-QUIET 20*Z" -- lw -- --once
+scene hub-other; lane 1 progress-line=ago:11000; lstate; lx ledger "$H" h-1 "$LPID" "$LSTART" "$TD/chunks/K2/work/x/hub/build.txt"
+t local-hub-other-chunk 0 "WATCH 0 lane1:STALL-QUIET 20*Z" -- lw -- --once
+scene exec-live; lane 1 worker-dir=wk1 progress-line=ago:11000; lstate; lx transcript "$PJ/wk1" normal s1 >/dev/null; lx transcript "$PJ/wk1/s1/subagents" normal agent-a >/dev/null
+t local-executor-live 0 "WATCH END once" -- lw -- --once
+scene exec-old; lane 1 worker-dir=wk1 progress-line=ago:11000; lstate; lx transcript "$PJ/wk1" normal s1 >/dev/null; lx transcript "$PJ/wk1/s1/subagents" normal agent-a 3000 >/dev/null
+t local-executor-old 0 "WATCH 0 lane1:STALL-QUIET 20*Z" -- lw -- --once
+# gate-run holds the worker's background task id; the run writes <work>/<slug>/gate-<pr>/gate.txt
+scene gate-none; lane 1 progress-line=ago:11000; lstate; mkdir -p "$TD/chunks/K1/work/x/gate-7"; echo run > "$TD/chunks/K1/work/x/gate-7/gate.txt"
+t local-gate-none 0 "WATCH 0 lane1:STALL-QUIET 20*Z" -- lw -- --once
+scene gate-live; lane 1 progress-line=ago:11000; lstate gate-run=b1x2y3z4; mkdir -p "$TD/chunks/K1/work/x/gate-7"; echo run > "$TD/chunks/K1/work/x/gate-7/gate.txt"
+t local-gate-live 0 "WATCH END once" -- lw -- --once
+# a gate run writing under another chunk's work folder is not this lane's
+scene gate-other; lane 1 progress-line=ago:11000; lstate gate-run=b1x2y3z4; mkdir -p "$TD/chunks/K1/work/x" "$TD/chunks/K2/work/x/gate-7"; echo run > "$TD/chunks/K2/work/x/gate-7/gate.txt"
+t local-gate-other-chunk 0 "WATCH 0 lane1:STALL-QUIET 20*Z" -- lw -- --once
+lx age "$TD/chunks/K1/work/x/gate-7/gate.txt" 3000
+t local-gate-old 0 "WATCH 0 lane1:STALL-QUIET 20*Z" -- lw -- --once
+
+# unseen lines: the worker's files show a line the Manager's state.md has not stamped
+U0=(LIPOK_WATCH_UNSEEN_S=0)
+scene ready; lane 1 last-line=ago:3000 progress-line=ago:3000; lstate status=REVIEWED pr=7
+t local-unseen-settle 0 "WATCH END once" -- lw -- --once
+t local-unseen-ready 0 "WATCH 0 lane1:UNSEEN-READY t1/L1/K1/x#1" -- lw "${U0[@]}" -- --once
+t local-unseen-dedup 0 "WATCH END once" -- lw "${U0[@]}" -- --resume --ack 0 --once
+scene ready-seen; lane 1 last-line=ago:30 progress-line=ago:30; lstate status=REVIEWED pr=7
+t local-ready-stamped 0 "WATCH END once" -- lw "${U0[@]}" -- --once
+# an ALIVE stamped after the change (last-line only) does not answer a READY
+scene ready-alive; lane 1 last-line=ago:30 progress-line=ago:3000; lstate status=REVIEWED pr=7
+t local-ready-alive 0 "WATCH 0 lane1:UNSEEN-READY t1/L1/K1/x#1" -- lw "${U0[@]}" -- --once
+scene ready-other-pr; lane 1 progress-line=ago:3000 pr=8 pr-status=READY; lstate status=REVIEWED pr=7
+t local-ready-other-pr 0 "WATCH 0 lane1:UNSEEN-READY t1/L1/K1/x#1" -- lw "${U0[@]}" -- --once
+scene ready-verified; lane 1 progress-line=ago:3000 pr=7 pr-status=READY; lstate status=REVIEWED pr=7
+t local-ready-verified 0 "WATCH END once" -- lw "${U0[@]}" -- --once
+# BLOCKED raised in the report after READY (the lane-state still REVIEWED) is its own line
+lx report "$TD/chunks/K1/reports/x.md" BLOCKED "t1/L1/K1/x#1"
+t local-blocked-after-ready 0 "WATCH 0 lane1:UNSEEN-BLOCKED t1/L1/K1/x#1" -- lw "${U0[@]}" -- --once
+scene decision; lane 1 last-line=ago:3000; lstate status=DECISION
+t local-unseen-decision 0 "WATCH 0 lane1:UNSEEN-DECISION t1/L1/K1/x#1" -- lw "${U0[@]}" -- --once
+scene decision-seen; lane 1 last-line=ago:3000 wait-kind=decision wait-since=ago:3000; lstate status=DECISION
+t local-decision-waiting 0 "WATCH END once" -- lw "${U0[@]}" -- --once
+# the Manager answers (ANSWERED closes the wait, chunk WORKING) before the report is rewritten
+lane 1 last-line=ago:10 wait-kind=none wait-since=none
+t local-decision-answered 0 "WATCH END once" -- lw "${U0[@]}" -- --once
+# a stamped BLOCKED while a merge wait is open: the Manager's chunk-status answers it
+scene blocked-merge; lane 1 chunk-status=BLOCKED wait-kind=merge wait-since=ago:3000; lstate; lx report "$TD/chunks/K1/reports/x.md" BLOCKED "t1/L1/K1/x#1"
+t local-blocked-merge-wait 0 "WATCH END once" -- lw "${U0[@]}" -- --once
+# chunk-status answers the line of its own name only
+scene decision-chunk; lane 1 chunk-status=DECISION wait-kind=merge wait-since=ago:3000; lstate status=DECISION
+t local-decision-chunk-status 0 "WATCH END once" -- lw "${U0[@]}" -- --once
+scene blocked-other-status; lane 1 chunk-status=DECISION wait-kind=merge wait-since=ago:3000; lstate status=BLOCKED
+t local-blocked-other-status 0 "WATCH 0 lane1:UNSEEN-BLOCKED t1/L1/K1/x#1" -- lw "${U0[@]}" -- --once
+scene blocked-report; lane 1 last-line=ago:3000; lstate; lx report "$TD/chunks/K1/reports/x.md" BLOCKED "t1/L1/K1/x#1"
+t local-unseen-blocked-report 0 "WATCH 0 lane1:UNSEEN-BLOCKED t1/L1/K1/x#1" -- lw "${U0[@]}" -- --once
+scene report-old; lane 1 last-line=ago:3000; lstate; lx report "$TD/chunks/K1/reports/x.md" BLOCKED "t1/L1/K1/x#0"
+t local-report-other-key 0 "WATCH END once" -- lw "${U0[@]}" -- --once
+scene done; lane 1 progress-line=ago:3000; lstate status=MERGED; echo done > "$TD/chunks/K1/done.md"
+t local-unseen-chunk-done 0 "WATCH 0 lane1:UNSEEN-CHUNK_DONE t1/L1/K1" -- lw "${U0[@]}" -- --once
+scene done-seen; lane 1 progress-line=ago:3000 chunk-status=DONE; lstate status=MERGED; echo done > "$TD/chunks/K1/done.md"
+t local-chunk-done-booked 0 "WATCH END once" -- lw "${U0[@]}" -- --once
+# the settle window counts from the change, across watcher processes (the cursor keeps it)
+scene unseen-late; lane 1 last-line=ago:3000; lstate status=DECISION
+t local-unseen-late-1 0 "WATCH END once" -- lw LIPOK_WATCH_UNSEEN_S=1.5 -- --once
+S0=$(now_ms)
+t local-unseen-late 0 "WATCH 0 lane1:UNSEEN-DECISION t1/L1/K1/x#1" -- lw LIPOK_WATCH_UNSEEN_S=1.5 -- --every 0.2 --hours 0.01
+within local-unseen-latency 6500 "$S0"   # the settle window + one poll (+ start-up)
+# an error is found as soon as the transcript has been still for the window, + one poll
+scene error-late; lane 1 worker-dir=wk1; lstate; lx transcript "$PJ/wk1" error s1 >/dev/null
+S0=$(now_ms)
+t local-error-late 0 "WATCH 0 lane1:SESSION-ERROR s1@*" -- lw LIPOK_WATCH_ERROR_STILL_S=1.5 -- --every 0.2 --hours 0.01
+within local-error-latency 6500 "$S0"
+
+# coalescing: what turns up within the window goes out in one batch; without it, two
+scene co; lane 1 worker-dir=wk1; lane 2 worker-dir=wk2; lstate; lx transcript "$PJ/wk1" limit s1 300 >/dev/null; mkdir -p "$PJ/wk2"
+read -r CPID CSTART < <(pp start "$T/co.out" -- python -I -c 'import shutil, sys, time, os
+time.sleep(1.0); shutil.copyfile(sys.argv[1], sys.argv[2]); t = time.time() - 300; os.utime(sys.argv[2], (t, t))' "$(dirname "$LF")/local/transcripts/error.jsonl" "$PJ/wk2/s2.jsonl")
+t local-coalesce 0 "WATCH 0 lane1:SESSION-LIMIT s1@* · lane2:SESSION-ERROR s2@*" -- lw LIPOK_WATCH_COALESCE_S=2.5 -- --every 0.2 --hours 0.01
+scene co0; lane 1 worker-dir=wk1; lane 2 worker-dir=wk2; lstate; lx transcript "$PJ/wk1" limit s1 300 >/dev/null; mkdir -p "$PJ/wk2"
+read -r CPID CSTART < <(pp start "$T/co0.out" -- python -I -c 'import shutil, sys, time, os
+time.sleep(1.0); shutil.copyfile(sys.argv[1], sys.argv[2]); t = time.time() - 300; os.utime(sys.argv[2], (t, t))' "$(dirname "$LF")/local/transcripts/error.jsonl" "$PJ/wk2/s2.jsonl")
+t local-no-coalesce 0 "WATCH 0 lane1:SESSION-LIMIT s1@*" -- lw LIPOK_WATCH_COALESCE_S=0 -- --every 0.2 --hours 0.01
+t local-no-coalesce-next 0 "WATCH 1 lane2:SESSION-ERROR s2@*" -- lw LIPOK_WATCH_COALESCE_S=0 -- --resume --ack 0 --every 0.2 --hours 0.01
+# an occurrence the first poll took (its source moved on) is in the coalesced batch
+RUNF="$(dirname "$LF")/runner.py"
+scene occ; python -I "$RUNF" mktask "$H" o/r t1 >/dev/null; : > "$SC/tail.txt"
+read -r OPID OSTART < <(pp start "$T/occ.out" -- python -I -c 'import sys, time
+time.sleep(0.8); open(sys.argv[1], "a").write("lane4 PING k1\n")' "$SC/tail.txt")
+t local-coalesce-occurrence 0 "WATCH 0 lane4:PING k1" -- env LIPOK_HOME="$H" WATCH_TAIL="$SC/tail.txt" LIPOK_WATCH_COALESCE_S=1 python -I "$RUNF" run "$M" watch --repo o/r --task t1 --session m --every 0.2 --hours 0.002
+# a stop or the deadline during the wait keeps what the first poll took: the next start notifies it
+scene occ-end; python -I "$RUNF" mktask "$H" o/r t1 >/dev/null; echo "lane4 PING k2" > "$SC/tail.txt"
+t local-coalesce-deadline 0 "WATCH END hours 0.0008" -- env LIPOK_HOME="$H" WATCH_TAIL="$SC/tail.txt" LIPOK_WATCH_COALESCE_S=5 python -I "$RUNF" run "$M" watch --repo o/r --task t1 --session m --every 0.2 --hours 0.0008
+t local-coalesce-kept 0 "WATCH 0 lane4:PING k2" -- env LIPOK_HOME="$H" WATCH_TAIL="$SC/tail.txt" LIPOK_WATCH_COALESCE_S=0 python -I "$RUNF" run "$M" watch --repo o/r --task t1 --session m --once
+# several lanes, several events: one line, lanes in order; the module's own docs name them
+scene many; lane 1 worker-dir=wk1; lane 2 progress-line=ago:11000; lx transcript "$PJ/wk1" error s1 300 >/dev/null; lstate attempt=4 "key=t1/L1/K1/x#4"
+t local-many 0 "WATCH 0 lane1:STALL-LOOP t1/L1/K1/x#4 · lane1:SESSION-ERROR s1@* · lane2:STALL-QUIET 20*Z" -- lw -- --once
+t local-docs 0 "OK" -- python -I -c 'import sys
+s = open(sys.argv[1], encoding="utf-8").read()
+for w in ("SESSION-LIMIT", "SESSION-ERROR", "SESSION-QUIET", "SESSION-GONE", "STALL-LOOP", "STALL-QUIET",
+          "UNSEEN-READY", "UNSEEN-DECISION", "UNSEEN-BLOCKED", "UNSEEN-CHUNK_DONE", "LIPOK_WATCH_QUIET_S",
+          "LIPOK_WATCH_COALESCE_S", "LIPOK_WATCH_UNSEEN_S", "LIPOK_WATCH_ERROR_STILL_S", "LIPOK_WATCH_WAIT_DIR_S"):
+    assert s.split("\"\"\"")[1].count(w), w
+print("OK")' "$M"
+
+# --- the GitHub source: every lane's PR in one gh call per read, cache, backoff, wait-pr.sh's events
+# tests/fixtures/watch/github.py drives the source on a simulated clock (the real windows: one call
+# per read, the cache, fast and slow intervals, backoff, the rate limit, each event's rule);
+# below, the command line with the fake gh: the call count, the latency, de-dup across re-arms.
+GH="$(dirname "$LF")/github.py"
+t gh-rules 0 "OK *" -- python -I "$GH" "$M" "$T/gh-rules" "$FG"
+# gcase <json>: the fake's answer for this scene; gcalls: its calls so far, one line each
+gcase() { printf '%s' "$1" > "$SC/case.json"; }
+gcalls() { if [ -f "$SC/calls.log" ]; then tr -d '\r' < "$SC/calls.log"; fi; }
+gw() { lw FAKE_GH_CASE="$SC/case.json" FAKE_GH_LOG="$SC/calls.log" "$@"; }
+BAD='[["test (a)","COMPLETED","FAILURE"]]'
+RUNC='[["test (a)","IN_PROGRESS",null]]'
+# three lanes, three PRs (one READY and red): one call for all, the batch names the READY one only
+scene gh-one; lane 1 pr=7 pr-status=READY; lane 2 pr=8; lane 3; lstate; lstate lane=3 pr=9
+gcase "{\"prs\": {\"7\": {\"checks\": $BAD}, \"8\": {\"checks\": $BAD}}}"
+t gh-cli-one-call 0 "WATCH 0 pr7:CI-FAIL a1a1a1a1a" -- gw -- --once
+t gh-cli-one-call-count 0 "call 7,8,9" -- gcalls
+t gh-cli-one-call-lines 0 "1" -- sh -c 'tr -d "\r" < "$0" | wc -l | tr -d " "' "$SC/calls.log"
+# notified once across re-arms; a new head failing is news
+t gh-cli-dedup 0 "WATCH END once" -- gw -- --resume --ack 0 --once
+gcase "{\"prs\": {\"7\": {\"head\": \"$(printf 'b2%.0s' $(seq 20))\", \"checks\": $BAD}}}"
+t gh-cli-new-head 0 "WATCH 1 pr7:CI-FAIL b2b2b2b2b" -- gw -- --resume --ack 0 --once
+# no PR in any lane: no call
+scene gh-none; lane 1; lstate
+t gh-cli-no-pr 0 "WATCH END once" -- gw -- --once
+t gh-cli-no-pr-no-call 0 "" -- gcalls
+# the cache: polls every 0.2 s for about 2 s make one call while the interval is long...
+scene gh-cache; lane 1 pr=7 pr-status=READY; lstate; gcase '{}'
+t gh-cli-cache 0 "WATCH END hours 0.0006" -- gw LIPOK_WATCH_GH_FAST_S=100 -- --every 0.2 --hours 0.0006
+t gh-cli-cache-calls 0 "1" -- sh -c 'tr -d "\r" < "$0" | wc -l | tr -d " "' "$SC/calls.log"
+# ...and one per interval when it is short (0.5 s: 3 to 6 calls in about 2 s, never one per poll)
+scene gh-fast; lane 1 pr=7 pr-status=READY; lstate; gcase '{}'
+t gh-cli-fast 0 "WATCH END hours 0.0006" -- gw LIPOK_WATCH_GH_FAST_S=0.5 -- --every 0.2 --hours 0.0006
+N=$(gcalls | wc -l | tr -d ' ')
+if [ "$N" -ge 3 ] && [ "$N" -le 6 ]; then ok; else no gh-cli-fast-calls "$N calls"; fi
+# a merge of a READY PR, seen within the fast interval + one poll (+ start-up)
+scene gh-merge; lane 1 pr=7 pr-status=READY; lstate; gcase "{\"prs\": {\"7\": {\"checks\": $RUNC}}}"   # CI running: no event before the merge
+read -r GPID GSTART < <(pp start "$T/gh-merge.out" -- python -I -c 'import sys, time, json
+time.sleep(1.0); open(sys.argv[1], "w").write(json.dumps({"prs": {"7": {"state": "MERGED", "merge": "c3" * 20}}}))' "$SC/case.json")
+S0=$(now_ms)
+t gh-cli-merge 0 "WATCH 0 pr7:MERGED c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3" -- gw LIPOK_WATCH_GH_FAST_S=0.5 LIPOK_WATCH_GH_SETTLE_S=0 LIPOK_WATCH_GH_SLOW_S=100 LIPOK_WATCH_COALESCE_S=0 -- --every 0.2 --hours 0.01
+within gh-cli-merge-latency 5000 "$S0"
+# the same merge, booked by the Manager: no wake and no call
+scene gh-booked; lane 1 booked=7; lstate pr=7 status=MERGED booked=7
+gcase '{"prs": {"7": {"state": "MERGED", "merge": "c3c3c3c3"}}}'
+t gh-cli-booked 0 "WATCH END once" -- gw LIPOK_WATCH_GH_SETTLE_S=0 -- --once
+t gh-cli-booked-no-call 0 "" -- gcalls
+# a repository that does not exist, and 10 failed reads in a row: a standing event, not the end
+scene gh-norepo; lane 1 pr=7; lstate; gcase '{"mode": "norepo"}'
+t gh-cli-norepo 0 "WATCH 0 github:ERROR repository-not-found" -- gw -- --once
+scene gh-fatal; lane 1 pr=7; lstate; gcase '{"mode": "fail"}'
+t gh-cli-fatal 0 "WATCH 0 github:ERROR reads-failing" -- gw LIPOK_WATCH_GH_SLOW_S=0.01 LIPOK_WATCH_GH_BACKOFF_MAX_S=0.01 LIPOK_WATCH_COALESCE_S=0 -- --every 0.1 --hours 0.01
+t gh-cli-fatal-count 0 "10" -- sh -c 'tr -d "\r" < "$0" | wc -l | tr -d " "' "$SC/calls.log"
+# GitHub failing does not stop the local sources
+scene gh-local; lane 1 worker-dir=wk1 pr=7; lstate; lx transcript "$PJ/wk1" error s1 300 >/dev/null; gcase '{"mode": "fail"}'
+t gh-cli-local-goes-on 0 "WATCH 0 lane1:SESSION-ERROR s1@*" -- gw -- --once
+t gh-docs 0 "OK" -- python -I -c 'import sys
+s = open(sys.argv[1], encoding="utf-8").read().split("\"\"\"")[1]
+for w in ("MERGED", "CLOSED", "NOT-FOUND", "CI-FAIL", "CI-GREEN", "CI-MISSING", "LIPOK_WATCH_GH_FAST_S",
+          "LIPOK_WATCH_GH_SLOW_S", "LIPOK_WATCH_GH_BACKOFF_MAX_S", "LIPOK_WATCH_GH_SETTLE_S",
+          "LIPOK_WATCH_GH_MISSING_S", "gh api graphql", "booked", "github:ERROR",
+          "no-gh", "auth", "repository-not-found", "reads-failing", "profile-unreadable"):
+    assert w in s, w
+print("OK")' "$M"
 
 # --- the CI workflow: this file runs on both OSes; every step prints its output on failure -------
 WF="$(cd "$(dirname "$0")/.." && pwd)/.github/workflows/test.yml"

@@ -1,0 +1,4 @@
+{"type":"summary","summary":"a synthetic session"}
+{"type":"user","message":{"role":"user","content":"Start the item."},"uuid":"u1"}
+{"type":"assistant","message":{"role":"assistant","content":[{"type":"text","text":"Reading the brief."}]},"uuid":"a1"}
+{"type":"system","subtype":"note","content":"a system record after the last turn"}

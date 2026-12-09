@@ -98,6 +98,112 @@ segments). Every watcher process of that session and task resumes it:
   A record carrying the key `watch:<watcher>:<seq>` that is not this watcher's notification (a
   hand edit) stops it as `ERROR seq-taken <seq>: ...`.
 
+Local sources - what `watch` polls, with the GitHub source below (the command line always;
+watch(..., sources=None) polls nothing). One source over the task's lanes (--lanes, else every <task>/lanes/<N>/state.md): each
+poll stats the files below and reads one only when its size or time changed, a transcript only from
+where the last read ended (its path, size and offset go to the cursor with each batch, each
+change of what is notified and each clean end); a lane that is quiet
+also has its lock holders and the hub ledger read (below). It starts no process on Windows or Linux
+(elsewhere lipok_runner's process_start asks `ps` for a lock's or a job's pid).
+Per lane, subject `lane<N>`, ref in brackets:
+
+- The worker's transcript, watch-session.sh's events and thresholds: the newest *.jsonl in the
+  lane's `worker-dir` (a folder name under LIPOK_PROJECTS_DIR, default ~/.claude/projects, a path
+  to one, or the worker's working directory, as lipok.py reads it). A transcript not read before
+  is read from its last 4 MiB, its cut first line left out; then only whole lines it gained.
+    SESSION-LIMIT / SESSION-ERROR [<stem>@<end of that record>]  the last user/assistant record is an API
+        error (a usage limit, or another: rate limit, overload, context) and the transcript has
+        been still for 2 minutes;
+    SESSION-QUIET [<stem>@<epoch>]  nothing written - the transcript or its subagents'
+        (<stem>/subagents/*.jsonl) - for the profile's quiet_window_min (default 20), counted
+        from the later of the last write and the time this lane's transcript was first watched
+        (kept in the cursor, so a watcher restarted after another lane's batch does not restart
+        it; a new transcript or worker starts it again);
+    SESSION-GONE [<stem> | <folder>]  the transcript read before vanished, the folder holds no
+        other and no file of its name is in any project folder (one there, or a newer one in the
+        folder, is followed), or the folder has held no transcript for 30 minutes.
+- The stall rule, `lipok.py stall-check`'s (the lane-state is the file state.md's `lane-state`
+  names): STALL-LOOP [<item key>] (the lane-state's attempt past
+  max_attempts above loop-ack, or past its planned attempts plus max_attempts - 1), STALL-QUIET
+  [<the stamp>] (no progress-line - else last-line, else the lane-state's time - within
+  progress_window_h); the profile's progress_window_h and max_attempts, else 3 and 3. Nothing while
+  the lane is idle: paused, chunk-status none, DONE, DROPPED, PLAN, DECISION, BLOCKED or PAUSED, or
+  pr-status READY (a PR waiting on the merge).
+- Not quiet, not stalled: SESSION-QUIET (also nothing while the lane is idle) and STALL-QUIET are
+  not reported while a live process is the reason - an executor's transcript (subagents/) written
+  within the quiet window; while the lane-state names a gate run (gate-run), a
+  <chunk>/work/*/gate-*/gate.txt written within it; a lock
+  under <LIPOK_HOME>/locks held for `<repo>:<task>/L<N>/...` whose lock run or command is alive by
+  pid and start time (lipok_hub.why_lock); a hub ledger job whose pid is alive (lipok_hub.
+  ledger_view) and whose output lies in the lane's chunk folder.
+- Lines the Manager has not stamped: UNSEEN-READY, UNSEEN-DECISION, UNSEEN-BLOCKED [<item key>]
+  (the item report's STATUS DECISION or BLOCKED with the lane-state's key - it wins over a
+  REVIEWED lane-state, since the worker raises BLOCKED after READY; else the lane-state's
+  status REVIEWED, DECISION, BLOCKED), UNSEEN-CHUNK_DONE [<chunk key>] (the chunk's done.md while
+  chunk-status is not DONE or DROPPED), reported 10 minutes after the change - the file's time
+  when the change is first seen - while state.md holds nothing that line leaves: for READY and
+  CHUNK_DONE a progress-line from 2 minutes before the change on, pr-status READY or REDIRECTED
+  for the lane-state's PR, chunk-status DONE or DROPPED; for DECISION and BLOCKED an open
+  decision wait or a chunk-status of the same name. A last-line alone (ALIVE, LANE) answers
+  nothing. A line once answered stays answered while the lane shows the same line and key (an
+  ANSWERED that closes the wait does not bring it back). A line whose stamp state.md cannot tell
+  apart from a later one (a PLAN or MERGED after it, a READY sent again for the same key and PR)
+  is taken as stamped.
+
+Events one poll finds wait COALESCE_S (5 s) for others, then go out in one batch; a state already
+notified is not notified again while it stands (the cursor's pairs); a state that stops being
+reported - a live reason holds a quiet lane back for a while - is forgotten and notified again
+when it comes back. Occurrences a poll took during the wait go to the cursor's carry if the
+watch ends first. Test-only variables, in seconds, replace the
+windows: LIPOK_WATCH_ERROR_STILL_S, LIPOK_WATCH_QUIET_S, LIPOK_WATCH_WAIT_DIR_S,
+LIPOK_WATCH_PROGRESS_S, LIPOK_WATCH_UNSEEN_S, LIPOK_WATCH_SEEN_SLACK_S, LIPOK_WATCH_COALESCE_S
+(another value is `ERROR usage: ...`). A lane state that exists but cannot be read ends the watch
+with `ERROR unreadable <path>: ...`.
+
+The GitHub source - every PR the task's lanes name that the Manager has not booked (state.md's
+`pr`, the lane-state's `pr`; none listed in state.md's `booked`), read in ONE `gh api graphql`
+call per read ($LIPOK_GH, for tests, replaces gh): each PR's state, merge commit, head and its
+check runs and status contexts (statusCheckRollup, the first 100), and the rate limit's state.
+No PR, no call. Between reads the last answer is the source's answer (a cache): a read is due
+GH_FAST_S (60 s) after the last one while a PR is READY in state.md (a merge is expected; its CI
+is reported), GH_SLOW_S (300 s) otherwise, and at once when a lane names a PR the last read did
+not hold or a PR became READY since it (unless a backoff holds reads back; a read made before a
+PR was READY is never taken as a sight of its CI). A failed read waits the interval times
+2^<failures in a row>, at most GH_BACKOFF_MAX_S (900 s), and says the last answer again
+meanwhile; the last events, the failures in a row and the time before which no read is made are
+kept in the cursor, so a re-arm forgets nothing and keeps a backoff or a rate-limit wait (it
+reads at once otherwise: the answer itself is not kept). One call waits at most 8 s (less than
+`stop`'s grace; on Windows a gh that leaves a child holding its pipes can hold it longer).
+Under 100 points left, the next read waits for the limit's reset (at most an hour). An error on
+one PR's part of the answer keeps that PR's last events and the others' new ones. What stops
+GitHub from being read is reported, not fatal - the local sources go on - as the standing event
+`github:ERROR <reason>`: no-gh (gh cannot be started), auth (gh is not signed in or its token is
+refused: said at the first such read), repository-not-found, reads-failing (10 failed reads in a
+row, or 30 minutes since the first of them - a read is made when they are up - wait-pr.sh's 10
+reads of 3 minutes; a rate-limit failure neither counts nor starts the clock), and profile-unreadable (a READY PR's CI cannot be judged without the profile's
+required_checks - wait-pr.sh never reads that as "none" - so its last CI events stand; merges
+and closes are still read); it ends with the next good read. Per PR, subject `pr<N>`, wait-pr.sh's
+events and counting (checks past the first 100 count as running, never as green):
+
+    MERGED [<merge sha> | -]  merged, GH_SETTLE_S (60 s) after the merge (GitHub's mergedAt or
+        when first seen, the earlier): a merge the Manager made books it within that time, and
+        a booked PR is no longer read;
+    CLOSED [<N>]              closed without a merge;
+    NOT-FOUND [<N>]           GitHub has no such PR (the lane names a wrong number);
+and for a READY PR only - the worker's own wait-pr.sh answers for its PR until it is READY:
+    CI-FAIL [<head, 9>]       every check finished, one or more failed;
+    CI-GREEN [<head, 9>]      every check finished, none failed, every required check among
+        them - not for the head the item report names (`HEAD:`, the head `verify-pr` checked
+        the PR's against) until this watcher has seen that head other than green: that green
+        is the Manager's own finding; another head, or no head in the report, is news;
+    CI-MISSING [<head, 9>]    nothing failed or runs, but a required check has not registered
+        for GH_MISSING_S (20 minutes) on that head.
+Latency with the defaults, reads that succeed and the rate limit not low: a CI change or a merge of a READY PR is seen
+within GH_FAST_S + one poll + the call + the coalescing (at most about 105 s); of another PR within
+GH_SLOW_S + the same. Test-only variables replace these windows: LIPOK_WATCH_GH_FAST_S,
+LIPOK_WATCH_GH_SLOW_S, LIPOK_WATCH_GH_BACKOFF_MAX_S, LIPOK_WATCH_GH_SETTLE_S,
+LIPOK_WATCH_GH_MISSING_S.
+
 Test-only: LIPOK_WATCH_CRASH=<point> ends the process with os._exit(70) at one point of the steps
 above - before-emit, after-emit, after-cursor, after-print (the line flushed) or after-ack-emit -
 to prove that each crash leads to exactly one delivery. Nothing else reads it.
@@ -133,7 +239,9 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import signal
+import subprocess
 import sys
 import time
 
@@ -917,10 +1025,14 @@ def watch(home, repo, task, session, lanes=(), every=DEFAULT_EVERY_S, hours=DEFA
                 pass
 
 
-def _end(cur, sources, line):
-    """A clean end without a batch: the sources' state is kept in the cursor; a cursor that
-    cannot be written is said on stderr (the sources then read again from where they were)."""
+def _end(cur, sources, line, held=None):
+    """A clean end without a batch: the sources' state is kept in the cursor, and occurrences a
+    coalescing poll took (`held`) wait in its carry; a cursor that cannot be written is said on
+    stderr (the sources then read again from where they were)."""
     try:
+        for p in held or ():
+            if list(p) not in cur.data["carry"]:
+                cur.data["carry"].append(list(p))
         cur.keep_sources(sources)
         cur.save()
     except OSError as e:
@@ -928,15 +1040,17 @@ def _end(cur, sources, line):
     return 0, line
 
 
-def _loop(w, rec, cur, sources, every, hours, once, record_every):
+def _loop(w, rec, cur, sources, every, hours, once, record_every, coalesce=None):
     t0 = time.monotonic()
     next_poll, next_write = t0, t0 + record_every
+    coalesce = window("coalesce") if coalesce is None else coalesce
+    held = None   # while coalescing: the occurrences the first poll took (their sources moved on)
     while True:
         now = time.monotonic()
         if w.stop_requested():
-            return _end(cur, sources, "WATCH END stopped")
+            return _end(cur, sources, "WATCH END stopped", held)
         if now - t0 >= hours * 3600:
-            return _end(cur, sources, f"WATCH END hours {hours:g}")
+            return _end(cur, sources, f"WATCH END hours {hours:g}", held)
         if now >= next_poll:
             rec["counters"]["polls"] += 1
             events, occurrences = [], [tuple(c) for c in cur.data["carry"]]
@@ -945,7 +1059,16 @@ def _loop(w, rec, cur, sources, every, hours, once, record_every):
                 events.extend(got)
                 if getattr(s, "occurrences", False) is True:
                     occurrences.extend(got)
+            if held is not None:   # the second poll of a coalesced batch: nothing taken is lost
+                events += [p for p in held if p not in events]
+                occurrences += [p for p in held if p not in occurrences]
             new, kept = cur.changes(events)
+            if new and held is None and coalesce > 0 and not once:
+                # Coalesce: what else turns up within `coalesce` seconds goes out in this batch.
+                held = [tuple(p) for p in occurrences]
+                next_poll = now + coalesce
+                continue
+            held = None
             dirty = kept != cur.data["notified"] or bool(cur.data["carry"])
             cur.data["notified"] = kept
             if new:
@@ -968,6 +1091,961 @@ def _loop(w, rec, cur, sources, every, hours, once, record_every):
             next_write = now + record_every
         time.sleep(max(0.0, min(SLICE_S, next_poll - time.monotonic(),
                                 next_write - time.monotonic())) or 0.05)
+
+
+# --- the local sources ---------------------------------------------------------------------------
+# What the 1.1.0 watches saw one process per lane each (watch-session.sh on the worker's transcript,
+# `lipok.py stall-check --watch` on the lane state) plus the lines a Manager has not stamped, read
+# here in the watcher's own process: a stat of each file every poll, and a file read only when its
+# size or time changed (a transcript only from where the last read ended). No process is started.
+
+ERROR_STILL_S = 120           # watch-session.sh: an API error counts once the transcript is still 2 min
+QUIET_MIN_DEFAULT = 20        # watch-session.sh's --quiet-min, when the profile has no quiet_window_min
+WAIT_DIR_S = 1800             # watch-session.sh's --wait-dir: a transcript folder may appear this late
+PROGRESS_WINDOW_H = 3.0       # lipok.py stall-check's defaults (the profile's progress_window_h,
+MAX_ATTEMPTS = 3              # max_attempts)
+UNSEEN_S = 600                # a worker's line the Manager has not stamped after this long is UNSEEN
+SEEN_SLACK_S = 120            # a stamp this much before the status change still answers it (the worker
+                              # sends the line and writes its lane-state in one turn, either order)
+COALESCE_S = 5.0              # events found within this long of the first go out as one batch
+TAIL_BYTES = 4 * 1024 * 1024  # watch-session.sh reads the last 4 MB of a transcript it has not read
+IDLE_STATUS = {"none", "DONE", "DROPPED", "PLAN", "DECISION", "BLOCKED", "PAUSED"}
+UNSEEN_OF = {"REVIEWED": "READY", "DECISION": "DECISION", "BLOCKED": "BLOCKED"}
+USAGE_RE = re.compile(r"usage limit|hit your [\w-]+ limit|(session|weekly|daily|monthly|5-hour|opus|"
+                      r"sonnet) limit|limit reached|limit will reset|resets? at")
+OTHER_RE = re.compile(r"rate.?limit|context|max_tokens|too long|\b429\b")
+# Test-only: these variables replace the windows above (seconds) so the tests run in seconds.
+WINDOW_ENV = {"error_still": ("LIPOK_WATCH_ERROR_STILL_S", ERROR_STILL_S),
+              "quiet": ("LIPOK_WATCH_QUIET_S", None), "wait_dir": ("LIPOK_WATCH_WAIT_DIR_S", WAIT_DIR_S),
+              "progress": ("LIPOK_WATCH_PROGRESS_S", None), "unseen": ("LIPOK_WATCH_UNSEEN_S", UNSEEN_S),
+              "slack": ("LIPOK_WATCH_SEEN_SLACK_S", SEEN_SLACK_S),
+              "coalesce": ("LIPOK_WATCH_COALESCE_S", COALESCE_S)}
+# The GitHub source's windows (below), replaced the same way in tests.
+GH_FAST_S = 60.0              # between reads while a READY PR waits on its merge
+GH_SLOW_S = 300.0             # between reads while no PR is READY
+GH_BACKOFF_MAX_S = 900.0      # the longest wait after failed reads
+GH_SETTLE_S = 60.0            # a merge this fresh may still be booked by the Manager that made it
+GH_MISSING_S = 1200.0         # wait-pr.sh's --missing-min default (20 minutes)
+WINDOW_ENV.update({"gh_fast": ("LIPOK_WATCH_GH_FAST_S", GH_FAST_S),
+                   "gh_slow": ("LIPOK_WATCH_GH_SLOW_S", GH_SLOW_S),
+                   "gh_backoff_max": ("LIPOK_WATCH_GH_BACKOFF_MAX_S", GH_BACKOFF_MAX_S),
+                   "gh_settle": ("LIPOK_WATCH_GH_SETTLE_S", GH_SETTLE_S),
+                   "gh_missing": ("LIPOK_WATCH_GH_MISSING_S", GH_MISSING_S)})
+
+
+def window(name):
+    """A window in seconds: its test-only variable when set to a number from 0, else the default
+    (None for the two the profile gives)."""
+    var, default = WINDOW_ENV[name]
+    raw = os.environ.get(var)
+    if raw is not None:
+        try:
+            v = float(raw)
+            if 0 <= v < float("inf"):
+                return v
+        except ValueError:
+            pass
+        raise Broken(f"usage: {var} must be a number of seconds from 0, got {raw!r}")
+    return default
+
+
+def projects_dir():
+    """The transcripts' root: LIPOK_PROJECTS_DIR, else ~/.claude/projects (as watch-session.sh)."""
+    return pathlib.Path(os.environ.get("LIPOK_PROJECTS_DIR", pathlib.Path.home() / ".claude" / "projects"))
+
+
+def transcript_folder(value, base=None):
+    """lipok.py's transcript_folder(): a folder name under the projects root, a path to such a
+    folder, or a session's working directory (every character other than a letter or digit a -)."""
+    base = base or projects_dir()
+    value = value.rstrip("/\\") or value
+    m = re.match(r"^/([A-Za-z])/(.*)$", value)
+    if m and os.name == "nt":
+        value = f"{m.group(1).upper()}:/{m.group(2)}"
+    p = pathlib.Path(value)
+    try:
+        if p.is_dir() and p.resolve().parent == base.resolve():
+            return p
+    except OSError:
+        pass
+    if not re.search(r"[/\\:]", value) and (base / value).is_dir():
+        return base / value
+    return base / re.sub(r"[^A-Za-z0-9]", "-", value)
+
+
+def parse_stamp(s):
+    """An ISO stamp as lipok.py writes it, as epoch seconds; None when it does not parse."""
+    try:
+        t = datetime.datetime.fromisoformat(str(s).strip().replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if t.tzinfo is None:
+        t = t.replace(tzinfo=datetime.timezone.utc)
+    return t.timestamp()
+
+
+def _none(v):
+    return v in (None, "", "none")
+
+
+def api_error(record):
+    """"LIMIT" or "ERROR" for a transcript record the app marked as an API error, else None -
+    watch-session.sh's check, the same words (its text is not kept)."""
+    if not (isinstance(record, dict) and record.get("type") == "assistant"
+            and record.get("isApiErrorMessage")):
+        return None
+    c = (record.get("message") or {}).get("content") if isinstance(record.get("message"), dict) else None
+    if isinstance(c, list):
+        text = " ".join(str(x.get("text", "")) for x in c if isinstance(x, dict))
+    else:
+        text = str(c)
+    low = text.lower()
+    return "LIMIT" if USAGE_RE.search(low) and not OTHER_RE.search(low) else "ERROR"
+
+
+class _Fields:
+    """`key: value` files (lane states, report headers) read again only when their size or time
+    changed."""
+
+    def __init__(self):
+        self.cache = {}
+
+    def read(self, path):
+        """The fields, or None when the file does not exist; Broken when it cannot be read."""
+        key = str(path)
+        try:
+            st = _retry(lambda: os.stat(path))
+        except FileNotFoundError:
+            self.cache.pop(key, None)
+            return None
+        except OSError as e:
+            raise Broken(f"unreadable {pathlib.Path(path).as_posix()}: {e}")
+        sig = (st.st_size, st.st_mtime_ns)
+        hit = self.cache.get(key)
+        if hit and hit[0] == sig:
+            return hit[1]
+        try:
+            text = _retry(lambda: pathlib.Path(path).read_text(encoding="utf-8-sig", errors="replace"))
+        except FileNotFoundError:
+            return None
+        except OSError as e:
+            raise Broken(f"unreadable {pathlib.Path(path).as_posix()}: {e}")
+        fields = {}
+        for line in text.splitlines():
+            if line.strip() == "---":
+                break   # a report: its header ends here
+            if not line.strip() or line.lstrip().startswith("#"):
+                continue
+            k, sep, v = line.partition(":")
+            if sep:
+                fields[k.strip()] = v.strip()
+        self.cache[key] = (sig, fields, st.st_mtime)
+        return fields
+
+    def mtime(self, path):
+        hit = self.cache.get(str(path))
+        return hit[2] if hit else None
+
+
+def _newest(folder, suffix=".jsonl"):
+    """(path, mtime) of the newest file with `suffix` right in `folder`, or (None, None)."""
+    best, best_t = None, None
+    try:
+        with os.scandir(folder) as it:
+            for e in it:
+                if not e.name.endswith(suffix):
+                    continue
+                try:
+                    if not e.is_file():
+                        continue
+                    t = e.stat().st_mtime
+                except OSError:
+                    continue
+                if best_t is None or t > best_t or (t == best_t and e.name > best.name):
+                    best, best_t = e, t
+    except (FileNotFoundError, NotADirectoryError):
+        return None, None
+    return (pathlib.Path(best.path), best_t) if best else (None, None)
+
+
+def _lane_numbers(tdir, lanes=()):
+    """The lanes given, else every <task>/lanes/<N> folder."""
+    if lanes:
+        return list(lanes)
+    out = []
+    try:
+        with os.scandir(pathlib.Path(tdir) / "lanes") as it:
+            for e in it:
+                if e.name.isdigit() and int(e.name) > 0 and e.is_dir():
+                    out.append(int(e.name))
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    return sorted(out)
+
+
+class LocalSource:
+    """The task's lanes, read on this machine (the module text, "Local sources"). Its state in the
+    cursor: per lane the transcript it reads (path, size, offset, the last user/assistant record's
+    error), the moment a transcript folder was first missing, and the status changes it is timing."""
+
+    name = "local"
+
+    def __init__(self, home, repo, task, lanes=(), runner=None):
+        self.home, self.repo, self.task = pathlib.Path(home), repo, task
+        self.lanes = list(lanes)
+        self.tdir = self.home / "projects" / repo.replace("/", "-") / "tasks" / task
+        self.armed = time.time()
+        self.fields = _Fields()
+        self.runner = runner
+        self.state = {"transcripts": {}, "missing": {}, "lines": {}}
+        self.w = {k: window(k) for k in WINDOW_ENV}
+
+    # cursor state
+    def restore(self, state):
+        if not isinstance(state, dict):
+            return
+        for k in self.state:
+            if isinstance(state.get(k), dict):
+                self.state[k] = state[k]
+
+    def save(self):
+        return json.loads(json.dumps(self.state))
+
+    # the lanes and the profile
+    def lane_numbers(self):
+        return _lane_numbers(self.tdir, self.lanes)
+
+    def profile(self):
+        p = self.home / "projects" / self.repo.replace("/", "-") / "project.json"
+        try:
+            st = os.stat(p)
+        except FileNotFoundError:
+            return {}
+        except OSError:   # held by a writer this poll: the last profile read, read again next poll
+            return self._prof[1] if getattr(self, "_prof", None) else {}
+        sig = (st.st_size, st.st_mtime_ns)
+        if getattr(self, "_prof", None) and self._prof[0] == sig:
+            return self._prof[1]
+        try:
+            d = json.loads(_retry(lambda: p.read_text(encoding="utf-8-sig")))
+        except OSError:
+            return self._prof[1] if getattr(self, "_prof", None) else {}   # read again next poll
+        except ValueError:
+            d = {}
+        d = d if isinstance(d, dict) else {}
+        self._prof = (sig, d)
+        return d
+
+    def windows(self):
+        prof = self.profile()
+
+        def num(v, default):
+            return v if type(v) in (int, float) and not isinstance(v, bool) and v > 0 else default
+        quiet = self.w["quiet"]
+        if quiet is None:
+            quiet = 60 * num(prof.get("quiet_window_min"), QUIET_MIN_DEFAULT)
+        progress = self.w["progress"]
+        if progress is None:
+            progress = 3600 * num(prof.get("progress_window_h"), PROGRESS_WINDOW_H)
+        maxa = prof.get("max_attempts")
+        maxa = maxa if type(maxa) is int and maxa > 0 else MAX_ATTEMPTS
+        return quiet, progress, maxa
+
+    # one poll
+    def poll(self, now):
+        quiet_s, progress_s, maxa = self.windows()
+        out = []
+        for n in self.lane_numbers():
+            out += self._lane(n, now, quiet_s, progress_s, maxa)
+        return out
+
+    def _lane(self, n, now, quiet_s, progress_s, maxa):
+        subject = f"lane{n}"
+        f = self.fields.read(self.tdir / "lanes" / str(n) / "state.md")
+        if f is None:
+            return []   # the lane has no state yet: nothing to watch
+        ls_path = pathlib.Path(f["lane-state"]) if not _none(f.get("lane-state")) else None
+        g = self.fields.read(ls_path) if ls_path else None
+        events = []
+        stall = self._stall(f, g, ls_path, now, progress_s, maxa)
+        idle = stall[0] == "IDLE"
+        if stall[0] == "LOOP":
+            events.append((subject, "STALL-LOOP", stall[1]))
+        session = self._session(n, f, now, quiet_s)
+        if session and session[0] != "SESSION-QUIET":
+            events.append((subject,) + session)
+        # A quiet session counted its executors' writes already; a quiet stall counts them here.
+        quiet = session is not None and session[0] == "SESSION-QUIET"
+        busy = []   # the live reason, read at most once per lane and poll
+
+        def live():
+            if not busy:
+                busy.append(self._busy(n, f, g, now, quiet_s))
+            return busy[0]
+        if quiet and not idle and not live():
+            events.append((subject,) + session)
+        if stall[0] == "QUIET" and not self._executor(n, now, quiet_s) and not live():
+            events.append((subject, "STALL-QUIET", stall[1]))
+        events += [(subject,) + u for u in self._unseen(n, f, g, ls_path, now)]
+        return events
+
+    # the stall rule: lipok.py stall_line(), the same order and words
+    def _stall(self, f, g, ls_path, now, progress_s, maxa):
+        status = f.get("chunk-status", "none")
+        if f.get("paused") == "yes" or status in IDLE_STATUS:
+            return ("IDLE", None)
+        if f.get("pr-status") == "READY":
+            return ("IDLE", None)   # a READY PR waits on the merge
+        if g is not None:
+            a, key = g.get("attempt", "0"), g.get("key", "none")
+            ack = 0
+            la = f.get("loop-ack", "none")
+            if not _none(la) and not _none(key) and la.rsplit("#", 1)[0] == key.rsplit("#", 1)[0]:
+                tail = la.rsplit("#", 1)[-1]
+                ack = int(tail) if tail.isdigit() else 0
+            pa = g.get("planned-attempts", "none")
+            planned = int(pa) if pa.isdigit() and int(pa) > 0 else 1
+            limit = ack + maxa if ack else maxa + planned - 1
+            if a.isdigit() and int(a) > limit:
+                return ("LOOP", self._ref(key))
+        last = f.get("progress-line", "none")
+        if _none(last):
+            last = f.get("last-line", "none")
+        if _none(last):
+            if g is None:
+                return ("OK", None)
+            ref_t = self.fields.mtime(ls_path)
+            last = _now_iso(ref_t)
+        else:
+            ref_t = parse_stamp(last)
+            if ref_t is None:
+                return ("QUIET", "unreadable-progress-line")
+        if now - ref_t > progress_s:
+            return ("QUIET", last if TOKEN_RE.fullmatch(last) and len(last) <= REF_MAX else "unreadable-progress-line")
+        return ("OK", None)
+
+    # the worker's transcript: watch-session.sh's events
+    def _session(self, n, f, now, quiet_s):
+        key = str(n)
+        wd = f.get("worker-dir", "none")
+        tr = self.state["transcripts"]
+        if _none(wd):
+            tr.pop(key, None)
+            self.state["missing"].pop(key, None)
+            return None
+        base = projects_dir()
+        folder = transcript_folder(wd, base)
+        rec = tr.get(key) if isinstance(tr.get(key), dict) else None
+        if rec is not None and rec.get("folder") != folder.as_posix():
+            rec = None   # the lane has another worker now
+        newest, _ = _newest(folder)
+        path = None
+        if rec is not None and rec.get("path"):
+            old = pathlib.Path(rec["path"])
+            if old.is_file():
+                path = old
+                if newest is not None and newest != old:
+                    path = newest   # a newer transcript in the folder: the session went on there
+            elif newest is not None:
+                path = newest
+            else:
+                moved = self._moved(base, old.name)
+                if moved is None:
+                    return ("SESSION-GONE", self._ref(old.stem))
+                path = moved
+        else:
+            path = newest
+        if path is None:
+            miss = self.state["missing"].get(key)
+            if not (isinstance(miss, dict) and miss.get("folder") == folder.as_posix()
+                    and type(miss.get("since")) in (int, float)):
+                miss = self.state["missing"][key] = {"folder": folder.as_posix(), "since": now}
+            if now - miss["since"] >= self.w["wait_dir"]:
+                return ("SESSION-GONE", self._ref(folder.name))
+            return None
+        self.state["missing"].pop(key, None)
+        if rec is None or rec.get("path") != path.as_posix():
+            rec = {"folder": folder.as_posix(), "path": path.as_posix(), "size": -1, "offset": None,
+                   "mtime_ns": None, "error": None, "armed": now}
+            tr[key] = rec
+        if type(rec.get("armed")) not in (int, float):
+            rec["armed"] = self.armed   # a record saved before the lane kept its own arming
+        try:
+            st = _retry(lambda: os.stat(path))
+        except FileNotFoundError:
+            return ("SESSION-GONE", self._ref(path.stem))
+        except OSError as e:
+            raise Broken(f"unreadable {path.as_posix()}: {e}")
+        if st.st_size != rec.get("size") or st.st_mtime_ns != rec.get("mtime_ns"):
+            self._read_new(path, rec, st)
+        still = now - st.st_mtime
+        active = st.st_mtime
+        _sub, sub_t = _newest(path.with_suffix("") / "subagents")
+        if sub_t is not None and sub_t > active:
+            active = sub_t
+        active = max(active, rec["armed"])
+        if still >= self.w["error_still"] and rec.get("error") in ("LIMIT", "ERROR"):
+            return ("SESSION-" + rec["error"], self._ref(f"{path.stem}@{rec.get('at')}"))
+        if now - active >= quiet_s:
+            return ("SESSION-QUIET", self._ref(f"{path.stem}@{int(active)}"))
+        return None
+
+    @staticmethod
+    def _ref(text):
+        text = re.sub(r"[\s·]+", "-", text) or "-"
+        return text[:REF_MAX]
+
+    @staticmethod
+    def _moved(base, name):
+        """watch-session.sh's check: a vanished transcript of that name in any project folder."""
+        best, best_t = None, None
+        try:
+            folders = [e.path for e in os.scandir(base) if e.is_dir()]
+        except OSError:
+            return None
+        for d in folders:
+            p = pathlib.Path(d) / name
+            try:
+                t = p.stat().st_mtime
+            except OSError:
+                continue
+            if best_t is None or t > best_t:
+                best, best_t = p, t
+        return best
+
+    def _read_new(self, path, rec, st):
+        """Read what the transcript gained since `offset` (whole lines only) and keep the error of
+        its last user/assistant record. A transcript not read before, or one that shrank, is read
+        from its last TAIL_BYTES, its first (cut) line left out, as watch-session.sh reads it."""
+        size, off = st.st_size, rec.get("offset")
+        fresh = type(off) is not int or off > size or off < 0
+        start = max(0, size - TAIL_BYTES) if fresh else off
+        try:
+            with open(path, "rb") as fh:
+                fh.seek(start)
+                data = fh.read(size - start)
+        except FileNotFoundError:
+            return
+        except OSError as e:
+            raise Broken(f"unreadable {path.as_posix()}: {e}")
+        cut = data.rfind(b"\n") + 1   # a line still being written waits for the next read
+        whole = data[:cut]
+        lines = whole.split(b"\n")[:-1]   # whole lines (the last element is after the last newline)
+        if fresh and start > 0 and lines:
+            lines = lines[1:]
+        if fresh:
+            rec["error"], rec["at"] = None, None
+        pos = start + cut   # walked back to where each line ends
+        ends = []
+        for line in reversed(lines):
+            ends.append(pos)
+            pos -= len(line) + 1
+        for line, end in zip(lines, reversed(ends)):
+            if b'"type"' not in line:
+                continue
+            try:
+                d = json.loads(line.decode("utf-8", errors="replace"))
+            except ValueError:
+                continue
+            if isinstance(d, dict) and d.get("type") in ("user", "assistant"):
+                rec["error"] = api_error(d)   # the kind only: no transcript text is kept
+                rec["at"] = end   # the end of the last user/assistant record: the error's ref
+        rec["offset"] = start + cut
+        rec["size"], rec["mtime_ns"] = size, st.st_mtime_ns
+
+    # the live reasons a quiet lane is not stalled
+    def _executor(self, n, now, quiet_s):
+        """True when one of the worker's subagent (executor) transcripts was written within the
+        quiet window."""
+        tr = self.state["transcripts"].get(str(n))
+        if isinstance(tr, dict) and tr.get("path"):
+            _sub, sub_t = _newest(pathlib.Path(tr["path"]).with_suffix("") / "subagents")
+            return sub_t is not None and now - sub_t < quiet_s
+        return False
+
+    def _busy(self, n, f, g, now, quiet_s):
+        """The first live reason other than an executor the lane is working though nothing it
+        writes moved, or "": its gate run writing output, a lock of the lane held by a live
+        process, a hub job of the lane running."""
+        chunk = f.get("chunk", "none")
+        if not _none(chunk) and g is not None and not _none(g.get("gate-run")):
+            # gate-run names the worker's background task; the run writes <work>/<slug>/gate-<pr>/
+            # gate.txt under the chunk's folder (references/worker.md, "To READY")
+            work = self.tdir / "chunks" / chunk / "work"
+            try:
+                with os.scandir(work) as slugs:
+                    dirs = [d.path for d in slugs if d.is_dir()]
+            except OSError:
+                dirs = []
+            for d in dirs:
+                try:
+                    with os.scandir(d) as it:
+                        outs = [e.path for e in it if e.name.startswith("gate-") and e.is_dir()]
+                except OSError:
+                    continue   # gone mid-scan: the other slugs are still read
+                for o in outs:
+                    try:
+                        if now - os.stat(os.path.join(o, "gate.txt")).st_mtime < quiet_s:
+                            return "gate-run"
+                    except OSError:
+                        pass
+        if self._lock_live(n):
+            return "lock"
+        if not _none(chunk) and self._hub_live(chunk):
+            return "hub"
+        return ""
+
+    def _lock_live(self, n):
+        """A lock under <LIPOK_HOME>/locks whose holder is this lane's (`<repo>:<task>/L<n>/...`)
+        and whose lock run (or its command) is alive by pid and start time (lipok_hub.why_lock)."""
+        locks = self.home / "locks"
+        prefix = f"{self.repo}:{self.task}/L{n}/"
+        try:
+            names = [e.name for e in os.scandir(locks) if e.is_dir() and not e.name.startswith(".")]
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        for name in sorted(names):
+            try:
+                holder = (locks / name / "holder").read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            if not holder.strip().startswith(prefix):
+                continue
+            hub = _load("lipok_hub")
+            try:
+                rec, _queue = hub.why_lock(locks, name)
+            except Exception:
+                continue   # gone or unreadable since the listing
+            o = (rec or {}).get("owner") or {}
+            if "alive" in (o.get("state"), o.get("child_state")):
+                return True
+        return False
+
+    def _hub_live(self, chunk):
+        """A running job in the hub ledger (lipok_hub.ledger_view) with a pid proven alive whose
+        output lies in this lane's chunk folder (an executor's `hub run --out <work>/...`)."""
+        ledger = self.home / "hub" / "ledger"
+        try:
+            if not any(p.suffix == ".json" for p in ledger.iterdir()):
+                return False
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        hub = _load("lipok_hub")
+        view = hub.ledger_view(self.home, time.time(), self.runner or _runner(), hub.pid_space())
+        fold = (lambda t: t.lower()) if os.name == "nt" else (lambda t: t)
+        root = fold((self.tdir / "chunks" / chunk).resolve().as_posix().rstrip("/") + "/")
+        for e in view.get("running", []):
+            if not e.get("alive_pids") or not isinstance(e.get("job"), str):
+                continue
+            rec = _read(ledger / f"{e['job']}.json") or {}
+            out = rec.get("output")
+            if isinstance(out, str):
+                try:
+                    if fold(pathlib.Path(out).resolve().as_posix()).startswith(root):
+                        return True
+                except OSError:
+                    continue
+        return False
+
+    # lines the Manager has not stamped
+    def _unseen(self, n, f, g, ls_path, now):
+        """UNSEEN-<line> <key> for a READY, DECISION, BLOCKED or CHUNK_DONE the worker's files show
+        and the Manager's state.md has not stamped UNSEEN_S after the change was first seen."""
+        key = str(n)
+        lines = self.state["lines"]
+        kind, ref, path = None, None, None
+        chunk = f.get("chunk", "none")
+        done = self.tdir / "chunks" / chunk / "done.md" if not _none(chunk) else None
+        if done is not None and done.is_file():
+            ck = f.get("chunk-key", "none")
+            kind, ref, path = "CHUNK_DONE", ck if not _none(ck) else f"{self.task}/L{n}/{chunk}", done
+        elif g is not None and not _none(g.get("key")):
+            # the report's DECISION or BLOCKED first: after READY the worker raises BLOCKED in
+            # the report while the lane-state still says REVIEWED
+            r = self.fields.read(pathlib.Path(g["report"])) if not _none(g.get("report")) else None
+            if r and r.get("STATUS") in ("DECISION", "BLOCKED") and r.get("KEY") == g["key"]:
+                kind, ref, path = r["STATUS"], g["key"], pathlib.Path(g["report"])
+            elif g.get("status") in UNSEEN_OF:
+                kind, ref, path = UNSEEN_OF[g["status"]], g["key"], None
+        if kind is None or _none(ref) or not TOKEN_RE.fullmatch(ref):
+            lines.pop(key, None)
+            return []
+        rec = lines.get(key)
+        if not (isinstance(rec, dict) and rec.get("kind") == kind and rec.get("ref") == ref
+                and type(rec.get("since")) in (int, float)):
+            path = path or ls_path
+            try:
+                since = min(os.stat(path).st_mtime, now)
+            except OSError:
+                since = now
+            rec = lines[key] = {"kind": kind, "ref": ref, "since": since}
+        if rec.get("seen") is True:
+            return []   # answered once: an ANSWERED that closed the wait does not make it unseen
+        if self._seen(kind, f, g, rec["since"]):
+            rec["seen"] = True
+            return []
+        if now - rec["since"] < self.w["unseen"]:
+            return []
+        return [("UNSEEN-" + kind, ref[:REF_MAX])]
+
+    def _seen(self, kind, f, g, since):
+        """The Manager's state.md answers the line with what `lipok.py line` (or the step after it)
+        leaves for that line only: for READY and CHUNK_DONE a progress-line from the change on (less
+        SEEN_SLACK_S; ALIVE and LANE stamp only last-line, so they answer nothing), pr-status READY
+        or REDIRECTED for the lane-state's PR, chunk-status DONE or DROPPED; for DECISION and
+        BLOCKED an open decision wait or a chunk-status of the same name."""
+        if kind in ("READY", "CHUNK_DONE"):
+            pl = f.get("progress-line", "none")
+            stamp = None if _none(pl) else parse_stamp(pl)
+            if stamp is not None and stamp >= since - self.w["slack"]:
+                return True
+        if kind == "READY":
+            return f.get("pr-status") in ("READY", "REDIRECTED") and g is not None and \
+                not _none(f.get("pr")) and f.get("pr") == g.get("pr")
+        if kind in ("DECISION", "BLOCKED"):
+            return f.get("wait-kind") == "decision" or f.get("chunk-status") == kind
+        return f.get("chunk-status") in ("DONE", "DROPPED")
+
+
+def local_sources(home, repo, task, lanes=()):
+    """One LocalSource over the task's lanes."""
+    return [LocalSource(home, repo, task, lanes)]
+
+
+# --- the GitHub source ---------------------------------------------------------------------------
+# What the 1.1.0 watches read with one `gh pr view` per PR every 3 minutes (wait-pr.sh, one process
+# per lane), read here for every open PR of the task's lanes in one `gh api graphql` call.
+
+GH_MAX_FAILS = 10             # wait-pr.sh: 10 failed reads in a row are an error...
+GH_FAIL_S = 1800.0            # ...as are failed reads for 30 minutes (wait-pr.sh's 10 x 3 min)
+GH_RATE_LOW = 100             # fewer points left than this: no read before the rate limit resets
+GH_RATE_WAIT_MAX_S = 3600.0   # the longest wait for a reset
+GH_TIMEOUT_S = 8              # one call's limit: below STOP_GRACE_S (no stop request is seen meanwhile)
+AUTH_RE = re.compile(r"http 401|bad credentials|gh auth login|authentication required", re.I)
+FAILED_CONCLUSIONS = {"FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"}
+PR_FIELDS = ("number state mergedAt mergeCommit{oid} headRefOid commits(last:1){nodes{commit{"
+             "statusCheckRollup{contexts(first:100){totalCount nodes{__typename ... on CheckRun{name status "
+             "conclusion} ... on StatusContext{context state}}}}}}}")
+REPORT_HEAD_RE = re.compile(r"(?:^|\s)HEAD:\s*([0-9a-f]{7,40})\b")
+
+
+def gh_query(numbers):
+    """The one GraphQL query for these PR numbers: each PR under the alias p<N>, and the rate
+    limit's state in the same call."""
+    prs = " ".join(f"p{n}: pullRequest(number:{n}){{{PR_FIELDS}}}" for n in numbers)
+    return ("query($owner:String!,$name:String!){rateLimit{remaining limit resetAt cost} "
+            f"repository(owner:$owner,name:$name){{{prs}}}}}")
+
+
+def rollup(pr):
+    """(checks, pending, failed names, every name) of a PR node's statusCheckRollup, counted as
+    wait-pr.sh counts them: a check run not COMPLETED or a status PENDING or EXPECTED pends; a
+    conclusion in FAILED_CONCLUSIONS or a status FAILURE or ERROR failed. Checks past the first
+    100 are not read: they count as pending, never as green."""
+    nodes, total = [], 0
+    try:
+        commit = pr["commits"]["nodes"][-1]["commit"]
+        ctx = (commit.get("statusCheckRollup") or {}).get("contexts") or {}
+        nodes = ctx.get("nodes") or []
+        total = ctx.get("totalCount") if type(ctx.get("totalCount")) is int else 0
+    except (KeyError, IndexError, TypeError, AttributeError):
+        pass
+    pending, failed, names = (1 if total > len(nodes) else 0), [], []
+    for c in nodes:
+        if not isinstance(c, dict):
+            continue
+        name = c.get("name") or c.get("context") or ""
+        names.append(name)
+        status, state = c.get("status") or "COMPLETED", c.get("state") or ""
+        if status != "COMPLETED" or state in ("PENDING", "EXPECTED"):
+            pending += 1
+        if (c.get("conclusion") or "") in FAILED_CONCLUSIONS or state in ("FAILURE", "ERROR"):
+            failed.append(name)
+    return len(names), pending, failed, names
+
+
+class _Keep:
+    """A PR whose part of the answer failed: its last events stand."""
+
+
+class GitHubSource:
+    """Every open PR of the task's lanes, read from GitHub (the module text, "The GitHub source").
+    Its state in the cursor: the head on which a READY PR was last seen not green, when a
+    required check was first found missing on a head, when each merge was first seen, the last
+    events reported (said again while a read fails), and the reads' backoff (failures in a row,
+    no read before)."""
+
+    name = "github"
+
+    def __init__(self, home, repo, task, lanes=()):
+        self.home, self.repo, self.task = pathlib.Path(home), repo, task
+        self.lanes = list(lanes)
+        self.tdir = self.home / "projects" / repo.replace("/", "-") / "tasks" / task
+        self.fields = _Fields()
+        self.w = {k: window(k) for k in ("gh_fast", "gh_slow", "gh_backoff_max", "gh_settle",
+                                         "gh_missing")}
+        self.state = {"spoiled": {}, "missing": {}, "merged": {}, "last": []}
+        self.cache = None        # (the PR numbers read, {number: node, None or _Keep}) of the last read
+        self.read_at = None      # when that read was made
+        self.wait_until = None   # no read before this (a backoff or a rate limit)
+        self.fails = 0           # failed reads in a row
+        self.hard = 0            # of them, the ones that were not the rate limit
+        self.first_fail = None   # when the first hard one was made
+        self.error = None       # why GitHub cannot be read (github:ERROR <reason>), or None
+        self._prof = None
+
+    def restore(self, state):
+        if not isinstance(state, dict):
+            return
+        for k in ("spoiled", "missing", "merged"):
+            if isinstance(state.get(k), dict):
+                self.state[k] = state[k]
+        if isinstance(state.get("last"), list):
+            self.state["last"] = [list(e) for e in state["last"]
+                                  if isinstance(e, list) and len(e) == 3 and all(isinstance(x, str) for x in e)]
+        r = state.get("reads")
+        if isinstance(r, dict):
+            for k in ("wait_until", "first_fail"):
+                if type(r.get(k)) in (int, float):
+                    setattr(self, k, r[k])
+            for k in ("fails", "hard"):
+                if type(r.get(k)) is int and r[k] >= 0:
+                    setattr(self, k, r[k])
+            if isinstance(r.get("error"), str) and TOKEN_RE.fullmatch(r["error"]):
+                self.error = r["error"]
+
+    def save(self):
+        d = json.loads(json.dumps(self.state))
+        d["reads"] = {"wait_until": self.wait_until, "fails": self.fails, "hard": self.hard,
+                      "first_fail": self.first_fail, "error": self.error}
+        return d
+
+    # what to read
+    def prs(self):
+        """{number: (READY?, the head its report names or None)} for every PR a lane names that
+        the Manager has not booked: state.md's pr (READY when its pr-status is READY) and the
+        lane-state's pr. The report's HEAD is the head verify-pr checked against the PR."""
+        out = {}
+        for n in _lane_numbers(self.tdir, self.lanes):
+            f = self.fields.read(self.tdir / "lanes" / str(n) / "state.md")
+            if f is None:
+                continue
+            booked = {int(b) for b in f.get("booked", "none").replace(" ", "").split(",")
+                      if b.isascii() and b.isdigit()}
+            g = self.fields.read(pathlib.Path(f["lane-state"])) if not _none(f.get("lane-state")) else None
+            for pr, ready in ((f.get("pr", "none"), f.get("pr-status") == "READY"),
+                              ((g or {}).get("pr", "none"), False)):
+                if not (pr.isascii() and pr.isdigit() and int(pr) > 0) or int(pr) in booked:
+                    continue
+                was = out.get(int(pr), (False, None))
+                head = was[1]
+                if ready and g is not None and g.get("pr") == pr and not _none(g.get("report")):
+                    try:
+                        r = self.fields.read(pathlib.Path(g["report"])) or {}
+                    except Broken:   # a report that cannot be read names no head: green is news
+                        r = {}
+                    # `BRANCH: <b>   HEAD: <sha>` is one line of the report: its field is BRANCH
+                    mt = REPORT_HEAD_RE.search(" ".join(f"{k}: {r[k]}" for k in ("BRANCH", "HEAD") if k in r))
+                    head = mt.group(1) if mt else head
+                out[int(pr)] = (was[0] or ready, head)
+        return out
+
+    def required(self):
+        """The profile's required_checks, [] when the project has no profile, None when the
+        profile cannot be read (wait-pr.sh: an unreadable profile is never "none")."""
+        p = self.home / "projects" / self.repo.replace("/", "-") / "project.json"
+        try:
+            st = os.stat(p)
+        except FileNotFoundError:
+            return []
+        except OSError:
+            return self._prof[1] if self._prof else None
+        sig = (st.st_size, st.st_mtime_ns)
+        if self._prof and self._prof[0] == sig:
+            return self._prof[1]
+        try:
+            d = json.loads(_retry(lambda: p.read_text(encoding="utf-8-sig")))
+        except OSError:
+            return self._prof[1] if self._prof else None
+        except ValueError:
+            return None
+        if not isinstance(d, dict):
+            return None
+        req = d.get("required_checks")
+        if req is not None and not isinstance(req, list):
+            return None
+        req = [x.strip() for x in req or [] if isinstance(x, str) and x.strip()]
+        self._prof = (sig, req)
+        return req
+
+    def _last(self, subjects):
+        return [tuple(e) for e in self.state["last"] if e[0] in subjects]
+
+    # one poll
+    def poll(self, now):
+        prs = self.prs()
+        if not prs:   # nothing to read: no call
+            self.cache, self.read_at, self.error = None, None, None
+            self.state.update(spoiled={}, missing={}, merged={}, last=[])
+            return []
+        req = self.required() if any(r for r, _h in prs.values()) else []
+        interval = self.w["gh_fast"] if any(r for r, _h in prs.values()) else self.w["gh_slow"]
+        ready = {n for n, (r, _h) in prs.items() if r}
+        # due: a new PR, a PR READY since the last read (its CI is judged from now on), or the time
+        due = self.cache is None or not set(prs) <= set(self.cache[0]) or not ready <= self.cache[2] \
+            or self.read_at is None or now >= self.read_at + interval
+        if self.wait_until is not None and now < self.wait_until:
+            due = False
+        if due:
+            self._read(sorted(prs), now, interval, ready)
+        tail = [("github", "ERROR", self.error)] if self.error else []
+        if req is None:   # a READY PR's CI cannot be judged without the profile
+            tail.append(("github", "ERROR", "profile-unreadable"))
+        if self.cache is None:   # no read has worked yet: what was reported before stands
+            return self._last({f"pr{n}" for n in prs}) + tail
+        events = []
+        for n in sorted(prs):
+            node = self.cache[1].get(n, _Keep)
+            if node is not _Keep and req is None and prs[n][0] and isinstance(node, dict) \
+                    and node.get("state") == "OPEN":
+                node = _Keep   # its CI events: what was said stands
+            if node is _Keep:
+                events += self._last({f"pr{n}"})
+            else:
+                events += self._events(n, node, prs[n], req, now, n in self.cache[2])
+        for k in ("spoiled", "missing", "merged"):
+            for key in [k2 for k2 in self.state[k] if not (k2.isdigit() and int(k2) in prs)]:
+                del self.state[k][key]
+        self.state["last"] = [list(e) for e in events]
+        return events + tail
+
+    def _fail(self, now, interval, msg, rate=False, error=None):
+        """A failed read: the backoff, the count, and the standing error once it is one."""
+        self.fails += 1
+        if not rate:
+            self.hard += 1
+            if self.first_fail is None:
+                self.first_fail = now
+        if error:
+            self.error = error
+        elif AUTH_RE.search(msg):
+            self.error = "auth"   # gh is not signed in, or its token was refused: no retry mends it
+        elif self.hard >= GH_MAX_FAILS or (self.hard and now - self.first_fail >= GH_FAIL_S):
+            self.error = "reads-failing"
+        self.wait_until = now + min(interval * 2 ** min(self.fails, 30),
+                                    max(self.w["gh_backoff_max"], interval))
+        if self.first_fail is not None and not self.error and self.first_fail + GH_FAIL_S > now:
+            # the read that judges the 30 minutes comes when they are up, not a backoff later
+            self.wait_until = min(self.wait_until, self.first_fail + GH_FAIL_S)
+        print(f"WATCH github read failed ({error or ('rate limit' if rate else self.hard)}): {msg}",
+              file=sys.stderr)
+
+    def _read(self, numbers, now, interval, ready=frozenset()):
+        """One `gh api graphql` call for every PR; the cache, or a backoff on failure. LIPOK_GH is
+        split as a POSIX shell would (lipok.py's way): a Windows path in it takes forward slashes."""
+        cmd = shlex.split(os.environ.get("LIPOK_GH", "gh")) + [
+            "api", "graphql", "-f", f"query={gh_query(numbers)}",
+            "-f", f"owner={self.repo.split('/')[0]}", "-f", f"name={self.repo.split('/')[1]}"]
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=GH_TIMEOUT_S, stdin=subprocess.DEVNULL)
+            out, err = p.stdout, p.stderr
+        except OSError as e:
+            return self._fail(now, interval, f"cannot run {cmd[0]}: {e}", error="no-gh")
+        except subprocess.TimeoutExpired:
+            out, err = "", f"no answer in {GH_TIMEOUT_S} s"
+        try:
+            d = json.loads(out)
+        except ValueError:
+            d = None
+        data = d.get("data") if isinstance(d, dict) else None
+        errors = [e for e in (d.get("errors") or []) if isinstance(e, dict)] if isinstance(d, dict) else []
+        repo = data.get("repository") if isinstance(data, dict) else None
+        if isinstance(data, dict) and repo is None and any(
+                e.get("type") == "NOT_FOUND" and (e.get("path") or [None])[0] == "repository" for e in errors):
+            return self._fail(now, interval, f"repository {self.repo} not found",
+                              error="repository-not-found")
+        # an error on one PR's part (path repository.p<N>...) spoils that PR only
+        per_pr, others = {}, []
+        for e in errors:
+            path = e.get("path") or []
+            alias = path[1] if len(path) > 1 and path[0] == "repository" else None
+            if isinstance(alias, str) and re.fullmatch(r"p[0-9]+", alias) and int(alias[1:]) in numbers:
+                per_pr.setdefault(int(alias[1:]), []).append(e)
+            else:
+                others.append(e)
+        if isinstance(repo, dict) and not others:
+            nodes = {}
+            for n in numbers:
+                errs = per_pr.get(n, [])
+                if errs and not all(e.get("type") == "NOT_FOUND" for e in errs):
+                    nodes[n] = _Keep
+                    print(f"WATCH github PR {n}: " + " ".join(str(e.get("message", "")) for e in errs)[:200],
+                          file=sys.stderr)
+                else:
+                    nodes[n] = repo.get(f"p{n}")
+            self.cache = (list(numbers), nodes, set(ready))   # the PRs READY when read
+            self.read_at, self.wait_until, self.fails, self.hard, self.error = now, None, 0, 0, None
+            self.first_fail = None
+            rl = data.get("rateLimit") if isinstance(data.get("rateLimit"), dict) else {}
+            left, reset = rl.get("remaining"), parse_stamp(rl.get("resetAt")) if rl.get("resetAt") else None
+            if type(left) is int and left < GH_RATE_LOW and reset is not None:
+                self.wait_until = min(max(reset, now + interval), now + GH_RATE_WAIT_MAX_S)
+            return
+        msg = " ".join(str(e.get("message", "")) for e in others) or (err or out).strip()
+        msg = re.sub(r"\s+", " ", msg)[:200] or "no output"
+        rate = "rate limit" in msg.lower() or any(e.get("type") == "RATE_LIMITED" for e in others)
+        self._fail(now, interval, msg, rate=rate)
+
+    def _events(self, n, pr, ready_head, req, now, read_ready=True):
+        """wait-pr.sh's events for one PR (subject pr<N>): MERGED and CLOSED for every PR, the CI
+        events only for a READY one."""
+        ready, verified = ready_head
+        s, key = f"pr{n}", str(n)
+        if not isinstance(pr, dict):
+            return [(s, "NOT-FOUND", key)]
+        state = pr.get("state")
+        if state == "MERGED":
+            seen = self.state["merged"].setdefault(key, now)
+            at = parse_stamp(pr.get("mergedAt")) if pr.get("mergedAt") else None
+            since = min(seen, at) if at is not None else seen
+            if now - since < self.w["gh_settle"]:
+                return []
+            oid = (pr.get("mergeCommit") or {}).get("oid") or "-"
+            return [(s, "MERGED", oid if TOKEN_RE.fullmatch(oid) else "-")]
+        self.state["merged"].pop(key, None)
+        if state == "CLOSED":
+            return [(s, "CLOSED", key)]
+        head = pr.get("headRefOid") or ""
+        if not ready or not re.fullmatch(r"[0-9a-f]{7,40}", head):
+            self.state["spoiled"].pop(key, None)
+            self.state["missing"].pop(key, None)
+            return []
+        checks, pending, failed, names = rollup(pr)
+        missing = [r for r in req if r not in names]
+        short = head[:9]
+        if read_ready and not (checks > 0 and not pending and not failed and not missing):
+            self.state["spoiled"][key] = head
+        if missing and not failed and pending == 0:
+            m = self.state["missing"].get(key)
+            if not (isinstance(m, list) and len(m) == 2 and m[0] == head and type(m[1]) in (int, float)):
+                m = self.state["missing"][key] = [head, now]
+            return [(s, "CI-MISSING", short)] if now - m[1] >= self.w["gh_missing"] else []
+        self.state["missing"].pop(key, None)
+        if checks == 0 or pending:
+            return []
+        if failed:
+            return [(s, "CI-FAIL", short)]
+        # Green on the head the report names (the head verify-pr checked) is the Manager's own
+        # finding while this watcher has not seen that head other than green: no wake.
+        if verified and head.startswith(verified) and self.state["spoiled"].get(key) != head:
+            return []
+        return [(s, "CI-GREEN", short)]
+
+
+def github_sources(home, repo, task, lanes=()):
+    """One GitHubSource over the task's lanes."""
+    return [GitHubSource(home, repo, task, lanes)]
 
 
 # --- the command line ----------------------------------------------------------------------------
@@ -1061,6 +2139,9 @@ def main(argv=None, sources=None):
             _check_ids(a)
             if a.ack is not None and not a.resume:
                 raise Broken("usage: --ack needs --resume")
+            if sources is None:
+                sources = (local_sources(lipok_home(), a.repo, a.task, a.lanes)
+                           + github_sources(lipok_home(), a.repo, a.task, a.lanes))
             code, _ = watch(lipok_home(), a.repo, a.task, a.session, a.lanes, a.every, a.hours,
                             a.adopt, a.once, a.record_every, sources,
                             emit=lambda line: print(line, flush=True), ack=a.ack)

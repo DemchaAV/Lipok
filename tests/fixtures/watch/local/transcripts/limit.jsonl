@@ -1,0 +1,3 @@
+{"type":"user","message":{"role":"user","content":"Go on."},"uuid":"u1"}
+{"type":"assistant","isApiErrorMessage":true,"message":{"role":"assistant","content":[{"type":"text","text":"You've hit your session limit · resets 5pm"}]},"uuid":"a1"}
+{"type":"system","subtype":"note","content":"trailing system records do not hide the error"}
