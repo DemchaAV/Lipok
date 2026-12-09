@@ -57,7 +57,7 @@ scripted event notified exactly once, nothing else notified, and
   unseen       <= the unseen window + 1 poll + coalescing  (35 s past the window)
 and, as a check of the harness, that the baseline sees its own events (merge, ci, error, quiet).
 
---smoke: the timeline of watch alone, 1 project, F 30 (about a minute; the CI step).
+--smoke: the timeline of the watch configuration alone (watch and the kept wait-pr.sh), 1 project, F 30 (about a minute; the CI step).
 --self-test: the bench's own tests (seconds; the CI step too): the classification of wakes and the
 latencies, the GO checks at and past their limits, the fake gh read by wait-pr.sh --once and as
 graphql, the process groups' CPU, memory, counts and their end, and the stop when `gh` is not the fake.
@@ -104,7 +104,7 @@ def stamp(t=None):
 
 
 def _replace(tmp, path):
-    for i in range(100):   # Windows: a reader holding the file refuses the swap for a moment
+    for _ in range(100):   # Windows: a reader holding the file refuses the swap for a moment
         try:
             os.replace(tmp, path)
             return
@@ -577,9 +577,7 @@ class Run:
         p.chmod(0o755)
 
     def preflight(self, env):
-        """The baseline's `gh` must be the fake: never the real one."""
-        if self.config != "baseline":
-            return
+        """The `gh` wait-pr.sh finds (both configurations run it) must be the fake: never the real one."""
         want = (self.world.root / "bin" / "gh").as_posix()
         p = subprocess.run([self.bash, "-c", 'g=$(command -v gh) && [ "$g" -ef "$1" ] && echo fake || echo "$g"',
                             "_", want], env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL)
@@ -628,7 +626,7 @@ class Run:
         return Watcher("wait-pr", i, n, argv, env)
 
     def start(self, wt, extra=()):
-        g = self.groups.setdefault(wt.kind, new_group())
+        g = self.groups.get(wt.kind) or self.groups.setdefault(wt.kind, new_group())
         wt.runs += 1
         log = self.world.root / "out" / f"{wt.kind}-p{wt.i:02d}-l{wt.n or 0}-{wt.runs}.txt"
         log.parent.mkdir(parents=True, exist_ok=True)
@@ -646,8 +644,8 @@ class Run:
             return [] if ev and ev[0][1] == "quiet" and not self.expected(wt.i, ev[0][0], "quiet") else None
         if wt.kind == "wait-pr":
             m = re.match(r"(CI-FAIL|CI-GREEN) ([0-9a-f]+)", line)
-            if m:
-                argv = [x for x in wt.argv]
+            if m and not self.expected(wt.i, wt.n, canon(m.group(1))):
+                argv = list(wt.argv)
                 if "--skip" in argv:
                     k = argv.index("--skip")
                     del argv[k:k + 2]
@@ -700,8 +698,7 @@ class Run:
         self.wall0 = time.time()
         if self.timeline:
             if self.a.smoke or self.config == "watch":
-                end = max(QUIET_MIN * 60 / self.f if self.a.smoke else self.quiet_s,
-                          (AT_EQ["unseen"] + UNSEEN) / self.f) + 15
+                end = max(self.quiet_s, (AT_EQ["unseen"] + UNSEEN) / self.f) + 15
             else:
                 end = 0
             if self.config == "baseline":
@@ -873,7 +870,7 @@ class Run:
             window = self.quiet_s
         else:
             ev = self.ev_t[(i, kind)]
-            window = {"error": ERROR_STILL / (1.0 if by == "watch-session" else self.f),
+            window = {"error": ERROR_STILL / scale,
                       "unseen": UNSEEN / self.f}.get(kind, 0.0)
         return {"raw": round(t - ev, 2), "past": round(t - ev - window, 2), "scale": scale, "by": by}
 
@@ -1041,6 +1038,24 @@ def _t_classify(ch, root, a):
     ch.check("latency: wait-pr.sh compressed, scaled by F", lat["ci"][0]["scale"] == 10.0, lat["ci"])
 
 
+def _t_rearm(ch, root, a):
+    """The Manager's re-arm: never after the lane's scripted event; after a quiet that is no news,
+    and a CI event that is not the lane's, with --skip; watch always, acknowledging its seq."""
+    b = Run(a, "timeline", "baseline", root / "rearm")
+    h = "ab" * 20
+    ws1, ws4 = Watcher("watch-session", 1, 1, ["x"], {}), Watcher("watch-session", 1, 4, ["x"], {})
+    pr2, pr3 = Watcher("wait-pr", 1, 2, ["x"], {}), Watcher("wait-pr", 1, 3, ["x", "--skip", "y"], {})
+    ch.check("re-armed: not after the lane's scripted CI event", b.rearm(pr2, f"CI-FAIL {h} 1 test") is None)
+    ch.check("re-armed: after another CI event, with --skip",
+             b.rearm(pr3, f"CI-GREEN {h}") == ["--skip", f"{h} CI-GREEN"] and pr3.argv == ["x"], pr3.argv)
+    ch.check("re-armed: not after the lane's scripted quiet", b.rearm(ws4, "SESSION QUIET 2m f") is None)
+    ch.check("re-armed: after a quiet that is no news", b.rearm(ws1, "SESSION QUIET 2m f") == [])
+    ch.check("re-armed: watch with --resume --ack",
+             Run(a, "timeline", "watch", root / "rearm-w").rearm(Watcher("watch", 1, None, [], {}),
+                                                                   "WATCH 3 lane3:SESSION-ERROR x")
+             == ["--resume", "--ack", "3"])
+
+
 def _t_checks(ch):
     """The GO targets: at the limit passes, past it fails; a miss, a false part, an empty kind and
     a steady wake fail."""
@@ -1176,7 +1191,8 @@ def self_test(a):
     ch = Checks()
     root = pathlib.Path(tempfile.mkdtemp(prefix="lipok-bench-selftest-"))
     try:
-        for name, test in (("classify", lambda: _t_classify(ch, root, a)), ("checks", lambda: _t_checks(ch)),
+        for name, test in (("classify", lambda: _t_classify(ch, root, a)), ("rearm", lambda: _t_rearm(ch, root, a)),
+                           ("checks", lambda: _t_checks(ch)),
                            ("fakegh", lambda: _t_fakegh(ch, root, a)), ("group", lambda: _t_group(ch, root)),
                            ("preflight", lambda: _t_preflight(ch, root, a))):
             try:
@@ -1197,7 +1213,8 @@ def main(argv=None):
     ap.add_argument("--projects", type=int, default=10)
     ap.add_argument("--minutes", type=float, default=5.0, help="the steady phase, per configuration")
     ap.add_argument("--factor", type=float, default=10.0, help="the timeline's compression")
-    ap.add_argument("--smoke", action="store_true", help="the timeline of watch alone, 1 project, F 30")
+    ap.add_argument("--smoke", action="store_true",
+                    help="the timeline of the watch configuration alone, 1 project, F 30")
     ap.add_argument("--self-test", action="store_true", help="the bench's own tests (seconds)")
     ap.add_argument("--bash", default=os.environ.get("BENCH_BASH"))
     a = ap.parse_args(argv)

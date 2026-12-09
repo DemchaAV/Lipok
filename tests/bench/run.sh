@@ -2,7 +2,7 @@
 # The watcher bench (tests/bench/bench.py): the 1.1.0 watchers against `lipok_watch.py watch` on a
 # synthetic machine of 10 projects x 5 lanes, in a temporary folder with a fake gh.
 #   bash tests/bench/run.sh [--out DIR] [--projects P] [--minutes M] [--factor F] [--smoke | --self-test]
-# About 20 minutes with the defaults; --smoke (watch alone, 1 project) about a minute; --self-test
+# About 20 minutes with the defaults; --smoke (the watch configuration alone, 1 project) about a minute; --self-test
 # (the bench's own tests: classification, targets, the fake gh, the process groups) seconds.
 # --out takes a drive-letter path on Windows (C:/...).
 # It passes this bash to the bench: on Windows the Git Bash that runs this file, never another.

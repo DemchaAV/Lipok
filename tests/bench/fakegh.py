@@ -104,7 +104,7 @@ def pr_view(a):
     line = "|".join([s["state"], s["merge"] or "", s["head"],
                      str(len(checks)), str(len(pending)),
                      "; ".join(c[0].replace("|", "/") for c in failed), ",".join(runs), names])
-    print(line)
+    sys.stdout.buffer.write(line.encode("utf-8") + b"\n")   # LF, as gh writes it
     return 0
 
 
