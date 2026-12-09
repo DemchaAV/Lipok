@@ -566,6 +566,8 @@ class StateLog:
     def __init__(self, st, tdir, repo, task, home, role):
         self.st, self.tdir, self.repo, self.task, self.home, self.role = st, tdir, repo, task, home, role
         self._plan = None
+        self._started = None   # started_slugs, read once
+        self.new_lane_item = False   # set by `item`: the lane item starts now (sub_items)
 
     def plan_or_raise(self):
         if self._plan is None:
@@ -707,28 +709,32 @@ def sub_items(log, chunk, slug, ids):
             named.append(e)
     busy = {e["id"] for e in named if e["status"] not in ("pending", "handed_out")}
     if busy:   # a line a lane item started is that lane item's, never another slug's
-        by = started_slugs(log, busy)
+        by = started_slugs(log)
+        # a line started with no lane item's key (a migration's start) was the lane item in
+        # flight then: kept for it (bump, verify-pr, book), never for a new one (`item`)
+        unknown = set() if log.new_lane_item else {slug}
         named = [e for e in named if e["id"] not in busy
-                 or (by is not None and by.get(e["id"], {slug}) <= {slug})]
+                 or (by is not None and {slug} == by.get(e["id"], unknown))]
     return own, named
 
 
-def started_slugs(log, ids):
+def started_slugs(log):
     """id -> the slugs of the lane items whose item.started (key item:<lane key>/<slug>#<n>)
-    names one of `ids`, read from the task's log; None after a STATE line when it cannot be
-    read. A line started under no such key (a migrated one) has no entry."""
-    try:
-        recs = log.st.read_events(log.st.events_path(log.repo, log.task, log.home))[0]
-    except Exception as e:
-        state_warn("item.started", e)
-        return None
-    out = {}
-    for r in recs:
-        k = r.get("key")
-        if r.get("event") == "item.started" and r.get("id") in ids and isinstance(k, str) \
-                and k.startswith("item:"):
-            out.setdefault(r["id"], set()).add(k[5:].rpartition("#")[0].rpartition("/")[2])
-    return out
+    names it, read from the task's log once per command; None after a STATE line when the log
+    cannot be read. A line started under no such key (a migrated one) has no entry."""
+    if log._started is None:
+        try:
+            recs = log.st.read_events(log.st.events_path(log.repo, log.task, log.home))[0]
+        except Exception as e:
+            state_warn("log", e)
+            return None
+        out = {}
+        for r in recs:
+            k = r.get("key")
+            if r.get("event") == "item.started" and isinstance(k, str) and k.startswith("item:"):
+                out.setdefault(r.get("id"), set()).add(k[5:].rpartition("#")[0].rpartition("/")[2])
+        log._started = out
+    return log._started
 
 
 def sub_item(log, chunk, slug, ids):
@@ -1059,6 +1065,7 @@ def record_item(log, f):
     sub-item)."""
     ckey = f"{f['task']}/L{f['lane']}/{f['chunk']}"
     record_handout(log, f["chunk"], f["lane"], lane_worker(log.tdir, f["lane"]), ckey)
+    log.new_lane_item = True
     record_item_started(log, f)
 
 

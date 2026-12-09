@@ -1397,7 +1397,7 @@ t se-sub-add-fails-sub 0 "1" -- Q "$ST6/events.jsonl" item.added id=1.1 parent=1
 t se-sub-add-fails-sub-started 0 "1" -- Q "$ST6/events.jsonl" item.started id=1.1 attempt=2 key=item:t6/L1/K3/y#2
 # a new lane item is never taken for a finished line that mentions its slug, nor for a line led by
 # another slug after a merged line's "#<pr> <sha>": each gets a sub-item of its own
-printf '# P\n## Progress\n- [ ] 1. Renderer\n  - [x] Design notes\n  - [ ] #14 d4e5f6a fonts — font loading\n  - [ ] Layout\n    - [ ] grid — the grid\n      - [x] cache — v1 cache (#5)\n' > "$SE/plans/REND.md"
+printf '# P\n## Progress\n- [ ] 1. Renderer\n  - [x] design notes\n  - [ ] #14 d4e5f6a fonts — font loading\n  - [ ] Layout\n    - [ ] grid — the grid\n      - [x] cache — v1 cache (#5)\n' > "$SE/plans/REND.md"
 SA task-close --repo o/r >/dev/null 2>&1
 ST7="$SE/home/projects/o-r/tasks/$(SA task-new --repo o/r --title Rend --plan "$SE/plans/REND.md" 2>/dev/null | tr -d '\r' | sed -n 's/^TASK \([^ ]*\).*/\1/p')"; SLS7="$ST7/chunks/K1/lane-state.md"
 SA chunk "$ST7/lanes/1/state.md" --chunk K1 >/dev/null 2>&1
@@ -1416,6 +1416,10 @@ t se-sub-nested-none 0 "0" -- Q "$ST7/events.jsonl" item.added key=item-added:$(
 SA set "$SLS7" status=MERGED >/dev/null
 t se-sub-final-lead 0 "0:" -- lines item "$SLS7" --chunk K1 --slug cache --item "cache — v2 cache"
 t se-sub-final-lead-own 0 "1" -- Q "$ST7/events.jsonl" item.started id=1.6 key=item:$(basename "$ST7")/L1/K1/cache#1
+# nor does bump take a finished line that names its slug (design notes): it adds the sub-item
+SA set "$SLS7" slug=design item=design status=WORKING >/dev/null
+t se-sub-final-bump 0 "0:" -- lines bump "$SLS7"
+t se-sub-final-bump-own 0 "1" -- Q "$ST7/events.jsonl" item.added id=1.7 key=item-added:$(basename "$ST7")/L1/K1/design
 # a line led by the slug is the lane item's, though a child of it names the slug too; a child of a
 # line led by another slug is that line's, never a lane item's of a slug it mentions
 printf '# P\n## Progress\n- [ ] 1. Renderer\n  - [ ] layout — boxes\n    - [ ] layout tests\n  - [ ] docs — update docs\n    - [ ] api reference\n  - [ ] dup — one\n  - [ ] dup — two\n  - [ ] check dup handling\n' > "$SE/plans/LEAD.md"
@@ -1463,6 +1467,24 @@ t se-taken-bump 0 "1" -- Q "$ST11/events.jsonl" item.started id=1.1 key=item:$K1
 SA set "$SLS11" status=DROPPED >/dev/null
 t se-taken 0 "0:" -- lines item "$SLS11" --chunk K1 --slug layout --item "layout — new layout engine"
 t se-taken-own 0 "1" -- Q "$ST11/events.jsonl" item.started id=1.3 key=item:$K11/layout#1
+# a line a migration started (the lane item then in flight) is kept for that lane item, never
+# taken by a new one
+printf '# P\n## Progress\n- [ ] 1. Renderer\n' > "$SE/plans/MIG.md"
+SA task-close --repo o/r >/dev/null 2>&1
+ST12="$SE/home/projects/o-r/tasks/$(SA task-new --repo o/r --title Mig --plan "$SE/plans/MIG.md" 2>/dev/null | tr -d '\r' | sed -n 's/^TASK \([^ ]*\).*/\1/p')"; SLS12="$ST12/chunks/K1/lane-state.md"; K12="$(basename "$ST12")/L1/K1"
+SA chunk "$ST12/lanes/1/state.md" --chunk K1 >/dev/null 2>&1
+printf 'CHUNK: K1\nITEMS:\n- [ ] 1. Renderer\nAREA: x\n' > "$ST12/chunks/K1/brief.md"
+SA item "$SLS12" --chunk K1 --slug grid --item "layout grid" >/dev/null 2>&1
+printf '# K1\n## Progress\n- [~] layout grid\n- [ ] font loading\n' > "$ST12/chunks/K1/plan.md"
+rm -f "$ST12/events.jsonl" "$ST12/plan.json"
+SA chunk "$ST12/lanes/1/state.md" --chunk K1 >/dev/null 2>&1   # refused (BRIEFED), but migrates first
+t se-mig-start 0 "1" -- Q "$ST12/events.jsonl" item.started id=1.1 key=migrate:item.started:1.1
+SA set "$SLS12" status=DROPPED >/dev/null
+t se-mig-new 0 "0:" -- lines item "$SLS12" --chunk K1 --slug layout --item "layout — new layout engine"
+t se-mig-new-own 0 "1" -- Q "$ST12/events.jsonl" item.started id=1.3 key=item:$K12/layout#1
+SA set "$SLS12" slug=grid "item=layout grid" status=WORKING attempt=2 >/dev/null
+t se-mig-kept 0 "0:" -- lines bump "$SLS12"
+t se-mig-kept-id 0 "1" -- Q "$ST12/events.jsonl" item.started id=1.1 key=item:$K12/grid#3
 # no __pycache__ beside the scripts after a recording command and a hub command
 mkdir -p "$SE/clean"; for f in lipok.py lipok_state.py lipok_hub.py lipok_runner.py; do cp "$(dirname "$PY")/$f" "$SE/clean/$f"; done
 LIPOK_HOME="$SE/home" python -I "$SE/clean/lipok.py" bump "$SLS3" >/dev/null 2>&1
