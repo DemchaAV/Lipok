@@ -61,7 +61,7 @@ By `SendMessage` to the Manager's `local_…` id. Send nothing else upward: not 
 | `DECISION <key> — <DR>` | the user's answer: a new executor (step 3) with the DR in its brief's `KNOWN:` |
 | `SYNC <key>` | the base moved under your open PR: a new attempt (`$A bump`), an executor with a `SYNC` brief (merge `origin/<base>` with a merge commit, never rebase or force-push; re-run what the change touches; push), then step 4 again |
 | `MERGED <key>` | your READY PR is merged and booked: step 5, "After READY" |
-| `PING <key>` | answer `ALIVE` in one line, change nothing |
+| `PING <key>` | answer `ALIVE` in one line, change nothing; waiting after `READY`, say so ("READY #<n> sent, waiting on MERGED") |
 | `PAUSE <ck>` / `STOP <ck>` | step 6 |
 | `RESUME <key> — <note>` | first make the tree safe (below), then go on from `$LS` and the report |
 
