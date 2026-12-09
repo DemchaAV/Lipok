@@ -159,8 +159,9 @@ item-added:<chunk key>/<slug>, and its item.handed_out), so its merged PR finish
 only; the brief's item is merged at CHUNK_DONE, once every sub-item of it is merged or dropped
 (an item with one still open stays, and one STATE line names it). A lane item of a several-item
 brief in flight with no sub-item (a 1.1.0 task's migration) gets one, and is started, by
-verify-pr --lane or book. One that maps to none records its history events only. A task without plan.json ran before its log
-existed (Lipok 1.1.0) and is migrated once, on its first touch. The engine never decides a
+verify-pr --lane or book. One that maps to none records its history events only. A task
+without plan.json ran before its log existed (Lipok 1.1.0) and is migrated once, on its first
+touch. The engine never decides a
 result: its refusal or error is one `STATE <what>: <reason>` line on stderr (as is the one-time
 `STATE migrated: ...`), and the command's stdout and exit code stay what they were. task.json,
 which lipok_state.py writes too (plan_version), is locked and written with its file_lock and
@@ -799,7 +800,8 @@ def lane_item_id(log, f):
     iid = item_id(log, f["chunk"], f["slug"], f.get("item", ""))
     ids = brief_ids(log, f["chunk"]) if iid is None else []
     if len(ids) > 1 and f.get("key") not in (None, "", "none") and f.get("attempt", "").isdigit() \
-            and f.get("task") and f.get("lane")             and brief_parent(log, ids, f.get("item", "")) is not None:
+            and f.get("task") and f.get("lane") \
+            and brief_parent(log, ids, f.get("item", "")) is not None:
         record_item_started(log, f)
         log._plan = None
         iid = item_id(log, f["chunk"], f["slug"], f.get("item", ""))
@@ -1095,17 +1097,29 @@ def cmd_item(args):
 def record_dropped(log, f):
     """item.dropped (key drop:<item key>) for the plan item of the lane item `f` (a lane-state.md's
     fields) when its lane state says DROPPED and the item is not final: a lane item the worker
-    dropped is finished, so it no longer holds its brief item open (record_chunk_done). Nothing
-    for None, another status, or a lane item that maps to no item."""
+    dropped is finished, so it no longer holds its brief item open (record_chunk_done). When the
+    item is the lane item's own line (led by its slug: SLUG_LEAD), the open lines under it are
+    its detail and are dropped first, deepest first (key drop:<item key>:<id>): the engine drops
+    no item with an open child. Nothing for None, another status, or a lane item that maps to no
+    item; the engine's refusal (a plan line with open lines under it) is its STATE line."""
     if not f or f.get("status") != "DROPPED" or f.get("chunk") in (None, "", "none") \
             or f.get("slug") in (None, "", "none") or f.get("key") in (None, "", "none"):
         return
     iid = item_id(log, f["chunk"], f["slug"], f.get("item", ""))
     plan = log.plan()
-    st = {e["id"]: e["status"] for e in plan_entries(plan)} if plan is not None else {}
-    if iid is not None and st.get(iid) not in (None, "merged", "dropped"):
-        log.emit("item.dropped", f"drop:{f['key']}", id=iid)
-        log._plan = None
+    entries = plan_entries(plan) if plan is not None else []
+    st = {e["id"]: e["status"] for e in entries}
+    if iid is None or st.get(iid) in (None, "merged", "dropped"):
+        return
+    title = next(e["title"] for e in entries if e["id"] == iid)
+    m = SLUG_LEAD.match(title)
+    if m and m.group(1) == f["slug"]:
+        for e in sorted((e for e in entries if e["id"].startswith(iid + ".")
+                         and st.get(e["id"]) not in ("merged", "dropped")),
+                        key=lambda e: -e["id"].count(".")):
+            log.emit("item.dropped", f"drop:{f['key']}:{e['id']}", id=e["id"])
+    log.emit("item.dropped", f"drop:{f['key']}", id=iid)
+    log._plan = None
 
 
 def record_item(log, f):
@@ -1381,7 +1395,7 @@ def record_chunk_done(log, chunk, lane, ck):
     """chunk.done for chunk `chunk` (key chunk-done:<chunk key>) unless the plan has it done
     already (a migration read its done.md), then item.merged (key chunk-done:<chunk key>:<id>)
     for each item its brief names whose sub-items are all final (merged or dropped; a line under a
-    finished sub-item counts as finished with it), one of them at least merged with a PR: the
+    finished lane item's own line, led by its slug, counts as finished with it), one of them at least merged with a PR: the
     event carries the PR (and sha) of the highest-numbered one. A brief item is handled before
     its parent, so a brief naming both merges both. The chunk's lane item, when its lane state
     says DROPPED, has its sub-item dropped first (record_dropped). When chunk.done is refused or
@@ -1413,8 +1427,11 @@ def record_chunk_done(log, chunk, lane, ck):
         if status.get(i) in final:
             continue
         subs = [e for e in entries if e["id"].startswith(i + ".") and not e["synthesized"]]
-        # a line under a finished sub-item finished with it (a lane item's unticked detail)
-        subs = [e for e in subs if not any(status.get(a) in final for a in ancestors(e["id"], i))]
+        # a line under a finished lane item's own line (led by a slug) finished with it: its
+        # unticked detail; the plan's own lines under a finished plan line still count
+        own = {e["id"] for e in subs if SLUG_LEAD.match(e["title"])}
+        subs = [e for e in subs
+                if not any(a in own and status.get(a) in final for a in ancestors(e["id"], i))]
         open_ = [e["id"] for e in subs if status.get(e["id"]) not in final]
         merged = [e for e in subs if status.get(e["id"]) == "merged" and e["pr"] is not None]
         if open_:

@@ -1688,6 +1688,22 @@ SA item "$DN/chunks/K1/lane-state.md" --chunk K1 --slug grid --item "grid — la
 vpbook "$DN" grid 97
 t d6-nested 0 "0:" -- lines line "$DN/lanes/1/state.md" CHUNK_DONE "$KN"
 t d6-nested-plan 0 "1:merged 1.1:merged 1.1.1:merged" -- pst "$DN/plan.json" 1 1.1 1.1.1
+t d6-nested-pr 0 "1" -- Q "$DN/events.jsonl" item.merged id=1 pr=97 key=chunk-done:$KN:1
+# the plan's own lines under a merged plan line still count: the brief item stays
+printf '# P\n## Progress\n- [ ] 1. Renderer\n  - [ ] layout\n    - [ ] grid\n    - [ ] fonts\n' > "$SE/plans/D6Q.md"
+DQ=$(newtask "$SE/plans/D6Q.md" "1. Renderer"); KQ="$(basename "$DQ")/L1/K1"
+SA item "$DQ/chunks/K1/lane-state.md" --chunk K1 --slug layout --item "layout — the layout" >/dev/null 2>&1
+vpbook "$DQ" layout 98
+t d6-plan-own 0 "sub-items not finished: 1.1.1, 1.1.2" -- lines line "$DQ/lanes/1/state.md" CHUNK_DONE "$KQ"
+t d6-plan-own-plan 0 "1:handed_out 1.1:merged 1.1.1:pending" -- pst "$DQ/plan.json" 1 1.1 1.1.1
+# a dropped lane item's own line with detail under it: the detail is dropped first, then the line
+printf '# P\n## Progress\n- [ ] 1. Pi\n  - [ ] b — second\n    - [ ] detail\n' > "$SE/plans/D6R.md"
+DD=$(newtask "$SE/plans/D6R.md" "1. Pi"); KD="$(basename "$DD")/L1/K1"; SLD="$DD/chunks/K1/lane-state.md"
+SA item "$SLD" --chunk K1 --slug b --item "b — second" >/dev/null 2>&1
+SA set "$SLD" status=DROPPED >/dev/null
+t d6-drop-detail 0 "0:" -- lines item "$SLD" --chunk K1 --slug c --item "c — third"
+t d6-drop-detail-ev 0 "1" -- Q "$DD/events.jsonl" item.dropped id=1.1.1 key=drop:$KD/b#1:1.1.1
+t d6-drop-detail-plan 0 "1.1:dropped 1.1.1:dropped" -- pst "$DD/plan.json" 1.1 1.1.1
 # only CHUNK_DONE loads the engine: the other lines stay read-only for it
 rm -f "$SE/mark"
 for k in ALIVE PLAN READY MERGED; do SB line "$ST3/lanes/1/state.md" "$k" >/dev/null 2>&1; done
