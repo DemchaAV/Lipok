@@ -1166,7 +1166,7 @@ sout() { LIPOK_HOME="$SE/home" $A "$@" 2>/dev/null | tr -d '\r'; }       # its s
 lines() { local e; e=$(serr "$@"); printf '%s:%s\n' "$(printf '%s' "$e" | grep -c .)" "$e"; }
 printf '# P\n## Progress\n- [ ] 1. Parser\n- [ ] 2. Renderer\n- [ ] 3. Fonts\n' > "$SE/plans/PLAN.md"
 # task-new: task.created, then the import of its plan, before any chunk folder; the plan path stored absolute
-t se-task-new 0 "TASK t1" -- bash -c "cd '$SE/plans' && LIPOK_HOME='$SE/home' $A task-new --repo o/r --title Se --plan PLAN.md"
+t se-task-new 0 "TASK t1" -- bash -c "cd '$SE/plans' && LIPOK_HOME='$SE/home' python -I '$PY' task-new --repo o/r --title Se --plan PLAN.md"
 ST="$SE/home/projects/o-r/tasks/t1"; EV="$ST/events.jsonl"; SL="$ST/lanes/1/state.md"
 t se-plan-abs 0 "OK" -- python -I -c "import json,os,sys; p=json.load(open(sys.argv[1]))['plan']; print('OK' if os.path.isabs(p) and os.path.samefile(p, sys.argv[2]) else p)" "$ST/task.json" "$SE/plans/PLAN.md"
 t se-created 0 "1" -- Q "$EV" task.created key=task-new:t1 title=Se
@@ -1201,7 +1201,7 @@ t se-vp-fail-verified 0 "0" -- Q "$EV" pr.verified
 t se-vp-fail-ready 0 "0" -- Q "$EV" item.ready
 t se-vp-ok 0 "VERIFY OK 7 abc1234" -- env FAKE_GH_CASE=good LIPOK_HOME="$SE/home" $A verify-pr 7 --repo o/r --report "$SR" --lane "$SL"
 t se-vp-again 0 "VERIFY OK 7 abc1234" -- env FAKE_GH_CASE=good LIPOK_HOME="$SE/home" $A verify-pr 7 --repo o/r --report "$SR" --lane "$SL"
-t se-vp-last-line 0 "VERIFY OK 7 abc1234" -- bash -c "FAKE_GH_CASE=good LIPOK_HOME='$SE/home' $A verify-pr 7 --repo o/r --report '$SR' --lane '$SL' 2>&1 | tr -d '\r' | tail -n 1"
+t se-vp-last-line 0 "VERIFY OK 7 abc1234" -- bash -c "FAKE_GH_CASE=good LIPOK_HOME='$SE/home' python -I '$PY' verify-pr 7 --repo o/r --report '$SR' --lane '$SL' 2>&1 | tr -d '\r' | tail -n 1"
 t se-verified 0 "1" -- Q "$EV" pr.verified pr=7 sha=abc1234def5678 verdict=OK id=1 key=verify:7:abc1234def5678
 t se-ready 0 "1" -- Q "$EV" item.ready id=1 pr=7 sha=abc1234def5678 key=ready:7:abc1234def5678
 # book: pr.merged and item.merged for the item carrying the PR; ALREADY BOOKED records nothing new
