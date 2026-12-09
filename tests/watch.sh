@@ -42,6 +42,11 @@ PY="${1:?usage: bash tests/watch.sh <lipok_watch.py> <empty test dir>}"
 T="${2:?usage: bash tests/watch.sh <lipok_watch.py> <empty test dir>}"
 mkdir -p "$T"
 export LIPOK_HOME="$T/home"   # never the real ~/.lipok
+# never the real gh: every watch below reads GitHub through the fake (tests/fixtures/watch/fakegh.py),
+# which answers from $FAKE_GH_CASE (none: every PR open, no checks) and logs each call
+FG="$(cd "$(dirname "$0")" && pwd)/fixtures/watch/fakegh.py"
+if command -v cygpath >/dev/null 2>&1; then FG=$(cygpath -m "$FG"); fi
+export LIPOK_GH="python -I $FG" FAKE_GH_CASE="$T/gh-none.json" FAKE_GH_LOG="$T/gh-calls.log"
 ok() { PASS=$((PASS+1)); }
 no() { FAIL=$((FAIL+1)); FAILED="$FAILED $1"; echo "FAIL $1: ${2:-}"; }
 # t <name> <expected exit> <expected last line, or a glob when it holds *> -- cmd...
@@ -1033,6 +1038,71 @@ for w in ("SESSION-LIMIT", "SESSION-ERROR", "SESSION-QUIET", "SESSION-GONE", "ST
           "UNSEEN-READY", "UNSEEN-DECISION", "UNSEEN-BLOCKED", "UNSEEN-CHUNK_DONE", "LIPOK_WATCH_QUIET_S",
           "LIPOK_WATCH_COALESCE_S", "LIPOK_WATCH_UNSEEN_S", "LIPOK_WATCH_ERROR_STILL_S", "LIPOK_WATCH_WAIT_DIR_S"):
     assert s.split("\"\"\"")[1].count(w), w
+print("OK")' "$M"
+
+# --- the GitHub source: every lane's PR in one gh call per read, cache, backoff, wait-pr.sh's events
+# tests/fixtures/watch/github.py drives the source on a simulated clock (the real windows: one call
+# per read, the cache, fast and slow intervals, backoff, the rate limit, each event's rule);
+# below, the command line with the fake gh: the call count, the latency, de-dup across re-arms.
+GH="$(dirname "$LF")/github.py"
+t gh-rules 0 "OK *" -- python -I "$GH" "$M" "$T/gh-rules" "$FG"
+# gcase <json>: the fake's answer for this scene; gcalls: its calls so far, one line each
+gcase() { printf '%s' "$1" > "$SC/case.json"; }
+gcalls() { if [ -f "$SC/calls.log" ]; then tr -d '\r' < "$SC/calls.log"; fi; }
+gw() { lw FAKE_GH_CASE="$SC/case.json" FAKE_GH_LOG="$SC/calls.log" "$@"; }
+BAD='[["test (a)","COMPLETED","FAILURE"]]'
+RUNC='[["test (a)","IN_PROGRESS",null]]'
+# three lanes, three PRs (one READY and red): one call for all, the batch names the READY one only
+scene gh-one; lane 1 pr=7 pr-status=READY; lane 2 pr=8; lane 3; lstate; lstate lane=3 pr=9
+gcase "{\"prs\": {\"7\": {\"checks\": $BAD}, \"8\": {\"checks\": $BAD}}}"
+t gh-cli-one-call 0 "WATCH 0 pr7:CI-FAIL a1a1a1a1a" -- gw -- --once
+t gh-cli-one-call-count 0 "call 7,8,9" -- gcalls
+t gh-cli-one-call-lines 0 "1" -- sh -c 'tr -d "\r" < "$0" | wc -l | tr -d " "' "$SC/calls.log"
+# notified once across re-arms; a new head failing is news
+t gh-cli-dedup 0 "WATCH END once" -- gw -- --resume --ack 0 --once
+gcase "{\"prs\": {\"7\": {\"head\": \"$(printf 'b2%.0s' $(seq 20))\", \"checks\": $BAD}}}"
+t gh-cli-new-head 0 "WATCH 1 pr7:CI-FAIL b2b2b2b2b" -- gw -- --resume --ack 0 --once
+# no PR in any lane: no call
+scene gh-none; lane 1; lstate
+t gh-cli-no-pr 0 "WATCH END once" -- gw -- --once
+t gh-cli-no-pr-no-call 0 "" -- gcalls
+# the cache: polls every 0.2 s for about 2 s make one call while the interval is long...
+scene gh-cache; lane 1 pr=7 pr-status=READY; lstate; gcase '{}'
+t gh-cli-cache 0 "WATCH END hours 0.0006" -- gw LIPOK_WATCH_GH_FAST_S=100 -- --every 0.2 --hours 0.0006
+t gh-cli-cache-calls 0 "1" -- sh -c 'tr -d "\r" < "$0" | wc -l | tr -d " "' "$SC/calls.log"
+# ...and one per interval when it is short (0.5 s: 3 to 6 calls in about 2 s, never one per poll)
+scene gh-fast; lane 1 pr=7 pr-status=READY; lstate; gcase '{}'
+t gh-cli-fast 0 "WATCH END hours 0.0006" -- gw LIPOK_WATCH_GH_FAST_S=0.5 -- --every 0.2 --hours 0.0006
+N=$(gcalls | wc -l | tr -d ' ')
+if [ "$N" -ge 3 ] && [ "$N" -le 6 ]; then ok; else no gh-cli-fast-calls "$N calls"; fi
+# a merge of a READY PR, seen within the fast interval + one poll (+ start-up)
+scene gh-merge; lane 1 pr=7 pr-status=READY; lstate; gcase "{\"prs\": {\"7\": {\"checks\": $RUNC}}}"   # CI running: no event before the merge
+read -r GPID GSTART < <(pp start "$T/gh-merge.out" -- python -I -c 'import sys, time, json
+time.sleep(1.0); open(sys.argv[1], "w").write(json.dumps({"prs": {"7": {"state": "MERGED", "merge": "c3" * 20}}}))' "$SC/case.json")
+S0=$(now_ms)
+t gh-cli-merge 0 "WATCH 0 pr7:MERGED c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3c3" -- gw LIPOK_WATCH_GH_FAST_S=0.5 LIPOK_WATCH_GH_SETTLE_S=0 LIPOK_WATCH_GH_SLOW_S=100 LIPOK_WATCH_COALESCE_S=0 -- --every 0.2 --hours 0.01
+within gh-cli-merge-latency 5000 "$S0"
+# the same merge, booked by the Manager: no wake and no call
+scene gh-booked; lane 1 booked=7; lstate pr=7 status=MERGED booked=7
+gcase '{"prs": {"7": {"state": "MERGED", "merge": "c3c3c3c3"}}}'
+t gh-cli-booked 0 "WATCH END once" -- gw LIPOK_WATCH_GH_SETTLE_S=0 -- --once
+t gh-cli-booked-no-call 0 "" -- gcalls
+# a repository that does not exist, and 10 failed reads in a row: a standing event, not the end
+scene gh-norepo; lane 1 pr=7; lstate; gcase '{"mode": "norepo"}'
+t gh-cli-norepo 0 "WATCH 0 github:ERROR repository-not-found" -- gw -- --once
+scene gh-fatal; lane 1 pr=7; lstate; gcase '{"mode": "fail"}'
+t gh-cli-fatal 0 "WATCH 0 github:ERROR reads-failing" -- gw LIPOK_WATCH_GH_SLOW_S=0.01 LIPOK_WATCH_GH_BACKOFF_MAX_S=0.01 LIPOK_WATCH_COALESCE_S=0 -- --every 0.1 --hours 0.01
+t gh-cli-fatal-count 0 "10" -- sh -c 'tr -d "\r" < "$0" | wc -l | tr -d " "' "$SC/calls.log"
+# GitHub failing does not stop the local sources
+scene gh-local; lane 1 worker-dir=wk1 pr=7; lstate; lx transcript "$PJ/wk1" error s1 300 >/dev/null; gcase '{"mode": "fail"}'
+t gh-cli-local-goes-on 0 "WATCH 0 lane1:SESSION-ERROR s1@*" -- gw -- --once
+t gh-docs 0 "OK" -- python -I -c 'import sys
+s = open(sys.argv[1], encoding="utf-8").read().split("\"\"\"")[1]
+for w in ("MERGED", "CLOSED", "NOT-FOUND", "CI-FAIL", "CI-GREEN", "CI-MISSING", "LIPOK_WATCH_GH_FAST_S",
+          "LIPOK_WATCH_GH_SLOW_S", "LIPOK_WATCH_GH_BACKOFF_MAX_S", "LIPOK_WATCH_GH_SETTLE_S",
+          "LIPOK_WATCH_GH_MISSING_S", "gh api graphql", "booked", "github:ERROR",
+          "no-gh", "auth", "repository-not-found", "reads-failing", "profile-unreadable"):
+    assert w in s, w
 print("OK")' "$M"
 
 # --- the CI workflow: this file runs on both OSes; every step prints its output on failure -------

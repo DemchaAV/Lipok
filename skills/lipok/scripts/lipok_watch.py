@@ -98,8 +98,8 @@ segments). Every watcher process of that session and task resumes it:
   A record carrying the key `watch:<watcher>:<seq>` that is not this watcher's notification (a
   hand edit) stops it as `ERROR seq-taken <seq>: ...`.
 
-Local sources - what `watch` polls (the command line always; watch(..., sources=None) polls
-nothing). One source over the task's lanes (--lanes, else every <task>/lanes/<N>/state.md): each
+Local sources - what `watch` polls, with the GitHub source below (the command line always;
+watch(..., sources=None) polls nothing). One source over the task's lanes (--lanes, else every <task>/lanes/<N>/state.md): each
 poll stats the files below and reads one only when its size or time changed, a transcript only from
 where the last read ended (its path, size and offset go to the cursor with each batch, each
 change of what is notified and each clean end); a lane that is quiet
@@ -160,6 +160,50 @@ LIPOK_WATCH_PROGRESS_S, LIPOK_WATCH_UNSEEN_S, LIPOK_WATCH_SEEN_SLACK_S, LIPOK_WA
 (another value is `ERROR usage: ...`). A lane state that exists but cannot be read ends the watch
 with `ERROR unreadable <path>: ...`.
 
+The GitHub source - every PR the task's lanes name that the Manager has not booked (state.md's
+`pr`, the lane-state's `pr`; none listed in state.md's `booked`), read in ONE `gh api graphql`
+call per read ($LIPOK_GH, for tests, replaces gh): each PR's state, merge commit, head and its
+check runs and status contexts (statusCheckRollup, the first 100), and the rate limit's state.
+No PR, no call. Between reads the last answer is the source's answer (a cache): a read is due
+GH_FAST_S (60 s) after the last one while a PR is READY in state.md (a merge is expected; its CI
+is reported), GH_SLOW_S (300 s) otherwise, and at once when a lane names a PR the last read did
+not hold or a PR became READY since it (unless a backoff holds reads back; a read made before a
+PR was READY is never taken as a sight of its CI). A failed read waits the interval times
+2^<failures in a row>, at most GH_BACKOFF_MAX_S (900 s), and says the last answer again
+meanwhile; the last events, the failures in a row and the time before which no read is made are
+kept in the cursor, so a re-arm forgets nothing and keeps a backoff or a rate-limit wait (it
+reads at once otherwise: the answer itself is not kept). One call waits at most 8 s (less than
+`stop`'s grace; on Windows a gh that leaves a child holding its pipes can hold it longer).
+Under 100 points left, the next read waits for the limit's reset (at most an hour). An error on
+one PR's part of the answer keeps that PR's last events and the others' new ones. What stops
+GitHub from being read is reported, not fatal - the local sources go on - as the standing event
+`github:ERROR <reason>`: no-gh (gh cannot be started), auth (gh is not signed in or its token is
+refused: said at the first such read), repository-not-found, reads-failing (10 failed reads in a
+row, or 30 minutes since the first of them - a read is made when they are up - wait-pr.sh's 10
+reads of 3 minutes; a rate-limit failure neither counts nor starts the clock), and profile-unreadable (a READY PR's CI cannot be judged without the profile's
+required_checks - wait-pr.sh never reads that as "none" - so its last CI events stand; merges
+and closes are still read); it ends with the next good read. Per PR, subject `pr<N>`, wait-pr.sh's
+events and counting (checks past the first 100 count as running, never as green):
+
+    MERGED [<merge sha> | -]  merged, GH_SETTLE_S (60 s) after the merge (GitHub's mergedAt or
+        when first seen, the earlier): a merge the Manager made books it within that time, and
+        a booked PR is no longer read;
+    CLOSED [<N>]              closed without a merge;
+    NOT-FOUND [<N>]           GitHub has no such PR (the lane names a wrong number);
+and for a READY PR only - the worker's own wait-pr.sh answers for its PR until it is READY:
+    CI-FAIL [<head, 9>]       every check finished, one or more failed;
+    CI-GREEN [<head, 9>]      every check finished, none failed, every required check among
+        them - not for the head the item report names (`HEAD:`, the head `verify-pr` checked
+        the PR's against) until this watcher has seen that head other than green: that green
+        is the Manager's own finding; another head, or no head in the report, is news;
+    CI-MISSING [<head, 9>]    nothing failed or runs, but a required check has not registered
+        for GH_MISSING_S (20 minutes) on that head.
+Latency with the defaults, reads that succeed and the rate limit not low: a CI change or a merge of a READY PR is seen
+within GH_FAST_S + one poll + the call + the coalescing (at most about 105 s); of another PR within
+GH_SLOW_S + the same. Test-only variables replace these windows: LIPOK_WATCH_GH_FAST_S,
+LIPOK_WATCH_GH_SLOW_S, LIPOK_WATCH_GH_BACKOFF_MAX_S, LIPOK_WATCH_GH_SETTLE_S,
+LIPOK_WATCH_GH_MISSING_S.
+
 Test-only: LIPOK_WATCH_CRASH=<point> ends the process with os._exit(70) at one point of the steps
 above - before-emit, after-emit, after-cursor, after-print (the line flushed) or after-ack-emit -
 to prove that each crash leads to exactly one delivery. Nothing else reads it.
@@ -195,7 +239,9 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import signal
+import subprocess
 import sys
 import time
 
@@ -1074,6 +1120,17 @@ WINDOW_ENV = {"error_still": ("LIPOK_WATCH_ERROR_STILL_S", ERROR_STILL_S),
               "progress": ("LIPOK_WATCH_PROGRESS_S", None), "unseen": ("LIPOK_WATCH_UNSEEN_S", UNSEEN_S),
               "slack": ("LIPOK_WATCH_SEEN_SLACK_S", SEEN_SLACK_S),
               "coalesce": ("LIPOK_WATCH_COALESCE_S", COALESCE_S)}
+# The GitHub source's windows (below), replaced the same way in tests.
+GH_FAST_S = 60.0              # between reads while a READY PR waits on its merge
+GH_SLOW_S = 300.0             # between reads while no PR is READY
+GH_BACKOFF_MAX_S = 900.0      # the longest wait after failed reads
+GH_SETTLE_S = 60.0            # a merge this fresh may still be booked by the Manager that made it
+GH_MISSING_S = 1200.0         # wait-pr.sh's --missing-min default (20 minutes)
+WINDOW_ENV.update({"gh_fast": ("LIPOK_WATCH_GH_FAST_S", GH_FAST_S),
+                   "gh_slow": ("LIPOK_WATCH_GH_SLOW_S", GH_SLOW_S),
+                   "gh_backoff_max": ("LIPOK_WATCH_GH_BACKOFF_MAX_S", GH_BACKOFF_MAX_S),
+                   "gh_settle": ("LIPOK_WATCH_GH_SETTLE_S", GH_SETTLE_S),
+                   "gh_missing": ("LIPOK_WATCH_GH_MISSING_S", GH_MISSING_S)})
 
 
 def window(name):
@@ -1211,6 +1268,21 @@ def _newest(folder, suffix=".jsonl"):
     return (pathlib.Path(best.path), best_t) if best else (None, None)
 
 
+def _lane_numbers(tdir, lanes=()):
+    """The lanes given, else every <task>/lanes/<N> folder."""
+    if lanes:
+        return list(lanes)
+    out = []
+    try:
+        with os.scandir(pathlib.Path(tdir) / "lanes") as it:
+            for e in it:
+                if e.name.isdigit() and int(e.name) > 0 and e.is_dir():
+                    out.append(int(e.name))
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    return sorted(out)
+
+
 class LocalSource:
     """The task's lanes, read on this machine (the module text, "Local sources"). Its state in the
     cursor: per lane the transcript it reads (path, size, offset, the last user/assistant record's
@@ -1241,17 +1313,7 @@ class LocalSource:
 
     # the lanes and the profile
     def lane_numbers(self):
-        if self.lanes:
-            return list(self.lanes)
-        out = []
-        try:
-            with os.scandir(self.tdir / "lanes") as it:
-                for e in it:
-                    if e.name.isdigit() and int(e.name) > 0 and e.is_dir():
-                        out.append(int(e.name))
-        except (FileNotFoundError, NotADirectoryError):
-            pass
-        return sorted(out)
+        return _lane_numbers(self.tdir, self.lanes)
 
     def profile(self):
         p = self.home / "projects" / self.repo.replace("/", "-") / "project.json"
@@ -1646,8 +1708,344 @@ class LocalSource:
 
 
 def local_sources(home, repo, task, lanes=()):
-    """The sources `watch` polls when no others are given: one LocalSource over the task's lanes."""
+    """One LocalSource over the task's lanes."""
     return [LocalSource(home, repo, task, lanes)]
+
+
+# --- the GitHub source ---------------------------------------------------------------------------
+# What the 1.1.0 watches read with one `gh pr view` per PR every 3 minutes (wait-pr.sh, one process
+# per lane), read here for every open PR of the task's lanes in one `gh api graphql` call.
+
+GH_MAX_FAILS = 10             # wait-pr.sh: 10 failed reads in a row are an error...
+GH_FAIL_S = 1800.0            # ...as are failed reads for 30 minutes (wait-pr.sh's 10 x 3 min)
+GH_RATE_LOW = 100             # fewer points left than this: no read before the rate limit resets
+GH_RATE_WAIT_MAX_S = 3600.0   # the longest wait for a reset
+GH_TIMEOUT_S = 8              # one call's limit: below STOP_GRACE_S (no stop request is seen meanwhile)
+AUTH_RE = re.compile(r"http 401|bad credentials|gh auth login|authentication required", re.I)
+FAILED_CONCLUSIONS = {"FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"}
+PR_FIELDS = ("number state mergedAt mergeCommit{oid} headRefOid commits(last:1){nodes{commit{"
+             "statusCheckRollup{contexts(first:100){totalCount nodes{__typename ... on CheckRun{name status "
+             "conclusion} ... on StatusContext{context state}}}}}}}")
+REPORT_HEAD_RE = re.compile(r"(?:^|\s)HEAD:\s*([0-9a-f]{7,40})\b")
+
+
+def gh_query(numbers):
+    """The one GraphQL query for these PR numbers: each PR under the alias p<N>, and the rate
+    limit's state in the same call."""
+    prs = " ".join(f"p{n}: pullRequest(number:{n}){{{PR_FIELDS}}}" for n in numbers)
+    return ("query($owner:String!,$name:String!){rateLimit{remaining limit resetAt cost} "
+            f"repository(owner:$owner,name:$name){{{prs}}}}}")
+
+
+def rollup(pr):
+    """(checks, pending, failed names, every name) of a PR node's statusCheckRollup, counted as
+    wait-pr.sh counts them: a check run not COMPLETED or a status PENDING or EXPECTED pends; a
+    conclusion in FAILED_CONCLUSIONS or a status FAILURE or ERROR failed. Checks past the first
+    100 are not read: they count as pending, never as green."""
+    nodes, total = [], 0
+    try:
+        commit = pr["commits"]["nodes"][-1]["commit"]
+        ctx = (commit.get("statusCheckRollup") or {}).get("contexts") or {}
+        nodes = ctx.get("nodes") or []
+        total = ctx.get("totalCount") if type(ctx.get("totalCount")) is int else 0
+    except (KeyError, IndexError, TypeError, AttributeError):
+        pass
+    pending, failed, names = (1 if total > len(nodes) else 0), [], []
+    for c in nodes:
+        if not isinstance(c, dict):
+            continue
+        name = c.get("name") or c.get("context") or ""
+        names.append(name)
+        status, state = c.get("status") or "COMPLETED", c.get("state") or ""
+        if status != "COMPLETED" or state in ("PENDING", "EXPECTED"):
+            pending += 1
+        if (c.get("conclusion") or "") in FAILED_CONCLUSIONS or state in ("FAILURE", "ERROR"):
+            failed.append(name)
+    return len(names), pending, failed, names
+
+
+class _Keep:
+    """A PR whose part of the answer failed: its last events stand."""
+
+
+class GitHubSource:
+    """Every open PR of the task's lanes, read from GitHub (the module text, "The GitHub source").
+    Its state in the cursor: the head on which a READY PR was last seen not green, when a
+    required check was first found missing on a head, when each merge was first seen, the last
+    events reported (said again while a read fails), and the reads' backoff (failures in a row,
+    no read before)."""
+
+    name = "github"
+
+    def __init__(self, home, repo, task, lanes=()):
+        self.home, self.repo, self.task = pathlib.Path(home), repo, task
+        self.lanes = list(lanes)
+        self.tdir = self.home / "projects" / repo.replace("/", "-") / "tasks" / task
+        self.fields = _Fields()
+        self.w = {k: window(k) for k in ("gh_fast", "gh_slow", "gh_backoff_max", "gh_settle",
+                                         "gh_missing")}
+        self.state = {"spoiled": {}, "missing": {}, "merged": {}, "last": []}
+        self.cache = None        # (the PR numbers read, {number: node, None or _Keep}) of the last read
+        self.read_at = None      # when that read was made
+        self.wait_until = None   # no read before this (a backoff or a rate limit)
+        self.fails = 0           # failed reads in a row
+        self.hard = 0            # of them, the ones that were not the rate limit
+        self.first_fail = None   # when the first hard one was made
+        self.error = None       # why GitHub cannot be read (github:ERROR <reason>), or None
+        self._prof = None
+
+    def restore(self, state):
+        if not isinstance(state, dict):
+            return
+        for k in ("spoiled", "missing", "merged"):
+            if isinstance(state.get(k), dict):
+                self.state[k] = state[k]
+        if isinstance(state.get("last"), list):
+            self.state["last"] = [list(e) for e in state["last"]
+                                  if isinstance(e, list) and len(e) == 3 and all(isinstance(x, str) for x in e)]
+        r = state.get("reads")
+        if isinstance(r, dict):
+            for k in ("wait_until", "first_fail"):
+                if type(r.get(k)) in (int, float):
+                    setattr(self, k, r[k])
+            for k in ("fails", "hard"):
+                if type(r.get(k)) is int and r[k] >= 0:
+                    setattr(self, k, r[k])
+            if isinstance(r.get("error"), str) and TOKEN_RE.fullmatch(r["error"]):
+                self.error = r["error"]
+
+    def save(self):
+        d = json.loads(json.dumps(self.state))
+        d["reads"] = {"wait_until": self.wait_until, "fails": self.fails, "hard": self.hard,
+                      "first_fail": self.first_fail, "error": self.error}
+        return d
+
+    # what to read
+    def prs(self):
+        """{number: (READY?, the head its report names or None)} for every PR a lane names that
+        the Manager has not booked: state.md's pr (READY when its pr-status is READY) and the
+        lane-state's pr. The report's HEAD is the head verify-pr checked against the PR."""
+        out = {}
+        for n in _lane_numbers(self.tdir, self.lanes):
+            f = self.fields.read(self.tdir / "lanes" / str(n) / "state.md")
+            if f is None:
+                continue
+            booked = {int(b) for b in f.get("booked", "none").replace(" ", "").split(",")
+                      if b.isascii() and b.isdigit()}
+            g = self.fields.read(pathlib.Path(f["lane-state"])) if not _none(f.get("lane-state")) else None
+            for pr, ready in ((f.get("pr", "none"), f.get("pr-status") == "READY"),
+                              ((g or {}).get("pr", "none"), False)):
+                if not (pr.isascii() and pr.isdigit() and int(pr) > 0) or int(pr) in booked:
+                    continue
+                was = out.get(int(pr), (False, None))
+                head = was[1]
+                if ready and g is not None and g.get("pr") == pr and not _none(g.get("report")):
+                    try:
+                        r = self.fields.read(pathlib.Path(g["report"])) or {}
+                    except Broken:   # a report that cannot be read names no head: green is news
+                        r = {}
+                    # `BRANCH: <b>   HEAD: <sha>` is one line of the report: its field is BRANCH
+                    mt = REPORT_HEAD_RE.search(" ".join(f"{k}: {r[k]}" for k in ("BRANCH", "HEAD") if k in r))
+                    head = mt.group(1) if mt else head
+                out[int(pr)] = (was[0] or ready, head)
+        return out
+
+    def required(self):
+        """The profile's required_checks, [] when the project has no profile, None when the
+        profile cannot be read (wait-pr.sh: an unreadable profile is never "none")."""
+        p = self.home / "projects" / self.repo.replace("/", "-") / "project.json"
+        try:
+            st = os.stat(p)
+        except FileNotFoundError:
+            return []
+        except OSError:
+            return self._prof[1] if self._prof else None
+        sig = (st.st_size, st.st_mtime_ns)
+        if self._prof and self._prof[0] == sig:
+            return self._prof[1]
+        try:
+            d = json.loads(_retry(lambda: p.read_text(encoding="utf-8-sig")))
+        except OSError:
+            return self._prof[1] if self._prof else None
+        except ValueError:
+            return None
+        if not isinstance(d, dict):
+            return None
+        req = d.get("required_checks")
+        if req is not None and not isinstance(req, list):
+            return None
+        req = [x.strip() for x in req or [] if isinstance(x, str) and x.strip()]
+        self._prof = (sig, req)
+        return req
+
+    def _last(self, subjects):
+        return [tuple(e) for e in self.state["last"] if e[0] in subjects]
+
+    # one poll
+    def poll(self, now):
+        prs = self.prs()
+        if not prs:   # nothing to read: no call
+            self.cache, self.read_at, self.error = None, None, None
+            self.state.update(spoiled={}, missing={}, merged={}, last=[])
+            return []
+        req = self.required() if any(r for r, _h in prs.values()) else []
+        interval = self.w["gh_fast"] if any(r for r, _h in prs.values()) else self.w["gh_slow"]
+        ready = {n for n, (r, _h) in prs.items() if r}
+        # due: a new PR, a PR READY since the last read (its CI is judged from now on), or the time
+        due = self.cache is None or not set(prs) <= set(self.cache[0]) or not ready <= self.cache[2] \
+            or self.read_at is None or now >= self.read_at + interval
+        if self.wait_until is not None and now < self.wait_until:
+            due = False
+        if due:
+            self._read(sorted(prs), now, interval, ready)
+        tail = [("github", "ERROR", self.error)] if self.error else []
+        if req is None:   # a READY PR's CI cannot be judged without the profile
+            tail.append(("github", "ERROR", "profile-unreadable"))
+        if self.cache is None:   # no read has worked yet: what was reported before stands
+            return self._last({f"pr{n}" for n in prs}) + tail
+        events = []
+        for n in sorted(prs):
+            node = self.cache[1].get(n, _Keep)
+            if node is not _Keep and req is None and prs[n][0] and isinstance(node, dict) \
+                    and node.get("state") == "OPEN":
+                node = _Keep   # its CI events: what was said stands
+            if node is _Keep:
+                events += self._last({f"pr{n}"})
+            else:
+                events += self._events(n, node, prs[n], req, now, n in self.cache[2])
+        for k in ("spoiled", "missing", "merged"):
+            for key in [k2 for k2 in self.state[k] if not (k2.isdigit() and int(k2) in prs)]:
+                del self.state[k][key]
+        self.state["last"] = [list(e) for e in events]
+        return events + tail
+
+    def _fail(self, now, interval, msg, rate=False, error=None):
+        """A failed read: the backoff, the count, and the standing error once it is one."""
+        self.fails += 1
+        if not rate:
+            self.hard += 1
+            if self.first_fail is None:
+                self.first_fail = now
+        if error:
+            self.error = error
+        elif AUTH_RE.search(msg):
+            self.error = "auth"   # gh is not signed in, or its token was refused: no retry mends it
+        elif self.hard >= GH_MAX_FAILS or (self.hard and now - self.first_fail >= GH_FAIL_S):
+            self.error = "reads-failing"
+        self.wait_until = now + min(interval * 2 ** min(self.fails, 30),
+                                    max(self.w["gh_backoff_max"], interval))
+        if self.first_fail is not None and not self.error and self.first_fail + GH_FAIL_S > now:
+            # the read that judges the 30 minutes comes when they are up, not a backoff later
+            self.wait_until = min(self.wait_until, self.first_fail + GH_FAIL_S)
+        print(f"WATCH github read failed ({error or ('rate limit' if rate else self.hard)}): {msg}",
+              file=sys.stderr)
+
+    def _read(self, numbers, now, interval, ready=frozenset()):
+        """One `gh api graphql` call for every PR; the cache, or a backoff on failure. LIPOK_GH is
+        split as a POSIX shell would (lipok.py's way): a Windows path in it takes forward slashes."""
+        cmd = shlex.split(os.environ.get("LIPOK_GH", "gh")) + [
+            "api", "graphql", "-f", f"query={gh_query(numbers)}",
+            "-f", f"owner={self.repo.split('/')[0]}", "-f", f"name={self.repo.split('/')[1]}"]
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                               errors="replace", timeout=GH_TIMEOUT_S, stdin=subprocess.DEVNULL)
+            out, err = p.stdout, p.stderr
+        except OSError as e:
+            return self._fail(now, interval, f"cannot run {cmd[0]}: {e}", error="no-gh")
+        except subprocess.TimeoutExpired:
+            out, err = "", f"no answer in {GH_TIMEOUT_S} s"
+        try:
+            d = json.loads(out)
+        except ValueError:
+            d = None
+        data = d.get("data") if isinstance(d, dict) else None
+        errors = [e for e in (d.get("errors") or []) if isinstance(e, dict)] if isinstance(d, dict) else []
+        repo = data.get("repository") if isinstance(data, dict) else None
+        if isinstance(data, dict) and repo is None and any(
+                e.get("type") == "NOT_FOUND" and (e.get("path") or [None])[0] == "repository" for e in errors):
+            return self._fail(now, interval, f"repository {self.repo} not found",
+                              error="repository-not-found")
+        # an error on one PR's part (path repository.p<N>...) spoils that PR only
+        per_pr, others = {}, []
+        for e in errors:
+            path = e.get("path") or []
+            alias = path[1] if len(path) > 1 and path[0] == "repository" else None
+            if isinstance(alias, str) and re.fullmatch(r"p[0-9]+", alias) and int(alias[1:]) in numbers:
+                per_pr.setdefault(int(alias[1:]), []).append(e)
+            else:
+                others.append(e)
+        if isinstance(repo, dict) and not others:
+            nodes = {}
+            for n in numbers:
+                errs = per_pr.get(n, [])
+                if errs and not all(e.get("type") == "NOT_FOUND" for e in errs):
+                    nodes[n] = _Keep
+                    print(f"WATCH github PR {n}: " + " ".join(str(e.get("message", "")) for e in errs)[:200],
+                          file=sys.stderr)
+                else:
+                    nodes[n] = repo.get(f"p{n}")
+            self.cache = (list(numbers), nodes, set(ready))   # the PRs READY when read
+            self.read_at, self.wait_until, self.fails, self.hard, self.error = now, None, 0, 0, None
+            self.first_fail = None
+            rl = data.get("rateLimit") if isinstance(data.get("rateLimit"), dict) else {}
+            left, reset = rl.get("remaining"), parse_stamp(rl.get("resetAt")) if rl.get("resetAt") else None
+            if type(left) is int and left < GH_RATE_LOW and reset is not None:
+                self.wait_until = min(max(reset, now + interval), now + GH_RATE_WAIT_MAX_S)
+            return
+        msg = " ".join(str(e.get("message", "")) for e in others) or (err or out).strip()
+        msg = re.sub(r"\s+", " ", msg)[:200] or "no output"
+        rate = "rate limit" in msg.lower() or any(e.get("type") == "RATE_LIMITED" for e in others)
+        self._fail(now, interval, msg, rate=rate)
+
+    def _events(self, n, pr, ready_head, req, now, read_ready=True):
+        """wait-pr.sh's events for one PR (subject pr<N>): MERGED and CLOSED for every PR, the CI
+        events only for a READY one."""
+        ready, verified = ready_head
+        s, key = f"pr{n}", str(n)
+        if not isinstance(pr, dict):
+            return [(s, "NOT-FOUND", key)]
+        state = pr.get("state")
+        if state == "MERGED":
+            seen = self.state["merged"].setdefault(key, now)
+            at = parse_stamp(pr.get("mergedAt")) if pr.get("mergedAt") else None
+            since = min(seen, at) if at is not None else seen
+            if now - since < self.w["gh_settle"]:
+                return []
+            oid = (pr.get("mergeCommit") or {}).get("oid") or "-"
+            return [(s, "MERGED", oid if TOKEN_RE.fullmatch(oid) else "-")]
+        self.state["merged"].pop(key, None)
+        if state == "CLOSED":
+            return [(s, "CLOSED", key)]
+        head = pr.get("headRefOid") or ""
+        if not ready or not re.fullmatch(r"[0-9a-f]{7,40}", head):
+            self.state["spoiled"].pop(key, None)
+            self.state["missing"].pop(key, None)
+            return []
+        checks, pending, failed, names = rollup(pr)
+        missing = [r for r in req if r not in names]
+        short = head[:9]
+        if read_ready and not (checks > 0 and not pending and not failed and not missing):
+            self.state["spoiled"][key] = head
+        if missing and not failed and pending == 0:
+            m = self.state["missing"].get(key)
+            if not (isinstance(m, list) and len(m) == 2 and m[0] == head and type(m[1]) in (int, float)):
+                m = self.state["missing"][key] = [head, now]
+            return [(s, "CI-MISSING", short)] if now - m[1] >= self.w["gh_missing"] else []
+        self.state["missing"].pop(key, None)
+        if checks == 0 or pending:
+            return []
+        if failed:
+            return [(s, "CI-FAIL", short)]
+        # Green on the head the report names (the head verify-pr checked) is the Manager's own
+        # finding while this watcher has not seen that head other than green: no wake.
+        if verified and head.startswith(verified) and self.state["spoiled"].get(key) != head:
+            return []
+        return [(s, "CI-GREEN", short)]
+
+
+def github_sources(home, repo, task, lanes=()):
+    """One GitHubSource over the task's lanes."""
+    return [GitHubSource(home, repo, task, lanes)]
 
 
 # --- the command line ----------------------------------------------------------------------------
@@ -1742,7 +2140,8 @@ def main(argv=None, sources=None):
             if a.ack is not None and not a.resume:
                 raise Broken("usage: --ack needs --resume")
             if sources is None:
-                sources = local_sources(lipok_home(), a.repo, a.task, a.lanes)
+                sources = (local_sources(lipok_home(), a.repo, a.task, a.lanes)
+                           + github_sources(lipok_home(), a.repo, a.task, a.lanes))
             code, _ = watch(lipok_home(), a.repo, a.task, a.session, a.lanes, a.every, a.hours,
                             a.adopt, a.once, a.record_every, sources,
                             emit=lambda line: print(line, flush=True), ack=a.ack)
