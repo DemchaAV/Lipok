@@ -3,7 +3,8 @@
 # synthetic machine of 10 projects x 5 lanes, in a temporary folder with a fake gh.
 #   bash tests/bench/run.sh [--out DIR] [--projects P] [--minutes M] [--factor F] [--smoke | --self-test]
 # About 20 minutes with the defaults; --smoke (the watch configuration alone, 1 project) about a minute; --self-test
-# (the bench's own tests: classification, targets, the fake gh, the process groups) seconds.
+# (the bench's own tests: classification, the re-arm, targets, the fake gh, the process groups,
+# the preflight) seconds.
 # --out takes a drive-letter path on Windows (C:/...).
 # It passes this bash to the bench: on Windows the Git Bash that runs this file, never another.
 set -u

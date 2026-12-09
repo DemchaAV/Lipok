@@ -59,8 +59,9 @@ and, as a check of the harness, that the baseline sees its own events (merge, ci
 
 --smoke: the timeline of the watch configuration alone (watch and the kept wait-pr.sh), 1 project, F 30 (about a minute; the CI step).
 --self-test: the bench's own tests (seconds; the CI step too): the classification of wakes and the
-latencies, the GO checks at and past their limits, the fake gh read by wait-pr.sh --once and as
-graphql, the process groups' CPU, memory, counts and their end, and the stop when `gh` is not the fake.
+latencies, the Manager's re-arm, the GO checks at and past their limits, the fake gh read by wait-pr.sh --once
+and as graphql, the process groups' CPU, memory, counts and their end, and the stop, in either
+configuration, when `gh` is not the fake.
 The report goes to stdout; with --out it is kept there with results.json. The last line is
 `watch bench: PASS=<n> FAIL=<m>`; exit 0 when FAIL is 0.
 """
@@ -626,7 +627,9 @@ class Run:
         return Watcher("wait-pr", i, n, argv, env)
 
     def start(self, wt, extra=()):
-        g = self.groups.get(wt.kind) or self.groups.setdefault(wt.kind, new_group())
+        g = self.groups.get(wt.kind)
+        if g is None:   # one group per kind of watcher, made at its first start
+            g = self.groups[wt.kind] = new_group()
         wt.runs += 1
         log = self.world.root / "out" / f"{wt.kind}-p{wt.i:02d}-l{wt.n or 0}-{wt.runs}.txt"
         log.parent.mkdir(parents=True, exist_ok=True)
@@ -1142,8 +1145,12 @@ def _t_fakegh(ch, root, a):
     bad = subprocess.run([sys.executable, "-I", str(HERE / "fakegh.py"), "pr", "merge", "1"], env=env,
                          capture_output=True, text=True)
     ch.check("fakegh: any other call is refused", bad.returncode == 2)
+    raw = subprocess.run([sys.executable, "-I", str(HERE / "fakegh.py"), "pr", "view", "1003", "--repo",
+                          w.repo(1), "--json", "x", "-q", "x"], env=env, capture_output=True).stdout
+    ch.check("fakegh: the pr view line ends in LF alone, as gh's",
+             raw.endswith(bytes([10])) and bytes([13]) not in raw, raw)
     kinds = sorted(x.read_text(encoding="utf-8").split()[1] for x in w.calls.iterdir())
-    ch.check("fakegh: every call counted, by kind", kinds == ["graphql"] + ["pr-view"] * 6 + ["refused"], kinds)
+    ch.check("fakegh: every call counted, by kind", kinds == ["graphql"] + ["pr-view"] * 7 + ["refused"], kinds)
 
 
 def _t_group(ch, root):
@@ -1170,21 +1177,22 @@ def _t_group(ch, root):
 
 
 def _t_preflight(ch, root, a):
-    """The baseline never starts without the fake gh first on PATH."""
-    r = Run(a, "timeline", "baseline", root / "pre")
-    r.world.build()
-    env = r.env()
-    try:
-        r.preflight(env)
-        ch.check("preflight: no fake gh stops the bench", False)
-    except SystemExit:
-        ch.check("preflight: no fake gh stops the bench", True)
-    r.shim()
-    try:
-        r.preflight(env)
-        ch.check("preflight: the fake gh passes", True)
-    except SystemExit as e:
-        ch.check("preflight: the fake gh passes", False, e)
+    """Neither configuration starts without the fake gh first on PATH (both run wait-pr.sh)."""
+    for config in ("baseline", "watch"):
+        r = Run(a, "timeline", config, root / f"pre-{config}")
+        r.world.build()
+        env = r.env()
+        try:
+            r.preflight(env)
+            ch.check(f"preflight: no fake gh stops the bench ({config})", False)
+        except SystemExit:
+            ch.check(f"preflight: no fake gh stops the bench ({config})", True)
+        r.shim()
+        try:
+            r.preflight(env)
+            ch.check(f"preflight: the fake gh passes ({config})", True)
+        except SystemExit as e:
+            ch.check(f"preflight: the fake gh passes ({config})", False, e)
 
 
 def self_test(a):
