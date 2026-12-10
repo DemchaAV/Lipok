@@ -4,13 +4,15 @@
 
 Each check builds a task's lanes in its own home under <dir>, answers gh with fakegh.py (named
 in LIPOK_GH, its case and call log in that home) and calls GitHubSource.poll(now) at chosen
-moments, so the windows keep their real lengths. Prints `OK <checks>`; the first failed check
+moments, so the windows keep their real lengths. A source compares (subject, event, ref), its
+events cut to those three, unless made with reports=True (the checks of the report token). Prints `OK <checks>`; the first failed check
 raises with its name.
 """
 import importlib.util
 import json
 import os
 import pathlib
+import re
 import sys
 import time
 
@@ -75,10 +77,13 @@ class Scene:
         except FileNotFoundError:
             return []
 
-    def source(self, state=None):
+    def source(self, state=None, reports=False):
         s = m.GitHubSource(self.home, "o/r", "t1")
         if state is not None:
             s.restore(state)
+        if not reports:
+            full = s.poll
+            s.poll = lambda now: [tuple(e[:3]) for e in full(now)]
         return s
 
 
@@ -289,7 +294,10 @@ s.case({"mode": "norepo"})
 src = s.source()
 check("norepo", poll(src, s.t0) == [ERR("repository-not-found")])
 s.case({"prs": {"7": {"state": "CLOSED"}}})
-check("norepo-recovers", poll(src, s.t0 + 10000) == [("pr7", "CLOSED", "7")])
+# it ends after a run of good reads (3 in a row over 10 minutes), not with the first
+got = [poll(src, s.t0 + 10000 + at) for at in (0, 300, 600)]
+check("norepo-recovers", got == [[("pr7", "CLOSED", "7"), ERR("repository-not-found")]] * 2
+      + [[("pr7", "CLOSED", "7")]], got)
 s = Scene("no-gh"); s.lane(1, pr="7")
 os.environ["LIPOK_GH"] = (ROOT / "no-such-gh").as_posix()
 got = poll(s.source(), s.t0)
@@ -328,7 +336,9 @@ del os.environ["LIPOK_WATCH_GH_SLOW_S"], os.environ["LIPOK_WATCH_GH_BACKOFF_MAX_
 got = poll(src, s.t0 + 99)
 check("ten-fails-error", got == [ERR("reads-failing")] and len(s.calls()) == 10, got)
 s.case({"prs": {"7": {"state": "CLOSED"}}})
-check("ten-fails-recovers", poll(src, s.t0 + 100000) == [("pr7", "CLOSED", "7")])
+got = [poll(src, s.t0 + 100000 + at) for at in (0, 300, 600)]
+check("ten-fails-recovers", got == [[("pr7", "CLOSED", "7"), ERR("reads-failing")]] * 2
+      + [[("pr7", "CLOSED", "7")]], got)
 # ...or failed reads for 30 minutes, whatever their number
 s = Scene("fail-time"); s.lane(1, pr="7")
 s.case({"mode": "fail"})
@@ -384,4 +394,101 @@ a = s.source(); got = a.poll(s.t0)
 s.case({"mode": "fail"}); s.lane(2)
 b = s.source(a.save())
 check("restart-says-kept", b.poll(s.t0 + 1) == [("pr7", "CI-FAIL", A[:9])], got)
+
+# --- each notification once, with its report ---------------------------------------------------
+# a merge said without its sha (GitHub gave no merge commit yet) is the same merge when the sha
+# appears: "-" stays, across a re-arm too; a merge first seen with its sha keeps it
+s = Scene("merge-nosha"); s.lane(1, pr="7")
+s.case({"prs": {"7": {"state": "MERGED", "merged_ago": 120}}})
+src = s.source()
+check("merge-nosha", src.poll(s.t0) == [("pr7", "MERGED", "-")])
+s.case({"prs": {"7": {"state": "MERGED", "merge": "c3" * 20, "merged_ago": 120}}})
+got = src.poll(s.t0 + 301)
+check("merge-sha-later-same", got == [("pr7", "MERGED", "-")] and len(s.calls()) == 2, got)
+got = s.source(src.save()).poll(s.t0 + 302)
+check("merge-sha-later-rearm", got == [("pr7", "MERGED", "-")] and len(s.calls()) == 3, got)
+check("merge-pin-kept", src.save()["merged_ref"] == {"7": "-"}, src.save())
+s.lane(1, ls_pr="7", booked="7")   # booked: no PR left to read, the pin forgotten
+src.poll(s.t0 + 303)
+check("merge-pin-forgotten", src.save()["merged_ref"] == {}, src.save())
+s = Scene("merge-sha-first"); s.lane(1, pr="7")
+s.case({"prs": {"7": {"state": "MERGED", "merge": "c3" * 20, "merged_ago": 120}}})
+check("merge-sha-first", s.source().poll(s.t0) == [("pr7", "MERGED", "c3" * 20)])
+
+# a standing error that flaps (error, good read, error) stays one event: it ends only after a run
+# of good reads - 3 in a row, the first 10 minutes before the last - kept across a re-arm; a
+# failed read starts the run again; another reason is a new event
+s = Scene("flap"); s.lane(1, pr="7")
+s.case({"mode": "auth"})
+src = s.source()
+check("flap-error", poll(src, s.t0) == [ERR("auth")])
+s.case({})
+got = poll(src, s.t0 + 700)   # after the first failure's backoff (600 s)
+check("flap-good-read-stands", got == [ERR("auth")] and len(s.calls()) == 2, got)
+s.case({"mode": "auth"})
+got = poll(src, s.t0 + 1001)
+check("flap-error-again", got == [ERR("auth")] and len(s.calls()) == 3 and src.good == 0, (got, src.good))
+s.case({})
+got = [poll(src, s.t0 + at) for at in (1602, 1903)]
+check("flap-run-stands", got == [[ERR("auth")]] * 2 and len(s.calls()) == 5, got)
+src = s.source(src.save())   # a re-arm keeps the run
+got = poll(src, s.t0 + 2204)
+check("flap-run-ends", got == [] and len(s.calls()) == 6 and src.error is None, (got, src.error))
+# a rate-limit failure neither counts nor restarts the run
+s = Scene("flap-rate"); s.lane(1, pr="7")
+s.case({"mode": "auth"})
+src = s.source()
+poll(src, s.t0)
+s.case({})
+poll(src, s.t0 + 700)
+s.case({"mode": "rate"})
+poll(src, s.t0 + 1001)
+s.case({})
+got = [poll(src, s.t0 + at) for at in (1602, 1903)]
+check("flap-rate-keeps-run", got == [[ERR("auth")], []] and len(s.calls()) == 5, got)
+# three good reads in a row are not enough before the 10 minutes
+s = Scene("flap-time"); s.lane(1, pr="7")
+os.environ.update(LIPOK_WATCH_GH_SLOW_S="60", LIPOK_WATCH_GH_BACKOFF_MAX_S="60")
+s.case({"mode": "auth"})
+src = s.source()
+del os.environ["LIPOK_WATCH_GH_SLOW_S"], os.environ["LIPOK_WATCH_GH_BACKOFF_MAX_S"]
+poll(src, s.t0)
+s.case({})
+got = [poll(src, s.t0 + at) for at in (61, 122, 183)]
+check("flap-three-quick-stand", got == [[ERR("auth")]] * 3 and len(s.calls()) == 4, got)
+got = poll(src, s.t0 + 662)
+check("flap-ten-minutes-end", got == [] and len(s.calls()) == 5, got)
+# another reason while one stands is news
+s = Scene("flap-other"); s.lane(1, pr="7")
+s.case({"mode": "auth"})
+src = s.source()
+poll(src, s.t0)
+s.case({})
+poll(src, s.t0 + 700)
+s.case({"mode": "norepo"})
+got = poll(src, s.t0 + 1001)
+check("flap-other-reason", got == [ERR("repository-not-found")], got)
+
+# the report of the lane-state naming a PR rides with each of its events, with a ref's escaping
+# (a space or "·" becomes "-"), from a read and from the last answer kept while reads fail; a PR
+# no lane-state names has none
+s = Scene("report-token"); s.lane(1, pr="7", ls_pr="7"); s.lane(2, pr="8")
+ls = s.tdir / "chunks" / "K1" / "lane-state.md"
+raw = (s.tdir / "chunks" / "K1" / "re ports" / "x·y.md").as_posix()
+ls.write_text(ls.read_text(encoding="utf-8").replace(
+    (s.tdir / "chunks" / "K1" / "reports" / "x.md").as_posix(), raw), encoding="utf-8")
+rp = re.sub(r"[\s·]+", "-", raw)
+s.case({"prs": {"7": {"state": "CLOSED"}, "8": {"state": "CLOSED"}}})
+src = s.source(reports=True)
+got = src.poll(s.t0)
+check("report-pr", got == [("pr7", "CLOSED", "7", rp), ("pr8", "CLOSED", "8")], got)
+s.case({"mode": "fail"})
+got = src.poll(s.t0 + 301)
+check("report-pr-kept", got == [("pr7", "CLOSED", "7", rp), ("pr8", "CLOSED", "8")], got)
+s = Scene("report-long"); s.lane(1, pr="7", ls_pr="7")
+ls = s.tdir / "chunks" / "K1" / "lane-state.md"
+ls.write_text(ls.read_text(encoding="utf-8").replace("reports/x.md", "r" * 300 + ".md"), encoding="utf-8")
+s.case({"prs": {"7": {"state": "CLOSED"}}})
+got = s.source(reports=True).poll(s.t0)
+check("report-too-long-left-out", got == [("pr7", "CLOSED", "7")], got)
 print(f"OK {checks}")

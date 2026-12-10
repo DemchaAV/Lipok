@@ -13,13 +13,19 @@ Run with `python -I`.
 opens no port. It registers itself, polls its sources every `--every` seconds (default 30, at least 0.1), and
 exits on the first poll that finds something the Manager must act on, printing ONE line:
 
-  WATCH <seq> <subject>:<EVENT> <ref> · <subject>:<EVENT> <ref> ...      exit 0
+  WATCH <seq> <subject>:<EVENT> <ref> [report=<path>] · <subject>:<EVENT> <ref> ...      exit 0
 
 `<seq>` is the notification's number in the watcher's cursor (below): 0 for the first one of a
 Manager session and task, then one more for each, across every watcher process of that session
 and task. `<subject>` and `<EVENT>` are letters, digits, `_` and `-` (at most 64 each);
 `<subject>` names what changed (`lane<N>`, `pr<N>`), `<EVENT>` what happened, `<ref>` (no space,
-no "·", at most 256 characters) an item key or a PR number. A batch too long for one task-log
+no "·", at most 256 characters) an item key or a PR number, and `report=<path>`, when a part
+has one, the item report it concerns: the lane-state's report for STALL-LOOP and UNSEEN-*, the
+report of the lane-state naming the PR for pr<N> events. The path has a ref's escaping (each run
+of white space and "·" becomes one "-") and is left out when longer than 256 characters after
+it; the token only rides with its part - [event, ref] is what is compared, so a part whose report
+changed is not news. A part without it (the form before the token, and every other event) still
+parses, as `parse_batch` reads both. A batch too long for one task-log
 record keeps its first parts and ends in `· +<K> more`; the K parts left out are notified in a
 later batch (a standing state is reported again by the next poll; an occurrence waits in the
 cursor's carry). It also exits, with nothing to act on, as
@@ -81,7 +87,8 @@ segments). Every watcher process of that session and task resumes it:
   now with `notified`, pair by pair: an [event, ref] a subject reports that is not among its
   notified pairs is in the batch; a pair reported as before is never notified again; a pair (or
   a subject) no longer reported is forgotten, so it is notified when it comes back. A change
-  made while no watcher ran is found by the next start. A cursor write made by a poll carries
+  made while no watcher ran is found by the next start. A part's `report=` token is not part
+  of its pair. A cursor write made by a poll carries
   the sources' state with it: what they read up to then is delivered or already notified.
 - A batch is (1) appended to the task log as `watch.notified` {seq, batch, watcher} with the
   idempotency key `watch:<watcher>:<seq>`, (2) written to the cursor as pending, (3) printed,
@@ -132,7 +139,7 @@ Per lane, subject `lane<N>`, ref in brackets:
   (a transcript that vanished meanwhile is then not SESSION-GONE: the folder's newest is read, and
   a worker that wrote nothing is SESSION-QUIET after the quiet window).
 - The stall rule, `lipok.py stall-check`'s (the lane-state is the file state.md's `lane-state`
-  names): STALL-LOOP [<item key>] (the lane-state's attempt past
+  names): STALL-LOOP [<item key>; with the lane-state's report=] (the lane-state's attempt past
   max_attempts above loop-ack, or past its planned attempts plus max_attempts - 1), STALL-QUIET
   [<the stamp>] (no progress-line - else last-line, else the lane-state's time - within
   progress_window_h); the profile's progress_window_h and max_attempts, else 3 and 3. Nothing while
@@ -159,12 +166,15 @@ Per lane, subject `lane<N>`, ref in brackets:
   in a queue is live as long as its owner is, with no other bound; a hub
   ledger job whose pid is alive (lipok_hub.ledger_view) and whose output lies in the lane's chunk
   folder (a job still queued has no output in its record, so it is not tied to a lane).
-- Lines the Manager has not stamped: UNSEEN-READY, UNSEEN-DECISION, UNSEEN-BLOCKED [<item key>]
+- Lines the Manager has not stamped (each with the lane-state's report=): UNSEEN-READY,
+  UNSEEN-DECISION, UNSEEN-BLOCKED [<item key>]
   (the item report's STATUS DECISION or BLOCKED with the lane-state's key - it wins over a
   REVIEWED lane-state, since the worker raises BLOCKED after READY; else the lane-state's
   status REVIEWED, DECISION, BLOCKED), UNSEEN-CHUNK_DONE [<chunk key>] (the chunk's done.md while
   chunk-status is not DONE or DROPPED), reported 10 minutes after the change - the file's time
-  when the change is first seen - while state.md holds nothing that line leaves: for READY and
+  when the change is first seen; a DECISION or BLOCKED raised after READY (state.md's pr-status
+  READY for the lane-state's PR: the PR waits on the merge) on the first poll that sees it -
+  while state.md holds nothing that line leaves: for READY and
   CHUNK_DONE a progress-line from 2 minutes before the change on, pr-status READY or REDIRECTED
   for the lane-state's PR, chunk-status DONE or DROPPED; for DECISION and BLOCKED an open
   decision wait or a chunk-status of the same name. A last-line alone (ALIVE, LANE) answers
@@ -205,12 +215,20 @@ refused: said at the first such read), repository-not-found, reads-failing (10 f
 row, or 30 minutes since the first of them - a read is made when they are up - wait-pr.sh's 10
 reads of 3 minutes; a rate-limit failure neither counts nor starts the clock), and profile-unreadable (a READY PR's CI cannot be judged without the profile's
 required_checks - wait-pr.sh never reads that as "none" - so its last CI events stand; merges
-and closes are still read); it ends with the next good read. Per PR, subject `pr<N>`, wait-pr.sh's
-events and counting (checks past the first 100 count as running, never as green):
+and closes are still read). profile-unreadable ends with the next read of the profile; the
+others end only after a run of good reads - GH_CLEAR_READS (3) in a row, the first of them at
+least GH_CLEAR_S (10 minutes) before the last - so an error that flaps (error, good read, error)
+stays one standing event, notified once; a failed read (not the rate limit) starts the run
+again, and a different
+reason meanwhile is a new event. Per PR, subject `pr<N>` (with the report of the lane-state
+naming that PR, when one does), wait-pr.sh's events and counting (checks past the first 100
+count as running, never as green):
 
     MERGED [<merge sha> | -]  merged, GH_SETTLE_S (60 s) after the merge (GitHub's mergedAt or
         when first seen, the earlier): a merge the Manager made books it within that time, and
-        a booked PR is no longer read;
+        a booked PR is no longer read. A merge said as "-" (GitHub gave no merge commit yet)
+        stays "-" when the sha appears: the same merge, no second wake (the Manager has the
+        sha from its own merge and from `lipok.py book`);
     CLOSED [<N>]              closed without a merge;
     NOT-FOUND [<N>]           GitHub has no such PR (the lane names a wrong number);
 and for a READY PR only - the worker's own wait-pr.sh answers for its PR until it is READY:
@@ -242,7 +260,8 @@ or 4 when one could not be stopped. `list` prints one line per record, then
 
 For other modules: list_watchers(home=None) and stop_task_watchers(repo, task, home=None,
 grace=STOP_GRACE_S). The seam for what later work adds: a source is any object with
-`poll(now) -> list of (subject, event, ref)` (what it reports now), polled once per poll
+`poll(now) -> list of (subject, event, ref)` or (subject, event, ref, report) (what it reports
+now; the report is the part's `report=` token, None for none), polled once per poll
 (watch(..., sources=[...])). A source that reports occurrences rather than a standing state (each
 one once, on the poll that finds it) says so with `occurrences = True`, so that what a truncated
 batch leaves out of it waits in the carry, and gives each occurrence its own ref, since a pair
@@ -286,7 +305,7 @@ SESSION_RE = re.compile(r"[A-Za-z0-9_.:-]{1,128}")
 NAME_RE = re.compile(r"[A-Za-z0-9_-]+")   # a batch's subject and event
 TOKEN_RE = re.compile(r"[^\s·]+")         # a batch's ref
 NAME_MAX, REF_MAX = 64, 256   # the longest subject or event, and the longest ref
-PART_RE = re.compile(r"([A-Za-z0-9_-]+):([A-Za-z0-9_-]+) ([^\s·]+)")   # one part of a batch
+PART_RE = re.compile(r"([A-Za-z0-9_-]+):([A-Za-z0-9_-]+) ([^\s·]+)(?: report=([^\s·]+))?")   # one part
 SEP = " · "
 CRASH_ENV = "LIPOK_WATCH_CRASH"   # test-only: the point where the process ends itself
 CRASH_EXIT = 70
@@ -639,34 +658,58 @@ def stop_task_watchers(repo, task, home=None, grace=STOP_GRACE_S):
 
 # --- one watch -----------------------------------------------------------------------------------
 
-def _part(subject, event, ref):
-    """`<subject>:<EVENT> <ref>`; a subject or event other than 1 to NAME_MAX letters, digits, _
-    and -, or a ref with a space or a "·" or longer than REF_MAX, is refused (ValueError): the
-    line is parsed by splitting, and every part fits one task-log record."""
-    for tok, rule, most in ((subject, NAME_RE, NAME_MAX), (event, NAME_RE, NAME_MAX),
-                            (ref, TOKEN_RE, REF_MAX)):
+def _part(subject, event, ref, report=None):
+    """`<subject>:<EVENT> <ref>`, and ` report=<report>` when a report is given; a subject or
+    event other than 1 to NAME_MAX letters, digits, _ and -, or a ref or report with a space or a
+    "·" or longer than REF_MAX, is refused (ValueError): the line is parsed by splitting, and
+    every part fits one task-log record."""
+    toks = [(subject, NAME_RE, NAME_MAX), (event, NAME_RE, NAME_MAX), (ref, TOKEN_RE, REF_MAX)]
+    if report is not None:
+        toks.append((report, TOKEN_RE, REF_MAX))
+    for tok, rule, most in toks:
         if not isinstance(tok, str) or not rule.fullmatch(tok) or len(tok) > most:
             raise ValueError(f"bad batch token {tok!r}")
-    return f"{subject}:{event} {ref}"
+    return f"{subject}:{event} {ref}" + (f" report={report}" if report is not None else "")
 
 
 def format_batch(seq, events):
-    """`WATCH <seq> <subject>:<EVENT> <ref> · ...` (each part checked as _part checks it)."""
+    """`WATCH <seq> <subject>:<EVENT> <ref> [report=<path>] · ...` (each event a (subject, event,
+    ref) or (subject, event, ref, report), each part checked as _part checks it)."""
     parts = [_part(*e) for e in events]
     if not parts:
         raise ValueError("an empty batch")
     return f"WATCH {seq} " + SEP.join(parts)
 
 
-def parse_batch(batch):
-    """The (subject, event, ref) parts of a batch's text, in order; a part of another shape (the
-    `+<K> more` of a truncated batch) is left out."""
+def parse_batch(batch, reports=False):
+    """The (subject, event, ref) parts of a batch's text, in order - with `reports`, (subject,
+    event, ref, report or None); a part with or without its `report=` token is read, and a part
+    of another shape (the `+<K> more` of a truncated batch) is left out."""
     out = []
     for part in batch.split(SEP):
         mt = PART_RE.fullmatch(part)
         if mt:
-            out.append(mt.groups())
+            out.append(mt.groups() if reports else mt.groups()[:3])
     return out
+
+
+def _escape(text):
+    """A ref's escaping: each run of white space and "·" becomes one "-"."""
+    return re.sub(r"[\s·]+", "-", text)
+
+
+def report_token(path):
+    """The `report=` value for a report path: the path with a ref's escaping, or None for none or
+    one longer than REF_MAX after it (a cut path names no file)."""
+    if not isinstance(path, str) or _none(path):
+        return None
+    text = _escape(path.strip())
+    return text if text and len(text) <= REF_MAX else None
+
+
+def _with_report(event, report):
+    """The event (subject, event, ref) with its report appended when there is one."""
+    return tuple(event[:3]) + ((report,) if report is not None else ())
 
 
 def watcher_id(task, session):
@@ -791,19 +834,26 @@ class Cursor:
         """(new parts, notified): the (subject, event, ref) the sources report now (with the carry
         merged in) that are not among their subject's notified pairs, in report order; and the
         notified pairs that are still reported, by subject - a pair or a subject no longer
-        reported is forgotten, so it is notified again when it comes back."""
+        reported is forgotten, so it is notified again when it comes back. A part's report (its
+        fourth item, when there is one) rides with it and is no part of what is compared."""
         d = self.data
-        now = {}
-        for subject, event, ref in list(events) + [tuple(c) for c in d["carry"]
-                                                   if isinstance(c, list) and len(c) == 3]:
-            _part(subject, event, ref)
+        now, reps = {}, {}
+        for p in list(events) + [tuple(c) for c in d["carry"]
+                                 if isinstance(c, list) and len(c) in (3, 4)]:
+            if not isinstance(p, (tuple, list)) or len(p) not in (3, 4):
+                raise ValueError(f"bad batch event {p!r}")
+            _part(*p)
+            subject, event, ref = p[:3]
             pairs = now.setdefault(subject, [])
             if [event, ref] not in pairs:
                 pairs.append([event, ref])
+            if len(p) > 3 and p[3] is not None:
+                reps.setdefault((subject, event, ref), p[3])
         new, kept = [], {}
         for subject, pairs in now.items():
             old = d["notified"].get(subject) or []
-            new += [(subject, e, r) for e, r in pairs if [e, r] not in old]
+            new += [_with_report((subject, e, r), reps.get((subject, e, r)))
+                    for e, r in pairs if [e, r] not in old]
             still = [p for p in old if p in pairs]
             if still:
                 kept[subject] = still
@@ -851,14 +901,14 @@ class Cursor:
                 raise Broken(f"seq-taken {seq}: watch:{self.watcher}:{seq} is in the task log "
                              "but no pending notification follows from it")
             shown = set(parse_batch(d["pending"]["batch"]))
-            left = [p for p in events_parts if tuple(p) not in shown]
+            left = [p for p in events_parts if tuple(p[:3]) not in shown]
         else:
             d["next_seq"] = seq + 1
             d["pending"] = {"seq": seq, "batch": batch}
             self._mark(batch)
             left = events_parts[k:]
-        occ = {tuple(p) for p in occurrences}
-        d["carry"] = [list(p) for p in left if tuple(p) in occ]
+        occ = {tuple(p[:3]) for p in occurrences}
+        d["carry"] = [list(p) for p in left if tuple(p[:3]) in occ]
         self.keep_sources(sources)
         try:
             self.save()
@@ -1403,10 +1453,11 @@ class LocalSource:
         ls_path = pathlib.Path(f["lane-state"]) if not _none(f.get("lane-state")) else None
         g = self.fields.read(ls_path) if ls_path else None
         events = []
+        report = report_token(g.get("report")) if g is not None else None   # the item's report
         stall = self._stall(f, g, ls_path, now, progress_s, maxa)
         idle = stall[0] == "IDLE"
         if stall[0] == "LOOP":
-            events.append((subject, "STALL-LOOP", stall[1]))
+            events.append((subject, "STALL-LOOP", stall[1], report))
         if f.get("chunk-status", "none") in ENDED_STATUS:
             # the chunk is over: no SESSION-* for it, and a later chunk on the lane starts afresh
             self.state["transcripts"].pop(str(n), None)
@@ -1428,8 +1479,8 @@ class LocalSource:
             events.append((subject,) + session)
         if stall[0] == "QUIET" and not self._executor(n, now, quiet_s) and not live():
             events.append((subject, "STALL-QUIET", stall[1]))
-        events += [(subject,) + u for u in self._unseen(n, f, g, ls_path, now)]
-        return events
+        events += [(subject,) + u + (report,) for u in self._unseen(n, f, g, ls_path, now)]
+        return [_with_report(e, e[3] if len(e) > 3 else None) for e in events]
 
     @staticmethod
     def _idle(f):
@@ -1547,8 +1598,7 @@ class LocalSource:
 
     @staticmethod
     def _ref(text):
-        text = re.sub(r"[\s·]+", "-", text) or "-"
-        return text[:REF_MAX]
+        return (_escape(text) or "-")[:REF_MAX]
 
     @staticmethod
     def _moved(base, name):
@@ -1746,7 +1796,8 @@ class LocalSource:
     # lines the Manager has not stamped
     def _unseen(self, n, f, g, ls_path, now):
         """UNSEEN-<line> <key> for a READY, DECISION, BLOCKED or CHUNK_DONE the worker's files show
-        and the Manager's state.md has not stamped UNSEEN_S after the change was first seen."""
+        and the Manager's state.md has not stamped UNSEEN_S after the change was first seen (a
+        DECISION or BLOCKED raised after READY at once)."""
         key = str(n)
         lines = self.state["lines"]
         kind, ref, path = None, None, None
@@ -1780,7 +1831,11 @@ class LocalSource:
         if self._seen(kind, f, g, rec["since"]):
             rec["seen"] = True
             return []
-        if now - rec["since"] < self.w["unseen"]:
+        # A DECISION or BLOCKED raised after READY (the Manager's pr-status READY for the
+        # lane-state's PR) is told at once: the PR it stands on is waiting on the merge.
+        after_ready = kind in ("DECISION", "BLOCKED") and f.get("pr-status") == "READY" \
+            and g is not None and not _none(f.get("pr")) and f.get("pr") == g.get("pr")
+        if now - rec["since"] < self.w["unseen"] and not after_ready:
             return []
         return [("UNSEEN-" + kind, ref[:REF_MAX])]
 
@@ -1817,6 +1872,8 @@ GH_FAIL_S = 1800.0            # ...as are failed reads for 30 minutes (wait-pr.s
 GH_RATE_LOW = 100             # fewer points left than this: no read before the rate limit resets
 GH_RATE_WAIT_MAX_S = 3600.0   # the longest wait for a reset
 GH_TIMEOUT_S = 8              # one call's limit: below STOP_GRACE_S (no stop request is seen meanwhile)
+GH_CLEAR_READS = 3            # a standing github:ERROR ends after this many good reads in a row...
+GH_CLEAR_S = 600.0            # ...the first of them at least this long ago (a flap is one error)
 AUTH_RE = re.compile(r"http 401|bad credentials|gh auth login|authentication required", re.I)
 FAILED_CONCLUSIONS = {"FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"}
 PR_FIELDS = ("number state mergedAt mergeCommit{oid} headRefOid commits(last:1){nodes{commit{"
@@ -1880,7 +1937,7 @@ class GitHubSource:
         self.fields = _Fields()
         self.w = {k: window(k) for k in ("gh_fast", "gh_slow", "gh_backoff_max", "gh_settle",
                                          "gh_missing")}
-        self.state = {"spoiled": {}, "missing": {}, "merged": {}, "last": []}
+        self.state = {"spoiled": {}, "missing": {}, "merged": {}, "merged_ref": {}, "last": []}
         self.cache = None        # (the PR numbers read, {number: node, None or _Keep}) of the last read
         self.read_at = None      # when that read was made
         self.wait_until = None   # no read before this (a backoff or a rate limit)
@@ -1888,12 +1945,15 @@ class GitHubSource:
         self.hard = 0            # of them, the ones that were not the rate limit
         self.first_fail = None   # when the first hard one was made
         self.error = None       # why GitHub cannot be read (github:ERROR <reason>), or None
+        self.good = 0            # good reads in a row while that error stands
+        self.good_since = None   # when the first of them was made
+        self.reports = {}        # {number: the report token of the lane-state naming that PR}
         self._prof = None
 
     def restore(self, state):
         if not isinstance(state, dict):
             return
-        for k in ("spoiled", "missing", "merged"):
+        for k in ("spoiled", "missing", "merged", "merged_ref"):
             if isinstance(state.get(k), dict):
                 self.state[k] = state[k]
         if isinstance(state.get("last"), list):
@@ -1901,10 +1961,10 @@ class GitHubSource:
                                   if isinstance(e, list) and len(e) == 3 and all(isinstance(x, str) for x in e)]
         r = state.get("reads")
         if isinstance(r, dict):
-            for k in ("wait_until", "first_fail"):
+            for k in ("wait_until", "first_fail", "good_since"):
                 if type(r.get(k)) in (int, float):
                     setattr(self, k, r[k])
-            for k in ("fails", "hard"):
+            for k in ("fails", "hard", "good"):
                 if type(r.get(k)) is int and r[k] >= 0:
                     setattr(self, k, r[k])
             if isinstance(r.get("error"), str) and TOKEN_RE.fullmatch(r["error"]):
@@ -1913,7 +1973,8 @@ class GitHubSource:
     def save(self):
         d = json.loads(json.dumps(self.state))
         d["reads"] = {"wait_until": self.wait_until, "fails": self.fails, "hard": self.hard,
-                      "first_fail": self.first_fail, "error": self.error}
+                      "first_fail": self.first_fail, "error": self.error, "good": self.good,
+                      "good_since": self.good_since}
         return d
 
     def open_work(self):
@@ -1924,8 +1985,10 @@ class GitHubSource:
     def prs(self):
         """{number: (READY?, the head its report names or None)} for every PR a lane names that
         the Manager has not booked: state.md's pr (READY when its pr-status is READY) and the
-        lane-state's pr. The report's HEAD is the head verify-pr checked against the PR."""
+        lane-state's pr. The report's HEAD is the head verify-pr checked against the PR. Each
+        PR's report token (the report of the lane-state naming it) goes to self.reports."""
         out = {}
+        self.reports = {}
         for n in _lane_numbers(self.tdir, self.lanes):
             f = self.fields.read(self.tdir / "lanes" / str(n) / "state.md")
             if f is None:
@@ -1937,6 +2000,10 @@ class GitHubSource:
                               ((g or {}).get("pr", "none"), False)):
                 if not (pr.isascii() and pr.isdigit() and int(pr) > 0) or int(pr) in booked:
                     continue
+                if g is not None and g.get("pr") == pr and int(pr) not in self.reports:
+                    rt = report_token(g.get("report"))
+                    if rt is not None:
+                        self.reports[int(pr)] = rt
                 was = out.get(int(pr), (False, None))
                 head = was[1]
                 if ready and g is not None and g.get("pr") == pr and not _none(g.get("report")):
@@ -1985,8 +2052,8 @@ class GitHubSource:
     def poll(self, now):
         prs = self.prs()
         if not prs:   # nothing to read: no call
-            self.cache, self.read_at, self.error = None, None, None
-            self.state.update(spoiled={}, missing={}, merged={}, last=[])
+            self.cache, self.read_at, self.error, self.good, self.good_since = None, None, None, 0, None
+            self.state.update(spoiled={}, missing={}, merged={}, merged_ref={}, last=[])
             return []
         req = self.required() if any(r for r, _h in prs.values()) else []
         interval = self.w["gh_fast"] if any(r for r, _h in prs.values()) else self.w["gh_slow"]
@@ -2002,7 +2069,7 @@ class GitHubSource:
         if req is None:   # a READY PR's CI cannot be judged without the profile
             tail.append(("github", "ERROR", "profile-unreadable"))
         if self.cache is None:   # no read has worked yet: what was reported before stands
-            return self._last({f"pr{n}" for n in prs}) + tail
+            return self._reported(self._last({f"pr{n}" for n in prs})) + tail
         events = []
         for n in sorted(prs):
             node = self.cache[1].get(n, _Keep)
@@ -2013,16 +2080,23 @@ class GitHubSource:
                 events += self._last({f"pr{n}"})
             else:
                 events += self._events(n, node, prs[n], req, now, n in self.cache[2])
-        for k in ("spoiled", "missing", "merged"):
+        for k in ("spoiled", "missing", "merged", "merged_ref"):
             for key in [k2 for k2 in self.state[k] if not (k2.isdigit() and int(k2) in prs)]:
                 del self.state[k][key]
         self.state["last"] = [list(e) for e in events]
-        return events + tail
+        return self._reported(events) + tail
+
+    def _reported(self, events):
+        """The events, each pr<N> one with the report of the lane-state naming PR N appended."""
+        return [_with_report(e, self.reports.get(int(e[0][2:])) if e[0][2:].isdigit() else None)
+                for e in events]
 
     def _fail(self, now, interval, msg, rate=False, error=None):
-        """A failed read: the backoff, the count, and the standing error once it is one."""
+        """A failed read: the backoff, the count, and the standing error once it is one (a run of
+        good reads toward its end starts again, unless the failure is the rate limit)."""
         self.fails += 1
         if not rate:
+            self.good, self.good_since = 0, None
             self.hard += 1
             if self.first_fail is None:
                 self.first_fail = now
@@ -2085,8 +2159,16 @@ class GitHubSource:
                 else:
                     nodes[n] = repo.get(f"p{n}")
             self.cache = (list(numbers), nodes, set(ready))   # the PRs READY when read
-            self.read_at, self.wait_until, self.fails, self.hard, self.error = now, None, 0, 0, None
+            self.read_at, self.wait_until, self.fails, self.hard = now, None, 0, 0
             self.first_fail = None
+            if self.error is not None:
+                # a standing error ends only after a run of good reads: one that flaps (error,
+                # good read, error) stays one error, notified once
+                self.good += 1
+                if self.good_since is None:
+                    self.good_since = now
+                if self.good >= GH_CLEAR_READS and now - self.good_since >= GH_CLEAR_S:
+                    self.error, self.good, self.good_since = None, 0, None
             rl = data.get("rateLimit") if isinstance(data.get("rateLimit"), dict) else {}
             left, reset = rl.get("remaining"), parse_stamp(rl.get("resetAt")) if rl.get("resetAt") else None
             if type(left) is int and left < GH_RATE_LOW and reset is not None:
@@ -2112,8 +2194,14 @@ class GitHubSource:
             if now - since < self.w["gh_settle"]:
                 return []
             oid = (pr.get("mergeCommit") or {}).get("oid") or "-"
-            return [(s, "MERGED", oid if TOKEN_RE.fullmatch(oid) else "-")]
+            ref = oid if TOKEN_RE.fullmatch(oid) else "-"
+            if self.state["merged_ref"].get(key) == "-":
+                ref = "-"   # said without its sha (GitHub had none yet): the sha is the same merge
+            elif ref == "-":
+                self.state["merged_ref"][key] = "-"
+            return [(s, "MERGED", ref)]
         self.state["merged"].pop(key, None)
+        self.state["merged_ref"].pop(key, None)
         if state == "CLOSED":
             return [(s, "CLOSED", key)]
         head = pr.get("headRefOid") or ""
