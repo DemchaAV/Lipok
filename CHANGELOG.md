@@ -29,7 +29,17 @@ on its first touch. Design: [docs/architecture.md](docs/architecture.md); the lo
   1.1.0 files are only read. A task whose plan file is gone is migrated from its briefs.
 - `session_register`, `session_seen` and `session_ended` write a session file under its own lock
   and append `session.registered`, `session.seen` (only after an hour's silence) and
-  `session.ended`. No command calls them yet.
+  `session.ended`.
+- `lipok.py` keeps the session files: `task-set manager=<id>` registers the Manager (in the
+  folder it runs in), the `set` that gives a lane both `worker` and `worker-dir` registers its
+  worker, every `line` the Manager stamps marks the lane's worker and the Manager seen (`ANSWERED`
+  the Manager only; a `LATE` line nothing), and `task-close` ends every session of the task. An
+  ended session stays ended; a replaced worker or Manager is ended at `task-close`.
+- `line DECISION|BLOCKED` records `item.decision` / `item.blocked` for the lane's item (an item
+  key) or for the brief's items that are out (a chunk key or none), and `line ANSWERED` puts each
+  waiting item of the lane's chunk back in work (`item.answered`, or `item.handed_out` for one
+  nobody started). A `verify-pr --lane` on the same head after an answered `BLOCKED` records the
+  item ready again (`ready:<pr>:<sha>#<n>`).
 - History events `watch.notified` and `watch.acked` record the watcher's wake-ups and their
   acknowledgements; replay counts them and changes nothing else.
 - `lipok.py` records its changes in the task log: `task-new` (`task.created` and the plan's
@@ -43,6 +53,27 @@ on its first touch. Design: [docs/architecture.md](docs/architecture.md); the lo
   sub-items are all merged or dropped, with the PR of its highest-numbered merged sub-item; one
   that is not finished stays, and a `STATE` line names it. A lane item dropped through its lane
   state drops its sub-item.
+
+### The live plan
+- `lipok.py plan show [--item ID | --chunk K<n>] [--json]` and `plan next [--json]` read the
+  task's plan (`PLAN <task> … version=<n>`, `NEXT <task> <n>[: <ids>]`) and write nothing; on a
+  current `plan.json` they do not load `lipok_state.py`.
+- `plan add --parent <ID|-> "title" [--deps a,b] [--key K]` adds an item (`ADDED <id>
+  version=<n>`); the same command again adds nothing (`ALREADY ADDED <id>`), and a title added
+  again on purpose takes its own `--key`. `plan set <ID> working|blocked|decision|dropped` sets
+  the statuses no other command sets (`SET`, or `ALREADY <STATUS>`; the others are refused, naming
+  their command). `plan import [--plan FILE]` gives a task its log: a 1.1.0 task is migrated, a
+  log with no plan imports the checklist (`MIGRATED`, `IMPORTED`, `ALREADY IMPORTED`). `add`,
+  `set` and `import` take `--role` and `--session`.
+- The marks of the checklist `task.json` names (the one the task imported) follow `plan.json`: `[ ]` pending, `[~]` handed out,
+  working, blocked or decision, `[>]` ready, `[x]` merged; a dropped item keeps its mark. Every
+  command that records a status change renders them, and `plan render` does it on demand
+  (`MARKS <task> <file> set=<n> kept=<n> left=<n>`). Only mark characters change (line ends, a
+  BOM and every other byte stay); the file is written atomically, only when a mark changes, and
+  never created; a line whose title is no longer its item's keeps its mark and is named in a
+  `STATE marks:` line. A failure to render never changes the command's result.
+- `crlf-replace.py`'s exactly-once edit is also a function `lipok.py` calls; its command line
+  and output are unchanged.
 
 ### The Manager's watcher
 - `lipok_watch.py watch --repo R --task T --session S [--lanes 1,2] [--resume [--ack <seq>]]
@@ -100,6 +131,23 @@ on its first touch. Design: [docs/architecture.md](docs/architecture.md); the lo
   `STATUS` before the line is sent, so the watcher reports it as `UNSEEN-BLOCKED` if the line is
   lost.
 - `watch-session.sh` and `stall-check --watch` still ship; the protocol no longer arms them.
+- Nobody marks the task's plan by hand: the commands render the marks, items are added with
+  `plan add` and statuses no command sets go through `plan set`, and a note on an item is a line
+  of its own under it. A chunk's own `plan.md` stays the worker's, marked by hand.
+- The Manager's status reads the last line of `plan show` instead of the optional `plan-status`
+  skill.
+- What to do when `CHUNK_DONE` leaves a brief item open, and how a replaced worker's lane state is
+  set in one `set`. The watcher's text matches its current rules (above).
+- A PR branch behind its base merges `origin/<base>` in with a merge commit, never a rebase.
+- The worker records `status=REVIEWED` before it sends `READY`, so the watcher sees a lost
+  `READY`.
+
+### Locks
+- A `lock run` waiting behind a release no longer dies with `ERROR FileNotFoundError` when the
+  holder file is removed between its check and its read: a holder file gone mid-read counts as
+  no holder (`? (no holder file)`), and the waiter takes the lock or waits on. In that race
+  `lock show` prints `? (no holder file)`, and `lock acquire` / `lock release` answer `HELD` /
+  `REFUSED … ? (no holder file)` (exit 4) instead of `ERROR FileNotFoundError` (exit 1).
 
 ### Hub sessions
 - `hub sessions [--all] [--stale-min N] [--json]` lists the Lipok sessions under
@@ -137,6 +185,9 @@ on its first touch. Design: [docs/architecture.md](docs/architecture.md); the lo
   Windows, and the watcher bench's `--self-test` and `--smoke`. The dashboard's serve checks
   rewrite `task.json` as the commands do (a temporary file, then a replace), which removes a flaky
   closed-task check on Windows.
+- `tests/run.sh` covers the session registration and wait lines, the lock holder race (a release
+  made to land between the look and the read), the `plan` commands and the marks; its
+  instruction-phrase checks pin the protocol's new sentences to the scripts' own text.
 
 ## 1.1.0 — 2026-12-07
 
