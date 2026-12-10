@@ -578,6 +578,62 @@ OVF=0; for p in $PIDS; do wait $p || OVF=$((OVF+1)); done
 ok lockrun-overlap-all-ran test "$OVF" = 0
 ok lockrun-overlap-freed test -z "$(ls "$LOCKS" | grep -xE 'a|b|c')"
 ok lockrun-overlap-queues-empty test "$(find "$LOCKS/.queue/a" "$LOCKS/.queue/b" "$LOCKS/.queue/c" -type f | wc -l | tr -d ' ')" = 0
+# another run's release removes holder between a reader's look and its read: no holder, the wait
+# goes on. The release is made to land exactly there: the n-th read of holder first removes the
+# lock (remove_lock, as a release does), then reads. "half": the release stops after holder and
+# meta.json, and the folder goes at the next read: a lock released half-way is no lock acquire lock.
+cat > "$LR/holder-race.py" <<'P'
+import importlib.util, io, json, os, pathlib, shutil, sys
+sys.dont_write_bytecode = True
+lipok, case = sys.argv[1], sys.argv[2]
+spec = importlib.util.spec_from_file_location("lipok_hr", lipok); L = importlib.util.module_from_spec(spec); spec.loader.exec_module(L)
+real, fired = pathlib.Path.read_text, []
+def race(d, nth, half=False):
+    key, seen = os.path.normcase(os.path.abspath(str(d / "holder"))), [0]
+    def read_text(self, *a, **k):
+        if os.path.normcase(os.path.abspath(str(self))) == key:
+            seen[0] += 1
+            if seen[0] == nth and half:
+                fired.append(nth); (d / "holder").unlink(); (d / "meta.json").unlink()
+            elif seen[0] == nth + 1 and half:
+                fired.append(nth + 1); L.remove_lock(d)
+            elif seen[0] == nth:
+                fired.append(nth); L.remove_lock(d)
+        return real(self, *a, **k)
+    pathlib.Path.read_text = read_text
+def lock(d, meta):
+    d.mkdir(parents=True)
+    if meta:   # a live lock run's lock: its owner is this process, so it is never reclaimed
+        L.write_atomic(d / "meta.json", json.dumps(dict(L.me_record("o/r:t9/L1/K1/other#1"), since=L.now())) + "\n")
+    L.write_atomic(d / "holder", "o/r:t9/L1/K1/other#1 since 2026-01-01T00:00:00Z\n")
+if case == "readers":
+    d = L.HOME / "locks" / "hr-read"; lock(d, False); race(d, 1)
+    a = L.read_holder(d)
+    lock(d, False); race(d, 1)
+    b = L.acquired_holder(d)
+    print("READERS OK" if (a, b, fired) == ("? (no holder file)", None, [1, 1]) else ("READERS BAD", a, b, fired))
+else:   # lockrun <nth> <file> [half]: the n-th read of holder in a waiting lock run meets the release
+    nth = int(sys.argv[3]); got = pathlib.Path(sys.argv[4]); half = sys.argv[5:] == ["half"]
+    d = L.HOME / "locks" / f"hr-run{nth}{'-half' if half else ''}"
+    lock(d, True); race(d, nth, half)
+    err, sys.stderr = sys.stderr, io.StringIO()
+    try:
+        rc = L.main(["lipok.py", "lock", "run", d.name, "--holder", "t1/L1/K1/hr#1", "--repo", "o/r", "--poll-s", "0.2",
+                     "--wait-min", "0.5", "--", sys.executable, "-c", "import sys; open(sys.argv[1], 'w').write('got')", str(got)])
+    finally:
+        said, sys.stderr = sys.stderr.getvalue(), err
+        gone = not d.exists()
+        shutil.rmtree(d, ignore_errors=True)   # a failed case leaves no lock for the cases after it
+    want = f"WAITING {d.name} held by ? (no holder file)" if nth > 1 else f"LOCKED {d.name}"
+    waits = [l for l in said.splitlines() if l.startswith("WAITING ")]
+    ok = (rc == 0 and fired == ([nth, nth + 1] if half else [nth]) and got.exists() and want in said
+          and waits == ([want] if nth > 1 else []) and gone)
+    print(f"LOCKRUN OK {nth}{' half' if half else ''}" if ok else ("LOCKRUN BAD", rc, fired, got.exists(), said))
+P
+t lock-holder-vanish-readers 0 "READERS OK" -- python -I "$LR/holder-race.py" "$PY" readers
+t lock-holder-vanish-before-take 0 "LOCKRUN OK 1" -- python -I "$LR/holder-race.py" "$PY" lockrun 1 "$LR/hr-got1"
+t lock-holder-vanish-while-waiting 0 "LOCKRUN OK 3" -- python -I "$LR/holder-race.py" "$PY" lockrun 3 "$LR/hr-got3"
+t lock-holder-vanish-half-released 0 "LOCKRUN OK 3 half" -- python -I "$LR/holder-race.py" "$PY" lockrun 3 "$LR/hr-got3h" half
 # a stop signal (SIGTERM on POSIX, Ctrl-Break on Windows) stops the command and releases the lock
 cat > "$LR/stop.py" <<'P'
 import os, signal, subprocess, sys, time

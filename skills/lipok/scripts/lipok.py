@@ -2015,9 +2015,18 @@ def cmd_stall_check(args):
     print(f"STALL OK after {hours}h")
 
 
+NO_HOLDER = "? (no holder file)"
+
+
 def read_holder(d):
-    h = d / "holder"
-    return read_text(h).strip() if h.exists() else "? (no holder file)"
+    """The holder line of lock folder `d`, or NO_HOLDER. Another run's release can
+    remove holder (or the whole folder) at any moment, between an exists() and the read as well:
+    a file gone is no holder, and a waiter waits on. Any other error (a holder that cannot be
+    read for another reason) still raises."""
+    try:
+        return read_text(d / "holder").strip()
+    except FileNotFoundError:
+        return NO_HOLDER
 
 
 RES_RE = r"[a-z0-9][a-z0-9-]*"
@@ -2408,7 +2417,9 @@ def lock_run(args):
                     taken.remove(n)
             if blocker[0] not in told:
                 told.add(blocker[0])
-                no_meta = (locks / blocker[0]).is_dir() and not (locks / blocker[0] / "meta.json").exists()
+                # a release half-way (holder gone, folder not yet) is no lock acquire lock
+                no_meta = (blocker[1] != NO_HOLDER and (locks / blocker[0]).is_dir()
+                           and not (locks / blocker[0] / "meta.json").exists())
                 say(f"WAITING {blocker[0]} held by {blocker[1]}"
                     + (" (taken by lock acquire; only the Manager may break it)" if no_meta else ""))
             if deadline is not None and time.time() >= deadline:
