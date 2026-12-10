@@ -1155,8 +1155,9 @@ def _open_work(sources):
 
 class TaskClosed:
     """Whether the task is closed: its task.json's `status` is "closed" (lipok.py task-close
-    writes it before it stops the task's watchers). Each call stats the file and reads it only
-    when its size or time changed; a missing or unreadable file is not closed."""
+    writes it after it stops the task's watchers, so this ends one armed while the task was
+    closing). Each call stats the file and reads it only when its size or time changed; a
+    missing or unreadable file is not closed."""
 
     def __init__(self, home, repo, task):
         try:

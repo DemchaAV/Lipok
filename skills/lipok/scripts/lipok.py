@@ -1128,7 +1128,8 @@ def cmd_task_close(args):
     t = need_active(repo)
     log = state_log(t, "manager", "task-close")   # a 1.1.0 task is migrated before it closes
     # before the status is written: a watcher that saw "closed" first would end by itself
-    # unrecorded, so every watcher live at the close is stopped and recorded here
+    # unrecorded, so every watcher live when the stop runs is stopped and recorded here (one
+    # armed during the stop ends by itself on `closed`, unrecorded)
     stop_watchers(t, repo, t.name, log)
     tj = t / "task.json"
     with file_lock(tj):
