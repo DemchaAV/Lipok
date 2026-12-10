@@ -2661,6 +2661,104 @@ printf '# N\n## Progress\n- [ ] 1. One\n' > "$MK/plans/NN.md"
 MA plan import --repo o/r --plan "$MK/plans/NN.md" >/dev/null 2>&1
 t mk-unnamed 3 "NO CHECKLIST" -- MA plan render --repo o/r
 t mk-unnamed-cmd 0 "0:" -- mklines plan set --repo o/r 1 working
+# plan add writes the new item's line into the checklist: under its parent after the parent's
+# sub-items and their notes (the end of the section's items for a top-level item), in the form of
+# its siblings; only that line is added (line ends, a BOM, a last line without an end kept); the
+# same add again writes nothing, and puts back a line a run that stopped did not write
+plnew() {   # plnew <file>: close the active task, start one on checklist <file>
+  MA task-close --repo o/r >/dev/null 2>&1; MA task-new --repo o/r --title Pl --plan "$1" >/dev/null 2>&1
+}
+PL="$MK/plans/PL.md"
+printf '# P\n## Progress\n- [ ] 1. Parser\n- [ ] 3. Fonts\n  - [ ] 3.1 Latin\n    (#12, abc1234)\n    - [ ] 3.1.1 Deep\n  - [ ] 3.2 Cyrillic\n    a note on 3.2\n\n- [ ] 4. Release\n\nProse after the items.\n## Later\n- [ ] 9. After\n' > "$PL"
+plnew "$PL"
+t pl-add 0 "ADDED 3.3 version=2" -- MA plan add --repo o/r --parent 3 "Emoji"
+t pl-add-top 0 "ADDED 5 version=3" -- MA plan add --repo o/r --parent - "Ship"
+t pl-add-first-child 0 "ADDED 1.1 version=4" -- MA plan add --repo o/r --parent 1 "Lexer"
+printf '# P\n## Progress\n- [ ] 1. Parser\n  - [ ] 1.1 Lexer\n- [ ] 3. Fonts\n  - [ ] 3.1 Latin\n    (#12, abc1234)\n    - [ ] 3.1.1 Deep\n  - [ ] 3.2 Cyrillic\n    a note on 3.2\n  - [ ] 3.3 Emoji\n\n- [ ] 4. Release\n- [ ] 5. Ship\n\nProse after the items.\n## Later\n- [ ] 9. After\n' > "$MK/pl-want.md"
+t pl-lines 0 "" -- cmp "$PL" "$MK/pl-want.md"
+t pl-add-quiet 0 "0:" -- mklines plan add --repo o/r --parent 3 "Bold"
+t pl-render-kept 0 "MARKS t" -- MA plan render --repo o/r
+t pl-render-none-left 0 "left=0" -- MA plan render --repo o/r
+# the added line is marked like any other
+MA plan set --repo o/r 3.3 working >/dev/null 2>&1
+t pl-marked 0 "~:3.3 Emoji" -- mkp marks "$PL"
+# the same add again: ALREADY ADDED, nothing written, nothing said
+PLFP=$(mkp fp "$PL")
+t pl-retry 0 "ALREADY ADDED 3.3" -- MA plan add --repo o/r --parent 3 "Emoji"
+t pl-retry-nowrite 0 "$PLFP" -- mkp fp "$PL"
+t pl-retry-quiet 0 "0:" -- mklines plan add --repo o/r --parent 3 "Emoji"
+# a run that stopped after the add (the line not written): the retry writes it, with its mark
+mkp sub "$PL" $'  - [~] 3.3 Emoji\n' ""
+t pl-retry-writes 0 "ALREADY ADDED 3.3" -- MA plan add --repo o/r --parent 3 "Emoji"
+t pl-retry-line 0 "|~:3.3 Emoji|" -- mkp marks "$PL"
+t pl-retry-once 0 "1" -- bash -c "grep -c '3\.3 Emoji' '$PL'"
+# CRLF lines, a BOM, a last line without a line end: the new lines take the line end of the line
+# they follow (the file's after the last line), and the file still ends without one
+PC2="$MK/plans/PLC.md"; printf '\xef\xbb\xbf# C\r\n## Progress\r\n- [ ] 1. A\r\n  - [ ] 1.1 a\r\n- [ ] 2. B' > "$PC2"
+plnew "$PC2"
+t pl-crlf-add 0 "ADDED 1.2 version=2" -- MA plan add --repo o/r --parent 1 "b"
+t pl-crlf-top 0 "ADDED 3 version=3" -- MA plan add --repo o/r --parent - "C"
+printf '\xef\xbb\xbf# C\r\n## Progress\r\n- [ ] 1. A\r\n  - [ ] 1.1 a\r\n  - [ ] 1.2 b\r\n- [ ] 2. B\r\n- [ ] 3. C' > "$MK/plc-want.md"
+t pl-crlf-bytes 0 "" -- cmp "$PC2" "$MK/plc-want.md"
+# LF lines in a CRLF file: the line after an LF line ends in LF
+PM="$MK/plans/PLM.md"; printf '## Progress\r\n- [ ] 1. A\n- [ ] 2. B\r\n' > "$PM"
+plnew "$PM"
+MA plan add --repo o/r --parent 1 "a" >/dev/null 2>&1
+printf '## Progress\r\n- [ ] 1. A\n  - [ ] 1.1 a\n- [ ] 2. B\r\n' > "$MK/plm-want.md"
+t pl-mixed-bytes 0 "" -- cmp "$PM" "$MK/plm-want.md"
+# notes of a deeper line or of the parent stay above the new line; after a last line without a
+# line end in a mixed file, that line gets the line end of the line above it
+PD="$MK/plans/PLD.md"; printf '## Progress\r\n- [ ] 3. F\n  - [ ] 3.1 L\n    - [ ] 3.1.1 D\n    note of 3.1\n- [ ] 4. G\n  note of 4' > "$PD"
+plnew "$PD"
+MA plan add --repo o/r --parent 3 "M" >/dev/null 2>&1; MA plan add --repo o/r --parent - "N" >/dev/null 2>&1
+printf '## Progress\r\n- [ ] 3. F\n  - [ ] 3.1 L\n    - [ ] 3.1.1 D\n    note of 3.1\n  - [ ] 3.2 M\n- [ ] 4. G\n  note of 4\n- [ ] 5. N' > "$MK/pld-want.md"
+t pl-notes-bytes 0 "" -- cmp "$PD" "$MK/pld-want.md"
+# lines without numbers: the line has none either, its id is its place; a checklist read in file
+# order (its numbers repeat) gets a line without a number, never one that would read as a title
+PU="$MK/plans/PLU.md"; printf '## Progress\n* [ ] A\n  * [ ] a1\n* [ ] B\n' > "$PU"
+plnew "$PU"
+t pl-unnumbered 0 "ADDED 1.2 version=2" -- MA plan add --repo o/r --parent 1 "a2"
+t pl-unnumbered-line 0 "| :a1| :a2| :B" -- mkp marks "$PU"
+t pl-unnumbered-bullet 0 "  * [ ] a2" -- cat "$PU"
+PF="$MK/plans/PLF.md"; printf '## Progress\n- [ ] 1. Stage\n  - [ ] 2.5.5 speed\n- [ ] 2. Stage\n  - [ ] 2.5.5 speed\n' > "$PF"
+plnew "$PF"
+t pl-fileorder 0 "ADDED 2.2 version=2" -- MA plan add --repo o/r --parent 2 "more"
+t pl-fileorder-line 0 "|~:more" -- bash -c "LIPOK_HOME='$MK/home' python -I '$PY' plan set --repo o/r 2.2 working >/dev/null 2>&1; python -I '$MK/mk.py' marks '$PF'"
+t pl-fileorder-render 0 "left=0" -- MA plan render --repo o/r
+# where no line can be written: one STATE line, the add and its output stand
+PN="$MK/plans/PLN.md"; printf '## Progress\n- [ ] 1. A\n' > "$PN"
+plnew "$PN"
+mv "$PN" "$MK/away/PLN.md"
+t pl-missing 0 "ADDED 2 version=2" -- MA plan add --repo o/r --parent - "Later"
+mv "$MK/away/PLN.md" "$PN"
+t pl-no-parent-line 0 "1:STATE marks: PLN.md: no line written for 2.1: its parent 2 has no line" -- mklines plan add --repo o/r --parent 2 "Sub"
+t pl-no-parent-line-out 0 "ALREADY ADDED 2.1" -- MA plan add --repo o/r --parent 2 "Sub"
+t pl-no-parent-line-kept 0 "b'## Progress\\n- [ ] 1. A\\n'" -- python -I -c "import sys; print(open(sys.argv[1],'rb').read())" "$PN"
+mkp sub "$PN" "## Progress" "## Progres"
+t pl-no-section 0 "1:STATE marks: bad checklist" -- mklines plan add --repo o/r --parent 1 "X"
+mkp sub "$PN" "## Progres" "## Progress"
+python -I -c "import os,stat,sys; os.chmod(sys.argv[1], stat.S_IREAD)" "$PN"
+t pl-readonly 0 "1:STATE marks: PLN.md is read-only" -- mklines plan add --repo o/r --parent 1 "Y"
+python -I -c "import os,stat,sys; os.chmod(sys.argv[1], stat.S_IREAD | stat.S_IWRITE)" "$PN"
+t pl-title-unreadable 0 "1:STATE marks: PLN.md: no line written for 1.3: no line form reads back as the item" -- mklines plan add --repo o/r --parent 1 " Z"
+# an edit of the checklist between the read and the write: nothing of it is lost, the line is added
+cat > "$MK/plrace.py" <<'P'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("lipok", sys.argv[1])
+lipok = importlib.util.module_from_spec(spec); spec.loader.exec_module(lipok)
+real, calls, path = lipok.line_with, [], sys.argv[2]
+def line_with(*a):
+    calls.append(1)
+    out = real(*a)
+    if len(calls) == 1:   # the line made from the text read: a hand edit lands before the write
+        b = open(path, "rb").read(); open(path, "wb").write(b.replace(b"## Progress", b"## Progress (edited)"))
+    return out
+lipok.line_with = line_with
+rc = lipok.main(["lipok.py", "plan", "add", "--repo", "o/r", "--parent", "-", "Raced"])
+print(f"rc={rc} made={len(calls)}")
+P
+t pl-race 0 "rc=0 made=2" -- env LIPOK_HOME="$MK/home" python -I "$MK/plrace.py" "$PY" "$PN"
+t pl-race-kept 0 "b'## Progress (edited)\\n- [ ] 1. A\\n- [ ] 3. Raced\\n'" -- python -I -c "import sys; print(open(sys.argv[1],'rb').read())" "$PN"
 # --- the lane guard of verify-pr --lane, and merge: the pinned merge a READY PR gets ---
 # A fake gh whose PR head, merge state and calls live in files, so a test can move the head,
 # merge it, or write a state file while the command waits on GitHub (MG_RACE: file|key|value,

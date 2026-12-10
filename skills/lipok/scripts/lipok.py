@@ -133,7 +133,9 @@ Commands (each prints its result; the last line is the one to read):
                                                <id> version=<plan_version>; the same command
                                                again (same parent, title and deps, or the same
                                                --key) adds nothing: ALREADY ADDED <id>
-                                               [(<merged|dropped>: give --key to add it again)]
+                                               [(<merged|dropped>: give --key to add it again)];
+                                               writes the item's line into the task's checklist
+                                               ("checklist line")
   plan set --repo R [--task t<n>] <ID> working|blocked|decision|dropped [--role R] [--session S]
                                                the statuses no other command sets: SET <id>
                                                <status>, ALREADY <STATUS> <id> when it is in it
@@ -248,6 +250,19 @@ not seen); renders of one task are serialised on <task>/marks.lock; a read-only 
 After a command, no checklist imported (or none named by task.json) is nothing to say, and a missing
 plan.json or checklist, an unreadable or unparsable one, is one STATE line: the command's
 result and exit code stand.
+
+checklist line. plan add writes the new item's line into that checklist before it renders: under
+its parent, after the parent's sub-items with lower ids and the notes below them (lines with no
+checkbox, not blank, indented deeper than the new line); for a top-level item after the
+section's last item. The line copies the nearest sibling's indent, bullet and numbering (`3.3
+title`, `4. title`, or the title alone where the ids are positions; read back decides), mark
+`[ ]`; it takes the line end of the line it follows, and every other byte stays. It is written only when the checklist, parsed again, reads it as the item
+(id and title) and every other line as before; else one `STATE marks: <file>: no line written for
+<id>: <reason>` line (a parent with no line, a title that cannot read back). Written like the
+marks: on <task>/marks.lock, read again before the atomic replace, a read-only file left. The same
+add again writes nothing when the line is there, and writes it when it is not (a run that stopped
+before it, a line deleted by hand; not for an item already merged or dropped), saying the same
+STATE line again when it still cannot.
 
 lock run rules. The holder file is the one lock acquire writes; lock run adds
 locks/<res>/meta.json {holder, pid, pid_start, pid_space, since, child_pid, child_start}: the lock
@@ -4114,8 +4129,12 @@ def plan_add(args):
             raise Refused(f"REFUSED key taken: {k} added {old} {rec.get('title')!r}")
         item = next((i for i in read_plan(repo, tdir)["items"] if i.get("id") == old), {})
         final = item.get("status") in ("merged", "dropped")
+        # the line a run that stopped after the add did not write; one that is there: nothing
+        if not final and line_task(repo, tdir, st, old, parent, title):
+            render_task(repo, tdir, st)
         print(f"ALREADY ADDED {old}" + (f" ({item['status']}: give --key to add it again)" if final else ""))
         return 0
+    line_task(repo, tdir, st, new, parent, title)
     render_task(repo, tdir, st)
     print(f"ADDED {new} version={plan_version(tdir) or '-'}")
     return 0
@@ -4303,6 +4322,23 @@ def marks_edits(st, text, plan):
     return edits, cur, done, kept, left
 
 
+def checklist_read(repo, tdir, st):
+    """(plan, checklist path, its bytes, its text) of the task in `tdir`: the plan is plan.json
+    when current (snapshot_plan), else lipok_state.current_plan (no lock, no write). MarksSkip
+    when there is no checklist to read."""
+    plan = snapshot_plan(tdir)
+    if plan is None:
+        plan = st.current_plan(repo, tdir.name, tdir.parent.parent.parent.parent)[0]
+    path = marks_checklist(tdir, plan)
+    try:
+        raw = read_bytes(path)
+        return plan, path, raw, raw.decode("utf-8")
+    except FileNotFoundError:
+        raise MarksSkip("missing", f"no checklist {show_path(path)}")
+    except (OSError, UnicodeDecodeError) as e:
+        raise MarksSkip("unreadable", f"{show_path(path)}: {type(e).__name__}: {e}")
+
+
 def render_marks(repo, tdir, st):
     """Set the marks of the checklist of the task in `tdir` from its plan ("marks rules"):
     (file name, set, kept, the STATE text naming the lines left, or None). The plan is
@@ -4312,17 +4348,7 @@ def render_marks(repo, tdir, st):
         raise MarksSkip("noplan", f"{tdir.name} has no plan.json")
     with file_lock(tdir / "marks"):
         for _ in range(3):
-            plan = snapshot_plan(tdir)
-            if plan is None:
-                plan = st.current_plan(repo, tdir.name, tdir.parent.parent.parent.parent)[0]
-            path = marks_checklist(tdir, plan)
-            try:
-                raw = read_bytes(path)
-                text = raw.decode("utf-8")
-            except FileNotFoundError:
-                raise MarksSkip("missing", f"no checklist {show_path(path)}")
-            except (OSError, UnicodeDecodeError) as e:
-                raise MarksSkip("unreadable", f"{show_path(path)}: {type(e).__name__}: {e}")
+            plan, path, raw, text = checklist_read(repo, tdir, st)
             edits, want, done, kept, left = marks_edits(st, text, plan)
             said = (f"{path.name} lines left as they are: {', '.join(map(str, left))}"
                     if left else None)
@@ -4339,6 +4365,142 @@ def render_marks(repo, tdir, st):
             crlf.write_atomic(os.path.realpath(path), new.encode("utf-8"), keep_mode=True, retries=100)
             return path.name, done, kept, len(left), said
     raise MarksSkip("refused", f"{path.name} kept changing while its marks were rendered")
+
+
+def line_with(st, text, item_id, parent, title):
+    """(checklist `text` with the line of item `item_id`, None) - the line `plan add` writes
+    ("checklist line" in the usage); (None, None) when an item line of that id and title is
+    there already; (None, the reason) when no line can be added that reads back as the item.
+    The line goes after the last line of the parent's sub-items whose ids are lower (the
+    parent's own line when it has none; for a top-level item the last item of the section;
+    under the heading of a section with no item line), and after the lines that follow it
+    with no checkbox, not blank and indented deeper than the new line (notes, of that line or
+    of its parents). It copies the nearest sibling line up to the title (indent, bullet,
+    spacing) with the mark [ ] - the parent's, its indent two spaces deeper, when it has no
+    sibling line - and the sibling's numbering when the sibling's title starts with one
+    ("<id><its . ) : or nothing> title"), else the title alone; with no sibling, "3.3 title"
+    under a parent and "4. title" at the top. The text is kept whole: the line takes the line
+    end of the line it follows (after a last line without one, that line gets the line end of
+    the line above it, and the new line has none), a BOM and every other byte stay. Read back
+    through
+    parse_checklist, every other line must keep its id, title and mark and the new line must
+    be the item, title as given: else the other form (numbered or not) is tried, then none
+    (lipok_state.Refused propagates: a checklist that does not parse)."""
+    body = text[1:] if text.startswith("﻿") else text
+    entries = st.parse_checklist(body)
+    same = next((e for e in entries if e["id"] == item_id), None)
+    if same is not None:
+        if same.get("line") is not None and same["title"] == title:
+            return None, None
+        return None, (f"line {same['line']} reads as {item_id} {same['title']!r}"
+                      if same.get("line") is not None else f"{item_id} is a made-up parent")
+    lines = text.split("\n")   # as parse_checklist splits it: its "line" numbers count these
+    bare = lambda s: s[:-1] if s.endswith("\r") else s
+    prefix = f"{parent}." if parent else ""
+    child = lambda i: prefix + i[len(prefix):].split(".")[0]   # the child of parent i is under
+    under = [e for e in entries if e.get("line") is not None and e["id"].startswith(prefix)
+             and e["id"] != parent]
+    before = [e for e in under if id_sort(child(e["id"])) < id_sort(item_id)]
+    own = next((e for e in entries if e["id"] == parent), None) if parent else None
+    sibs = [e for e in under if "." not in e["id"][len(prefix):]]
+    sib = ([e for e in sibs if e in before] or sibs or [None])[-1]
+    if before:
+        at = max(e["line"] for e in before) - 1
+    elif own is not None and own.get("line") is not None:
+        at = own["line"] - 1
+    elif parent is None and not any(e.get("line") is not None for e in entries):
+        at = st._progress_start(body.split("\n"))   # no item line: right under the heading
+        if at is None:
+            return None, "no '## Progress' heading"
+    else:
+        return None, f"its parent {parent} has no line" if parent else "no line to put it after"
+    if sib is not None:
+        model = bare(lines[sib["line"] - 1])
+        lead = ""
+    elif own is not None and own.get("line") is not None:
+        model, lead = bare(lines[own["line"] - 1]), "  "
+    else:
+        model, lead = "- [ ] x", ""
+    mm = st.ITEM_LINE_RE.fullmatch(model)
+    start = (model[:mm.end(1)] + lead + model[mm.end(1):mm.start(2)] + " "
+             + model[mm.start(2) + 1:mm.start(3)])
+    width = lambda s: len(s.expandtabs(4)) - len(s.expandtabs(4).lstrip(" \t"))
+    if st.ITEM_LINE_RE.fullmatch(bare(lines[at])):   # the notes below: deeper than the new line
+        while at + 1 < len(lines):
+            nxt = bare(lines[at + 1])
+            if not nxt.strip() or st.ITEM_LINE_RE.fullmatch(nxt) or width(nxt) <= width(start):
+                break
+            at += 1
+    num = st.NUMBER_RE.fullmatch(mm.group(3)) if sib is not None else None
+    if num is not None and (num.group(2) or "." in num.group(1)):
+        forms = [f"{item_id}{num.group(2) or ('' if '.' in item_id else '.')} {title}", title]
+    elif sib is not None:
+        forms = [title, f"{item_id}{'' if '.' in item_id else '.'} {title}"]
+    else:
+        forms = [f"{item_id}{'' if '.' in item_id else '.'} {title}", title]
+    last = at == len(lines) - 1
+    above = lines[at] if not last else lines[at - 1] if at > 0 else ""
+    eol = "\r\n" if above.endswith("\r") else "\n"
+    want = [(e["id"], e["title"], e["mark"]) for e in entries]
+    for form in forms:
+        new = list(lines)
+        if last:   # the file ends on that line without a line end: so it ends on the new one
+            new[at] += eol[:-1]
+            new.append(start + form)
+        else:
+            new.insert(at + 1, start + form + eol[:-1])
+        out = "\n".join(new)
+        try:
+            got = st.parse_checklist(out[1:] if out.startswith("﻿") else out)
+        except st.Refused:
+            continue
+        mine = [e for e in got if e.get("line") == at + 2]
+        if (len(mine) == 1 and (mine[0]["id"], mine[0]["title"]) == (item_id, title)
+                and [(e["id"], e["title"], e["mark"]) for e in got if e is not mine[0]] == want):
+            return out, None
+    return None, "no line form reads back as the item"
+
+
+def add_line(repo, tdir, st, item_id, parent, title):
+    """Write the line of item `item_id` into the checklist of the task in `tdir` (line_with):
+    (file name, True when written; False when the line is there already). Like render_marks:
+    under <task>/marks.lock, the file read again before the replace and found as it was read
+    (else read and done again), replaced atomically keeping its permission bits, a read-only
+    file left. MarksSkip when nothing can be written."""
+    if not (tdir / "plan.json").is_file():
+        raise MarksSkip("noplan", f"{tdir.name} has no plan.json")
+    with file_lock(tdir / "marks"):
+        for _ in range(3):
+            _plan, path, raw, text = checklist_read(repo, tdir, st)
+            try:
+                new, why = line_with(st, text, item_id, parent, title)
+            except st.Refused as e:
+                raise MarksSkip("refused", f"{e.reason}: {e.detail}" if e.detail else e.reason)
+            if why is not None:
+                raise MarksSkip("refused", f"{path.name}: no line written for {item_id}: {why}")
+            if new is None:
+                return path.name, False
+            if not os.access(path, os.W_OK):
+                raise MarksSkip("refused", f"{path.name} is read-only")
+            if read_bytes(path) != raw:
+                continue
+            load_crlf().write_atomic(os.path.realpath(path), new.encode("utf-8"), keep_mode=True,
+                                     retries=100)
+            return path.name, True
+    raise MarksSkip("refused", f"{path.name} kept changing while the line of {item_id} was written")
+
+
+def line_task(repo, tdir, st, item_id, parent, title):
+    """add_line after `plan add`; never the command's failure: what stops it is one STATE line,
+    and no checklist imported is none. True when the line was written."""
+    try:
+        return add_line(repo, tdir, st, item_id, parent, title)[1]
+    except MarksSkip as e:
+        if e.kind != "none":
+            state_warn("marks", e.text)
+    except Exception as e:
+        state_warn("marks", e)
+    return False
 
 
 def render_after(log):

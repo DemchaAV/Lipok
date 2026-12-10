@@ -6,9 +6,6 @@
 # offers it; once lane 1 is free the Manager hands it out in a chunk brief and the worker starts
 # it with `item` - lane 2 untouched all along - and the ## Progress checklist shows it with its
 # mark, the other lines' text as it was.
-# Known gap: `plan add` does not write the item's line into the checklist yet, so
-# checklist-added is expected to fail until it does; then take it out of XFAIL_CHECKS.
-XFAIL_CHECKS="checklist-added"
 . "$(dirname "$0")/../lib.sh"
 mkdir -p "$CASE_DIR/plans"
 CL="$CASE_DIR/plans/PLAN.md"

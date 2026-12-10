@@ -72,6 +72,9 @@ on its first touch. Design: [docs/architecture.md](docs/architecture.md); the lo
   BOM and every other byte stay); the file is written atomically, only when a mark changes, and
   never created; a line whose title is no longer its item's keeps its mark and is named in a
   `STATE marks:` line. A failure to render never changes the command's result.
+- `plan add` writes the new item's line into that checklist (under its parent, in its siblings'
+  form; only that line is added, line ends and a BOM kept, written only when it reads back as the
+  item), so it is marked like any other; the same add again writes nothing, or the missing line.
 - `crlf-replace.py`'s exactly-once edit is also a function `lipok.py` calls; its command line
   and output are unchanged.
 
