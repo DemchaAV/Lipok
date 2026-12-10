@@ -261,7 +261,7 @@ Check the worker (`get_session`) and its `lane-state.md` before saying anything.
 (`SESSION-QUIET`, `STALL-QUIET`) while a live reason holds: an executor writing; the lane-state's
 `watch` (the worker's PR watch, CI before READY; counted while the lane-state is younger than
 12 h); its `gate-run` while `gate.txt` grows or the gate's lock lives; a live lock, lock-queue
-ticket or hub job of the lane. After READY the worker watches nothing: its `status` is `REVIEWED` until your `MERGED`. A worker that is not running, names no wait, holds an item that is not `MERGED`/`REVIEWED`, while its chunk is `WORKING`, has stopped without telling anyone: that is the **silent idle**.
+ticket or hub job of the lane, running or waiting in the hub queue while the hub keeps its entry. After READY the worker watches nothing: its `status` is `REVIEWED` until your `MERGED`. A worker that is not running, names no wait, holds an item that is not `MERGED`/`REVIEWED`, while its chunk is `WORKING`, has stopped without telling anyone: that is the **silent idle**.
 
 | Part of a `WATCH` line | What to do |
 |---|---|

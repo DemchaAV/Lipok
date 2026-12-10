@@ -1211,6 +1211,12 @@ watch_rules() {
   hasnt 'or a lock it waits for (`$A lock show`)' "$RF/lane.md"
 }
 ok phrase-watch-rules watch_rules
+# a hub run of the lane still waiting for admission is a live reason too
+watch_hub_queue() {
+  has 'hub job of the lane, running or waiting in the hub queue while the hub keeps its entry' "$RF/lane.md" &&
+  has 'a hub queue entry (a `hub run` waiting for admission) whose `output` lies in the lane'"'"'s chunk folder' "$WP"
+}
+ok phrase-watch-hub-queue watch_hub_queue
 # the worker records REVIEWED before it sends READY (the Manager's watcher reads that state),
 # and sets its state back before any line after an answered BLOCKED after READY
 reviewed_first() {

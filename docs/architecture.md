@@ -382,7 +382,8 @@ without starting a process on Windows or Linux, and GitHub through `gh`. Its sub
   `BLOCKED` raised after READY on the first poll that sees it). A quiet or stalled lane is not
   reported while a live reason holds (an executor's transcript written within the quiet window;
   the worker's PR watch named in its lane state, for at most `wait-pr.sh`'s 12 hours; a gate run;
-  a lane's lock, lock-queue ticket or hub job alive by PID and start time), nor while the lane is
+  a lane's lock, lock-queue ticket or hub job alive by PID and start time; a `hub run` of the lane
+  still waiting in the hub queue while the hub keeps its entry), nor while the lane is
   idle (paused, no chunk or a finished one, or waiting on a plan check, a decision, a block or a
   READY PR's merge). No `SESSION-*` event comes for a lane whose chunk is `DONE` or `DROPPED`.
 - `pr<N>` — every PR a lane names that the Manager has not booked, all read in one
