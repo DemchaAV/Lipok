@@ -57,6 +57,16 @@ jobs:
           fi
           rc=0; out=$(bash tests/runner.sh "$PY" "$T" 2>&1) || rc=$?; echo "$out"
           [ "$rc" = 0 ] && echo "$out" | tail -1 | grep -q ' FAIL=0$'
+      - name: Acceptance tests
+        run: |
+          # whole flows of the roles through the public commands, each case in its own folder
+          if command -v cygpath >/dev/null 2>&1; then
+            T=$(cygpath -m "$RUNNER_TEMP/lipok-acceptance-tests")
+          else
+            T="$RUNNER_TEMP/lipok-acceptance-tests"
+          fi
+          rc=0; out=$(bash tests/acceptance/run.sh "$T" 2>&1) || rc=$?; echo "$out"
+          [ "$rc" = 0 ] && echo "$out" | tail -1 | grep -q ' FAIL=0$'
       - name: Hub tests
         run: |
           if command -v cygpath >/dev/null 2>&1; then
