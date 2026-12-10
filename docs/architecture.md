@@ -43,6 +43,7 @@ User ── /lipok-task <plan> ──▶ Manager session (the only one the user 
 Manager's watcher: one lipok_watch.py per task, over every lane
                    (transcripts, stalls, unstamped lines) and every PR not yet booked
 User: approves the cut and answers decisions in the Manager session, merges PRs on GitHub
+      (or lets the Manager merge through lipok.py merge, in the project's rules)
 ```
 
 ## Roles
@@ -406,7 +407,7 @@ with the same seq, by the next arm. A cursor per Manager session and task under
 process start time. `arm`, the one command that arms it, starts nothing while a live watcher of
 the task runs, of any Manager session, and names it (`WATCH RUNNING`); the check and the new
 record are made under the registry's lock, so of two arms at once one starts. The Manager runs it
-on every (re)start; a Manager under a new session id adds `--adopt`, which stops the running
+on every (re)start; a Manager that did not arm the running watcher since its own (re)start adds `--adopt`, which stops the running
 watcher by identity and starts in its place. (`watch` refuses only a second watcher of the same
 session: `ERROR duplicate …`.) `lipok.py task-close` stops the task's watchers by identity
 (`STOPPED` / `RECLAIMED <id> pid=<pid>` before `CLOSED`, each recorded once as `watch.stopped`),

@@ -127,7 +127,7 @@ on its first touch. Design: [docs/architecture.md](docs/architecture.md); the lo
 ### Protocol
 - The Manager arms ONE watcher for the task (`W` beside `A` in the scripts' variables) instead of
   `watch-session.sh` and `stall-check --watch` per lane, with `lipok_watch.py arm` on every
-  (re)start (`WATCH RUNNING`: one runs already; a Manager under a new session id adds `--adopt`),
+  (re)start (`WATCH RUNNING`: one runs already; a Manager that did not arm it since its own (re)start adds `--adopt`),
   acts on every part of a `WATCH` line, then re-arms with `--resume --ack <seq>`. `task-close`
   stops it at the task's end; the Manager stops it itself only to pause.
 - The worker keeps `wait-pr.sh` for its PR until READY. After READY it watches nothing: the

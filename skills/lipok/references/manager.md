@@ -94,7 +94,8 @@ Read the state and answer in a few lines, one per lane, then what waits on the u
   2. `list_sessions` (linked): is each lane's worker still there? A missing one is replaced now —
      this is the user's turn (`lane.md`, "Replace a worker").
   3. For each lane with `pr-status: READY`: `gh pr view` — merged → "When a PR is merged";
-     closed → ask; open → `verify-pr` again.
+     closed → ask; open → `verify-pr` again, unless its `chunk-status` is `BLOCKED` or `DECISION`
+     (the answer decides).
   4. A lane whose `stall-watch` or `worker-watch` is not `none` still names an older watch:
      `TaskStop` it (an id already gone is fine) and set both to `none`. Then arm the watcher (`lane.md`, "Supervision"; `--resume`: a batch it printed and you never
      acknowledged comes again). For each lane whose chunk is not `DONE`/`DROPPED`: send

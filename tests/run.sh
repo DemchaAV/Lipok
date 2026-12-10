@@ -1248,7 +1248,7 @@ ok phrase-no-watch-cmd test "$(for f in "$RF"/*.md "$SK1" "$RF/../../lipok-task/
 watch_close() {
   has '`lipok.py task-close` stops the task'"'"'s watchers' "$SK1" &&
   has 'what "pause" does except stopping the watcher' "$RF/manager.md" &&
-  has 'Only to pause: `task-close` stops it at the task'"'"'s end' "$RF/lane.md" &&
+  has 'Stop it only to pause; at the task'"'"'s end `task-close` stops it' "$RF/lane.md" &&
   has '| `WATCH END closed` | the task is closed: nothing; never re-arm |' "$RF/lane.md" &&
   has 'stop the task'"'"'s watchers (lipok_watch.py), each by identity' "$LP" && has 'WATCH END closed' "$WP"
 }
