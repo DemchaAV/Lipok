@@ -1,0 +1,4 @@
+# The 1.1.0 fixture keeps CRLF files as a Windows editor wrote them: stored byte for byte, never
+# turned into LF by the root's `* text=auto eol=lf` (tests/acceptance/cases/migrate.sh checks it).
+migrate-1.1.0/plans/PLAN.md -text
+migrate-1.1.0/lipok/projects/example-demo/tasks/t1/chunks/K4/plan.md -text

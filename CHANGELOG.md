@@ -215,6 +215,9 @@ on its first touch. Design: [docs/architecture.md](docs/architecture.md); the lo
   public commands, starting with two repositories at once and `plan add` while lanes hold items.
 - Acceptance cases `kill-recover` and `restart`: the roles and the watcher killed by pid mid-item,
   then recovered and resumed after a restart only through the protocol's own commands.
+- Acceptance case `migrate`: an anonymised 1.1.0 task (`tests/fixtures/acceptance/migrate-1.1.0`,
+  its CRLF files stored as they are) migrated by `plan import` and on its first touch, then driven
+  by the 1.1.0 `lipok.py` kept beside it.
 
 ## 1.1.0 — 2026-12-07
 

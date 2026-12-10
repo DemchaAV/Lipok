@@ -1,0 +1,19 @@
+task: t1
+lane: 1
+repo: example/demo
+chunk: K3
+item: layout — page layout
+slug: layout
+attempt: 1
+key: t1/L1/K3/layout#1
+status: REVIEWED
+report: @ROOT@/lipok/projects/example-demo/tasks/t1/chunks/K3/reports/layout.md
+pr: 16
+watch: none
+gate-run: none
+rerun: none
+last-turn: none
+turn: none
+booked: none
+paused: no
+planned-attempts: 1

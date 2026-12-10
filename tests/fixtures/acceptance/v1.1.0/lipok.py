@@ -1,0 +1,2823 @@
+"""lipok.py - state helper for the Lipok skills. Run with `python -I`.
+
+Paths: everything lives under ~/.lipok (outside any repository, visible from every worktree).
+Every path this script prints is in forward-slash form (C:/Users/...), which Git Bash accepts.
+  ~/.lipok/locks/<resource>/                     machine-wide locks
+  ~/.lipok/projects/<owner>-<repo>/project.json  the project profile
+  ~/.lipok/projects/<owner>-<repo>/active        id of the active task
+  ~/.lipok/projects/<owner>-<repo>/tasks/<id>/   the task's state (task.json, lanes/, chunks/, ...)
+
+Two state files per lane (v6):
+  <task>/lanes/<N>/state.md            the Manager's, chunk level (which chunk, worker, watches)
+  <task>/chunks/<K>/lane-state.md      the worker's, item level (item, attempt, key, PR, its watches)
+
+Commands (each prints its result; the last line is the one to read):
+  root        --repo R                         the project folder
+  profile     --repo R                         project.json after checking it
+  profile-set --repo R key=value ...           change profile fields (a value that parses as JSON
+                                               is JSON); writes nothing unless still valid
+  task-new    --repo R --title T [--plan PATH] [--lanes N] [--item-profile PATH]
+                                               create a task, make it active, print its folder
+                                               (flat scheme only; the three-level one is deferred)
+  task-active --repo R                         the active task folder
+  task-set    --repo R key=value ...           set fields of the active task's task.json
+  task-close  --repo R                         mark the active task closed and clear `active`
+  chunk <state.md> --chunk K<n> [--force]     the Manager starts a chunk on a lane: chunk key,
+                                               the chunk's folders and the worker's lane-state.md;
+                                               refuses a lane whose chunk is not finished
+                                               (chunk-status other than none/DONE/DROPPED)
+  item  <lane-state.md> --chunk K<n> --slug S (--item "<plan line>" | --item-file F)
+        [--attempts N] [--force]
+                                               start an item on a lane: attempt=1, key, report;
+                                               refuses a slug used before (its report exists) and,
+                                               without --force, a lane whose item is not finished
+                                               (status other than none/MERGED/CLOSED/DROPPED);
+                                               --attempts N: the chunk plan runs the item in N
+                                               planned executor attempts (batches) - the stall
+                                               watch counts a loop only past them (default 1)
+  bump  <lane-state.md>                        next attempt of the lane's item; prints KEY <key>
+  get   <state.md> <key>                       one field
+  set   <state.md> key=value ... [--expect key=value ...]
+                                               set fields of an EXISTING lane state; refuse unknown
+                                               keys; with --expect refuse unless they still hold
+  show  <state.md>                             all fields
+  line  <lanes/N/state.md> <TYPE> [<key|ck>]  the Manager, on every line from the worker: stamps
+                                               last-line (and progress-line for PLAN, READY,
+                                               MERGED, CHUNK_DONE), clears death-turn, does the
+                                               late check (LATE ... exit 4, logged to events.log)
+                                               and opens the decision wait on DECISION/BLOCKED;
+                                               TYPE ANSWERED (the Manager's own mark when it
+                                               sends the user's answer) closes that wait
+  book  <lanes/N/state.md> <pr> --repo R      the Manager, on a merge: confirms it on GitHub,
+                                               sets booked=<pr> pr=none pr-status=none and adds
+                                               the merge wait: BOOKED <pr> <sha> <date> |
+                                               ALREADY BOOKED <pr> | NOT MERGED <pr> <state> (4)
+  verify-pr <pr> --repo R --report F [--area "glob,glob"] [--lane <lanes/N/state.md>]
+                                               check a PR the worker calls ready against GitHub
+                                               and the report: VERIFY OK <pr> <sha> (exit 0) or
+                                               VERIFY FAIL <pr> <reasons> (exit 4); the profile's
+                                               required_checks must all be registered; the
+                                               report's GATE: evidence is checked by "verify-pr
+                                               gate rules"; with --lane
+                                               OK sets pr, pr-status=READY and opens the merge
+                                               wait, FAIL sets pr-status=REDIRECTED
+  required-checks --repo R                     the profile's required_checks, one per line
+  stall-check <state.md> [--repo R] [--window-h H] [--max-attempts M]
+              [--watch [--every S] [--hours H]]
+                                               is the lane moving: STALL OK | STALL LOOP <key>
+                                               attempt=<n> | STALL QUIET <h>h since <t> | STALL IDLE;
+                                               progress is `progress-line` (PLAN, READY, MERGED,
+                                               CHUNK_DONE), not any line; a loop counts attempts
+                                               above `loop-ack` (<item key>#<attempt> acknowledged);
+                                               idle while paused, waiting on the user or the merge;
+                                               --watch waits for the first non-OK line (a timer)
+  lane-env --repo R --lane N                   write <task>/lanes/N/env from project.json lane_env
+  cut-check <cut.md> [--repo R] [--files F] [--max-lanes N]
+                                               can the cut's chunks run in parallel: chunks that
+                                               do not come AFTER one another must not share a file
+                                               (the main checkout's git ls-files, or --files) nor
+                                               overlapping AREA globs; AFTER must name chunks and
+                                               hold no cycle; an item sits in one chunk only;
+                                               prints CHUNK / WAVES lines, a LANES line (how many
+                                               rounds each number of lanes takes), then CUT OK
+                                               lanes=<n> or CUT FAIL <reasons> (exit 4)
+  usage <task folder> [--manager <dir|file|cwd>]... [--worker <dir>]... [--since T] [--until T]
+                                               who spent the tokens, from the transcripts on disk
+                                               (no model call): manager, worker (own turns),
+                                               executors (workers' subagents), each with a share
+                                               of relative cost, and COORDINATION <n>%; the window
+                                               is task.json created..closed (or now); workers are
+                                               every lane's worker-dir and earlier workers of the
+                                               lane; the Manager counts only with --manager
+  gate-run --repo R --out DIR [--dirty]       run the profile's gate in this worktree as a process
+                                               tree the job runner (lipok_runner.py) owns, under
+                                               lock run on the profile's gate_resources (none: no
+                                               lock); writes DIR/gate.txt (its stdout and stderr
+                                               together) and DIR/gate-result.json (schema 1, see
+                                               "gate-run rules"); exit 0 only for verdict PASS, 4
+                                               for any other; the last stdout line is the gate's
+                                               own last line, so `gate-run ... > f 2>&1` still ends
+                                               with it
+  lock acquire <resource> --holder H --repo R  take a machine-wide lock (exit 4 if another holds it,
+                                               or a live lock run does; the same holder, any
+                                               attempt, gets its own lock again; a lock run's lock
+                                               whose owner is provably dead is reclaimed first)
+  lock release <resource> --holder H --repo R  release it (exit 4 if another holder or a live lock
+                                               run has it)
+  lock run <res>[,<res>...] --holder H --repo R [--wait-min N] [--poll-s S] -- <cmd...>
+                                               take every named lock or none, run the command,
+                                               release what this run took (also on Ctrl-C,
+                                               SIGTERM/SIGHUP, console close); exits with the
+                                               command's code (128+N when signal N stopped it),
+                                               or 4 after --wait-min minutes (TIMEOUT waiting for
+                                               <res> held by <holder>); default: wait forever,
+                                               poll every --poll-s seconds (default 10, +-20%).
+                                               Its own lines go to stderr (WAITING ..., STALE ...,
+                                               LOCKED <res,...> <holder>, RELEASED <res,...>), so
+                                               the command's last stdout line stays last.
+                                               LIPOK_LOCKRUN_PIDFILE=F (a test hook) writes its
+                                               pid to F once it holds the locks
+  lock show [<resource>]                       who holds what, since when; a lock taken by lock run
+                                               adds ` pid=<pid> [command=<pid>] alive|unknown`,
+                                               and one whose owner is provably dead reads
+                                               `STALE <res>: ... dead`
+  lock break <resource> --by H                 remove a dead holder's lock (the Manager only)
+  hub <command> ...                            the resource hub: hands its arguments unchanged
+                                               to lipok_hub.py beside this file (loaded by
+                                               absolute path, run in this process), so its
+                                               output, last line and exit code are that
+                                               script's own (a lipok_hub.py that cannot be
+                                               loaded is `ERROR cannot load ...`, exit 1);
+                                               `hub` alone prints lipok_hub.py's docstring
+                                               (exit 2). `hub run` is off for a repository
+                                               until its hub.json turns it on (lipok_hub.py's
+                                               docstring, docs/resource-hub/)
+
+A holder is <repo>:<key>, compared without its `#<attempt>`: o/r:t1/L1/K1/x#1 and o/r:t1/L1/K1/x#2
+are the same holder; o/r:t1/L1/K1/x and o/q:t1/L1/K1/x are not.
+item/bump/set/task-set/task-close serialise on a lock file beside the file they change.
+
+lock run rules. The holder file is the one lock acquire writes; lock run adds
+locks/<res>/meta.json {holder, pid, pid_start, pid_space, since, child_pid, child_start}: the lock
+run process and, once started, its command. An owner is dead only on proof: the same pid_space
+(host, and on Linux the pid namespace), and both pids gone or now with another creation time
+(Windows GetProcessTimes, Linux /proc/<pid>/stat starttime); anything unreadable counts as alive.
+Before its first try a run puts one ticket per resource in locks/.queue/<res>/<ns-time>-<pid> (the
+same name in every queue) and touches it every poll. It takes the locks only when its ticket is
+the oldest live one in every queue, so runs are served first come, first served; and it takes all
+or none: if one is held, it releases what it took in that try and waits, so it never holds one
+lock while waiting for another. A lock this holder (any attempt) took with lock acquire is used
+and left held; a lock another lock run holds is not shared, even with the same holder. A ticket is
+removed when its owner is provably dead, or when it is not provably alive and untouched for 5
+minutes plus ten of its polls. A lock whose meta.json proves its owner dead is removed, logged to
+locks/broken.log ("reclaimed") and reported as STALE; a lock without meta.json (lock acquire) is
+never removed by lock run - only `lock break` by the Manager. A signal is acted on between steps;
+a lock folder is removed holder first, meta.json last.
+
+gate-run rules. The record is lipok_runner.py's GATE_RESULT_FIELDS (the schema comment above it
+says what each field means). The gate string is split with shlex.split, then <out> is replaced
+by DIR in each word. On Windows a program path in it (./mvnw) is the worktree's and is tried
+with each PATHEXT extension first, and a bare program name is looked up on PATH. The verdict:
+KILLED (gate-run got SIGINT, SIGTERM, SIGHUP or Ctrl-Break while the gate ran), then TIMEOUT
+(the profile's gate_timeout_min passed), then INVALID (HEAD or the tracked files changed during
+the run, or git cannot read the tree after it: tree.after "error"); otherwise PASS when the exit
+code is 0 and the last line is "GATE PASS", FAIL when neither is (or the gate could not start:
+exit_code null), and RESULT MISMATCH when only one is. Every end kills the gate's tree and runs
+the runner's cleanup before the record is written. Refused (exit 4, nothing run, no record
+written; the dirty-tree refusal also removes an earlier run's record from DIR): a tree that is
+not clean, unless --dirty (a preflight: tree.before is dirty:<hash>, and verify-pr never accepts
+it); a DIR inside the worktree that git does not ignore. Profile fields: gate_resources (lock
+names), gate_timeout_min (minutes, a fraction allowed, after which the run is killed;
+gate_minutes stays the expected duration), gate_probes (name -> one command; its first non-blank
+output line goes to env.probes), gate_vars (variable names; the set ones go to env.vars with
+their values, unset ones are left out), gate_cleanup (a list of commands, each one string split
+with shlex.split, "{job}" replaced by the job id in each word; run after every end of the gate,
+from the worktree's top folder, by the runner's cleanup, which gives each one 60 seconds; each
+reports "CLEANUP OK|FAILED|TIMEOUT command ..." on stderr; gate.txt is not touched, a failing
+command does not change the verdict, and the tree after the run is read after them, so one that
+changes tracked files makes the run INVALID). With gate_resources the run re-enters itself under `lock
+run --holder gate-run/<job>`, so the record is written while the locks are held; a stop request
+reaches that inner run through a file, never as a signal. config.sha256: on Windows a word that
+is an MSYS path (/c/Users/... as Git Bash writes it) is hashed as the file it names (C:/Users/...;
+other /... words, the MSYS mounts, through Git for Windows' cygpath -w, found on PATH or beside
+git, else left as written); the manifest names the word as written.
+
+verify-pr gate rules. The report's GATE: names gate-run's --out folder (it must hold
+gate-result.json), or a file: the record is then gate-result.json beside it (so gate.txt,
+gate-result.json itself, or a redirect of gate-run's stdout kept in that folder). A record found
+must have the schema-1 shape, sha equal to the PR head (40 hex), verdict PASS, tree.before and
+tree.after both clean, config.sha256 equal to the current profile gate's hash, and an output file
+beside it whose sha256 is output_sha256; each failure is its own reason. The current hash is the
+one gate-run would make in a clean worktree at the PR head: words naming a worktree file are read
+at the PR head from the main_checkout's git objects (that commit must be there), absolute paths
+from this machine; a word naming a symbolic link, a path outside the worktree, or a file that is
+not tracked at the head but exists in the main checkout fails with its own reason, since its
+hash cannot be rebuilt. A record found decides alone. A file with no record beside it keeps the older
+rule (its last line is GATE PASS and it is newer than the head commit) while the profile's
+gate_record is "optional" (the default); with "required" it fails.
+
+Exit codes: 0 done, 1 a file could not be read or written, 2 usage, 3 not found, 4 refused.
+"""
+import hashlib
+import json
+import os
+import pathlib
+import posixpath
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from fnmatch import fnmatchcase
+
+HOME = pathlib.Path(os.environ.get("LIPOK_HOME", pathlib.Path.home() / ".lipok"))
+
+# The Manager's lane state (v6, chunk level).
+LANE_KEYS = [
+    "task", "lane", "repo", "worker", "worker-dir", "branch-name", "chunk", "chunk-key",
+    "chunk-status", "lane-state", "pr", "pr-status", "booked", "worker-watch", "stall-watch",
+    "pending", "last-line", "progress-line", "loop-ack", "death-turn", "paused",
+    "wait-since", "wait-kind", "merge-wait-min", "decision-wait-min",
+]
+# v5 lane-state fields, still accepted in an old state.md so a v5 task can be read and moved on.
+LEGACY_LANE_KEYS = ["item", "slug", "attempt", "key", "status", "report", "watch", "rerun",
+                    "last-turn"]
+# The worker's lane state (v6, item level).
+ITEM_KEYS = [
+    "task", "lane", "repo", "chunk", "item", "slug", "attempt", "key", "status", "report", "pr",
+    "watch", "gate-run", "rerun", "last-turn", "turn", "booked", "paused", "planned-attempts",
+]
+CHUNK_DONE = {"none", "DONE", "DROPPED"}
+TASK_KEYS = {
+    "id", "title", "repo", "plan", "scheme", "lanes", "item_profile", "created", "status",
+    "manager", "plan_version", "closed", "arch",
+}
+TASK_INT_KEYS = {"lanes", "plan_version"}
+PROFILE_REQUIRED = ["repo", "main_checkout", "base_branch", "gate", "quiet_window_min", "author"]
+PROFILE_INTS = ["quiet_window_min", "gate_minutes", "max_lanes", "max_ready_prs",
+                "progress_window_h", "max_attempts"]
+ITEM_DONE = {"none", "MERGED", "CLOSED", "DROPPED"}
+
+
+class Usage(Exception):
+    pass
+
+
+class NotFound(Exception):
+    pass
+
+
+class Refused(Exception):
+    pass
+
+
+class Broken(Exception):
+    pass
+
+
+def now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def show_path(p):
+    return pathlib.Path(p).as_posix()
+
+
+def read_text(path):
+    # Windows refuses a read for an instant while another process replaces the file
+    # (write_atomic's os.replace): about 1% of reads under 8 concurrent writers (2026-11-15).
+    for i in range(100):
+        try:
+            return pathlib.Path(path).read_text(encoding="utf-8-sig")
+        except UnicodeDecodeError as e:
+            raise Broken(f"ERROR {show_path(path)} is not UTF-8: {e}")
+        except PermissionError:
+            if i == 99:
+                raise
+            time.sleep(0.05)
+
+
+def read_json(path):
+    try:
+        return json.loads(read_text(path))
+    except json.JSONDecodeError as e:
+        raise Broken(f"ERROR {show_path(path)} is not valid JSON: {e}")
+
+
+def write_atomic(path, text):
+    path = pathlib.Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as f:
+            f.write(text)
+        # Windows refuses the replace while another process has the target open: retry briefly.
+        for i in range(100):
+            try:
+                os.replace(tmp, path)
+                return
+            except PermissionError:
+                if i == 99:
+                    raise
+                time.sleep(0.05)
+    finally:
+        if os.path.exists(tmp):
+            os.unlink(tmp)
+
+
+@contextmanager
+def file_lock(path, timeout=30):
+    """Serialise read-modify-write of one file across processes."""
+    lock = pathlib.Path(str(path) + ".lock")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+    end = time.time() + timeout
+    while True:
+        try:
+            fd = os.open(lock, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+            os.write(fd, f"{os.getpid()} {now()}\n".encode())
+            os.close(fd)
+            break
+        except (FileExistsError, PermissionError):
+            # PermissionError: Windows, while another process is deleting the lock file.
+            try:
+                if time.time() - lock.stat().st_mtime > 120:   # left by a killed process
+                    lock.unlink()
+                    continue
+            except (FileNotFoundError, PermissionError):
+                continue
+            if time.time() > end:
+                raise Refused(f"REFUSED {show_path(path)} is locked by another writer ({show_path(lock)})")
+            time.sleep(0.05)
+    try:
+        yield
+    finally:
+        for i in range(100):
+            try:
+                lock.unlink()
+                break
+            except FileNotFoundError:
+                break
+            except PermissionError:
+                time.sleep(0.05)
+
+
+def project_dir(repo):
+    if not repo or not re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repo):
+        raise Usage(f"--repo must be owner/name, got {repo!r}")
+    return HOME / "projects" / repo.replace("/", "-")
+
+
+def read_fields(path, must_exist=True):
+    p = pathlib.Path(path)
+    if not p.is_file():
+        if must_exist:
+            raise NotFound(f"NO STATE FILE {show_path(p)}")
+        return {}
+    fields = {}
+    for line in read_text(p).splitlines():
+        if not line.strip() or line.lstrip().startswith("#"):
+            continue
+        k, sep, v = line.partition(":")
+        if sep:
+            fields[k.strip()] = v.strip()
+    return fields
+
+
+def is_item_state(path):
+    return pathlib.Path(path).name == "lane-state.md"
+
+
+def keys_for(path):
+    return ITEM_KEYS if is_item_state(path) else LANE_KEYS + LEGACY_LANE_KEYS
+
+
+def write_fields(path, fields):
+    known = keys_for(path)
+    order = [k for k in known if k in fields] + [k for k in fields if k not in known]
+    write_atomic(path, "".join(f"{k}: {fields[k]}\n" for k in order))
+
+
+def check_value(k, v):
+    if "\n" in v or "\r" in v:
+        raise Usage(f"value of {k} must be one line")
+
+
+def parse_pairs(items):
+    out = {}
+    for item in items:
+        k, sep, v = item.partition("=")
+        if not sep or not k:
+            raise Usage(f"expected key=value, got {item!r}")
+        check_value(k, v)
+        out[k] = v
+    return out
+
+
+def opt(args, name, default=None):
+    if name in args:
+        i = args.index(name)
+        if i + 1 >= len(args):
+            raise Usage(f"{name} needs a value")
+        val = args[i + 1]
+        del args[i:i + 2]
+        return val
+    return default
+
+
+def flag(args, name):
+    if name in args:
+        args.remove(name)
+        return True
+    return False
+
+
+def no_rest(args):
+    if args:
+        raise Usage(f"unexpected arguments: {' '.join(args)}")
+
+
+def active_task(repo):
+    pdir = project_dir(repo)
+    a = pdir / "active"
+    if not a.exists():
+        return None
+    tid = read_text(a).strip()
+    if not tid:
+        return None
+    t = pdir / "tasks" / tid
+    if not (t / "task.json").is_file():
+        raise NotFound(f"ACTIVE TASK MISSING {show_path(t)} (fix or empty {show_path(a)})")
+    return t
+
+
+def need_active(repo):
+    t = active_task(repo)
+    if t is None:
+        raise NotFound("NO ACTIVE TASK")
+    return t
+
+
+def load_profile(repo):
+    p = project_dir(repo) / "project.json"
+    if not p.exists():
+        raise NotFound(f"NO PROFILE {show_path(p)}")
+    return p, read_json(p)
+
+
+def lane_key(f):
+    for k in ("task", "lane", "chunk", "slug", "attempt"):
+        if f.get(k, "none") in ("", "none"):
+            raise Refused(f"REFUSED cannot build the key: field {k} is {f.get(k)!r}")
+    return f"{f['task']}/L{f['lane']}/{f['chunk']}/{f['slug']}#{f['attempt']}"
+
+
+def holder_base(h):
+    return re.sub(r"#\d+$", "", h.strip())
+
+
+def task_dir_of(state_path):
+    # <task>/lanes/<N>/state.md  or  <task>/chunks/<K>/lane-state.md: both three levels down
+    return pathlib.Path(state_path).resolve().parent.parent.parent
+
+
+def cmd_root(args):
+    repo = opt(args, "--repo")
+    no_rest(args)
+    print(show_path(project_dir(repo)))
+
+
+def cmd_profile(args):
+    repo = opt(args, "--repo")
+    no_rest(args)
+    p, data = load_profile(repo)
+    if data.get("repo") and data["repo"] != repo:
+        raise Refused(f"PROFILE MISMATCH repo={data['repo']} asked={repo}")
+    print(json.dumps(data, ensure_ascii=False, indent=2))
+    missing = [k for k in PROFILE_REQUIRED if k not in data]
+    if missing:
+        raise Refused(f"PROFILE INCOMPLETE missing={','.join(missing)}")
+    bad = profile_problems(data)
+    if bad:
+        raise Refused(f"PROFILE INVALID {', '.join(bad)} (numbers must be positive integers)")
+    print(f"PROFILE OK {show_path(p)}")
+
+
+def profile_problems(data):
+    bad = [k for k in PROFILE_INTS if k in data
+           and not (isinstance(data[k], int) and not isinstance(data[k], bool) and data[k] > 0)]
+    rc = data.get("required_checks")
+    if rc is not None and not (isinstance(rc, list) and all(isinstance(x, str) and x.strip() for x in rc)):
+        bad.append("required_checks (a list of check names)")
+    a = data.get("author")
+    if not (isinstance(a, dict) and a.get("name") and a.get("email")):
+        bad.append("author (needs name and email)")
+    # gate-run's fields
+    gr = data.get("gate_resources")
+    if gr is not None and not (isinstance(gr, list)
+                               and all(isinstance(x, str) and re.fullmatch(RES_RE, x) for x in gr)):
+        bad.append("gate_resources (a list of lock names: lower-case letters, digits, dashes)")
+    gp = data.get("gate_probes")
+    if gp is not None and not (isinstance(gp, dict) and all(
+            isinstance(k, str) and k.strip() and isinstance(v, str) and split_ok(v)
+            for k, v in gp.items())):
+        bad.append("gate_probes (an object: name -> one command)")
+    gv = data.get("gate_vars")
+    if gv is not None and not (isinstance(gv, list) and all(
+            isinstance(x, str) and re.fullmatch(r"[^=\s]+", x) for x in gv)):
+        bad.append("gate_vars (a list of environment variable names)")
+    gt = data.get("gate_timeout_min")
+    if gt is not None and not (isinstance(gt, (int, float)) and not isinstance(gt, bool)
+                               and 0 < gt < float("inf")):
+        bad.append("gate_timeout_min (a positive number of minutes)")
+    gc = data.get("gate_cleanup")
+    if gc is not None and not (isinstance(gc, list)
+                               and all(isinstance(x, str) and split_ok(x) for x in gc)):
+        bad.append("gate_cleanup (a list of commands, each one string)")
+    # verify-pr's
+    if data.get("gate_record") is not None and data["gate_record"] not in GATE_RECORD_MODES:
+        bad.append("gate_record (optional or required)")
+    return bad
+
+
+def split_ok(command):
+    """True when shlex.split gives `command` at least one word."""
+    try:
+        return bool(shlex.split(command))
+    except ValueError:
+        return False
+
+
+def cmd_profile_set(args):
+    """Change fields of an existing profile. A value that parses as JSON is JSON (3, true,
+    ["a","b"], {"name":"n","email":"e"}); anything else is a string. Nothing is written unless the
+    whole profile is still valid."""
+    repo = opt(args, "--repo")
+    pairs = parse_pairs(args)
+    if not pairs:
+        raise Usage("profile-set --repo R key=value ...")
+    if "repo" in pairs:
+        raise Refused("REFUSED repo cannot change; a profile belongs to one repository")
+    p, _ = load_profile(repo)
+    with file_lock(p):
+        data = read_json(p)
+        old = {k: data.get(k) for k in pairs}
+        for k, v in pairs.items():
+            try:
+                data[k] = json.loads(v)
+            except ValueError:
+                data[k] = v
+        bad = profile_problems(data) + [k for k in PROFILE_REQUIRED if k not in data]
+        if bad:
+            raise Refused(f"REFUSED the profile would be invalid: {', '.join(bad)}")
+        write_atomic(p, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    for k in pairs:
+        print(f"SET {k}: {json.dumps(old[k], ensure_ascii=False)} -> {json.dumps(data[k], ensure_ascii=False)}")
+    print(f"PROFILE OK {show_path(p)}")
+
+
+def cmd_task_new(args):
+    repo, title = opt(args, "--repo"), opt(args, "--title")
+    plan, scheme = opt(args, "--plan", ""), opt(args, "--scheme", "flat")
+    item_profile, lanes_s = opt(args, "--item-profile", ""), opt(args, "--lanes", "1")
+    no_rest(args)
+    if not title:
+        raise Usage("task-new needs --title")
+    if scheme != "flat":
+        raise Refused("REFUSED only the flat scheme is supported (v6: the three-level one is deferred)")
+    if not lanes_s.isdigit() or int(lanes_s) < 1:
+        raise Usage(f"--lanes must be a positive number, got {lanes_s!r}")
+    for k, v in (("title", title), ("plan", plan), ("item-profile", item_profile)):
+        check_value(k, v)
+    pdir = project_dir(repo)
+    cur = active_task(repo)
+    if cur is not None:
+        raise Refused(f"REFUSED active task exists: {show_path(cur)}")
+    lanes = int(lanes_s)
+    tasks = pdir / "tasks"
+    tasks.mkdir(parents=True, exist_ok=True)
+    nums = [int(m.group(1)) for d in tasks.iterdir() if (m := re.fullmatch(r"t(\d+)", d.name))]
+    tid = f"t{max(nums, default=0) + 1}"
+    tdir = tasks / tid
+    task = {
+        "id": tid, "title": title, "repo": repo, "plan": plan, "scheme": scheme,
+        "lanes": lanes, "item_profile": item_profile,
+        "created": now(), "status": "active", "plan_version": 1, "arch": "v6",
+    }
+    for sub in ["decomposition", "decisions", "reviews", "chunks"]:
+        (tdir / sub).mkdir(parents=True, exist_ok=True)
+    for n in range(1, lanes + 1):
+        write_fields(tdir / "lanes" / str(n) / "state.md", fresh_lane(tid, n, repo))
+    write_atomic(tdir / "task.json", json.dumps(task, ensure_ascii=False, indent=2) + "\n")
+    write_atomic(pdir / "active", tid + "\n")
+    print(f"TASK {tid} {show_path(tdir)}")
+
+
+def cmd_task_active(args):
+    repo = opt(args, "--repo")
+    no_rest(args)
+    print(show_path(need_active(repo)))
+
+
+def cmd_task_set(args):
+    t = need_active(opt(args, "--repo"))
+    pairs = parse_pairs(args)
+    if not pairs:
+        raise Usage("task-set --repo R key=value ...")
+    bad = [k for k in pairs if k not in TASK_KEYS]
+    if bad:
+        raise Refused(f"REFUSED unknown task keys: {','.join(bad)}")
+    notint = [k for k in pairs if k in TASK_INT_KEYS and not pairs[k].isdigit()]
+    if notint:
+        raise Usage(f"{','.join(notint)} must be a number")
+    tj = t / "task.json"
+    with file_lock(tj):
+        data = read_json(tj)
+        for k, v in pairs.items():
+            data[k] = int(v) if k in TASK_INT_KEYS else v
+        write_atomic(tj, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    print(f"SET {','.join(pairs)} in {show_path(tj)}")
+
+
+def cmd_task_close(args):
+    repo = opt(args, "--repo")
+    no_rest(args)
+    t = need_active(repo)
+    tj = t / "task.json"
+    with file_lock(tj):
+        data = read_json(tj)
+        data["status"], data["closed"] = "closed", now()
+        write_atomic(tj, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    write_atomic(project_dir(repo) / "active", "")
+    print(f"CLOSED {data['id']}")
+
+
+def cmd_item(args):
+    chunk, slug = opt(args, "--chunk"), opt(args, "--slug")
+    item, item_file = opt(args, "--item"), opt(args, "--item-file")
+    planned = opt(args, "--attempts", "1")
+    force = flag(args, "--force")
+    if len(args) != 1 or not (chunk and slug) or (item is None) == (item_file is None):
+        raise Usage("item <state.md> --chunk K<n> --slug S (--item \"<plan line>\" | --item-file F) "
+                    "[--attempts N] [--force]")
+    if not planned.isdigit() or int(planned) < 1:
+        raise Usage(f"--attempts must be a positive whole number, got {planned!r}")
+    if item_file is not None:
+        lines = [l.strip() for l in read_text(item_file).splitlines() if l.strip()]
+        if len(lines) != 1:
+            raise Usage(f"--item-file must hold one non-empty line, it holds {len(lines)}")
+        item = lines[0]
+    check_value("item", item)
+    if not item.strip():
+        raise Usage("the item line is empty")
+    if not re.fullmatch(r"K[0-9]+", chunk):
+        raise Usage(f"chunk must be K<number>, got {chunk!r}")
+    if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", slug):
+        raise Usage(f"slug must be lower-case letters, digits and dashes, got {slug!r}")
+    path = args[0]
+    if not is_item_state(path):
+        raise Usage("item works on the worker's chunks/<K>/lane-state.md (v6), not on lanes/<N>/state.md")
+    with file_lock(path):
+        f = read_fields(path)
+        if f.get("chunk") not in (None, "none", chunk):
+            raise Refused(f"REFUSED this lane-state is chunk {f.get('chunk')}, not {chunk}")
+        if not force and f.get("status", "none") not in ITEM_DONE:
+            raise Refused(f"REFUSED lane item {f.get('key')} is {f.get('status')}; finish it, "
+                          f"set status=DROPPED, or pass --force")
+        report = task_dir_of(path) / "chunks" / chunk / "reports" / f"{slug}.md"
+        if report.exists():
+            raise Refused(f"REFUSED slug {slug} was used before ({show_path(report)}); pick a new slug")
+        f.update({"chunk": chunk, "slug": slug, "item": item, "attempt": "1", "status": "WORKING",
+                  "last-turn": "none", "pr": "none", "watch": "none", "rerun": "none", "gate-run": "none",
+                  "planned-attempts": str(int(planned))})
+        f["key"] = lane_key(f)
+        f["report"] = show_path(report)
+        for sub in ("briefs", "reports", "notes"):
+            (task_dir_of(path) / "chunks" / chunk / sub).mkdir(parents=True, exist_ok=True)
+        write_fields(path, f)
+    print(f"REPORT {f['report']}")
+    print(f"KEY {f['key']}")
+
+
+def cmd_bump(args):
+    if len(args) != 1:
+        raise Usage("bump <state.md>")
+    with file_lock(args[0]):
+        f = read_fields(args[0])
+        if not f.get("attempt", "").isdigit() or f["attempt"] == "0":
+            raise Refused(f"REFUSED no item on this lane (attempt {f.get('attempt')!r})")
+        f["attempt"] = str(int(f["attempt"]) + 1)
+        f["key"] = lane_key(f)
+        write_fields(args[0], f)
+    print(f"KEY {f['key']}")
+
+
+def cmd_get(args):
+    if len(args) != 2:
+        raise Usage("get <state.md> <key>")
+    f = read_fields(args[0])
+    if args[1] not in f:
+        raise NotFound(f"NO FIELD {args[1]}")
+    print(f[args[1]])
+
+
+def cmd_set(args):
+    # Every pair after --expect is a condition (2026-11-15: `--expect a=1 b=2` used to SET b=2).
+    expect = []
+    if "--expect" in args:
+        i = args.index("--expect")
+        expect = [a for a in args[i + 1:] if a != "--expect"]
+        args = args[:i]
+        if not expect:
+            raise Usage("--expect needs key=value")
+    if len(args) < 2:
+        raise Usage("set <state.md> key=value ... [--expect key=value ...]")
+    path, pairs = args[0], parse_pairs(args[1:])
+    known = keys_for(path)
+    bad = [k for k in pairs if k not in known]
+    if bad:
+        raise Refused(f"REFUSED unknown keys: {','.join(bad)} (known: {','.join(known)})")
+    with file_lock(path):
+        f = read_fields(path)
+        for k, v in parse_pairs(expect).items():
+            if f.get(k) != v:
+                raise Refused(f"REFUSED expected {k}={v}, found {k}={f.get(k)}")
+        f.update(pairs)
+        write_fields(path, f)
+    print(f"SET {' '.join(f'{k}={v}' for k, v in pairs.items())}")
+
+
+def cmd_show(args):
+    if len(args) != 1:
+        raise Usage("show <state.md>")
+    for k, v in read_fields(args[0]).items():
+        print(f"{k}: {v}")
+
+
+def cmd_lane_env(args):
+    repo, lane = opt(args, "--repo"), opt(args, "--lane")
+    no_rest(args)
+    if not lane or not lane.isdigit() or int(lane) < 1:
+        raise Usage("lane-env --repo R --lane N")
+    lane = str(int(lane))
+    t = need_active(repo)
+    _, prof = load_profile(repo)
+    env = {}
+    for k, tmpl in (prof.get("lane_env") or {}).items():
+        s = str(tmpl)
+        m = (re.fullmatch(r"\s*(\d+)\s*\+\s*\{N\}\s*", s)
+             or re.fullmatch(r"\s*\{N\}\s*\+\s*(\d+)\s*", s))
+        env[k] = str(int(m.group(1)) + int(lane)) if m else s.replace("{N}", lane)
+        check_value(k, env[k])
+    out = t / "lanes" / lane / "env"
+    write_atomic(out, "".join(f"{k}={v}\n" for k, v in env.items()))
+    print(f"LANE-ENV {len(env)} vars {show_path(out)}")
+
+
+def fresh_lane(tid, n, repo):
+    return {
+        "task": tid, "lane": str(n), "repo": repo, "worker": "none", "worker-dir": "none",
+        "branch-name": "none", "chunk": "none", "chunk-key": "none", "chunk-status": "none",
+        "lane-state": "none", "pr": "none", "pr-status": "none", "booked": "none",
+        "worker-watch": "none", "stall-watch": "none", "pending": "none",
+        "last-line": "none", "progress-line": "none", "loop-ack": "none",
+        "death-turn": "none", "paused": "no",
+        "wait-since": "none", "wait-kind": "none", "merge-wait-min": "0", "decision-wait-min": "0",
+    }
+
+
+def cmd_chunk(args):
+    chunk = opt(args, "--chunk")
+    force = flag(args, "--force")
+    if len(args) != 1 or not chunk:
+        raise Usage("chunk <lanes/N/state.md> --chunk K<n> [--force]")
+    if not re.fullmatch(r"K[0-9]+", chunk):
+        raise Usage(f"chunk must be K<number>, got {chunk!r}")
+    path = args[0]
+    if is_item_state(path):
+        raise Usage("chunk works on the Manager's lanes/<N>/state.md")
+    tdir = task_dir_of(path)
+    with file_lock(path):
+        f = read_fields(path)
+        if not force and f.get("chunk-status", "none") not in CHUNK_DONE:
+            raise Refused(f"REFUSED lane chunk {f.get('chunk-key')} is {f.get('chunk-status')}; "
+                          f"finish it, set chunk-status=DROPPED, or pass --force")
+        cdir = tdir / "chunks" / chunk
+        ls = cdir / "lane-state.md"
+        if ls.exists() and not force:
+            raise Refused(f"REFUSED chunk {chunk} was started before ({show_path(ls)}); pick a new one")
+        for sub in ("briefs", "reports", "notes"):
+            (cdir / sub).mkdir(parents=True, exist_ok=True)
+        for k in ("task", "lane"):
+            if f.get(k, "none") in ("", "none"):
+                raise Refused(f"REFUSED lane state has no {k}")
+        ckey = f"{f['task']}/L{f['lane']}/{chunk}"
+        write_fields(ls, {
+            "task": f["task"], "lane": f["lane"], "repo": f.get("repo", "none"), "chunk": chunk,
+            "item": "none", "slug": "none", "attempt": "0", "key": "none", "status": "none",
+            "report": "none", "pr": "none", "watch": "none", "gate-run": "none", "rerun": "none",
+            "last-turn": "none", "turn": "none", "booked": "none", "paused": "no",
+            "planned-attempts": "none",
+        })
+        f.update({"chunk": chunk, "chunk-key": ckey, "chunk-status": "BRIEFED",
+                  "lane-state": show_path(ls), "pr": "none", "pr-status": "none",
+                  "last-line": now(), "progress-line": now(), "loop-ack": "none",
+                  "death-turn": "none"})
+        write_fields(path, f)
+    print(f"BRIEF {show_path(cdir / 'brief.md')}")
+    print(f"PLAN {show_path(cdir / 'plan.md')}")
+    print(f"LANE-STATE {show_path(ls)}")
+    print(f"CHUNK-KEY {ckey}")
+
+
+WORKER_LINES = {"LANE", "PLAN", "READY", "MERGED", "DECISION", "BLOCKED", "CHUNK_DONE", "ALIVE",
+                "PAUSED"}
+PROGRESS_LINES = {"PLAN", "READY", "MERGED", "CHUNK_DONE"}
+ITEM_LINES = {"READY", "DECISION", "BLOCKED", "ALIVE", "PAUSED"}
+
+
+def minutes_since(stamp, until=None):
+    try:
+        start = parse_time(stamp)
+    except ValueError:
+        return 0
+    end = until or datetime.now(timezone.utc)
+    return max(0, int((end - start).total_seconds() // 60))
+
+
+def add_minutes(f, field, n):
+    cur = f.get(field, "0")
+    f[field] = str((int(cur) if cur.isdigit() else 0) + n)
+
+
+def cmd_line(args):
+    """The Manager's bookkeeping for one line from the worker. Every field it writes used to be a
+    hand-typed `set`; one was forgotten on 2026-11-12 (progress-line on a MERGED) and the stall
+    watch raised a false STALL QUIET three hours later."""
+    if len(args) not in (2, 3):
+        raise Usage("line <lanes/N/state.md> <TYPE> [<key|ck>]")
+    path, kind = args[0], args[1]
+    key = args[2] if len(args) == 3 else ""
+    if is_item_state(path):
+        raise Usage("line works on the Manager's lanes/<N>/state.md")
+    if kind not in WORKER_LINES | {"ANSWERED"}:
+        raise Usage(f"TYPE must be one of {', '.join(sorted(WORKER_LINES))} or ANSWERED, got {kind!r}")
+    t = now()
+    with file_lock(path):
+        f = read_fields(path)
+        if kind == "ANSWERED":
+            if f.get("wait-kind") == "decision" and f.get("wait-since", "none") not in ("", "none"):
+                n = minutes_since(f["wait-since"])
+                add_minutes(f, "decision-wait-min", n)
+                f["wait-since"], f["wait-kind"] = "none", "none"
+                write_fields(path, f)
+                print(f"ANSWERED after {n}m")
+            else:
+                print("ANSWERED (no decision wait open)")
+            return
+        f["last-line"], f["death-turn"] = t, "none"
+        late = ""
+        if key and kind not in ("LANE",):
+            ck = "/".join(key.split("/")[:3])
+            if f.get("chunk-key", "none") not in ("", "none") and ck != f["chunk-key"]:
+                late = f"chunk {ck} is not the lane's {f['chunk-key']}"
+            elif kind in ITEM_LINES and key.count("/") >= 3:
+                ls = f.get("lane-state", "none")
+                cur = read_fields(ls, must_exist=False).get("key", "none") if ls not in ("", "none") else "none"
+                if cur not in ("", "none") and key != cur:
+                    late = f"item {key} is not the lane-state's {cur}"
+        if late:
+            write_fields(path, f)
+            log = pathlib.Path(path).parent / "events.log"
+            with open(log, "a", encoding="utf-8", newline="\n") as fh:
+                fh.write(f"{t}  LATE  {kind} {key} ({late})\n")
+            raise Refused(f"LATE {kind} {key}: {late}; logged to {show_path(log)}")
+        if kind in PROGRESS_LINES:
+            f["progress-line"] = t
+        if kind in ("DECISION", "BLOCKED") and f.get("wait-kind", "none") in ("", "none"):
+            f["wait-since"], f["wait-kind"] = t, "decision"
+        write_fields(path, f)
+    print(f"LINE {kind} {t}")
+
+
+def cmd_book(args):
+    repo = opt(args, "--repo")
+    if len(args) != 2 or not args[1].isdigit():
+        raise Usage("book <lanes/N/state.md> <pr> --repo R")
+    path, pr = args
+    if is_item_state(path):
+        raise Usage("book works on the Manager's lanes/<N>/state.md")
+    project_dir(repo)
+    # `booked` lists every PR booked on the lane, so an old line cannot book one twice; a lane
+    # holding another PR refuses (2026-11-15 audit: `book 7` wiped PR #9's READY).
+    def booked(f):
+        return [b for b in f.get("booked", "none").split(",") if b not in ("", "none")]
+    f0 = read_fields(path)
+    if pr in booked(f0):
+        print(f"ALREADY BOOKED {pr}")
+        return
+    if f0.get("pr", "none") not in ("", "none", pr):
+        raise Refused(f"REFUSED the lane holds PR #{f0['pr']} ({f0.get('pr-status')}), not #{pr}")
+    v = gh_json(["pr", "view", pr, "--repo", repo, "--json", "state,mergedAt,mergeCommit"])
+    if v.get("state") != "MERGED" or not v.get("mergedAt"):
+        raise Refused(f"NOT MERGED {pr} {v.get('state')}")
+    sha = ((v.get("mergeCommit") or {}).get("oid") or "")[:7]
+    merged = parse_time(v["mergedAt"])
+    with file_lock(path):
+        f = read_fields(path)
+        if pr in booked(f):
+            print(f"ALREADY BOOKED {pr}")
+            return
+        wait = ""
+        if f.get("wait-kind") == "merge" and f.get("wait-since", "none") not in ("", "none"):
+            n = minutes_since(f["wait-since"], merged)
+            add_minutes(f, "merge-wait-min", n)
+            f["wait-since"], f["wait-kind"] = "none", "none"
+            wait = f" waited {n}m"
+        f["booked"] = ",".join(booked(f) + [pr])
+        f["pr"], f["pr-status"] = "none", "none"
+        write_fields(path, f)
+    print(f"BOOKED {pr} {sha} {merged:%Y-%m-%d}{wait}")
+
+
+def gh_json(args):
+    """Run gh (or $LIPOK_GH, for tests) and parse its JSON. `gh pr checks` exits 8 or 1 with
+    pending or failing checks and still prints JSON, so the output decides, not the exit code."""
+    cmd = shlex.split(os.environ.get("LIPOK_GH", "gh")) + args
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
+    except OSError as e:
+        raise Broken(f"ERROR cannot run {cmd[0]}: {e}")
+    try:
+        return json.loads(p.stdout)
+    except ValueError:
+        # A PR with no check at all: `gh pr checks` prints this and no JSON (exit 1).
+        if args[:2] == ["pr", "checks"] and "no checks reported" in (p.stderr + p.stdout):
+            return []
+        msg = (p.stderr or p.stdout).strip().replace("\n", " ")[:300]
+        raise Broken(f"ERROR gh {' '.join(args[:2])} failed (exit {p.returncode}): {msg}")
+
+
+def parse_time(s):
+    """An ISO time; one without a zone is UTC (a hand-typed stamp used to crash the comparison
+    with an aware one). Anything else raises ValueError."""
+    t = datetime.fromisoformat(str(s).strip().replace("Z", "+00:00"))
+    return t if t.tzinfo else t.replace(tzinfo=timezone.utc)
+
+
+THREADS_QUERY = ("query($owner:String!,$name:String!,$number:Int!){repository(owner:$owner,name:$name)"
+                 "{pullRequest(number:$number){reviewThreads(first:100){nodes{isResolved}}}}}")
+
+
+def report_checks(header, files, prof):
+    """What the item report claims, checked for shape and consistency. Returns failure strings."""
+    fails = []
+    m = re.search(r"^STATUS:\s*(\S+)", header, re.M)
+    if not m or m.group(1) != "REVIEWED":
+        fails.append(f"report STATUS is {m.group(1) if m else 'missing'}, not REVIEWED")
+    m = re.search(r"^TESTS:\s*run\s+(\d+),\s*failed\s+(\d+)", header, re.M)
+    if not m:
+        fails.append("report has no 'TESTS: run <n>, failed <n>'")
+    elif int(m.group(1)) == 0 or int(m.group(2)) != 0:
+        fails.append(f"tests run {m.group(1)}, failed {m.group(2)}")
+    m = re.search(r"^REVIEW:\s*rounds\s+(\d+),\s*open majors\s+(\d+)", header, re.M)
+    if not m:
+        fails.append("report has no 'REVIEW: rounds <n>, open majors <n>'")
+    elif int(m.group(1)) == 0 or int(m.group(2)) != 0:
+        fails.append(f"review rounds {m.group(1)}, open Blocker/Critical/Major {m.group(2)}")
+    m = re.search(r"^BOTS:\s*answered\s+(\d+)\s+of\s+(\d+)", header, re.M)
+    if not m:
+        fails.append("report has no 'BOTS: answered <n> of <m>'")
+    elif m.group(1) != m.group(2):
+        fails.append(f"bot/CodeQL comments answered {m.group(1)} of {m.group(2)}")
+    code = [p for p in files if not (p.lower().endswith((".md", ".txt", ".rst")) or p.startswith("docs/"))]
+    if prof.get("sabotages", True) and code:
+        m = re.search(r"^SABOTAGES:\s*caught\s+(\d+)\s+of\s+(\d+)", header, re.M)
+        if not m:
+            fails.append("code changed, report has no 'SABOTAGES: caught <n> of <m>'")
+        elif int(m.group(2)) == 0 or m.group(1) != m.group(2):
+            fails.append(f"sabotages caught {m.group(1)} of {m.group(2)}")
+    return fails
+
+
+def gate_check(header, last_commit, head, prof):
+    """The report's gate evidence. `GATE:` names gate-run's --out folder, which must hold
+    gate-result.json; or a file: gate.txt or gate-result.json in that folder, or any other file,
+    such as a redirect of gate-run's stdout. The record is gate-result.json in the folder, or
+    beside the file. A record found is checked by gate_record_failures and decides alone (its sha
+    binds the run to the commit, so the file times are not read). A file with no record beside it
+    keeps the older rule - its last line is GATE PASS and it is newer than the head commit - unless
+    the profile's gate_record is "required"."""
+    m = re.search(r"^GATE:\s*(\S.*?)\s*$", header, re.M)
+    if not m or m.group(1) == "none":
+        return ["report names no gate output file ('GATE: <path>')"]
+    g = pathlib.Path(m.group(1))
+    if g.is_dir():
+        if not (g / GATE_RECORD).is_file():
+            return [f"gate folder {m.group(1)} holds no {GATE_RECORD}"]
+        return gate_record_failures(g / GATE_RECORD, head, prof)
+    if not g.is_file():
+        return [f"gate file {m.group(1)} does not exist"]
+    if (g.parent / GATE_RECORD).is_file():
+        return gate_record_failures(g.parent / GATE_RECORD, head, prof)
+    if prof.get("gate_record", "optional") == "required":
+        return [f"no {GATE_RECORD} beside the gate file {m.group(1)} (the profile's gate_record "
+                f"is required)"]
+    lines = [l.strip() for l in read_text(g).splitlines() if l.strip()]
+    if not lines or lines[-1] != "GATE PASS":
+        return [f"gate file ends {lines[-1][:60] if lines else '(empty)'!r}, not GATE PASS"]
+    if last_commit:
+        mt = datetime.fromtimestamp(g.stat().st_mtime, timezone.utc)
+        if mt < last_commit:
+            return [f"gate ran {mt:%Y-%m-%dT%H:%MZ}, before the head commit {last_commit:%Y-%m-%dT%H:%MZ}"]
+    return []
+
+
+def cmd_verify_pr(args):
+    repo, report = opt(args, "--repo"), opt(args, "--report")
+    area, lane = opt(args, "--area", ""), opt(args, "--lane")
+    if len(args) != 1 or not args[0].isdigit() or not report:
+        raise Usage('verify-pr <pr> --repo R --report F [--area "glob,glob"] [--lane <lanes/N/state.md>]')
+    pr = args[0]
+    if lane is not None:
+        if is_item_state(lane):
+            raise Usage("--lane is the Manager's lanes/<N>/state.md")
+        read_fields(lane)   # it must exist before GitHub is asked anything
+    try:
+        verify_pr(pr, repo, report, area)
+    except Refused:
+        if lane is not None:
+            with file_lock(lane):
+                f = read_fields(lane)
+                f["pr"], f["pr-status"] = pr, "REDIRECTED"
+                write_fields(lane, f)
+        raise
+    if lane is not None:
+        with file_lock(lane):
+            f = read_fields(lane)
+            f["pr"], f["pr-status"] = pr, "READY"
+            if f.get("wait-kind", "none") != "merge":
+                f["wait-since"], f["wait-kind"] = now(), "merge"
+            write_fields(lane, f)
+
+
+def required_checks(prof):
+    return [x.strip() for x in prof.get("required_checks") or [] if isinstance(x, str) and x.strip()]
+
+
+def cmd_required_checks(args):
+    repo = opt(args, "--repo")
+    no_rest(args)
+    for name in required_checks(load_profile(repo)[1]):
+        print(name)
+
+
+def verify_pr(pr, repo, report, area):
+    _, prof = load_profile(repo)
+    base = prof.get("base_branch")
+    v = gh_json(["pr", "view", pr, "--repo", repo, "--json",
+                 "state,isDraft,headRefOid,baseRefName,files,autoMergeRequest,commits,"
+                 "mergeable,reviewDecision"])
+    fails = []
+    if v.get("state") != "OPEN":
+        fails.append(f"PR is {v.get('state')}")
+    if v.get("isDraft"):
+        fails.append("PR is a draft")
+    if v.get("baseRefName") != base:
+        fails.append(f"base is {v.get('baseRefName')}, not {base}")
+    if v.get("autoMergeRequest"):
+        fails.append("auto-merge is on")
+    # A PR the human cannot merge, or one a reviewer sent back, is not ready (2026-11-15 audit).
+    if v.get("mergeable") == "CONFLICTING":
+        fails.append("conflicts with the base branch")
+    elif v.get("mergeable") == "UNKNOWN":
+        fails.append("mergeability unknown (GitHub is still computing it): run verify-pr again in a minute")
+    if v.get("reviewDecision") == "CHANGES_REQUESTED":
+        fails.append("a reviewer requested changes")
+    head = v.get("headRefOid", "")
+    files = [f.get("path", "") for f in v.get("files") or []]
+    if len(files) >= 100:   # gh lists at most 100 files: the area check would miss the rest
+        fails.append(f"{len(files)}+ files: too many to check against the area; split the PR")
+    commits = v.get("commits") or []
+    last_commit = parse_time(commits[-1]["committedDate"]) if commits and commits[-1].get("committedDate") else None
+
+    full = read_text(report)
+    header = full.split("\n---", 1)[0]
+    note = prof.get("note_field") or "PLAN-NOTE"
+    if not re.search(rf"^{re.escape(note)}:[ \t]*\S", full, re.M):
+        fails.append(f"report has no '{note}: <one line>' (the profile's note_field)")
+    m = re.search(r"HEAD:\s*([0-9a-f]{7,40})", header)
+    if not m or not head.startswith(m.group(1)):
+        fails.append(f"report HEAD {m.group(1) if m else 'missing'} is not the PR head {head[:7]}")
+    fails += report_checks(header, files, prof)
+    fails += gate_check(header, last_commit, head, prof)
+
+    checks = gh_json(["pr", "checks", pr, "--repo", repo, "--json", "name,bucket"])
+    if not checks:
+        fails.append("no CI checks registered")
+    else:
+        failing = [c["name"] for c in checks if c.get("bucket") in ("fail", "cancel")]
+        pending = [c["name"] for c in checks if c.get("bucket") == "pending"]
+        if failing:
+            fails.append("CI failing: " + ", ".join(failing))
+        if pending:
+            fails.append("CI pending: " + ", ".join(pending))
+    # A required check that never registered looks like green CI (2026-11-12: a deploy check
+    # had not started while the test check was already green).
+    names = {c.get("name", "") for c in checks or []}
+    missing = [n for n in required_checks(prof) if n not in names]
+    if missing:
+        fails.append("required check not registered: " + ", ".join(missing))
+
+    owner, name = repo.split("/")
+    t = gh_json(["api", "graphql", "-f", f"query={THREADS_QUERY}", "-F", f"owner={owner}",
+                 "-F", f"name={name}", "-F", f"number={pr}"])
+    try:
+        nodes = t["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"]
+    except (KeyError, TypeError):
+        raise Broken(f"ERROR unexpected review-threads answer: {str(t)[:200]}")
+    open_threads = sum(1 for n in nodes if not n.get("isResolved"))
+    if open_threads:
+        fails.append(f"{open_threads} unresolved review thread(s)")
+
+    globs = [g.strip() for g in area.split(",") if g.strip()]
+    if globs:
+        outside = [p for p in files if not any(fnmatchcase(p, g) for g in globs)]
+        if outside:
+            more = f" (+{len(outside) - 3})" if len(outside) > 3 else ""
+            fails.append("outside the chunk's area: " + ", ".join(outside[:3]) + more)
+
+    if fails:
+        raise Refused(f"VERIFY FAIL {pr}: " + "; ".join(fails))
+    print(f"VERIFY OK {pr} {head[:7]}")
+
+
+def stall_line(path, window_h, max_attempts):
+    f = read_fields(path)
+    status = f.get("chunk-status", "none")
+    if f.get("paused") == "yes" or status in CHUNK_DONE | {"PLAN", "DECISION", "BLOCKED", "PAUSED"}:
+        return f"STALL IDLE chunk-status={status} paused={f.get('paused')}"
+    if f.get("pr-status") == "READY":
+        return f"STALL IDLE PR #{f.get('pr')} READY, waiting on the merge"
+    ls = f.get("lane-state", "none")
+    ls_path = pathlib.Path(ls) if ls not in ("", "none") else None
+    if ls_path and ls_path.is_file():
+        g = read_fields(ls_path)
+        a, key = g.get("attempt", "0"), g.get("key", "none")
+        ack = 0
+        la = f.get("loop-ack", "none")
+        if la not in ("", "none") and key not in ("", "none") and la.rsplit("#", 1)[0] == key.rsplit("#", 1)[0]:
+            tail = la.rsplit("#", 1)[-1]
+            ack = int(tail) if tail.isdigit() else 0
+        # Attempts the chunk plan planned (an item run in batches) are work, not a loop
+        # (2026-11-12: an item run in 4 planned batches tripped STALL LOOP).
+        pa = g.get("planned-attempts", "none")
+        planned = int(pa) if pa.isdigit() and int(pa) > 0 else 1
+        limit = ack + max_attempts if ack else max_attempts + planned - 1
+        if a.isdigit() and int(a) > limit:
+            return f"STALL LOOP {key} attempt={a}" + (f" planned={planned}" if planned > 1 else "")
+    last = f.get("progress-line", "none")
+    if last in ("", "none"):
+        last = f.get("last-line", "none")
+    if last in ("", "none"):
+        if not (ls_path and ls_path.is_file()):
+            return "STALL OK no line yet, no lane-state"
+        ref = datetime.fromtimestamp(ls_path.stat().st_mtime, timezone.utc)
+        last = ref.strftime("%Y-%m-%dT%H:%M:%SZ")
+    else:
+        try:
+            ref = parse_time(last)
+        except ValueError:
+            return f"STALL QUIET unreadable stamp {last!r} in {show_path(path)}: fix progress-line"
+    age_h = (datetime.now(timezone.utc) - ref).total_seconds() / 3600
+    if age_h > window_h:
+        return f"STALL QUIET {age_h:.1f}h since {last}"
+    return f"STALL OK last line {int(age_h * 60)}m ago"
+
+
+def cmd_stall_check(args):
+    repo = opt(args, "--repo")
+    window, maxa = opt(args, "--window-h"), opt(args, "--max-attempts")
+    every, hours = opt(args, "--every", "300"), opt(args, "--hours", "12")
+    watch = flag(args, "--watch")
+    if len(args) != 1:
+        raise Usage("stall-check <lanes/N/state.md> [--repo R] [--window-h H] [--max-attempts M] "
+                    "[--watch [--every S] [--hours H]]")
+    prof = load_profile(repo)[1] if repo else {}
+    try:
+        window_h = float(window if window is not None else prof.get("progress_window_h", 3))
+        max_attempts = int(maxa if maxa is not None else prof.get("max_attempts", 3))
+        every_s, hours_f = int(every), float(hours)
+    except ValueError:
+        raise Usage("--window-h, --hours are numbers; --max-attempts, --every are whole numbers")
+    path = args[0]
+    if not watch:
+        print(stall_line(path, window_h, max_attempts))
+        return
+    end = time.time() + hours_f * 3600
+    while time.time() < end:
+        line = stall_line(path, window_h, max_attempts)
+        if not line.startswith("STALL OK"):
+            print(line)
+            return
+        time.sleep(max(1, min(every_s, end - time.time())))
+    print(f"STALL OK after {hours}h")
+
+
+def read_holder(d):
+    h = d / "holder"
+    return read_text(h).strip() if h.exists() else "? (no holder file)"
+
+
+RES_RE = r"[a-z0-9][a-z0-9-]*"
+UNKNOWN_START = -1   # proc_start: the process exists, its creation time cannot be read
+
+
+def pid_space():
+    """The pid numbering this process lives in. A pid written in another one (another machine,
+    the other side of WSL, a container sharing the folder) proves nothing here, alive or dead."""
+    import socket
+    host = socket.gethostname()
+    if os.name == "nt":
+        return f"nt {host}"
+    try:
+        return f"linux {host} " + os.readlink("/proc/self/ns/pid")
+    except OSError:
+        return f"{sys.platform} {host}"
+
+
+def proc_start(pid):
+    """A stable creation-time value of process `pid`, UNKNOWN_START when it exists but the time
+    cannot be read, or None when there is no such (running) process."""
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.OpenProcess.restype = wintypes.HANDLE
+        k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+        k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+        k32.GetProcessTimes.argtypes = [wintypes.HANDLE] + [ctypes.POINTER(wintypes.FILETIME)] * 4
+        k32.CloseHandle.argtypes = [wintypes.HANDLE]
+        h = k32.OpenProcess(0x1000, False, pid)   # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            # ACCESS_DENIED: it exists but belongs to someone we may not query
+            return UNKNOWN_START if ctypes.get_last_error() == 5 else None
+        try:
+            code = wintypes.DWORD()
+            if not k32.GetExitCodeProcess(h, ctypes.byref(code)):
+                return UNKNOWN_START
+            if code.value != 259:   # STILL_ACTIVE
+                return None
+            c, e, k, u = (wintypes.FILETIME() for _ in range(4))
+            if not k32.GetProcessTimes(h, ctypes.byref(c), ctypes.byref(e), ctypes.byref(k),
+                                       ctypes.byref(u)):
+                return UNKNOWN_START
+            return (c.dwHighDateTime << 32) | c.dwLowDateTime
+        finally:
+            k32.CloseHandle(h)
+    if pathlib.Path("/proc/self/stat").exists():
+        try:
+            fields = pathlib.Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        except FileNotFoundError:
+            return None
+        except (OSError, IndexError):
+            return UNKNOWN_START
+        if fields[0] in ("Z", "X"):   # a zombie has exited; only its exit status is left
+            return None
+        return int(fields[19])        # field 22: starttime (fields[0] is field 3)
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return None
+    except OSError:
+        return UNKNOWN_START
+    return UNKNOWN_START
+
+
+def me_record(holder):
+    pid = os.getpid()
+    return {"holder": holder, "pid": pid, "pid_start": proc_start(pid), "pid_space": pid_space()}
+
+
+def liveness(m):
+    """'alive', 'dead' or 'unknown' for the process a meta.json or a ticket names. 'dead' is a
+    proof: the pid is gone, or it now belongs to a process with another creation time. Anything
+    that cannot be checked (another pid space, an unreadable time, a broken record) is 'unknown'."""
+    if not isinstance(m, dict) or m.get("pid_space") != pid_space():
+        return "unknown"
+    pid, start = m.get("pid"), m.get("pid_start")
+    if type(pid) is not int or pid <= 0 or not (start is None or type(start) is int):
+        return "unknown"
+    s = proc_start(pid)
+    if s is None:
+        return "dead"
+    if s == UNKNOWN_START or start in (None, UNKNOWN_START):
+        return "unknown"
+    return "alive" if s == start else "dead"
+
+
+def owner_state(m):
+    """liveness() of a lock run's owner: the lock run process and, once it has started, its
+    command (child_pid). Dead only when both are proven dead: a command whose lock run was
+    hard-killed alone still runs inside the resource."""
+    a = liveness(m)
+    if not isinstance(m, dict) or "child_pid" not in m:
+        return a
+    b = liveness({"pid": m.get("child_pid"), "pid_start": m.get("child_start"),
+                  "pid_space": m.get("pid_space")})
+    if a == b == "dead":
+        return "dead"
+    return "alive" if "alive" in (a, b) else "unknown"
+
+
+def remove_lock(d):
+    """Remove a lock folder: holder first, meta.json last. Windows refuses to delete a file
+    another process has open (a waiter reading holder); a removal that stops half-way then leaves
+    a meta.json naming the owner, which later proves it dead, never a folder that looks like a
+    lock acquire lock. True when the folder is gone."""
+    for name in ("holder", "meta.json"):
+        for i in range(100):
+            try:
+                (d / name).unlink()
+                break
+            except FileNotFoundError:
+                break
+            except PermissionError:
+                if i == 99:
+                    return False
+                time.sleep(0.05)
+    shutil.rmtree(d, ignore_errors=True)
+    return not d.exists()
+
+
+def acquired_holder(d):
+    """The holder of a lock taken by lock acquire (no meta.json), else None. A lock run writes
+    meta.json before holder and removes holder before meta.json, so while its holder exists its
+    meta.json does too: read holder, then look for meta.json, then check holder is still there."""
+    if not (d / "holder").exists():
+        return None
+    h = read_holder(d)
+    if (d / "meta.json").exists() or not (d / "holder").exists():
+        return None
+    return h
+
+
+def read_meta(d):
+    try:
+        m = json.loads(read_text(d / "meta.json"))
+        return m if isinstance(m, dict) else None
+    except (OSError, ValueError, Broken):
+        return None
+
+
+def reclaim_if_dead(locks, res):
+    """Remove the lock of `res` when its meta.json proves the owner dead; returns the line that
+    says so, or None. Serialised per resource and re-read inside, so two reclaimers never remove
+    a lock a third has just taken."""
+    d = locks / res
+    try:
+        with file_lock(locks / ".queue" / f"{res}.reclaim", timeout=1):
+            m = read_meta(d) if d.is_dir() else None
+            if m is None or owner_state(m) != "dead":
+                return None
+            was = read_holder(d)
+            with open(locks / "broken.log", "a", encoding="utf-8") as fh:
+                fh.write(f"{now()} {res} held by [{was}] reclaimed: owner pid {m['pid']} dead\n")
+            if not remove_lock(d):
+                return f"STALE {res}: {was} pid={m['pid']} dead; reclaim incomplete, retried next poll"
+            return f"STALE {res}: {was} pid={m['pid']} dead; reclaimed"
+    except Refused:   # another reclaimer holds it: try again on the next poll
+        return None
+
+
+TICKET_QUIET_S = 300   # a waiter touches its ticket every poll; see live_tickets
+
+
+def live_tickets(qdir):
+    """The tickets of one resource queue, oldest first. A ticket is removed when its owner is
+    provably dead, or when its owner is not provably alive (another pid space, an unreadable
+    creation time) and it has not been touched for TICKET_QUIET_S plus ten of its polls."""
+    out = []
+    try:
+        names = sorted(p.name for p in qdir.iterdir() if p.is_file() and not p.name.endswith(".tmp"))
+    except FileNotFoundError:
+        return out
+    for n in names:
+        p = qdir / n
+        try:
+            t = json.loads(read_text(p))
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, Broken):
+            t = None
+        if not isinstance(t, dict):
+            # being written, or broken: it holds the queue a while, then it is dropped
+            try:
+                if time.time() - p.stat().st_mtime > 60:
+                    p.unlink()
+                    continue
+            except OSError:
+                continue
+            out.append((n, {"holder": "? (unreadable ticket)"}))
+            continue
+        state = liveness(t)
+        quiet = TICKET_QUIET_S + 10 * (t.get("poll") if type(t.get("poll")) in (int, float) else 10)
+        try:
+            gone = state == "dead" or (state != "alive" and time.time() - p.stat().st_mtime > quiet)
+        except OSError:
+            continue
+        if gone:
+            try:
+                p.unlink()
+            except OSError:
+                pass
+            continue
+        out.append((n, t))
+    return out
+
+
+def lock_run(args):
+    """lock run <res>[,<res>...] --holder H --repo R [--wait-min N] [--poll-s S] -- <cmd...>"""
+    import math
+    import random
+    import signal
+    import threading
+    usage = "lock run <res>[,<res>...] --holder H --repo R [--wait-min N] [--poll-s S] -- <cmd...>"
+    if "--" not in args:
+        raise Usage(usage)
+    i = args.index("--")
+    args, cmd = args[:i], args[i + 1:]
+    h, r = opt(args, "--holder"), opt(args, "--repo")
+    wait_min, poll_s = opt(args, "--wait-min"), opt(args, "--poll-s", "10")
+    if not args or not h or not r or not cmd:
+        raise Usage(usage)
+    names = args.pop(0)
+    no_rest(args)
+    project_dir(r)
+    check_value("holder", h)
+    holder = f"{r}:{h}"
+    res = sorted({n.strip() for n in names.split(",") if n.strip()})
+    if not res:
+        raise Usage("lock run needs at least one resource")
+    for n in res:
+        if not re.fullmatch(RES_RE, n):
+            raise Usage(f"resource must be lower-case letters, digits and dashes, got {n!r}")
+    try:
+        poll = float(poll_s)
+        deadline = None if wait_min is None else time.time() + float(wait_min) * 60
+    except ValueError:
+        raise Usage("--wait-min and --poll-s must be numbers")
+    if not (math.isfinite(poll) and poll > 0) or (deadline is not None and not math.isfinite(deadline)):
+        raise Usage("--poll-s must be a number above 0 and --wait-min a finite number")
+
+    def say(line):
+        print(line, file=sys.stderr, flush=True)
+
+    locks = HOME / "locks"
+    me = me_record(holder)
+    stamp = f"{time.time_ns():020d}-{os.getpid()}"
+    tickets = []
+    taken = []          # locks this run created; only these are released
+    child = [None]
+    done = [False]
+    guard = threading.Lock()
+
+    def mine(d):
+        """A lock acquire'd by this holder: no meta.json. It is used and left held. A lock another
+        lock run holds is never shared, even with the same holder."""
+        h_ = acquired_holder(d)
+        return h_ is not None and holder_base(h_.split(" since ")[0]) == holder_base(holder)
+
+    def ours(d):
+        m = read_meta(d)
+        return (m is not None and m.get("pid") == me["pid"] and m.get("pid_start") == me["pid_start"]
+                and holder_base(read_holder(d).split(" since ")[0]) == holder_base(holder))
+
+    def release(names_):
+        for n in names_:
+            d = locks / n
+            if d.is_dir() and ours(d):
+                remove_lock(d)
+
+    def cleanup():
+        with guard:
+            if done[0]:
+                return
+            done[0] = True
+            release(taken)
+            for p in tickets:
+                try:
+                    p.unlink()
+                except OSError:
+                    pass
+
+    class Stop(Exception):
+        pass
+
+    # A signal only sets a flag; it is acted on between steps (each poll slice, each wait slice),
+    # never between creating a lock folder and writing its meta.json.
+    stop = [0]
+
+    def on_signal(signum, frame):
+        stop[0] = stop[0] or signum
+
+    def check():
+        if stop[0]:
+            raise Stop(stop[0])
+
+    sigs = [s for s in ("SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK") if hasattr(signal, s)]
+    old = {}
+    for s in sigs:
+        try:
+            old[s] = signal.signal(getattr(signal, s), on_signal)
+        except (OSError, ValueError):
+            pass
+    win_handler = None
+    if os.name == "nt":
+        # Closing the console, logoff or shutdown reach no Python signal handler: release from the
+        # console control handler (it runs on its own thread; Windows waits for it briefly).
+        import ctypes
+        from ctypes import wintypes
+        HANDLER = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.DWORD)
+
+        # cleanup() here may run while the main thread is still taking locks; a lock taken after
+        # it names this process, which dies within seconds, so it reads STALE and is reclaimed.
+        def on_ctrl(event):
+            if event in (2, 5, 6):   # CTRL_CLOSE_EVENT, CTRL_LOGOFF_EVENT, CTRL_SHUTDOWN_EVENT
+                c = child[0]
+                if c is not None and c.poll() is None:
+                    try:
+                        c.kill()
+                    except OSError:
+                        pass
+                cleanup()
+            return False             # let the next handler (Python's Ctrl-C) run
+        win_handler = HANDLER(on_ctrl)
+        ctypes.windll.kernel32.SetConsoleCtrlHandler(win_handler, True)
+
+    rc = 0
+    try:
+        # The ticket goes in before the first try: a newcomer never overtakes a waiter that is
+        # asleep between two polls.
+        ticket = json.dumps(dict(me, since=now(), poll=poll)) + "\n"
+        for n in res:
+            p = locks / ".queue" / n / stamp
+            write_atomic(p, ticket)
+            tickets.append(p)
+        told = set()
+        while True:
+            check()
+            for p in tickets:   # the heartbeat that keeps an unprovable ticket in the queue
+                try:
+                    os.utime(p)
+                except FileNotFoundError:
+                    write_atomic(p, ticket)
+                except OSError:
+                    pass
+            blocker = None
+            used = set()       # acquire'd by this holder: neither queued for nor taken
+            for n in res:
+                d = locks / n
+                if d.is_dir():
+                    line = reclaim_if_dead(locks, n)
+                    if line:
+                        say(line)
+                if d.is_dir() and mine(d):
+                    used.add(n)
+                    continue
+                head = live_tickets(locks / ".queue" / n)
+                if head and head[0][0] != stamp:
+                    blocker = blocker or (n, f"{head[0][1].get('holder', '?')} (queued ahead)")
+            if blocker is None:
+                attempt = []
+                for n in res:
+                    if n in used:
+                        continue
+                    d = locks / n
+                    try:
+                        d.mkdir(parents=True)
+                    except FileExistsError:
+                        if mine(d):
+                            used.add(n)
+                            continue
+                        blocker = (n, read_holder(d))
+                        break
+                    try:
+                        write_atomic(d / "meta.json", json.dumps(dict(me, since=now())) + "\n")
+                    except BaseException:
+                        shutil.rmtree(d, ignore_errors=True)   # nothing names an owner yet
+                        raise
+                    attempt.append(n)
+                    taken.append(n)
+                    write_atomic(d / "holder", f"{holder} since {now()}\n")
+                if blocker is None:
+                    break
+                release(attempt)   # all or nothing: never hold one lock while waiting for another
+                for n in attempt:
+                    taken.remove(n)
+            if blocker[0] not in told:
+                told.add(blocker[0])
+                no_meta = (locks / blocker[0]).is_dir() and not (locks / blocker[0] / "meta.json").exists()
+                say(f"WAITING {blocker[0]} held by {blocker[1]}"
+                    + (" (taken by lock acquire; only the Manager may break it)" if no_meta else ""))
+            if deadline is not None and time.time() >= deadline:
+                say(f"TIMEOUT waiting for {blocker[0]} held by {blocker[1]}")
+                rc = 4
+                return rc
+            pause = poll * random.uniform(0.8, 1.2)
+            if deadline is not None:
+                pause = max(0.05, min(pause, deadline - time.time()))
+            end = time.time() + pause
+            while True:
+                check()
+                left = end - time.time()
+                if left <= 0:
+                    break
+                time.sleep(min(0.2, left))
+        for p in tickets:
+            try:
+                p.unlink()
+            except OSError:
+                pass
+        tickets.clear()
+        say(f"LOCKED {','.join(res)} {holder}")
+        pidfile = os.environ.get("LIPOK_LOCKRUN_PIDFILE")
+        if pidfile:   # test hook: where the tests find this process to kill it
+            pathlib.Path(pidfile).write_text(str(os.getpid()), encoding="utf-8")
+        check()
+        if os.name == "nt":
+            # CreateProcess looks in System32 before PATH: `bash` would be WSL's, not the caller's
+            cmd = [shutil.which(cmd[0]) or cmd[0]] + cmd[1:]
+        try:
+            child[0] = subprocess.Popen(cmd)
+        except OSError as e:
+            say(f"ERROR cannot run {cmd[0]!r}: {e}")
+            rc = 1
+            return rc
+        cs = proc_start(child[0].pid)
+        if cs not in (None, UNKNOWN_START):
+            # the command is an owner too: a hard kill of this process alone leaves it running
+            for n in taken:
+                d = locks / n
+                m = read_meta(d)
+                if m is not None and ours(d):
+                    try:
+                        write_atomic(d / "meta.json", json.dumps(dict(m, child_pid=child[0].pid,
+                                                                      child_start=cs)) + "\n")
+                    except OSError as e:
+                        say(f"WARNING {n}: command pid not recorded ({e})")
+        try:
+            while True:
+                try:
+                    rc = child[0].wait(timeout=0.5)   # a short wait keeps signals deliverable
+                    # the command may die of the same signal (one console, one process group)
+                    # before this process acts on it: the run still ends as stopped
+                    if stop[0]:
+                        rc = 128 + int(stop[0])
+                    break
+                except subprocess.TimeoutExpired:
+                    check()
+        except Stop as e:
+            c = child[0]
+            try:
+                if os.name != "nt":
+                    c.send_signal(e.args[0])
+                else:
+                    c.terminate()
+                c.wait(timeout=10)
+            except (OSError, subprocess.TimeoutExpired):
+                c.kill()
+                c.wait()
+            rc = 128 + int(e.args[0])
+        if rc < 0:   # POSIX: killed by a signal
+            rc = 128 - rc
+        return rc
+    except Stop as e:
+        rc = 128 + int(e.args[0])
+        return rc
+    finally:
+        for s in old:
+            try:
+                signal.signal(getattr(signal, s), signal.SIG_IGN)
+            except (OSError, ValueError):
+                pass
+        c = child[0]
+        if c is not None and c.poll() is None:   # an unexpected error: the locks outlive no command
+            try:
+                c.terminate()
+                c.wait(timeout=10)
+            except (OSError, subprocess.TimeoutExpired):
+                c.kill()
+                c.wait()
+        cleanup()
+        if taken or child[0] is not None:
+            say(f"RELEASED {','.join(taken) or 'none'}")
+        for s, h_ in old.items():
+            try:
+                signal.signal(getattr(signal, s), h_)
+            except (OSError, ValueError, TypeError):
+                pass
+        if win_handler is not None:
+            ctypes.windll.kernel32.SetConsoleCtrlHandler(win_handler, False)
+
+
+def show_lock(locks, n):
+    d = locks / n
+    if not d.is_dir():
+        return f"{n}: free"
+    m = read_meta(d)
+    if m is None or "pid" not in m:
+        return f"{n}: {read_holder(d)}"
+    state = owner_state(m)
+    cmd = f" command={m['child_pid']}" if "child_pid" in m else ""
+    line = f"{n}: {read_holder(d)} pid={m['pid']}{cmd} {state}"
+    return f"STALE {line}" if state == "dead" else line
+
+
+def cmd_lock(args):
+    if not args:
+        raise Usage("lock acquire|release|run|show|break ...")
+    sub = args.pop(0)
+    locks = HOME / "locks"
+    locks.mkdir(parents=True, exist_ok=True)
+    if sub == "run":
+        return lock_run(args)
+    if sub == "show":
+        names = [args.pop(0)] if args else sorted(
+            p.name for p in locks.iterdir() if p.is_dir() and not p.name.startswith("."))
+        no_rest(args)
+        if not names:
+            print("NO LOCKS")
+        for n in names:
+            print(show_lock(locks, n))
+        return
+    if not args:
+        raise Usage(f"lock {sub} <resource> ...")
+    res = args.pop(0)
+    if not re.fullmatch(RES_RE, res):
+        raise Usage(f"resource must be lower-case letters, digits and dashes, got {res!r}")
+    d = locks / res
+    def full_holder(verb):
+        # A key like t1/L1/K1/x#2 repeats in every project: the holder carries its repository,
+        # or one project could take or release another's lock (2026-11-15 audit).
+        h, r = opt(args, "--holder"), opt(args, "--repo")
+        no_rest(args)
+        if not h or not r:
+            raise Usage(f"lock {verb} <resource> --holder H --repo R")
+        project_dir(r)
+        check_value("holder", h)
+        return f"{r}:{h}"
+    def run_owner(verb):
+        # a lock run's lock belongs to that run while it lives, whoever the holder is
+        m = read_meta(d)
+        if m is None or "pid" not in m:
+            return
+        state = owner_state(m)
+        if state != "dead":
+            raise Refused(f"HELD {res} by {read_holder(d)} (lock run pid={m['pid']} {state}; "
+                          f"it releases the lock when its command ends; cannot {verb})")
+    if sub == "acquire":
+        holder = full_holder("acquire")
+        if d.is_dir():
+            line = reclaim_if_dead(locks, res)
+            if line:
+                print(line)
+        try:
+            d.mkdir()
+        except FileExistsError:
+            cur = read_holder(d)
+            run_owner("acquire")
+            if acquired_holder(d) and holder_base(cur.split(" since ")[0]) == holder_base(holder):
+                write_atomic(d / "holder", f"{holder} since {now()}\n")
+                print(f"ACQUIRED {res} {holder} (already held by this holder)")
+                return
+            raise Refused(f"HELD {res} by {cur}")
+        write_atomic(d / "holder", f"{holder} since {now()}\n")
+        print(f"ACQUIRED {res} {holder}")
+    elif sub == "release":
+        holder = full_holder("release")
+        if not d.exists():
+            raise NotFound(f"NOT HELD {res}")
+        cur = read_holder(d).split(" since ")[0].strip()
+        run_owner("release")
+        if holder_base(cur) != holder_base(holder):
+            raise Refused(f"REFUSED {res} is held by {cur!r}, not {holder!r}")
+        shutil.rmtree(d)
+        print(f"RELEASED {res}")
+    elif sub == "break":
+        by = opt(args, "--by")
+        no_rest(args)
+        if not by:
+            raise Usage("lock break <resource> --by H")
+        if not d.exists():
+            raise NotFound(f"NOT HELD {res}")
+        was = read_holder(d)
+        with open(locks / "broken.log", "a", encoding="utf-8") as fh:
+            fh.write(f"{now()} {res} held by [{was}] broken by {by}\n")
+        shutil.rmtree(d)
+        print(f"BROKEN {res} (was {was})")
+    else:
+        raise Usage(f"unknown lock command {sub!r}")
+
+
+CHUNK_KINDS = ("contract", "foundation", "impl", "assembly")
+
+
+def parse_cut(path):
+    """The cut file (references/decomposition.md, "The cut file"): one `## K<n> <kind> — <title>`
+    block per chunk with `AREA:`, `AFTER:`, `ITEMS:` and `RESOURCES:` lines (a field may repeat,
+    and an indented line after a field continues it), plus the free-text `DONE WHEN:` and
+    `SEAMS:`. Anything else inside a chunk, and any `##`/`###` heading that is not a chunk, is
+    refused: a line the parser skips is an area nobody checks (2026-11-15 audit: a heading without
+    the dash vanished and its AREA was added to the chunk above)."""
+    chunks, cur, bad = {}, None, []
+    last = None                                     # the list field an indented line continues
+    for no, line in enumerate(read_text(path).splitlines(), 1):
+        if re.match(r"^#{2,}\s", line):
+            m = re.match(r"^##\s+(K\d+)\s+(\S+)\s+[—–-]+\s*(.*)$", line)
+            if not m or m.group(2) not in CHUNK_KINDS:
+                bad.append(f"line {no}: a chunk heading is '## K<n> <{'|'.join(CHUNK_KINDS)}> — "
+                           f"<title>', got {line.strip()!r}")
+                cur, last = None, None
+                continue
+            cid = m.group(1)
+            if cid in chunks:
+                bad.append(f"line {no}: {cid} twice")
+            cur = chunks[cid] = {"kind": m.group(2), "title": m.group(3).strip(), "area": [],
+                                 "after": [], "items": [], "resources": []}
+            last = None
+            continue
+        if cur is None or not line.strip():
+            if not line.strip():
+                last = None
+            continue
+        m = re.match(r"^(AREA|AFTER|ITEMS|RESOURCES):\s*(.*)$", line.strip())
+        if m:
+            last = m.group(1).lower()
+            text = m.group(2)
+        elif re.match(r"^(DONE WHEN|SEAMS):", line.strip()):
+            last = None
+            continue
+        elif line[:1] in (" ", "\t") and last:
+            text = line.strip()
+        else:
+            bad.append(f"line {no}: not a field of chunk {list(chunks)[-1]}: {line.strip()[:60]!r} "
+                       f"(fields: AREA, AFTER, ITEMS, RESOURCES, DONE WHEN, SEAMS)")
+            continue
+        vals = [v.strip() for v in re.split(r"[,;]", text) if v.strip()]
+        if [v.lower() for v in vals] == ["none"]:
+            vals = []
+        cur[last] += vals
+    return chunks, bad
+
+
+def area_glob_problem(g):
+    """A glob verify-pr would read differently from what its author meant, or not at all."""
+    if "{" in g or "}" in g:
+        return "braces are not globs here; list each path"
+    if "\\" in g:
+        return "use / not \\"
+    if g.startswith("./") or g.startswith("/"):
+        return "paths are relative to the repository root, without ./ or /"
+    if g.endswith("/"):
+        return "a folder is <folder>/**"
+    return None
+
+
+def glob_prefix(g):
+    m = re.search(r"[*?\[]", g)
+    return g if not m else g[:m.start()]
+
+
+def globs_may_overlap(a, b):
+    """Could one path match both globs (fnmatch, as verify-pr reads AREA: `*` crosses `/`)?
+    Conservative: a glob whose literal prefix is a prefix of the other's covers it."""
+    a, b = a.lower(), b.lower()       # conservative: on a case-insensitive disk these are one file
+    if a == b:
+        return True       # conservative: on a case-insensitive disk these are one file
+    sample = lambda g: re.sub(r"\[[^\]]*\]", "x", g).replace("**", "x").replace("*", "x").replace("?", "x")
+    if fnmatchcase(sample(a), b) or fnmatchcase(sample(b), a):
+        return True
+    pa, pb = glob_prefix(a), glob_prefix(b)
+    if pa != a and pb.startswith(pa):
+        return True
+    if pb != b and pa.startswith(pb):
+        return True
+    return False
+
+
+def cmd_cut_check(args):
+    """Can the chunks of a cut run in parallel without two lanes changing one file? Two chunks
+    may share files only when one comes AFTER the other (its last PR merged first)."""
+    repo = opt(args, "--repo")
+    files_from = opt(args, "--files")
+    max_lanes_s = opt(args, "--max-lanes")
+    if len(args) != 1:
+        raise Usage("cut-check <cut.md> [--repo R] [--files <list>] [--max-lanes N]")
+    chunks, fails = parse_cut(args[0])
+    notes = []
+    if not chunks:
+        fails.append("no chunks ('## K<n> <kind> — <title>')")
+    prof = load_profile(repo)[1] if repo else {}
+    max_lanes = int(max_lanes_s) if max_lanes_s and max_lanes_s.isdigit() else prof.get("max_lanes", 1)
+    files = None
+    if files_from:
+        files = [l.strip() for l in read_text(files_from).splitlines() if l.strip()]
+    elif prof.get("main_checkout"):
+        r = subprocess.run(["git", "-C", prof["main_checkout"], "ls-files"], capture_output=True,
+                           text=True, encoding="utf-8", errors="replace")
+        if r.returncode == 0:
+            files = r.stdout.split()
+        else:
+            notes.append(f"git ls-files failed in {prof['main_checkout']}: only globs compared")
+    if files is None and not notes:
+        notes.append("no file list (--files or a profile's main_checkout): only globs compared")
+
+    if not repo or "max_lanes" not in prof:
+        if not max_lanes_s:
+            notes.append("no max_lanes in the profile: capped at 1 lane (set it in project.json)")
+    for cid, c in chunks.items():
+        if not c["area"]:
+            fails.append(f"{cid} has no AREA")
+        for g in c["area"]:
+            why = area_glob_problem(g)
+            if why:
+                fails.append(f"{cid} AREA {g!r}: {why}")
+        for a in c["after"]:
+            if a not in chunks:
+                fails.append(f"{cid} AFTER {a}: no such chunk")
+        if files is not None:
+            c["files"] = {p for p in files if any(fnmatchcase(p, g) for g in c["area"])}
+            if not c["files"] and c["kind"] != "contract":
+                notes.append(f"{cid}: AREA matches no existing file (new files only?)")
+    # Transitive AFTER; a cycle is a cut no lane can start.
+    before = {}
+    def deps(cid, path=()):
+        if cid in before:
+            return before[cid]
+        if cid in path:
+            fails.append("AFTER cycle: " + " -> ".join(path + (cid,)))
+            return set()
+        out = set()
+        for a in chunks.get(cid, {}).get("after", []):
+            if a in chunks:
+                out |= {a} | deps(a, path + (cid,))
+        before[cid] = out
+        return out
+    for cid in chunks:
+        deps(cid)
+
+    ids = sorted(chunks, key=lambda k: int(k[1:]))
+    seen_items = {}
+    for cid in ids:
+        for it in chunks[cid]["items"]:
+            if it in seen_items:
+                fails.append(f"item {it} in {seen_items[it]} and {cid}")
+            seen_items[it] = cid
+    for i, x in enumerate(ids):
+        for y in ids[i + 1:]:
+            if x in before[y] or y in before[x]:
+                continue                      # one runs after the other: they may share files
+            cx, cy = chunks[x], chunks[y]
+            pairs = [f"{a} ~ {b}" for a in cx["area"] for b in cy["area"] if globs_may_overlap(a, b)]
+            lx = {p.lower(): p for p in cx.get("files", set())}
+            shared = sorted(lx[k] for k in lx.keys() & {p.lower() for p in cy.get("files", set())})
+            if shared:
+                more = f" (+{len(shared) - 3})" if len(shared) > 3 else ""
+                fails.append(f"{x} and {y} run in parallel and both may change "
+                             + ", ".join(shared[:3]) + more)
+            elif pairs:
+                fails.append(f"{x} and {y} run in parallel and their areas may overlap: "
+                             + ", ".join(pairs[:3]))
+            res = sorted(set(cx["resources"]) & set(cy["resources"]))
+            if res:
+                notes.append(f"{x} and {y} share {', '.join(res)}: they queue on its lock")
+    # Waves: a chunk's wave is one more than the deepest chunk it comes after.
+    wave = {}
+    def depth(cid):
+        if cid not in wave:
+            wave[cid] = 0  # cycle guard
+            wave[cid] = 1 + max((depth(a) for a in chunks[cid]["after"] if a in chunks), default=0)
+        return wave[cid]
+    waves = {}
+    for cid in ids:
+        waves.setdefault(depth(cid), []).append(cid)
+    width = max((len(v) for v in waves.values()), default=0)
+    # A "round" is one chunk's run on one lane; a wave of n chunks on L lanes takes ceil(n/L)
+    # rounds, and the waves run one after another. Lanes past the widest wave buy nothing.
+    rounds = lambda n_lanes: sum(-(-len(v) // n_lanes) for v in waves.values())
+    options = []
+    for n in range(1, width + 1):
+        if not options or rounds(n) < options[-1][1]:
+            options.append((n, rounds(n)))
+    for cid in ids:
+        c = chunks[cid]
+        nf = f" files={len(c['files'])}" if "files" in c else ""
+        print(f"CHUNK {cid} {c['kind']} wave={wave[cid]} after={','.join(c['after']) or 'none'}"
+              f" area={','.join(c['area']) or 'none'}{nf}")
+    print("WAVES " + " | ".join(f"{w}: {','.join(v)}" for w, v in sorted(waves.items()))
+          + f" — parallel width {width}")
+    for n in notes:
+        print(f"NOTE {n}")
+    if fails:
+        raise Refused("CUT FAIL " + "; ".join(fails))
+    if options:
+        print("LANES " + " | ".join(f"{n} lane{'s' if n > 1 else ''}: {r} round{'s' if r > 1 else ''}"
+                                    for n, r in options) + f" (fastest: {width})")
+    print(f"CUT OK lanes={max(1, min(width, max_lanes))} (width {width}, max_lanes {max_lanes})")
+
+
+PROJECTS = pathlib.Path(os.environ.get("LIPOK_PROJECTS_DIR",
+                                       pathlib.Path.home() / ".claude" / "projects"))
+# Relative cost of one token of each kind at Anthropic's list ratios (input = 1): enough to compare
+# who in a task spent what, never a bill.
+USAGE_WEIGHTS = {"in": 1.0, "cw": 1.25, "cr": 0.1, "out": 5.0}
+
+
+def transcript_folder(value):
+    """A transcript folder from a folder name under PROJECTS, a path to it, or a session's working
+    directory (Claude Code names the folder after it, every non-alphanumeric character a '-')."""
+    value = value.rstrip("/\\") or value                # a trailing slash used to drop the folder
+    m = re.match(r"^/([A-Za-z])/(.*)$", value)          # Git Bash /c/Dev/x
+    if m and os.name == "nt":
+        value = f"{m.group(1).upper()}:/{m.group(2)}"
+    p = pathlib.Path(value)
+    # Only a folder right under PROJECTS is a transcript folder; a working directory that happens
+    # to hold a *.jsonl is a working directory (2026-11-15 audit).
+    if p.is_dir() and p.resolve().parent == PROJECTS.resolve():
+        return p
+    if not re.search(r"[/\\:]", value) and (PROJECTS / value).is_dir():   # a bare folder name
+        return PROJECTS / value
+    return PROJECTS / re.sub(r"[^A-Za-z0-9]", "-", value)
+
+
+def usage_of(files, since, until, seen):
+    """Token usage of the assistant messages in these transcripts inside [since, until]. A message
+    is split over several records that repeat its usage: each message id counts once."""
+    tot = {"turns": 0, "in": 0, "cw": 0, "cr": 0, "out": 0}
+    lo, hi = parse_time(since), parse_time(until)        # times, not strings: ".500Z" > "Z"
+    for f in files:
+        try:
+            fh = open(f, encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        with fh:
+            for line in fh:
+                if '"usage"' not in line:
+                    continue
+                try:
+                    r = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                try:
+                    ts = parse_time(r.get("timestamp") or "")
+                except ValueError:
+                    continue
+                if not (lo <= ts <= hi):
+                    continue
+                m = r.get("message")
+                u = m.get("usage") if isinstance(m, dict) else None
+                if not isinstance(u, dict):
+                    continue
+                mid = m.get("id") or f"{f}:{ts}"
+                if mid in seen:
+                    continue
+                seen.add(mid)
+                tot["turns"] += 1
+                tot["in"] += u.get("input_tokens") or 0
+                tot["cw"] += u.get("cache_creation_input_tokens") or 0
+                tot["cr"] += u.get("cache_read_input_tokens") or 0
+                tot["out"] += u.get("output_tokens") or 0
+    tot["weight"] = sum(tot[k] * w for k, w in USAGE_WEIGHTS.items())
+    return tot
+
+
+def subagent_files(main_files):
+    out = []
+    for f in main_files:
+        out += sorted((f.parent / f.stem / "subagents").glob("*.jsonl"))
+    return out
+
+
+def human(n):
+    for unit, d in (("M", 1e6), ("k", 1e3)):
+        if n >= d:
+            return f"{n / d:.1f}{unit}"
+    return str(int(n))
+
+
+def cmd_usage(args):
+    """Who in a task spent the tokens: the Manager (its turns and its own subagents, such as the
+    chunk reviewer), the workers' own turns (leading the chunk), and the executors (the workers'
+    subagents: item work and reviews). Read from the transcripts on disk; no model is called.
+    Added 2026-11-14: the pilot's split was counted by hand (Manager 8%, worker 7%, executors 85%)."""
+    managers = []
+    while "--manager" in args:
+        managers.append(opt(args, "--manager"))
+    workers = []
+    while "--worker" in args:
+        workers.append(opt(args, "--worker"))
+    since = opt(args, "--since")
+    until = opt(args, "--until")
+    if len(args) != 1:
+        raise Usage("usage <task folder> [--manager <dir|file|cwd>]... [--worker <dir>]... "
+                    "[--since T] [--until T]")
+    t = pathlib.Path(args[0])
+    tj = read_json(t / "task.json") if (t / "task.json").is_file() else None
+    if tj is None:
+        raise NotFound(f"NO TASK {show_path(t)}")
+    tid = tj.get("id") or t.name
+    since = since or tj.get("created") or "1970-01-01T00:00:00Z"
+    until = until or tj.get("closed") or now()
+    for name, v in (("--since", since), ("--until", until)):
+        try:
+            parse_time(v)
+        except ValueError:
+            raise Usage(f"{name} must be an ISO time like 2026-11-12T13:00:00Z, got {v!r}")
+    # Transcripts that name this task's folder (any slash, JSON-escaped or not).
+    marker = re.compile(re.escape(t.parent.parent.name) + r"[/\\]+tasks[/\\]+" + re.escape(tid)
+                        + r"(?![A-Za-z0-9])")
+
+    def names_task(f):
+        try:
+            with open(f, encoding="utf-8", errors="replace") as fh:
+                return any(marker.search(line) for line in fh)
+        except OSError:
+            return False
+
+    man_main = []
+    for v in managers:
+        if v.endswith(".jsonl"):
+            if not pathlib.Path(v).is_file():
+                raise NotFound(f"NO TRANSCRIPT {v}")
+            man_main.append(pathlib.Path(v))
+        else:
+            d = transcript_folder(v)
+            if not d.is_dir():
+                raise NotFound(f"NO TRANSCRIPT FOLDER {show_path(d)}")
+            man_main += [f for f in sorted(d.glob("*.jsonl")) if names_task(f)]
+
+    # Worker folders: every lane's worker-dir, every earlier worker of a lane (the worktree folder
+    # is lipok-<tid>-l<N>[-r<k>]-<hex> beside the current one), and any given with --worker.
+    wdirs = []
+    for s in sorted(t.glob("lanes/*/state.md")):
+        wd = read_fields(s).get("worker-dir", "none")
+        if wd in ("", "none"):
+            continue
+        d = transcript_folder(wd)
+        wdirs.append(d)
+        prefix = d.name.split("--claude-worktrees-")[0]
+        for name in ("lipok", "archon"):         # archon-: worktrees from before the rename (2026-11-15)
+            wdirs += sorted(PROJECTS.glob(f"{prefix}--claude-worktrees-{name}-{tid}-l*"))
+    for v in workers:
+        d = transcript_folder(v)
+        if not d.is_dir():
+            raise NotFound(f"NO TRANSCRIPT FOLDER {show_path(d)}")
+        wdirs.append(d)
+    wdirs = list(dict.fromkeys(d.resolve() for d in wdirs if d.is_dir()))
+    wk_main = [f for d in wdirs for f in sorted(d.glob("*.jsonl"))]
+
+    seen = set()
+    rows = []
+    if man_main:
+        rows.append(("manager", usage_of(man_main + subagent_files(man_main), since, until, seen)))
+    rows.append(("worker", usage_of(wk_main, since, until, seen)))
+    rows.append(("executors", usage_of(subagent_files(wk_main), since, until, seen)))
+    total = sum(r["weight"] for _, r in rows) or 1
+    print(f"USAGE {tid} {since}..{until} lanes' worker folders={len(wdirs)}"
+          f" manager transcripts={len(man_main)}")
+    for name, r in rows:
+        print(f"{name:<10} turns={r['turns']} out={human(r['out'])} cache-read={human(r['cr'])}"
+              f" cache-write={human(r['cw'])} in={human(r['in'])} weight={human(r['weight'])}"
+              f" share={100 * r['weight'] / total:.0f}%")
+    if not man_main:
+        print("manager    not counted: give --manager <the Manager's working directory>")
+    coord = sum(r["weight"] for n, r in rows if n != "executors")
+    print(f"COORDINATION {100 * coord / total:.0f}% (manager + workers' own turns; "
+          f"weights in=1 cache-write=1.25 cache-read=0.1 out=5)")
+
+
+# --- gate-run: the profile's gate as an owned job, and its result record ----------------------
+
+GATE_SUCCESS_LINE = "GATE PASS"   # the line a passing gate ends with; verify-pr reads the same one
+GATE_OUTPUT = "gate.txt"
+GATE_RECORD = "gate-result.json"
+GATE_PROBE_SECONDS = 30           # each gate_probes command; one that runs over records TIMEOUT
+GATE_RECORD_MODES = ("optional", "required")   # the profile's gate_record; absent = optional
+
+
+def load_runner():
+    """lipok_runner.py beside this file, loaded by absolute path: `python -I` leaves the script
+    folder off sys.path, so a plain import would not find it."""
+    import importlib.util
+    if "lipok_runner" in sys.modules:
+        return sys.modules["lipok_runner"]
+    path = pathlib.Path(__file__).resolve().parent / "lipok_runner.py"
+    spec = importlib.util.spec_from_file_location("lipok_runner", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["lipok_runner"] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except BaseException:
+        del sys.modules["lipok_runner"]
+        raise
+    return mod
+
+
+def load_hub():
+    """lipok_hub.py beside this file, loaded by absolute path as load_runner loads lipok_runner.py
+    (`python -I` leaves the script folder off sys.path)."""
+    import importlib.util
+    if "lipok_hub" in sys.modules:
+        return sys.modules["lipok_hub"]
+    path = pathlib.Path(__file__).resolve().parent / "lipok_hub.py"
+    spec = importlib.util.spec_from_file_location("lipok_hub", path)
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules["lipok_hub"] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except BaseException:
+        del sys.modules["lipok_hub"]
+        raise
+    return mod
+
+
+def cmd_hub(args):
+    """`lipok.py hub <command> ...` is `lipok_hub.py <command> ...`: the arguments go through
+    unchanged and lipok_hub.main's result is returned as it is. Called outside main's exception
+    handling, so whatever lipok_hub.py does not catch ends the process as it would end that
+    script."""
+    try:
+        hub = load_hub()
+    except Exception as e:   # any failure of its module code: the file is not usable
+        path = pathlib.Path(__file__).resolve().parent / "lipok_hub.py"
+        print(f"ERROR cannot load {show_path(path)}: {type(e).__name__}: {e}")
+        return 1
+    return hub.main(["lipok_hub.py", *args])
+
+
+def gate_words(cmd, out):
+    """The gate's argument list: `shlex.split(cmd)` first, then <out> replaced inside each word,
+    so an <out> with backslashes or spaces stays one argument."""
+    return [w.replace("<out>", out) for w in shlex.split(cmd)]
+
+
+def gate_cygpath():
+    """Windows: Git for Windows' cygpath - the one on PATH, else the one in the Git folder of the
+    git on PATH (<Git>/cmd/git.exe or <Git>/mingw64/bin/git.exe -> <Git>/usr/bin/cygpath.exe),
+    so a session without Git Bash's PATH (a PowerShell one) still finds it. None when there is
+    neither."""
+    cyg = shutil.which("cygpath")
+    if cyg:
+        return cyg
+    git = shutil.which("git")
+    if git:
+        for root in pathlib.Path(git).resolve().parents[1:3]:
+            c = root / "usr" / "bin" / "cygpath.exe"
+            if c.is_file():
+                return str(c)
+    return None
+
+
+def gate_native_path(word):
+    """A word of the gate as this OS names the file. On Windows an MSYS path, as Git Bash writes
+    it, becomes a Windows one: /c/Users/... is C:/Users/... by the /<letter>/ rule (no process,
+    so it reads the same in every session), and any other /... word (/tmp/..., /usr/...: the
+    MSYS mounts) goes through Git for Windows' `cygpath -w` (gate_cygpath), left as written when
+    there is none. Every other word, and every word on other systems, is returned as written."""
+    if os.name != "nt" or not word.startswith("/") or word.startswith("//"):
+        return word
+    m = re.fullmatch(r"/([A-Za-z])(/.*)?", word)
+    if m:
+        return f"{m.group(1).upper()}:{m.group(2) or '/'}"
+    cyg = gate_cygpath()
+    if cyg:
+        try:
+            r = subprocess.run([cyg, "-w", word], capture_output=True, timeout=10)
+            native = r.stdout.decode("utf-8", "replace").strip()
+            if r.returncode == 0 and native:
+                return native
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return word
+
+
+def gate_config_sha256(cmd, cwd):
+    """`config.sha256` of gate-result.json for the gate string `cmd` run in `cwd`: the sha256 of a
+    manifest of "<name>\\0<sha256 hex>\\0" entries, first "cmd" for `cmd` (UTF-8), then every word
+    of shlex.split(cmd) that names an existing regular file resolved against `cwd`, by that word
+    as written, in the command's order (the schema comment in lipok_runner.py). On Windows an
+    MSYS path word (/c/...) is turned into the file's Windows path first (gate_native_path); the
+    manifest still names the word as written. `cmd` is the profile's gate as written, before
+    <out> is filled in. The one place this hash is made: whoever compares a record with the
+    current gate calls it with the current profile's gate (verify-pr: gate_config_at)."""
+    def entry(name, data):
+        return (name.encode("utf-8", "surrogateescape") + b"\0"
+                + hashlib.sha256(data).hexdigest().encode() + b"\0")
+    parts = [entry("cmd", cmd.encode("utf-8"))]
+    for word in shlex.split(cmd):
+        path = os.path.join(cwd, gate_native_path(word))
+        if word and os.path.isfile(path):
+            with open(path, "rb") as f:
+                parts.append(entry(word, f.read()))
+    return hashlib.sha256(b"".join(parts)).hexdigest()
+
+
+def gate_config_at(prof, sha):
+    """The config.sha256 the profile's current gate gets from gate-run in a clean worktree at
+    commit `sha`, made by gate_config_sha256 itself. verify-pr has no such worktree: a word naming
+    a file inside the worktree (./mvnw, scripts/gate.sh) is read at `sha` from the git objects of
+    the profile's main_checkout, through the checkout filters (line ends) as git writes it into a
+    worktree, with the head's own attributes, into a temporary folder that stands in for the
+    worktree; a word that is an absolute path (an MSYS /c/... one included) names the same file
+    on this machine for both. What cannot be rebuilt that way gets its own reason instead of a
+    wrong hash: a word that is a symbolic link at the head, a word outside the worktree (../x),
+    and a word that is no file at the head but one in the main checkout (ignored or built
+    there, so gate-run's worktree may hold it too). The commit must be in the main checkout.
+    Returns (hash, None), or (None, reason)."""
+    cmd = prof.get("gate")
+    if not isinstance(cmd, str) or not split_ok(cmd):
+        return None, "the profile's gate is not a command string shlex can split"
+    checkout = str(prof.get("main_checkout") or "")
+
+    def git(*args, attr_source=None):
+        env = dict(os.environ, GIT_OPTIONAL_LOCKS="0")
+        if attr_source:
+            env["GIT_ATTR_SOURCE"] = attr_source   # git 2.40+; older git ignores it
+        return subprocess.run(["git", "-C", checkout, *args], capture_output=True, env=env)
+    try:
+        present = bool(checkout) and git("cat-file", "-e", f"{sha}^{{commit}}").returncode == 0
+    except OSError:
+        present = False
+    if not present:
+        return None, (f"the PR head {sha[:12]} is not in the main checkout {checkout or '(none)'}: "
+                      f"fetch it there, then run verify-pr again (the gate's files are read at it)")
+    tmp = tempfile.mkdtemp(prefix="lipok-gate-config-")
+    try:
+        for word in shlex.split(cmd):
+            native = gate_native_path(word)
+            if not word or os.path.isabs(native) or os.path.splitdrive(native)[0]:
+                continue
+            rel = posixpath.normpath(word.replace("\\", "/"))
+            if rel == ".." or rel.startswith("../"):
+                return None, (f"the gate names {word}, outside the worktree: verify-pr cannot read "
+                              f"it at the PR head")
+            if rel == ".":
+                continue
+            entry = git("ls-tree", sha, "--", rel).stdout.split(b"\t", 1)[0].split()
+            if entry[:2] == [b"120000", b"blob"]:
+                return None, (f"the gate names {word}, a symbolic link at the PR head: verify-pr "
+                              f"cannot hash the file it points to")
+            if entry[1:2] != [b"blob"]:
+                if os.path.isfile(os.path.join(checkout, native)):
+                    return None, (f"the gate names {word}, a file not tracked at the PR head "
+                                  f"(ignored or built): verify-pr cannot rebuild its hash; name "
+                                  f"a tracked file or an absolute path in the gate")
+                continue
+            # the attributes (line ends) of the PR head, not of the main checkout's working tree
+            r = git("cat-file", "--filters", f"{sha}:{rel}", attr_source=sha)
+            if r.returncode != 0:
+                return None, (f"cannot read {word} at {sha[:12]} in the main checkout: "
+                              f"{r.stderr.decode('utf-8', 'replace').strip()[:120]}")
+            dest = os.path.join(tmp, rel)
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            with open(dest, "wb") as f:
+                f.write(r.stdout)
+        return gate_config_sha256(cmd, tmp), None
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def gate_record_failures(path, head, prof):
+    """What keeps gate-result.json at `path` from proving the gate passed on PR head `head` under
+    the current profile: the shape of lipok_runner.GATE_RESULT_FIELDS and its schema; sha equal
+    to the head, 40 hex; verdict PASS; tree.before and tree.after both clean; config.sha256 equal
+    to gate_config_at(the current gate, head); output a file name in the record's folder whose
+    sha256 is output_sha256. One failure string each; [] when the record holds."""
+    try:
+        record = read_json(path)
+    except (OSError, Broken) as e:
+        return [f"gate record {show_path(path)} cannot be read: {e}"]
+    runner = load_runner()
+    bad = gate_record_problems(record, runner.GATE_RESULT_FIELDS)
+    if not bad and record["schema"] != runner.GATE_RESULT_SCHEMA:
+        bad = [f"schema {record['schema']}"]
+    if bad:
+        return [f"gate record {show_path(path)} is not a schema-{runner.GATE_RESULT_SCHEMA} "
+                f"record: {', '.join(bad[:4])}"]
+    fails = []
+    sha = record["sha"]
+    if not (re.fullmatch(r"[0-9a-f]{40}", sha) and sha == head):
+        fails.append(f"gate record is for {sha[:12] or '(no sha)'}, not the PR head {head[:12]}")
+    if record["verdict"] != "PASS":
+        fails.append(f"gate record verdict is {record['verdict']}, not PASS")
+    for side in ("before", "after"):
+        if record["tree"][side] != "clean":
+            fails.append(f"gate record tree.{side} is {record['tree'][side][:20]}, not clean")
+    current, why = gate_config_at(prof, head)
+    if why:
+        fails.append(why)
+    elif record["config"]["sha256"] != current:
+        what = ("the gate command changed" if record["config"]["cmd"] != prof.get("gate")
+                else "a file the gate names changed")
+        fails.append(f"gate record config {record['config']['sha256'][:12]} is not the current "
+                     f"gate's {current[:12]} ({what})")
+    name = record["output"]
+    if name in ("", ".", "..") or "/" in name or "\\" in name or os.path.basename(name) != name:
+        fails.append(f"gate record output {name!r} is not a file name in its folder")
+    else:
+        out = pathlib.Path(path).parent / name
+        try:
+            digest = hashlib.sha256(out.read_bytes()).hexdigest()
+        except OSError:
+            fails.append(f"gate output {show_path(out)} is missing")
+        else:
+            if digest != record["output_sha256"]:
+                fails.append(f"gate output {show_path(out)} does not match the record's "
+                             f"output_sha256 (changed after the run)")
+    return fails
+
+
+def gate_cleanup_commands(prof, job, top):
+    """The profile's gate_cleanup as argument lists for runner.cleanup: each string split with
+    shlex.split, then "{job}" replaced by the job id inside each word; on Windows the program is
+    found as the gate's is (gate_program)."""
+    cmds = []
+    for command in prof.get("gate_cleanup") or []:
+        argv = [w.replace("{job}", job) for w in shlex.split(command)]
+        if os.name == "nt":
+            argv[0] = gate_program(argv[0], top)
+        cmds.append(argv)
+    return cmds
+
+
+def gate_record_problems(record, fields):
+    """How `record` differs from `fields` (lipok_runner.GATE_RESULT_FIELDS): missing, extra and
+    wrongly typed keys, as strings; [] when it has exactly that shape."""
+    if not isinstance(record, dict):
+        return ["not an object"]
+    bad = [f"missing {k}" for k in fields if k not in record]
+    bad += [f"extra {k}" for k in record if k not in fields]
+    for k, kind in fields.items():
+        if k not in record:
+            continue
+        if isinstance(kind, dict):
+            bad += [f"{k}.{p}" for p in gate_record_problems(record[k], kind)]
+        elif not isinstance(record[k], kind) or (isinstance(record[k], bool) and kind is not bool):
+            bad.append(f"{k} is {type(record[k]).__name__}")
+    return bad
+
+
+def gate_verdict(stopped, timed_out, changed, code, last_line):
+    """The verdict by lipok_runner's rule: KILLED, then TIMEOUT, then INVALID; otherwise the exit
+    code and the last line, where only GATE_SUCCESS_LINE is a success line. A command that could
+    not start (no exit code) is FAIL."""
+    if stopped:
+        return "KILLED"
+    if timed_out:
+        return "TIMEOUT"
+    if changed:
+        return "INVALID"
+    if code is None:
+        return "FAIL"
+    exit_ok, line_ok = code == 0, last_line == GATE_SUCCESS_LINE
+    if exit_ok and line_ok:
+        return "PASS"
+    return "RESULT MISMATCH" if exit_ok != line_ok else "FAIL"
+
+
+def gate_program(word, top):
+    """Windows: the file CreateProcess runs for a command's first word. A path (it holds a slash)
+    is the worktree's, tried first with each PATHEXT extension CreateProcess starts itself
+    (.com .exe .bat .cmd) when it has none of them, so ./mvnw runs mvnw.cmd and not the shell
+    script of the same name beside it (shutil.which adds no PATHEXT to a path before Python
+    3.12). A bare name goes through shutil.which (the current directory, then PATH), so `bash` is
+    not System32's WSL launcher, which CreateProcess would find first."""
+    if "/" not in word and "\\" not in word:
+        return shutil.which(word) or word
+    path = os.path.join(top, word)
+    # only what CreateProcess starts itself (.js, .py and the like need their host)
+    exts = [e for e in (x.strip() for x in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";"))
+            if e.upper() in (".COM", ".EXE", ".BAT", ".CMD")]
+    if os.path.splitext(path)[1].upper() not in {e.upper() for e in exts}:
+        for e in exts:
+            if os.path.isfile(path + e):
+                return path + e
+    return path
+
+
+def gate_env(prof, top):
+    """`env`: the OS, the runner (its file's sha256 prefix: the code that ran), each gate_probes
+    command's first non-blank output line (stdout and stderr together; "ERROR <reason>" or
+    "TIMEOUT" when it cannot answer), and the gate_vars that are set (an unset one is left out)."""
+    import platform
+    osname = f"{platform.system()} {platform.version() if os.name == 'nt' else platform.release()}"
+    runner = pathlib.Path(__file__).resolve().parent / "lipok_runner.py"
+    probes = {}
+    for name, command in (prof.get("gate_probes") or {}).items():
+        try:
+            argv = shlex.split(command)
+            if os.name == "nt":
+                argv[0] = gate_program(argv[0], top)
+            r = subprocess.run(argv, cwd=top, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                               stderr=subprocess.STDOUT, timeout=GATE_PROBE_SECONDS)
+            lines = [l.strip() for l in r.stdout.decode("utf-8", "replace").splitlines() if l.strip()]
+            probes[name] = lines[0] if lines else ""
+        except subprocess.TimeoutExpired:
+            probes[name] = "TIMEOUT"
+        except (OSError, ValueError, IndexError) as e:
+            probes[name] = f"ERROR {e}"
+    vars_ = {n: os.environ[n] for n in prof.get("gate_vars") or [] if n in os.environ}
+    return {"os": osname,
+            "runner": "lipok_runner " + hashlib.sha256(runner.read_bytes()).hexdigest()[:12],
+            "probes": probes, "vars": vars_}
+
+
+def gate_git(top, *args):
+    r = subprocess.run(["git", *args], cwd=top, capture_output=True,
+                       env=dict(os.environ, GIT_OPTIONAL_LOCKS="0"))
+    if r.returncode != 0:
+        raise Refused(f"REFUSED git {' '.join(args)}: {r.stderr.decode('utf-8', 'replace').strip()}")
+    return r.stdout.decode("utf-8", "replace").strip()
+
+
+def gate_setup(repo, out, dirty):
+    """Everything gate-run checks before it runs anything; refuses with the reason."""
+    _, prof = load_profile(repo)
+    if prof.get("repo") and prof["repo"] != repo:
+        raise Refused(f"PROFILE MISMATCH repo={prof['repo']} asked={repo}")
+    bad = profile_problems(prof) + [k for k in PROFILE_REQUIRED if k not in prof]
+    if bad:
+        raise Refused(f"PROFILE INVALID {', '.join(bad)}")
+    cmd = prof["gate"]
+    if not isinstance(cmd, str):
+        raise Refused("REFUSED the profile's gate is not a command string")
+    try:
+        words = shlex.split(cmd)
+    except ValueError as e:
+        raise Refused(f"REFUSED the profile's gate cannot be split: {e}")
+    if not words:
+        raise Refused("REFUSED the profile's gate is empty")
+    try:
+        top = subprocess.run(["git", "rev-parse", "--show-toplevel"], capture_output=True,
+                             check=True).stdout.decode("utf-8").strip()
+    except (OSError, subprocess.CalledProcessError):
+        raise Refused("REFUSED gate-run runs inside the worktree it gates (no git worktree here)")
+    out = os.path.abspath(out)
+    real_top, real_out = (os.path.normcase(os.path.realpath(x)) for x in (top, out))
+    try:
+        inside = os.path.commonpath([real_top, real_out]) == real_top
+    except ValueError:   # another drive
+        inside = False
+    if inside:
+        for name in (GATE_OUTPUT, GATE_RECORD):
+            r = subprocess.run(["git", "check-ignore", "-q", os.path.join(out, name)], cwd=top,
+                               capture_output=True)
+            if r.returncode != 0:
+                raise Refused(f"REFUSED --out {show_path(out)} is inside the worktree and git does "
+                              f"not ignore {name}: the record would make the tree dirty")
+    # From here every end, a refusal included, leaves no record of an earlier run in DIR.
+    pathlib.Path(out, GATE_RECORD).unlink(missing_ok=True)
+    gate_git(top, "rev-parse", "--verify", "HEAD")
+    runner = load_runner()
+    before = runner._tree_state(top)
+    if before != "clean" and not dirty:
+        raise Refused(f"REFUSED the worktree is not clean ({before}): commit first, or pass "
+                      f"--dirty for a preflight run (verify-pr never accepts it)")
+    return prof, top, out, runner
+
+
+def gate_stop_signals(flag_):
+    """Turn SIGINT, SIGTERM, SIGHUP and SIGBREAK (Ctrl-Break) into a stop request; returns the
+    old handlers for gate_restore_signals."""
+    import signal
+
+    def on_signal(signum, frame):
+        flag_[0] = flag_[0] or signum
+    old = {}
+    for s in ("SIGINT", "SIGTERM", "SIGHUP", "SIGBREAK"):
+        if hasattr(signal, s):
+            try:
+                old[s] = signal.signal(getattr(signal, s), on_signal)
+            except (OSError, ValueError):
+                pass
+    return old
+
+
+def gate_restore_signals(old):
+    import signal
+    for s, h in old.items():
+        try:
+            signal.signal(getattr(signal, s), h)
+        except (OSError, ValueError, TypeError):
+            pass
+
+
+def cmd_gate_run(args):
+    """gate-run --repo R --out DIR [--dirty]. --inner and --control are internal: the run
+    re-enters itself under `lock run` with them (gate_run_locked)."""
+    usage = "gate-run --repo R --out DIR [--dirty]"
+    repo, out = opt(args, "--repo"), opt(args, "--out")
+    dirty, inner = flag(args, "--dirty"), flag(args, "--inner")
+    job, control = opt(args, "--job"), opt(args, "--control")
+    no_rest(args)
+    if not repo or not out or (inner and not (job and control)) or (not inner and (job or control)):
+        raise Usage(usage)
+    project_dir(repo)
+    prof, top, out, runner = gate_setup(repo, out, dirty)
+    if inner:
+        return gate_run_job(prof, repo, top, out, runner, job, control)
+    job = f"j-{datetime.now(timezone.utc):%Y%m%d-%H%M%S}-{os.urandom(2).hex()}"
+    res = prof.get("gate_resources") or []
+    if res:
+        return gate_run_locked(repo, out, dirty, job, res)
+    return gate_run_job(prof, repo, top, out, runner, job, None)
+
+
+def gate_run_locked(repo, out, dirty, job, res):
+    """Re-enter gate-run under `lock run <gate_resources>`, so the record is written while the
+    locks are held and lock run's release covers every exit. A stop request (SIGINT, SIGTERM,
+    SIGHUP, Ctrl-Break) reaches the inner run as a file in `control`, never as a signal: on Windows lock run would
+    end it with TerminateProcess, and on POSIX kill it after 10 s, before it wrote the record. The inner run's stdout is printed
+    after lock run has exited, so the gate's last line stays the last line even with 2>&1."""
+    me = str(pathlib.Path(__file__).resolve())
+    control = tempfile.mkdtemp(prefix="lipok-gate-run-")
+    stop_file, started = os.path.join(control, "stop"), os.path.join(control, "started")
+    inner = [sys.executable, "-I", me, "gate-run", "--repo", repo, "--out", out, "--inner",
+             "--job", job, "--control", control] + (["--dirty"] if dirty else [])
+    cmd = [sys.executable, "-I", me, "lock", "run", ",".join(res), "--holder", f"gate-run/{job}",
+           "--repo", repo, "--"] + inner
+    stop = [0]
+    old = gate_stop_signals(stop)
+    told = terminated = False
+    try:
+        with open(os.path.join(control, "stdout"), "wb") as so:
+            # lock run and the inner run get no terminal or console signal: a new session on
+            # POSIX; on Windows a new process group without the caller's console
+            # (CREATE_NEW_PROCESS_GROUP | CREATE_NO_WINDOW), so a Ctrl-C or Ctrl-Break typed or
+            # sent to the console cannot reach them. Every stop request comes through this run.
+            if os.name == "nt":
+                p = subprocess.Popen(cmd, stdout=so, creationflags=0x200 | 0x08000000)
+            else:
+                p = subprocess.Popen(cmd, stdout=so, start_new_session=True)
+        while True:
+            try:
+                rc = p.wait(timeout=0.2)
+                break
+            except subprocess.TimeoutExpired:
+                if stop[0] and not told:
+                    told = True
+                    pathlib.Path(stop_file).write_text("stop\n", encoding="utf-8")
+                    if not os.path.exists(started):   # still waiting for a lock: end the wait
+                        # Windows: TerminateProcess on lock run alone. An inner run that started
+                        # meanwhile is its own process: it reads the stop file and still writes
+                        # the record, and the lock names it (child_pid) until it exits.
+                        # POSIX: SIGTERM, which lock run passes on to an inner run as SIGTERM.
+                        p.terminate()
+                        terminated = True
+        sys.stdout.flush()
+        with open(os.path.join(control, "stdout"), "rb") as f:
+            sys.stdout.buffer.write(f.read())
+        sys.stdout.flush()
+    finally:
+        gate_restore_signals(old)
+        # On Windows an inner run that started just as lock run was terminated still needs the
+        # stop file; that folder is left in TEMP. On POSIX lock run passes the SIGTERM on.
+        if not (terminated and os.name == "nt"):
+            shutil.rmtree(control, ignore_errors=True)
+    try:
+        record = read_json(pathlib.Path(out) / GATE_RECORD)
+    except (OSError, Broken):
+        record = None
+    if not isinstance(record, dict) or record.get("job") != job:
+        print(f"GATE-RUN no record from job {job} (lock run exit {rc})")
+        return 4
+    return 0 if rc == 0 and record.get("verdict") == "PASS" else 4
+
+
+def gate_run_job(prof, repo, top, out, runner, job, control):
+    """Run the gate once as job `job` and write gate.txt and gate-result.json into `out`."""
+    stop = [0]
+    old = gate_stop_signals(stop)
+    try:
+        stop_file = None
+        if control:
+            stop_file = os.path.join(control, "stop")
+            pathlib.Path(control, "started").write_text("started\n", encoding="utf-8")
+
+        def stopped():
+            return bool(stop[0]) or (stop_file is not None and os.path.exists(stop_file))
+        head = gate_git(top, "rev-parse", "HEAD")
+        before = runner._tree_state(top)   # gate_setup has refused a dirty tree without --dirty
+        kept = {k: v for k, v in runner._tree_manifest(top) if k in ("index", "diff")}
+        env = gate_env(prof, top)
+        cmd = prof["gate"]
+        config = {"cmd": cmd, "sha256": gate_config_sha256(cmd, top)}
+        if stopped():
+            print(f"GATE-RUN stopped before the gate started (job {job}); no record")
+            return 4
+        os.makedirs(out, exist_ok=True)
+        output = os.path.join(out, GATE_OUTPUT)
+        argv = gate_words(cmd, out)
+        if os.name == "nt":   # CreateProcess searches System32 before PATH (bash there is WSL's)
+            argv[0] = gate_program(argv[0], top)
+        limit = prof.get("gate_timeout_min")
+        deadline = None if limit is None else time.monotonic() + float(limit) * 60
+        started, handle, code, was_stopped, timed_out = now(), None, None, False, False
+        try:
+            try:
+                handle = runner.spawn(argv, top, None, None, job=job, output=output)
+            except OSError as e:
+                print(f"GATE-RUN the gate could not start: {e}", file=sys.stderr)
+            while handle is not None:
+                code = runner.wait(handle, 0.2)
+                if code is not None:
+                    was_stopped = stopped()   # the gate may die of the same event first
+                    break
+                if stopped() or (deadline is not None and time.monotonic() >= deadline):
+                    was_stopped = stopped()
+                    timed_out = not was_stopped
+                    runner.kill_tree(handle)
+                    code = runner.wait(handle)
+                    break
+        finally:
+            if handle is not None:
+                runner.kill_tree(handle)   # descendants that outlived the root; idempotent
+            # The runner's cleanup plus the profile's gate_cleanup commands, run from the
+            # worktree's top folder as the gate was. Each command is time-boxed by the runner and
+            # reported on stderr; gate.txt is not touched, the tree after the run is read after
+            # them, and nothing raised here stops the record or the release of the locks.
+            try:
+                here = os.getcwd()
+            except OSError:   # the gate removed the folder gate-run started in
+                here = top
+            try:
+                os.chdir(top)
+                lines = runner.cleanup({"id": job, "cleanup": gate_cleanup_commands(prof, job, top)})
+            except Exception as e:
+                lines = [f"FAILED cleanup: {type(e).__name__}: {e}"]
+            try:
+                os.chdir(here)
+            except OSError:
+                pass
+            for line in lines:
+                print(f"CLEANUP {line}", file=sys.stderr)
+        ended = now()
+        try:
+            after = runner._tree_state(top)
+            changed = (gate_git(top, "rev-parse", "HEAD") != head
+                       or {k: v for k, v in runner._tree_manifest(top) if k in ("index", "diff")} != kept)
+        except (subprocess.CalledProcessError, Refused, OSError) as e:
+            print(f"GATE-RUN cannot read the tree after the run: {e}", file=sys.stderr)
+            after, changed = "error", True   # the gate broke the repository: INVALID
+        if not os.path.exists(output):
+            pathlib.Path(output).write_bytes(b"")
+        data = pathlib.Path(output).read_bytes()
+        lines = [l.strip() for l in data.decode("utf-8", "replace").splitlines() if l.strip()]
+        last = lines[-1] if lines else ""
+        verdict = gate_verdict(was_stopped, timed_out, changed, code, last)
+        record = {
+            "schema": runner.GATE_RESULT_SCHEMA, "job": job, "repo": repo, "job_name": "gate",
+            "sha": head, "tree": {"before": before, "after": after}, "config": config, "env": env,
+            "exit_code": code, "last_line": last, "verdict": verdict, "started": started,
+            "ended": ended, "output": GATE_OUTPUT, "output_sha256": hashlib.sha256(data).hexdigest(),
+        }
+        bad = gate_record_problems(record, runner.GATE_RESULT_FIELDS)
+        if bad or verdict not in runner.GATE_RESULT_VERDICTS:
+            raise Broken(f"ERROR the record does not match schema {runner.GATE_RESULT_SCHEMA}: "
+                         f"{', '.join(bad) or verdict}")
+        path = pathlib.Path(out) / GATE_RECORD
+        write_atomic(path, json.dumps(record, ensure_ascii=False, indent=2) + "\n")
+        print(f"GATE-RUN {verdict} exit={code} sha={head} job={job} record={show_path(path)}")
+        print(last)
+        return 0 if verdict == "PASS" else 4
+    finally:
+        gate_restore_signals(old)
+
+
+COMMANDS = {
+    "usage": cmd_usage, "cut-check": cmd_cut_check, "profile-set": cmd_profile_set,
+    "root": cmd_root, "profile": cmd_profile, "task-new": cmd_task_new,
+    "task-active": cmd_task_active, "task-set": cmd_task_set, "task-close": cmd_task_close,
+    "item": cmd_item, "bump": cmd_bump, "get": cmd_get, "set": cmd_set, "show": cmd_show,
+    "lane-env": cmd_lane_env, "lock": cmd_lock, "chunk": cmd_chunk,
+    "verify-pr": cmd_verify_pr, "stall-check": cmd_stall_check, "line": cmd_line,
+    "book": cmd_book, "required-checks": cmd_required_checks, "gate-run": cmd_gate_run,
+}
+
+
+def main(argv):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except (AttributeError, OSError):
+        pass
+    if len(argv) >= 2 and argv[1] == "hub":
+        return cmd_hub(list(argv[2:]))
+    if len(argv) < 2 or argv[1] not in COMMANDS:
+        print(__doc__)
+        return 2
+    try:
+        rc = COMMANDS[argv[1]](list(argv[2:]))
+        return rc if type(rc) is int else 0
+    except Usage as e:
+        print(f"USAGE {e}")
+        return 2
+    except NotFound as e:
+        print(str(e))
+        return 3
+    except Refused as e:
+        print(str(e))
+        return 4
+    except Broken as e:
+        print(str(e))
+        return 1
+    except OSError as e:
+        print(f"ERROR {type(e).__name__}: {e}")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

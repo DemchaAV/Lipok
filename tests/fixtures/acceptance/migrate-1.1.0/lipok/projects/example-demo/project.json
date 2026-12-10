@@ -1,0 +1,2 @@
+{"repo":"example/demo","main_checkout":"@ROOT@/checkout","base_branch":"main","gate":"bash gate.sh <out>",
+ "quiet_window_min":30,"author":{"name":"n","email":"e@x"},"progress_window_h":2,"max_attempts":3}
