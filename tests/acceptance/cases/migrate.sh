@@ -111,7 +111,10 @@ XFAIL_CHECKS="shared-pr-book-merges-3.1 shared-pr-chunk-done-merges-3 shared-pr-
 R16="$TA/chunks/K3/reports/layout.md"
 sed -i "s#^GATE: none#GATE: $GATE#" "$R16"
 t verify-16 0 "VERIFY OK 16 abc1234" -- manager_verify example/demo "$TA" 1 16 "$R16"
-t book-16 0 "BOOKED 16 fedcba9" -- manager_book example/demo "$TA" 1 16
+BOOK16=$(manager_book example/demo "$TA" 1 16 2>&1); rc=$?
+eq book-16 "0 1" "$rc $(printf '%s' "$BOOK16" | grep -c 'BOOKED 16 fedcba9')"
+# the gap as it shows today; the fix turns this check over together with the XFAILs
+eq shared-pr-gap-today "1" "$(printf '%s' "$BOOK16" | grep -c 'STATE item.merged: PR #16 is no item of the plan')"
 eq shared-pr-book-merges-3.1 "merged" "$(H item "$TA/plan.json" 3.1)"
 worker_set "$TA" K3 status=MERGED >/dev/null
 t chunk-done-3 0 "LINE CHUNK_DONE" -- manager_line "$TA" 1 CHUNK_DONE t1/L1/K3
@@ -148,9 +151,9 @@ t v-chunk 0 "CHUNK-KEY t1/L1/K5" -- V chunk "$TB/lanes/1/state.md" --chunk K5
 t v-item 0 "KEY t1/L1/K5/notes#1" -- V item "$TB/chunks/K5/lane-state.md" --chunk K5 --slug notes --item "notes - 5. Release notes"
 t v-stall 0 "STALL OK" -- V stall-check "$TB/lanes/2/state.md" --repo example/demo
 t v-task-set 0 "SET manager" -- V task-set --repo example/demo manager=local_mgr2
-eq v-log-unwritten "$LOG0" "$(cksum < "$EB") $(cksum < "$TB/plan.json")"
-t v-current-reads 0 "PLAN t1 all items=13 merged=7 ready=2 " -- LB plan show --repo example/demo
 t v-task-close 0 "CLOSED t1" -- V task-close --repo example/demo
+eq v-log-unwritten "$LOG0" "$(cksum < "$EB") $(cksum < "$TB/plan.json")"
+t v-current-reads 0 "PLAN t1 all items=13 merged=7 ready=2 " -- LB plan show --repo example/demo --task t1   # closed by 1.1.0, still read
 # ... and on copy A, whose lane states the current scripts rewrote (bump, book, CHUNK_DONE)
 VA() { python -I "$V110" "$@"; }
 LOGA="$(cksum < "$TA/events.jsonl") $(cksum < "$TA/plan.json")"
