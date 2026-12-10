@@ -115,6 +115,11 @@ on its first touch. Design: [docs/architecture.md](docs/architecture.md); the lo
   `RECLAIMED <id> pid=<pid>` before `CLOSED`, each recorded once in the task log as the history
   event `watch.stopped`; a failure one `STATE watch:` line); a watcher whose task is closed ends
   on its next poll with `WATCH END closed`.
+- A `hub run` still waiting for admission keeps its lane from being reported quiet: its hub queue
+  entry now carries `output` (the job's output path, as the ledger entry has it once admitted),
+  and the watcher counts an entry whose `output` lies in the lane's chunk folder while the hub
+  itself would keep it (`lipok_hub.waiter_kept`: owner alive, or not provably dead with a
+  heartbeat within 300 s). An entry without the field is read as before and ties no lane.
 - `tests/bench/`: the watcher against the 1.1.0 watches on 10 projects × 5 lanes with a fake `gh`.
   Over 5 steady minutes the watcher with the workers' `wait-pr.sh` up to READY peaked at 948 MB
   RSS against 3286 MB, used 36 s of CPU against 219 s, and woke the Manager 0 times against 20

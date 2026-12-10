@@ -17,6 +17,10 @@ record shapes watch-session.sh reads (type, isApiErrorMessage, message.content).
   local.py big <file> <MiB>                         a transcript of that many MiB of ordinary
                                                     records, generated (never committed)
   local.py ledger <home> <job> <pid> <start> <output>   a hub ledger entry of a running job
+  local.py queued <home> <job> <pid> <start> <output | -> [<space | -> [<heartbeat age s>]]
+                                                    a hub queue entry of a job waiting for
+                                                    admission (- : no output key, as written
+                                                    before the field; this machine's pid space)
   local.py lock <home> <res> <holder> <pid> <start>     a lock taken by lock run (holder, meta.json)
   local.py ticket <home> <res> <holder> <pid> <start>   a lock run's ticket in the lock's queue
                                                     (locks/.queue/<res>/<ns-time>-<pid>), waiting
@@ -140,6 +144,18 @@ def main(a):
             "pid_start": None, "started": now, "heartbeat": now, "output": output,
             "output_size": 0, "cpu_s": 0.0, "admitted": True, "pid_space": space(), "locks": [],
             "priority": 0, "enqueued": now}, indent=2), encoding="utf-8")
+    elif cmd == "queued":
+        home, job, pid, start, output = a[1:6]
+        sp = a[6] if len(a) > 6 and a[6] != "-" else space()
+        hb = stamp(time.time() - float(a[7])) if len(a) > 7 else stamp()
+        d = pathlib.Path(home, "hub", "queue")
+        d.mkdir(parents=True, exist_ok=True)
+        rec = {"schema": 1, "job": job, "repo": "o/r", "job_name": "build", "class": "build",
+               "priority": None, "enqueued": stamp(), "vector": {}, "reason": "cpu 2/2 reserved",
+               "pid": int(pid), "pid_start": int(start), "pid_space": sp, "heartbeat": hb}
+        if output != "-":
+            rec["output"] = output
+        (d / f"{job}.json").write_text(json.dumps(rec, indent=2), encoding="utf-8")
     elif cmd == "lock":
         home, res, holder, pid, start = a[1:6]
         d = pathlib.Path(home, "locks", res)
