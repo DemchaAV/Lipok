@@ -578,6 +578,62 @@ OVF=0; for p in $PIDS; do wait $p || OVF=$((OVF+1)); done
 ok lockrun-overlap-all-ran test "$OVF" = 0
 ok lockrun-overlap-freed test -z "$(ls "$LOCKS" | grep -xE 'a|b|c')"
 ok lockrun-overlap-queues-empty test "$(find "$LOCKS/.queue/a" "$LOCKS/.queue/b" "$LOCKS/.queue/c" -type f | wc -l | tr -d ' ')" = 0
+# another run's release removes holder between a reader's look and its read: no holder, the wait
+# goes on. The release is made to land exactly there: the n-th read of holder first removes the
+# lock (remove_lock, as a release does), then reads. "half": the release stops after holder and
+# meta.json, and the folder goes at the next read: a lock released half-way is no lock acquire lock.
+cat > "$LR/holder-race.py" <<'P'
+import importlib.util, io, json, os, pathlib, shutil, sys
+sys.dont_write_bytecode = True
+lipok, case = sys.argv[1], sys.argv[2]
+spec = importlib.util.spec_from_file_location("lipok_hr", lipok); L = importlib.util.module_from_spec(spec); spec.loader.exec_module(L)
+real, fired = pathlib.Path.read_text, []
+def race(d, nth, half=False):
+    key, seen = os.path.normcase(os.path.abspath(str(d / "holder"))), [0]
+    def read_text(self, *a, **k):
+        if os.path.normcase(os.path.abspath(str(self))) == key:
+            seen[0] += 1
+            if seen[0] == nth and half:
+                fired.append(nth); (d / "holder").unlink(); (d / "meta.json").unlink()
+            elif seen[0] == nth + 1 and half:
+                fired.append(nth + 1); L.remove_lock(d)
+            elif seen[0] == nth:
+                fired.append(nth); L.remove_lock(d)
+        return real(self, *a, **k)
+    pathlib.Path.read_text = read_text
+def lock(d, meta):
+    d.mkdir(parents=True)
+    if meta:   # a live lock run's lock: its owner is this process, so it is never reclaimed
+        L.write_atomic(d / "meta.json", json.dumps(dict(L.me_record("o/r:t9/L1/K1/other#1"), since=L.now())) + "\n")
+    L.write_atomic(d / "holder", "o/r:t9/L1/K1/other#1 since 2026-01-01T00:00:00Z\n")
+if case == "readers":
+    d = L.HOME / "locks" / "hr-read"; lock(d, False); race(d, 1)
+    a = L.read_holder(d)
+    lock(d, False); race(d, 1)
+    b = L.acquired_holder(d)
+    print("READERS OK" if (a, b, fired) == ("? (no holder file)", None, [1, 1]) else ("READERS BAD", a, b, fired))
+else:   # lockrun <nth> <file> [half]: the n-th read of holder in a waiting lock run meets the release
+    nth = int(sys.argv[3]); got = pathlib.Path(sys.argv[4]); half = sys.argv[5:] == ["half"]
+    d = L.HOME / "locks" / f"hr-run{nth}{'-half' if half else ''}"
+    lock(d, True); race(d, nth, half)
+    err, sys.stderr = sys.stderr, io.StringIO()
+    try:
+        rc = L.main(["lipok.py", "lock", "run", d.name, "--holder", "t1/L1/K1/hr#1", "--repo", "o/r", "--poll-s", "0.2",
+                     "--wait-min", "0.5", "--", sys.executable, "-c", "import sys; open(sys.argv[1], 'w').write('got')", str(got)])
+    finally:
+        said, sys.stderr = sys.stderr.getvalue(), err
+        gone = not d.exists()
+        shutil.rmtree(d, ignore_errors=True)   # a failed case leaves no lock for the cases after it
+    want = f"WAITING {d.name} held by ? (no holder file)" if nth > 1 else f"LOCKED {d.name}"
+    waits = [l for l in said.splitlines() if l.startswith("WAITING ")]
+    ok = (rc == 0 and fired == ([nth, nth + 1] if half else [nth]) and got.exists() and want in said
+          and waits == ([want] if nth > 1 else []) and gone)
+    print(f"LOCKRUN OK {nth}{' half' if half else ''}" if ok else ("LOCKRUN BAD", rc, fired, got.exists(), said))
+P
+t lock-holder-vanish-readers 0 "READERS OK" -- python -I "$LR/holder-race.py" "$PY" readers
+t lock-holder-vanish-before-take 0 "LOCKRUN OK 1" -- python -I "$LR/holder-race.py" "$PY" lockrun 1 "$LR/hr-got1"
+t lock-holder-vanish-while-waiting 0 "LOCKRUN OK 3" -- python -I "$LR/holder-race.py" "$PY" lockrun 3 "$LR/hr-got3"
+t lock-holder-vanish-half-released 0 "LOCKRUN OK 3 half" -- python -I "$LR/holder-race.py" "$PY" lockrun 3 "$LR/hr-got3h" half
 # a stop signal (SIGTERM on POSIX, Ctrl-Break on Windows) stops the command and releases the lock
 cat > "$LR/stop.py" <<'P'
 import os, signal, subprocess, sys, time
@@ -1742,6 +1798,186 @@ for f in glob.glob(os.path.join(sys.argv[2], '**', 'gate-result.json'), recursiv
     if r is None or r['event'] != want or r['verdict'] != g['verdict'] or r['sha'] != g['sha']:
         bad.append((f, g['verdict'], r and r['event']))
 print('GATE EVENTS OK' if n >= 5 and not bad and {'gate.passed', 'gate.failed'} <= {r['event'] for r in ev.values()} else (n, bad))" "$TD/events.jsonl" "$GR"
+
+# --- sessions: lipok.py registers the Manager (task-set manager=) and each lane's worker (set
+# worker= / worker-dir=, or its next line), marks a sign of life on every line it stamps, and ends
+# the task's sessions at task-close; DECISION, BLOCKED and ANSWERED lines record the item's wait.
+SS="$T/home/ss"; rm -rf "$SS"; mkdir -p "$SS/home/projects/o-r" "$SS/home/projects/o-q" "$SS/plans" "$SS/mgr dir"
+cp "$LIPOK_HOME/projects/o-r/project.json" "$SS/home/projects/o-r/"
+SB() { LIPOK_HOME="$SS/home" $A "$@"; }
+sberr() { LIPOK_HOME="$SS/home" $A "$@" 2>&1 >/dev/null | tr -d '\r'; }
+sblines() { local e; e=$(sberr "$@"); printf '%s:%s\n' "$(printf '%s' "$e" | grep -c .)" "$e"; }
+# sj <id> <field>: a field of the session's file ("-" when there is no file)
+sj() { python -I -c "import json,os,sys; p=sys.argv[1]; print(json.load(open(p))[sys.argv[2]] if os.path.isfile(p) else '-')" "$SS/home/sessions/$1.json" "$2" | tr -d '\r'; }
+# sjf <id> <field>...: those fields of its file, on one line; sended <id>...: "set" or None for each one's ended
+sjf() { python -I -c "import json,sys; r=json.load(open(sys.argv[1])); print(*[r[k] for k in sys.argv[2:]])" "$SS/home/sessions/$1.json" "${@:2}" | tr -d '\r'; }
+sended() { python -I -c "import json,os,sys; print(*[('set' if json.load(open(os.path.join(sys.argv[1], i + '.json')))['ended'] else None) for i in sys.argv[2:]])" "$SS/home/sessions" "$@" | tr -d '\r'; }
+# sold <id>: its last_seen put back two hours, as after a silence
+sold() { python -I -c "import json,sys; p=sys.argv[1]; r=json.load(open(p)); r['last_seen']='2020-01-01T00:00:00Z'; open(p,'w').write(json.dumps(r)+'\n')" "$SS/home/sessions/$1.json"; }
+# indir <folder> <cmd...>: the command run from that folder
+indir() { ( cd "$1" && shift && "$@" ); }
+# SSB: lipok.py beside an engine that marks its load and raises (lazy loading)
+mkdir -p "$SS/stub"; cp "$PY" "$SS/stub/lipok.py"
+printf 'import os\nopen(os.environ["SS_MARK"], "a").write("loaded\\n")\nraise RuntimeError("engine broken")\n' > "$SS/stub/lipok_state.py"
+SSB() { SS_MARK="$SS/mark" LIPOK_HOME="$SS/home" python -I "$SS/stub/lipok.py" "$@"; }
+printf '# P\n## Progress\n- [ ] 1. Parser\n- [ ] 2. Renderer\n' > "$SS/plans/PLAN.md"
+SB task-new --repo o/r --title Ss --plan "$SS/plans/PLAN.md" >/dev/null 2>&1
+SST="$SS/home/projects/o-r/tasks/t1"; SEV="$SST/events.jsonl"; SL1="$SST/lanes/1/state.md"
+# task-set manager=<id>: the Manager's session, its folder the one task-set ran in
+t ss-manager 0 "0:" -- indir "$SS/mgr dir" sblines task-set --repo o/r manager=mgr-1
+t ss-manager-file 0 "manager o/r t1 None" -- sjf mgr-1 role project task lane
+t ss-manager-folder 0 "OK" -- python -I -c "import json,os,sys; f=json.load(open(sys.argv[1]))['folder']; print('OK' if os.path.samefile(f, sys.argv[2]) and '\\\\' not in f else f)" "$SS/home/sessions/mgr-1.json" "$SS/mgr dir"
+t ss-manager-ev 0 "1" -- Q "$SEV" session.registered sid=mgr-1 role=manager key=session:mgr-1:registered
+# set again (the same session takes the task over again): a sign of life, no second event
+t ss-manager-again 0 "0:" -- sblines task-set --repo o/r manager=mgr-1
+t ss-manager-once 0 "1" -- Q "$SEV" session.registered sid=mgr-1
+# other keys, and manager=none, register nothing
+t ss-manager-none 0 "SET manager,title" -- SB task-set --repo o/r manager=none title=Ss
+t ss-manager-none-file 0 "-" -- sj none id
+SB task-set --repo o/r manager=mgr-1 >/dev/null 2>&1
+# set worker=<id>: registered once the lane state also names its folder (the LANE line's)
+t ss-worker-nodir 0 "0:" -- sblines set "$SL1" worker=wk-1
+t ss-worker-nodir-file 0 "-" -- sj wk-1 id
+t ss-worker-nodir-line 0 "0:" -- sblines line "$SL1" LANE
+t ss-worker-nodir-still 0 "-" -- sj wk-1 id
+t ss-worker-dir 0 "0:" -- sblines set "$SL1" worker-dir=C--x--wt-1
+t ss-worker-file 0 "worker o/r t1 1 C--x--wt-1" -- sjf wk-1 role project task lane folder
+t ss-worker-ev 0 "1" -- Q "$SEV" session.registered sid=wk-1 role=worker lane=1 key=session:wk-1:registered
+# both set at once (a replaced worker) registers at that set
+SL2="$SST/lanes/2/state.md"
+SB task-set --repo o/r lanes=2 >/dev/null
+mkdir -p "$SST/lanes/2"; cp "$SL1" "$SL2"; SB set "$SL2" lane=2 worker=none worker-dir=none >/dev/null
+t ss-worker-pair 0 "0:" -- sblines set "$SL2" worker=wk-2 worker-dir=C--x--wt-2 branch-name=b2
+t ss-worker-pair-ev 0 "1" -- Q "$SEV" session.registered sid=wk-2 lane=2
+# a lane state that names its worker without this version's set (written before it): its next
+# line registers it; LANE included
+python -I -c "import sys; p=sys.argv[1]; s=open(p).read().replace('worker: wk-2', 'worker: wk-3').replace('worker-dir: C--x--wt-2', 'worker-dir: C--x--wt-3'); open(p,'w').write(s)" "$SL2"
+t ss-line-register 0 "LINE LANE" -- SB line "$SL2" LANE 2
+t ss-line-register-ev 0 "1" -- Q "$SEV" session.registered sid=wk-3 lane=2 key=session:wk-3:registered
+t ss-line-register-dir 0 "C--x--wt-3" -- sj wk-3 folder
+# every line stamped: session_seen. After an hour of silence one session.seen; within the hour
+# none, and last_seen is still written
+sold wk-1
+t ss-seen 0 "0:" -- sblines line "$SL1" PLAN
+t ss-seen-ev 0 "1" -- Q "$SEV" session.seen sid=wk-1 key=session:wk-1:seen:2020-01-01T00:00:00Z
+t ss-seen-stamp 0 "" -- test "$(sj wk-1 last_seen)" != 2020-01-01T00:00:00Z
+t ss-seen-hour 0 "LINE PLAN" -- SB line "$SL1" PLAN
+t ss-seen-once 0 "1" -- Q "$SEV" session.seen sid=wk-1
+# the Manager runs every line it stamps: a sign of its life too
+sold mgr-1
+t ss-mgr-seen 0 "0:" -- sblines line "$SL1" ALIVE
+t ss-mgr-seen-ev 0 "1" -- Q "$SEV" session.seen sid=mgr-1 key=session:mgr-1:seen:2020-01-01T00:00:00Z
+# a late line is recorded nowhere: no sign of life either
+SB chunk "$SL1" --chunk K1 >/dev/null 2>&1
+sold wk-1; sold mgr-1
+t ss-late 4 "LATE PLAN t1/L1/K9" -- SB line "$SL1" PLAN t1/L1/K9
+t ss-late-mgr 0 "2020-01-01T00:00:00Z" -- sj mgr-1 last_seen
+t ss-late-stamp 0 "2020-01-01T00:00:00Z" -- sj wk-1 last_seen
+t ss-late-ev 0 "1" -- Q "$SEV" session.seen sid=wk-1
+# ANSWERED is the Manager's own mark: no sign of the worker's life
+t ss-answered-quiet 0 "ANSWERED (no decision wait open)" -- SB line "$SL1" ANSWERED
+t ss-answered-mgr 0 "" -- test "$(sj mgr-1 last_seen)" != 2020-01-01T00:00:00Z
+t ss-answered-stamp 0 "2020-01-01T00:00:00Z" -- sj wk-1 last_seen
+t ss-answered-ev 0 "1" -- Q "$SEV" session.seen sid=wk-1
+# DECISION from the plan stage (a chunk key): the brief's items, handed out first when the brief
+# came after `chunk` (with item's keys), wait on the decision; sent again, nothing is recorded twice
+printf 'CHUNK: t1/L1/K1\nITEMS:\n- [ ] 1. Parser\nAREA: x\n' > "$SST/chunks/K1/brief.md"
+t ss-decision-chunk 0 "0:" -- sblines line "$SL1" DECISION t1/L1/K1
+t ss-decision-chunk-out 0 "1" -- Q "$SEV" item.handed_out id=1 chunk=K1 lane=1 key=chunk:t1/L1/K1:1
+t ss-decision-chunk-ev 0 "1" -- Q "$SEV" item.decision id=1 key=decision:t1/L1/K1:1#1
+t ss-decision-chunk-again 0 "0:" -- sblines line "$SL1" DECISION t1/L1/K1
+t ss-decision-chunk-once 0 "1" -- Q "$SEV" item.decision
+t ss-decision-chunk-other 0 "0" -- Q "$SEV" item.decision id=2
+# ANSWERED: an item nobody started since its hand-out is handed out again (the engine's answer)
+t ss-answered 0 "ANSWERED after" -- SB line "$SL1" ANSWERED
+t ss-answered-out 0 "1" -- Q "$SEV" item.handed_out id=1 chunk=K1 lane=1 key=answered:1#1
+t ss-answered-again 0 "0:" -- sblines line "$SL1" ANSWERED
+t ss-answered-again-ev 0 "2" -- Q "$SEV" item.handed_out id=1
+t ss-answered-once 0 "0" -- Q "$SEV" item.answered
+# BLOCKED with an item key: the lane item's sub-item is blocked; ANSWERED answers it (it was started)
+SB item "$SST/chunks/K1/lane-state.md" --chunk K1 --slug parser --item "parser — 1. Parser" >/dev/null 2>&1
+t ss-blocked 0 "LINE BLOCKED" -- SB line "$SL1" BLOCKED t1/L1/K1/parser#1
+t ss-blocked-ev 0 "1" -- Q "$SEV" item.blocked id=1.1 key=blocked:t1/L1/K1/parser#1:1.1#1
+t ss-blocked-again 0 "0:" -- sblines line "$SL1" BLOCKED t1/L1/K1/parser#1
+t ss-blocked-once 0 "1" -- Q "$SEV" item.blocked
+t ss-blocked-answered 0 "ANSWERED after" -- SB line "$SL1" ANSWERED
+t ss-blocked-answered-ev 0 "1" -- Q "$SEV" item.answered id=1.1 key=answered:1.1#1
+# a second question on the same attempt, after the answer: the next n of its key
+t ss-blocked-second 0 "0:" -- sblines line "$SL1" BLOCKED t1/L1/K1/parser#1
+t ss-blocked-second-ev 0 "1" -- Q "$SEV" item.blocked id=1.1 key=blocked:t1/L1/K1/parser#1:1.1#2
+t ss-decision-item 0 "0:" -- sblines line "$SL1" DECISION t1/L1/K1/parser#1
+t ss-decision-item-ev 0 "1" -- Q "$SEV" item.decision id=1.1 key=decision:t1/L1/K1/parser#1:1.1#1
+SB line "$SL1" ANSWERED >/dev/null 2>&1
+t ss-answered-second 0 "1" -- Q "$SEV" item.answered id=1.1 key=answered:1.1#2
+t ss-plan-working 0 "1.1:working" -- python -I -c "import json,sys; st={i['id']: i['status'] for i in json.load(open(sys.argv[1]))['items']}; print('1.1:%s' % st.get('1.1'))" "$SST/plan.json"
+# BLOCKED after READY: the answer leaves the item working, whatever happens to the PR next; when
+# the PR stays READY, verify-pr on the same head makes it ready again under the next key, and a
+# verify-pr while it is ready records nothing twice
+ssst() { python -I -c "import json,sys; st={i['id']: i['status'] for i in json.load(open(sys.argv[1]))['items']}; print('1.1:%s' % st.get('1.1'))" "$SST/plan.json" | tr -d '\r'; }
+mkdir -p "$SST/chunks/K1/reports"; SSR="$SST/chunks/K1/reports/parser.md"
+printf 'STATUS: REVIEWED\nHEAD: abc1234\nTESTS: run 3, failed 0\nSABOTAGES: caught 1 of 1\nREVIEW: rounds 1, open majors 0\nBOTS: answered 0 of 0\nGATE: %s\n---\nu\n---\nPLAN-NOTE: n\n' "$G" > "$SSR"
+ssvp() { env FAKE_GH_CASE=good LIPOK_HOME="$SS/home" $A verify-pr 7 --repo o/r --report "$SSR" --lane "$SL1"; }
+t ss-ready-vp 0 "VERIFY OK 7 abc1234" -- ssvp
+t ss-ready-vp-ev 0 "1" -- Q "$SEV" item.ready id=1.1 pr=7 key=ready:7:abc1234def5678
+t ss-ready-blocked 0 "0:" -- sblines line "$SL1" BLOCKED t1/L1/K1/parser#1
+t ss-ready-answered 0 "0:" -- sblines line "$SL1" ANSWERED
+t ss-ready-working 0 "1.1:working" -- ssst
+t ss-ready-answer-once 0 "1" -- Q "$SEV" item.ready id=1.1
+t ss-ready-vp-again 0 "VERIFY OK 7 abc1234" -- ssvp
+t ss-ready-again-ev 0 "1" -- Q "$SEV" item.ready id=1.1 pr=7 key=ready:7:abc1234def5678#2
+t ss-ready-again 0 "1.1:ready" -- ssst
+t ss-ready-vp-third 0 "VERIFY OK 7 abc1234" -- ssvp
+t ss-ready-once 0 "2" -- Q "$SEV" item.ready id=1.1
+# a late DECISION records no wait
+t ss-decision-late 4 "LATE DECISION" -- SB line "$SL1" DECISION t1/L1/K1/parser#7
+t ss-decision-late-ev 0 "1" -- Q "$SEV" item.decision id=1.1
+# engine refusals are one STATE line each; the command's result and exit code stand
+t ss-refused-role 0 "1:STATE session.registered: session conflict:" -- sblines task-set --repo o/r manager=wk-1
+t ss-refused-role-out 0 "SET manager in" -- SB task-set --repo o/r manager=wk-1
+t ss-refused-id 0 "1:STATE session.registered: bad session id:" -- sblines task-set --repo o/r manager=bad.
+t ss-refused-worker 0 "SET worker=mgr-1" -- SB set "$SL2" worker=mgr-1
+t ss-refused-worker-line 0 "1:STATE session.registered: session conflict:" -- sblines set "$SL2" worker=mgr-1
+SB task-set --repo o/r manager=mgr-1 >/dev/null 2>&1
+SB set "$SL2" worker=wk-3 >/dev/null 2>&1
+# a session of another project's task is not this task's
+SB task-new --repo o/q --title Other >/dev/null 2>&1
+SB task-set --repo o/q manager=mgr-q >/dev/null 2>&1
+# task-close: session.ended for every session of the task; one the engine refuses (a file written by
+# hand, its id no session id) is its own STATE line and the others are still ended; closed again,
+# nothing twice
+printf '{"schema": 1, "id": "hand made", "role": "worker", "project": "o/r", "task": "t1", "lane": "1", "folder": "f", "registered": "2026-01-01T00:00:00Z", "last_seen": "2026-01-01T00:00:00Z", "ended": null}\n' > "$SS/home/sessions/hand made.json"
+t ss-close 0 "1:STATE session.ended: bad session id:" -- sblines task-close --repo o/r
+t ss-close-ev 0 "4" -- Q "$SEV" session.ended
+t ss-close-mgr 0 "1" -- Q "$SEV" session.ended sid=mgr-1 key=session:mgr-1:ended
+t ss-close-wk 0 "1" -- Q "$SEV" session.ended sid=wk-3 key=session:wk-3:ended
+t ss-close-files 0 "set set set None" -- sended mgr-1 wk-1 wk-3 mgr-q
+t ss-close-wk2 0 "1" -- Q "$SEV" session.ended sid=wk-2
+rm -f "$SS/home/sessions/hand made.json"; echo t1 > "$SS/home/projects/o-r/active"
+t ss-close-again 0 "0:" -- sblines task-close --repo o/r
+t ss-close-once 0 "4" -- Q "$SEV" session.ended
+t ss-no-dup-keys 0 "0" -- Q "$SEV" dupkeys
+# a task of Lipok 1.1.0 (no events.jsonl, no plan.json) is migrated once, on the first line of its worker
+SB task-new --repo o/r --title Old --plan "$SS/plans/PLAN.md" >/dev/null 2>&1
+SSO="$SS/home/projects/o-r/tasks/t2"; SLO="$SSO/lanes/1/state.md"
+SB chunk "$SLO" --chunk K1 >/dev/null 2>&1
+rm -f "$SSO/events.jsonl" "$SSO/plan.json"
+# lazy: a line on a lane whose worker has neither a folder nor a session file, in a task whose
+# Manager has no session file or one that ended, and a set of any other key, never load
+# lipok_state.py; a line on a lane with a worker does
+ssmgr() { python -I -c "import json,sys; p=sys.argv[1]; d=json.load(open(p)); d['manager']=sys.argv[2]; open(p,'w').write(json.dumps(d))" "$SSO/task.json" "$1"; }
+rm -f "$SS/mark"
+ssmgr ghost; SSB line "$SLO" ALIVE >/dev/null 2>&1; SSB set "$SLO" pending=x >/dev/null 2>&1; SSB set "$SL1" pending=x >/dev/null 2>&1
+ssmgr mgr-1; SSB line "$SLO" ALIVE >/dev/null 2>&1
+SSB set "$SLO" worker=wk-nodir >/dev/null 2>&1; SSB line "$SLO" ALIVE >/dev/null 2>&1; SSB set "$SLO" worker=none >/dev/null 2>&1
+t ss-lazy 1 "" -- test -e "$SS/mark"
+SSB line "$SL1" ALIVE >/dev/null 2>&1
+t ss-lazy-worker 0 "loaded" -- cat "$SS/mark"
+python -I -c "import sys; p=sys.argv[1]; s=open(p).read().replace('worker: none', 'worker: wk-old').replace('worker-dir: none', 'worker-dir: C--old'); open(p,'w').write(s)" "$SLO"
+t ss-migrate-once 0 "1:STATE migrated: t2 from its Lipok 1.1.0 files" -- sblines line "$SLO" PLAN t2/L1/K1
+t ss-migrate-registered 0 "1" -- Q "$SSO/events.jsonl" session.registered sid=wk-old
+t ss-migrate-order 0 "1" -- python -I -c "import json,sys; n=[json.loads(l)['event'] for l in open(sys.argv[1])]; print(int(n.index('plan.imported') < n.index('session.registered')))" "$SSO/events.jsonl"
+t ss-migrate-not-again 0 "0:" -- sblines line "$SLO" PLAN t2/L1/K1
+t ss-migrate-ev 0 "1" -- Q "$SSO/events.jsonl" plan.imported key=migrate:plan.imported:t2
 
 # the reset list names every path this script creates in the test dir, so a rerun starts clean
 # (paths are always written "$T/<literal name>", never "$T/$var")
