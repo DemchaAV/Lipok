@@ -37,8 +37,8 @@ On the user's turn only (`lane.md`, "Start the worker"). For each lane `N` of
 2. Start the worker (`lane.md`, "Start the worker").
 3. On its line `LANE <N> <folder>`, hand out its first chunk (`lane.md`).
 
-Then, once for the task, arm its watcher (`lane.md`, "Supervision") with this session's local id
-as `--session`; it reads a lane's transcript once `worker-dir` is set.
+Then arm the task's watcher (`lane.md`, "Supervision") with this session's local id as
+`--session`; it reads a lane's transcript once `worker-dir` is set.
 
 ## Decisions
 
@@ -94,9 +94,10 @@ Read the state and answer in a few lines, one per lane, then what waits on the u
   2. `list_sessions` (linked): is each lane's worker still there? A missing one is replaced now —
      this is the user's turn (`lane.md`, "Replace a worker").
   3. For each lane with `pr-status: READY`: `gh pr view` — merged → "When a PR is merged";
-     closed → ask; open → `verify-pr` again.
-  4. A lane whose `stall-watch` is not `none` still names an older per-lane watch: `TaskStop` it
-     and the one `worker-watch` names (an id already gone is fine), and set both to `none`. Then arm the watcher (`lane.md`, "Supervision"; `--resume`: a batch it printed and you never
+     closed → ask; open → `verify-pr` again, unless its `chunk-status` is `BLOCKED` or `DECISION`
+     (the answer decides).
+  4. A lane whose `stall-watch` or `worker-watch` is not `none` still names an older watch:
+     `TaskStop` it (an id already gone is fine) and set both to `none`. Then arm the watcher (`lane.md`, "Supervision"; `--resume`: a batch it printed and you never
      acknowledged comes again). For each lane whose chunk is not `DONE`/`DROPPED`: send
      `RESUME <key>` with a note "restart: re-arm your PR watch if your item waits on CI before READY, check the PR against GitHub, continue from lane-state". `pending` names a timer that is gone → act as on its exit.
   5. `lipok.py lock show`. `lock run`'s self-reclaim on proof of death wins: `lock break
@@ -105,12 +106,11 @@ Read the state and answer in a few lines, one per lane, then what waits on the u
      lock that `lock show` marks `alive` or `unknown` is left alone; a `STALE` one is left to
      reclaim itself (the next `lock run` or `lock acquire` on it removes it).
   6. `set paused=no`. Every step is safe to repeat (`booked`, `last-line`).
-- **"stop task"** — what "pause" does, and `STOP <key>` to every worker; `lane_teardown` for
+- **"stop task"** — what "pause" does except stopping the watcher, and `STOP <key>` to every worker; `lane_teardown` for
   each lane if the profile has it; write `<task>/final.md` (what was merged, what is open,
   decisions, and the three metrics: time from deployment to the last merge, PRs merged, time lanes
   waited on merges or decisions — each lane's `merge-wait-min` and `decision-wait-min`, summed;
   and the token split: `$A usage <task> --manager "$PWD"` — paste its lines as they are);
-  stop the watcher (`lane.md`, "Stopping the watcher");
   `lipok.py task-close`; offer to archive the lane sessions. The task's end after its last
   `CHUNK_DONE` is the same, without the `STOP` lines.
   Archive only on the user's yes. Open PRs stay as they are.
@@ -138,4 +138,4 @@ at the next cut.
 | A dead worker holds a lock | `lock run`'s self-reclaim on proof of death wins. A lock with no meta.json (taken by `lock acquire`) whose worker is not running: `lipok.py lock break <resource> --by manager` (logged in `~/.lipok/locks/broken.log`). A lock that `lock show` marks `alive` or `unknown`: left alone; a `STALE` one: left to reclaim itself |
 | PR closed without merge | before READY the worker reports `BLOCKED`; after READY the watcher's `pr<N>:CLOSED` (`lane.md`, "Supervision"); ask: reopen, redo, drop |
 | Base branch red after a merge | hand out nothing new; tell the user with the failing run; a fix is a new item after their yes |
-| This Manager session lost | the user types `/lipok-task` in a new session, which takes the task over (`lipok-task`, step 3). The old workers answer to the old Manager's id from their briefs, and a new session can neither clear them nor claim their trust: tell the user, offer to archive the old lane sessions, and — on their yes, on this user turn — replace every lane's worker (`lane.md`, "Replace a worker"). The old Manager's watcher may still run: `$W stop --repo <repo> --task <tid>`, then arm this session's own |
+| This Manager session lost | the user types `/lipok-task` in a new session, which takes the task over (`lipok-task`, step 3). The old workers answer to the old Manager's id from their briefs, and a new session can neither clear them nor claim their trust: tell the user, offer to archive the old lane sessions, and — on their yes, on this user turn — replace every lane's worker (`lane.md`, "Replace a worker"). The old Manager's watcher may still run: arm this session's own (`lane.md`, "Supervision") |
