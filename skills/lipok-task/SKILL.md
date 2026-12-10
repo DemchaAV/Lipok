@@ -45,7 +45,7 @@ works with or without a task. Anything else is a task.
 0. **Another harness or loop running?** If one is still running an item in this project, stop
    before creating anything and wait until that item is merged and the user has stopped it — the
    two would share the machine's resources and the plan.
-1. **The plan.** A path to a plan file: use it as is; it must have a progress checklist: a `## Progress` section of `- [ ]` / `- [x]` lines (the optional `plan-status` skill reads the same format). Free text: draft a plan with acceptance
+1. **The plan.** A path to a plan file: use it as is; it must have a progress checklist: a `## Progress` section of `- [ ]` / `- [x]` lines, which `task-new` imports; its marks are rendered from then on (SKILL.md, "Plan marks"). Free text: draft a plan with acceptance
    criteria and a checklist, in the durable-planning format, show it, and save it only after "yes".
 2. **Is Lipok worth it?** One item, or a day's work: say so and offer to do it here instead.
 3. **The cut** — `references/decomposition.md` of the `lipok` skill, steps 1–9 (read it now): the

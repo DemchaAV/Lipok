@@ -16,7 +16,7 @@ task. Your context may have been compacted; the files have not.
 |---|---|
 | `task.json` (`lipok.py task-set`) | Manager |
 | `lanes/<N>/state.md` (`lipok.py chunk`, `set`) | Manager |
-| the task's plan (`crlf-replace.py` when it has CRLF line ends) | Manager |
+| the task's plan: note lines, never marks (SKILL.md, "Plan marks"); its items through `$A plan add` / `plan set` | Manager |
 | `chunks/<K>/brief.md`, `chunks/<K>/notes/*` | Manager (the worker adds `notes/decision-<n>.md` at the plan stage) |
 | `decisions/DR-NNN.md` | Manager, append only |
 | `reviews/GR-NNN.md` | the chunk reviewer the Manager starts |
@@ -48,7 +48,7 @@ and what each changes), or from your own reading of a plan or a line that needs 
 2. Ask the user here with `AskUserQuestion`, the options, the recommended one first.
 3. **Write the decision before sending it**: `decisions/DR-NNN.md` with the date, the question,
    the key and report, the options, the user's words verbatim, what it changes in the plan. A plan
-   change bumps `plan_version` (`task-set`).
+   change bumps `plan_version` (`task-set`; `plan add` bumps it itself).
 4. The answer picks among options inside the chunk's scope → `DECISION <key> — <DR path>`, the
    user's words quoted in the DR: "<user>: "…"". It changes the scope or the cut → a new chunk
    brief (or a `REDIRECT` with a note naming the DR) and, if other lanes are touched, a `NOTE` to
@@ -82,7 +82,7 @@ Read the state and answer in a few lines, one per lane, then what waits on the u
 - lane `N`: alive / turn running / idle since <time> (`get_session`, the lane-state's `turn`);
   the last line from the worker and its time; chunk, item, attempt; PR and `pr-status`;
 - waiting on the user: READY PRs in queue order, open decisions;
-- the plan's position, if the optional `plan-status` skill is installed (`$(command -v python || command -v python3) ~/.claude/skills/plan-status/plan_status.py <plan>`); otherwise count the plan's `[x]` and `[ ]` lines.
+- the plan's position: the last line of `$A plan show --repo <repo>` (`PLAN <tid> all items=<n> merged=<n> …`).
 
 ## Pause, resume, stop
 

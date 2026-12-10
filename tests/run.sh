@@ -1110,8 +1110,6 @@ ok phrase-manager-reclaim test "$(count '`lock run`'"'"'s self-reclaim on proof 
 ok phrase-manager-acquire-only test "$(count 'no meta.json (taken by `lock acquire`' "$RF/manager.md")" = 2
 ok phrase-manager-stale has 'a `STALE` one is left to reclaim itself' "$RF/manager.md"
 ok phrase-manager-old-break hasnt 'whose worker is not running → `lock break <resource> --by manager`' "$RF/manager.md"
-# the stall reading names gate-run's files
-ok phrase-lane-gate-txt has 'whose output file `<out>/gate.txt` (`<out>` is its `--out` folder, `<work>/<slug>/gate-<pr>/`) grows; its record `gate-result.json` is written beside it' "$RF/lane.md"
 # the profile documents gate-run's fields, and resources go through lock run
 for f in gate_resources gate_timeout_min gate_probes gate_vars gate_cleanup gate_record; do
   ok "phrase-profile-$f" grep -qF "| \`$f\` |" "$RF/project-profile.md"
@@ -1149,6 +1147,80 @@ hub_exit_codes() {
   has '--holder hub/<job id>' "$hub" && has 'go to DIR/<job>.txt with --out' "$hub"
 }
 ok phrase-hub-exit-codes hub_exit_codes
+# the task plan's marks are rendered from plan.json, never set by hand; items and statuses go
+# through plan add / plan set; a note is a line of its own (the renderer keeps a line whose title is its item's)
+SK1="$RF/../SKILL.md"; LP="$RF/../scripts/lipok.py"; WP="$RF/../scripts/lipok_watch.py"
+plan_marks() {
+  has 'Nobody sets them: every command that changes an item'"'"'s status renders them from plan.json, `$A plan render --repo <repo>` on demand' "$SK1" &&
+  has 'A new item goes through `plan add`, a status no command sets through `plan set`' "$SK1" &&
+  has 'is a line of its own under it, with no checkbox' "$SK1" &&
+  has 'A brief'"'"'s item turns `[x]` at `CHUNK_DONE`' "$SK1" &&
+  has 'chunk, item, bump, verify-pr --lane, book, line DECISION|BLOCKED|ANSWERED|CHUNK_DONE, plan add, plan set' "$LP" &&
+  has 'a line whose title is no longer its item'"'"'s (edited by hand, or a line added since) keeps its mark' "$LP"
+}
+ok phrase-plan-marks plan_marks
+ok phrase-no-hand-marks test "$(for f in "$RF/lane.md" "$RF/manager.md" "$SK1"; do flat "$f"; echo; done | grep -cE '`\[[~>x]\]` (with|in the task)|→ `\[x\]`|count the plan'"'"'s `\[x\]`')" = 0
+plan_cmds() {
+  has '`set` takes only `working|blocked|decision|dropped`' "$SK1" &&
+  has 'plan set --repo R [--task t<n>] <ID> working|blocked|decision|dropped' "$LP" &&
+  has '`add` run again prints `ALREADY ADDED <id>` (a title added again on purpose takes its own `--key`)' "$SK1" && has 'ALREADY ADDED <id>' "$LP" &&
+  has 'plan add --repo R [--task t<n>] --parent <ID|-> "title" [--deps a,b] [--key K]' "$LP" &&
+  has 'the last line of `$A plan show --repo <repo>` (`PLAN <tid> all items=<n> merged=<n> …`)' "$RF/manager.md" &&
+  has 'line PLAN <task> <all|item=ID|chunk=K> items=<n>' "$LP"
+}
+ok phrase-plan-cmds plan_cmds
+# CHUNK_DONE merges the brief's items; one left open is a STATE line the Manager acts on
+chunk_done_stays() {
+  has 'a `STATE item.merged: <id> stays …` line names one that is not' "$RF/lane.md" &&
+  has '`$A line $L CHUNK_DONE <ck>` again, before the lane'"'"'s next `chunk`' "$RF/lane.md" &&
+  has 'state_warn("item.merged"' "$LP" && has 'stays {status.get(i)} (sub-items not finished' "$LP"
+}
+ok phrase-chunk-done-stays chunk_done_stays
+# the two sets that register a worker's session; a replacement sets them in one
+session_sets() {
+  has 'Both set, lipok.py registers the worker'"'"'s session' "$RF/lane.md" &&
+  has 'worker is registered once its lane state names both' "$LP"
+}
+ok phrase-session-sets session_sets
+ok phrase-session-replace has 'not before: `$A set $L worker=… worker-dir=… branch-name=…` in one `set`' "$RF/lane.md"
+# a PR branch behind its base is merged, never rebased; the rule is said once, in SKILL.md
+sync_merge() {
+  has 'merge `origin/<base>` into it with a merge commit; never rebase it.' "$SK1" &&
+  has 'merge the base in: SKILL.md, "Rules"' "$RF/worker.md" &&
+  test "$(for f in "$RF"/*.md "$SK1" "$RF/../../lipok-task/SKILL.md"; do flat "$f"; echo; done | grep -oi 'rebase' | wc -l | tr -d ' ')" = 1
+}
+ok phrase-sync-merge sync_merge
+# the watcher's line and rules as lipok_watch.py documents them
+watch_line() {
+  has '`WATCH <seq> <subject>:<EVENT> <ref> [report=<path>] · …`' "$SK1" &&
+  has '`WATCH <seq> <subject>:<EVENT> <ref> [report=<path>] · …`' "$RF/lane.md" &&
+  has 'WATCH <seq> <subject>:<EVENT> <ref> [report=<path>]' "$WP" &&
+  has '`hours` only when no lane works and no PR waits to be booked' "$SK1" &&
+  has '`WATCH END hours` comes only when nothing is open' "$WP"
+}
+ok phrase-watch-line watch_line
+watch_rules() {
+  has 'three in a row over at least 10 minutes' "$RF/lane.md" &&
+  has 'GH_CLEAR_READS (3) in a row, the first of them at least GH_CLEAR_S (10 minutes) before the last' "$WP" &&
+  has 'a `DECISION` or `BLOCKED` after READY at once' "$RF/lane.md" &&
+  has 'a DECISION or BLOCKED raised after READY' "$WP" && has 'on the first poll that sees it' "$WP" &&
+  has 'reports no session event and no stall for a done chunk' "$RF/lane.md" &&
+  has 'None of the four while the lane'"'"'s chunk-status is DONE or DROPPED' "$WP" &&
+  has 'counted while the lane-state is younger than 12 h); its `gate-run` while `gate.txt` grows or the gate'"'"'s lock lives; a live lock, lock-queue ticket or hub job of the lane' "$RF/lane.md" &&
+  has 'while the lane-state names a gate run (gate-run), a <chunk>/work/*/gate-*/gate.txt written within the quiet window, or a lock or lock-queue ticket' "$WP" &&
+  hasnt 'or a lock it waits for (`$A lock show`)' "$RF/lane.md"
+}
+ok phrase-watch-rules watch_rules
+# the worker records REVIEWED before it sends READY (the Manager's watcher reads that state),
+# and sets its state back before any line after an answered BLOCKED after READY
+reviewed_first() {
+  has 'the Manager'"'"'s watcher reads that state, so a lost `READY` still reaches it' "$RF/worker.md" &&
+  has 'else the lane-state'"'"'s status REVIEWED' "$WP"
+}
+ok phrase-reviewed-first reviewed_first
+ok phrase-reviewed-first-order has '`VERIFY OK` → first `$A set $LS status=REVIEWED pr=<n> watch=none` (`TaskStop` a PR watch still running), then `READY <key> — <report>`' "$RF/worker.md"
+ok phrase-blocked-answer-order has 'With the answer, set both back before any line upward' "$RF/worker.md"
+ok phrase-ready-old-order hasnt '`VERIFY OK` → `READY <key> — <report>`; `$A set $LS status=REVIEWED' "$RF/worker.md"
 # end instruction phrases
 
 # lipok.py hub: the arguments go to lipok_hub.py beside lipok.py unchanged; its stdout, stderr,
