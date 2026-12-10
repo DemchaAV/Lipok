@@ -148,10 +148,12 @@ sessions, finished and idle tasks). `--serve` serves it live on 127.0.0.1 with a
 on Ctrl-C, after 30 idle minutes, after 12 hours, or once every task it shows is closed (after
 one of them was seen open). It only reads.
 
-### Only the human merges
+### Only the human merges (unless the project's rules let the Manager)
 
-Lipok opens pull requests and never merges them: no auto-merge, no force-push, no pushes to the
-base branch. Commits carry the project's author, with no assistant attribution.
+Lipok opens pull requests and leaves the merge to you, unless the project's rules (the profile's
+`rules_file`) let the Manager merge — then only through `lipok.py merge`. No auto-merge, no
+force-push, no pushes to the base branch. Commits carry the project's author, with no assistant
+attribution.
 
 ### Cost
 
