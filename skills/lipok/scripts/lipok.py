@@ -21,7 +21,10 @@ Commands (each prints its result; the last line is the one to read):
                                                (flat scheme only; the three-level one is deferred)
   task-active --repo R                         the active task folder
   task-set    --repo R key=value ...           set fields of the active task's task.json
-  task-close  --repo R                         mark the active task closed and clear `active`
+  task-close  --repo R                         mark the active task closed and clear `active`;
+                                               stop the task's watchers (lipok_watch.py), each
+                                               by identity: one line STOPPED or RECLAIMED
+                                               <id> pid=<pid> each, before CLOSED <task>
   chunk <state.md> --chunk K<n> [--force]     the Manager starts a chunk on a lane: chunk key,
                                                the chunk's folders and the worker's lane-state.md;
                                                refuses a lane whose chunk is not finished
@@ -1131,7 +1134,34 @@ def cmd_task_close(args):
     write_atomic(project_dir(repo) / "active", "")
     record(log, "task.closed", lambda lg: lg.emit("task.closed", f"task-close:{lg.task}"))
     record(log, "session.ended", record_sessions_ended)
+    stop_watchers(t, repo, data["id"])
     print(f"CLOSED {data['id']}")
+
+
+def stop_watchers(tdir, repo, task):
+    """Stop the task's watchers (lipok_watch.stop_task_watchers: each by its pid and start time;
+    a dead record removed, nothing killed) once the task is closed, printing `STOPPED <id>
+    pid=<pid>` or `RECLAIMED <id> pid=<pid>` for each. With no watcher record under
+    <LIPOK_HOME>/watchers nothing is loaded. One the watcher module cannot stop, or a module that
+    cannot be loaded, is one `STATE watch: ...` line: task-close's result stands. A watcher that
+    missed the stop still ends by itself on its next poll (it reads task.json's status)."""
+    home = pathlib.Path(tdir).parent.parent.parent.parent
+    try:
+        if not any(p.suffix == ".json" for p in (home / "watchers").iterdir()):
+            return
+    except OSError:   # no registry: no watcher ever ran on this home
+        return
+    try:
+        res = load_beside("lipok_watch").stop_task_watchers(repo, task, home=home)
+    except Exception as e:
+        state_warn("watch", e)
+        return
+    for kind in ("stopped", "reclaimed"):
+        for r in res[kind]:
+            print(f"{kind.upper()} {r.get('id')} pid={r.get('pid')}")
+    if res["failed"]:
+        state_warn("watch", "; ".join(f"FAILED {r.get('id')} pid={r.get('pid')}: {why}"
+                                      for r, why in res["failed"]))
 
 
 def record_sessions_ended(log):

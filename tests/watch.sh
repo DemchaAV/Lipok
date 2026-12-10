@@ -1284,6 +1284,53 @@ t local-decision-before-ready-waits 0 "WATCH END once" -- lw -- --once
 scene decision-other-ready; lane 1 last-line=ago:3000 pr=8 pr-status=READY; lstate status=DECISION pr=7
 t local-decision-other-pr-waits 0 "WATCH END once" -- lw -- --once
 
+# --- arm: the one idempotent command; a closed task ends its watcher on its next poll ------------
+# A second arm while a live watcher of the task runs (any session) starts nothing, touches no
+# cursor and names the running one, exit 0; of two arms at once one starts. A watcher whose
+# task.json says closed ends by itself, its record removed.
+TD20="$LIPOK_HOME/projects/o-r/tasks/t20"; mkdir -p "$TD20"
+printf '{"id": "t20", "repo": "o/r", "status": "active"}\n' > "$TD20/task.json"
+t arm-once 0 "WATCH END once" -- "${W[@]}" arm --repo o/r --task t20 --session m1 --once
+t arm-once-norec 0 "0" -- nrec
+read -r XPID XSTART < <(pp start "$T/x.out" -- "${W[@]}" arm --repo o/r --task t20 --session m1 "${WOPT[@]}")
+XID=$(pp wait-rec "$LIPOK_HOME" "$XPID" 20)
+t arm-running 0 "WATCH RUNNING $XID pid=$XPID session=m1" -- "${W[@]}" arm --repo o/r --task t20 --session m1 --once
+# another session, with an ack its cursor would refuse (ERROR ack-unknown): still only named
+t arm-running-other 0 "WATCH RUNNING $XID pid=$XPID session=m1" -- "${W[@]}" arm --repo o/r --task t20 --session m2 --resume --ack 5 --once
+t arm-running-alive 0 "yes" -- "${P[@]}" alive "$XPID" "$XSTART"
+t arm-running-count 0 "1" -- nrec
+t arm-running-nocursor 0 "no" -- sh -c 'test -e "$0" && echo yes || echo no' "$LIPOK_HOME/watchers/o-r.t20.m2.cursor"
+t arm-other-task 0 "WATCH END once" -- "${W[@]}" arm --repo o/r --task t21 --session m1 --once
+# the task closes: the running watcher ends by itself on its next poll, its record removed
+printf '{"id": "t20", "repo": "o/r", "status": "closed"}\n' > "$TD20/task.json"
+t closed-gone 0 "yes" -- "${P[@]}" wait-gone "$XPID" "$XSTART" 15
+t closed-said 0 "WATCH END closed" -- tail -1 "$T/x.out"
+t closed-norec 0 "yes" -- "${P[@]}" wait-norec "$LIPOK_HOME" "$XID" 5
+t closed-at-start 0 "WATCH END closed" -- "${W[@]}" arm --repo o/r --task t20 --session m1 --once
+t closed-watch-too 0 "WATCH END closed" -- "${W[@]}" watch --repo o/r --task t20 --session m1 --once
+t closed-at-start-norec 0 "0" -- nrec
+# two arms at once: the registry lock lets one start, the other names it
+read -r Y1PID Y1START < <(pp start "$T/y1.out" -- "${W[@]}" arm --repo o/r --task t22 --session m1 "${WOPT[@]}")
+read -r Y2PID Y2START < <(pp start "$T/y2.out" -- "${W[@]}" arm --repo o/r --task t22 --session m1 "${WOPT[@]}")
+"${P[@]}" wait-gone "$Y1PID" "$Y1START" 4 >/dev/null; "${P[@]}" wait-gone "$Y2PID" "$Y2START" 4 >/dev/null
+YL=$(cat "$T/y1.out" "$T/y2.out" | tr -d '\r' | sed 's/^WATCH RUNNING .*/RUNNING/' | tr '\n' '|')   # the one started prints nothing yet
+YA=$(for p in "$Y1PID $Y1START" "$Y2PID $Y2START"; do "${P[@]}" alive $p | tr -d '\r'; done | sort | tr '\n' '|')
+if [ "$YL" = "RUNNING|" ] && [ "$YA" = "no|yes|" ] && [ "$(nrec)" = 1 ]; then ok; else no arm-race "lines=$YL alive=$YA recs=$(nrec)"; fi
+# --adopt: another session's arm stops the running one by identity and starts in its place
+t arm-adopt 0 "WATCH END once" -- sh -c '"$@" 2> "$0"' "$T/adopt.err" "${W[@]}" arm --repo o/r --task t22 --session m2 --adopt --once
+t arm-adopt-gone1 0 "no" -- "${P[@]}" alive "$Y1PID" "$Y1START"
+t arm-adopt-gone2 0 "no" -- "${P[@]}" alive "$Y2PID" "$Y2START"
+t arm-adopt-note 0 "1" -- grep -c "^WATCH adopted " "$T/adopt.err"
+t arm-adopt-norec 0 "0" -- nrec
+# a record whose pid now runs with another start time: reclaimed, that process never signalled
+read -r ZPID ZSTART < <(pp start "$T/z.out" -- "${SLEEP[@]}")
+"${P[@]}" mkrec "$LIPOK_HOME" w-arm-reused "$ZPID" "$((ZSTART+1))" m9 o/r t23 >/dev/null
+t arm-reused 0 "WATCH END once" -- sh -c '"$@" 2> "$0"' "$T/reused.err" "${W[@]}" arm --repo o/r --task t23 --session m1 --once
+t arm-reused-note 0 "WATCH reclaimed w-arm-reused pid=$ZPID (not running)" -- tail -1 "$T/reused.err"
+t arm-reused-alive 0 "yes" -- "${P[@]}" alive "$ZPID" "$ZSTART"
+t arm-reused-end 0 "ended" -- "${P[@]}" end "$ZPID" "$ZSTART"
+
+
 # --- the CI workflow: this file runs on both OSes; every step prints its output on failure -------
 WF="$(cd "$(dirname "$0")/.." && pwd)/.github/workflows/test.yml"
 if [ -f "$WF" ]; then

@@ -4,6 +4,7 @@ Run with `python -I`.
   python -I lipok_watch.py watch --repo R --task T --session S [--lanes 1,2] [--adopt]
                                  [--resume [--ack N]] [--every S] [--hours H]
                                  [--record-every S] [--once]
+  python -I lipok_watch.py arm   (the same options as watch)
   python -I lipok_watch.py list
   python -I lipok_watch.py stop --repo R --task T [--grace S]
 
@@ -30,10 +31,13 @@ record keeps its first parts and ends in `· +<K> more`; the K parts left out ar
 later batch (a standing state is reported again by the next poll; an occurrence waits in the
 cursor's carry). It also exits, with nothing to act on, as
 
-  WATCH END stopped | WATCH END hours <H> | WATCH END once              exit 0
+  WATCH END stopped | WATCH END hours <H> | WATCH END once | WATCH END closed     exit 0
 
 (a stop request or a signal; `--hours` passed, default 12, with no open work; `--once` after one
-poll). At the `--hours` limit a watch whose task still has open work - a lane that is not idle by
+poll; the task closed - its task.json's status is "closed", read at the start of every poll, a
+stat when the file has not changed - so a watcher whose task `lipok.py task-close` closed ends by
+itself on its next poll, its record removed, even when the stop task-close sends missed it).
+At the `--hours` limit a watch whose task still has open work - a lane that is not idle by
 the stall rule's idle test (below), or a PR a lane names that the Manager has not booked - starts
 its clock again and goes on (its record and counters are written as before), and asks again when
 the next `--hours` have passed: `WATCH END hours` comes only when nothing is open, so it never
@@ -65,6 +69,18 @@ Duplicate guard: `watch` refuses to start while a live watcher holds the same pr
 Manager session (`ERROR duplicate ...`, exit 2); with `--adopt` it stops that watcher (by
 identity, as `stop` does) and starts in its place. A dead record is reclaimed: removed, nothing
 killed. The record's `seq` is the seq the watcher's next batch gets (from the cursor).
+
+`arm` is the idempotent form, the one command that arms a task's watcher: it watches as `watch`
+does (every option the same), unless a live watcher of the same project and task runs - of any
+Manager session. Then it starts nothing, touches no cursor (an --ack is not appended: the running
+watcher had no pending notification when it started) and prints one line, exit 0:
+
+  WATCH RUNNING <id> pid=<pid> session=<its session>
+
+(a second token that is not a number: an end line, never a batch). The check and the record are
+written under the registry's lock, so of two arms at once one starts and the other names it.
+`arm --adopt` stops every live watcher of the task by identity and starts in their place; dead
+records of the task are reclaimed.
 
 The cursor - nothing is lost between a watcher's exit, the Manager's wake and the re-arm. Each
 Manager session and task has one cursor, <LIPOK_HOME>/watchers/<owner>-<repo>.<watcher>.cursor
@@ -317,6 +333,14 @@ NA = "n/a"
 
 class Broken(Exception):
     """An error with a named reason: the CLI prints "ERROR <reason>" and exits 2."""
+
+
+class Running(Exception):
+    """`arm` found a live watcher of the task: nothing is started. `rec` is its record."""
+
+    def __init__(self, rec):
+        super().__init__(rec.get("id"))
+        self.rec = rec
 
 
 # --- the modules this one uses, loaded by path ---------------------------------------------------
@@ -990,9 +1014,12 @@ def _new_id(now):
     return time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now)) + f"-{os.getpid()}"
 
 
-def register(home, repo, task, session, lanes, every, hours, adopt, runner=None):
+def register(home, repo, task, session, lanes, every, hours, adopt, runner=None, arm=False):
     """Write this process's record after the duplicate guard; the record, or Broken. Its `seq`
-    is 0 until the watcher has read its cursor and rewritten the record."""
+    is 0 until the watcher has read its cursor and rewritten the record. With `arm` the guard
+    covers the whole task, every session: a live watcher of the project and task raises Running
+    (nothing written, nothing stopped) unless `adopt`, which stops each one by identity; a dead
+    record of the task is reclaimed."""
     st, runner = _state(), runner or _runner()
     space, me = pid_space(), os.getpid()
     start = runner.process_start(me)
@@ -1003,8 +1030,8 @@ def register(home, repo, task, session, lanes, every, hours, adopt, runner=None)
         rivals = []
         with _lock(home):
             for path, rec in _records(home):
-                if not isinstance(rec, dict) or (rec.get("project"), rec.get("task"),
-                                                 rec.get("session")) != (repo, task, session):
+                if not isinstance(rec, dict) or (rec.get("project"), rec.get("task")) != (repo, task) \
+                        or (not arm and rec.get("session") != session):
                     continue
                 state = judge(rec, runner, space)
                 if state == "dead":
@@ -1027,6 +1054,8 @@ def register(home, repo, task, session, lanes, every, hours, adopt, runner=None)
                                 json.dumps(rec, indent=1, sort_keys=True) + "\n")
                 return rec
         path, rival = rivals[0]
+        if arm and not adopt:   # this session's own first: the one a re-arm most likely meets
+            raise Running(next((r for _p, r in rivals if r.get("session") == session), rival))
         if not adopt:
             raise Broken(f"duplicate {rival.get('id')} pid={rival.get('pid')} (a live watcher "
                          f"holds session {session} task {task}; --adopt takes it over)")
@@ -1055,19 +1084,20 @@ def _stop_signals(flag):
 
 def watch(home, repo, task, session, lanes=(), every=DEFAULT_EVERY_S, hours=DEFAULT_HOURS,
           adopt=False, once=False, record_every=RECORD_EVERY_S, sources=None, emit=None,
-          ack=None):
+          ack=None, arm=False):
     """One watch, as `watch` runs it: (exit code, the one line). `sources` are polled each poll;
     `ack` is the seq `--resume --ack` acknowledges. After the duplicate guard the cursor is read
     and brought up to date from the task log, the ack (if any) is appended, and a pending
     notification is the line at once; otherwise the sources are watched. The stop signals are
     caught from before the record exists until after `emit(line)` ran (when given), so a stop that
-    crosses the watcher's own exit neither leaves its record nor kills it before its line is out."""
+    crosses the watcher's own exit neither leaves its record nor kills it before its line is out.
+    `arm`: the task-wide guard (register); a live watcher of the task raises Running."""
     runner = _runner()
     stop = [0]
     old = _stop_signals(stop)
     sources = list(sources or [])
     try:
-        rec = register(home, repo, task, session, list(lanes), every, hours, adopt, runner)
+        rec = register(home, repo, task, session, list(lanes), every, hours, adopt, runner, arm)
         w = _Watch(home, rec, runner, record_every, stop)
         try:
             cur = Cursor(home, repo, task, session)
@@ -1082,7 +1112,8 @@ def watch(home, repo, task, session, lanes=(), every=DEFAULT_EVERY_S, hours=DEFA
                 code, line = 0, cur.line()
             else:
                 cur.give_sources(sources)
-                code, line = _loop(w, rec, cur, sources, every, hours, once, record_every)
+                code, line = _loop(w, rec, cur, sources, every, hours, once, record_every,
+                                   closed=TaskClosed(home, repo, task))
         finally:
             try:
                 w.remove()
@@ -1122,7 +1153,35 @@ def _open_work(sources):
     return any(getattr(s, "open_work", None) is not None and s.open_work() for s in sources)
 
 
-def _loop(w, rec, cur, sources, every, hours, once, record_every, coalesce=None):
+class TaskClosed:
+    """Whether the task is closed: its task.json's `status` is "closed" (lipok.py task-close
+    writes it before it stops the task's watchers). Each call stats the file and reads it only
+    when its size or time changed; a missing or unreadable file is not closed."""
+
+    def __init__(self, home, repo, task):
+        try:
+            self.path = _state().task_dir(repo, task, home) / "task.json"
+        except ValueError:
+            self.path = None
+        self.seen, self.closed = None, False
+
+    def __call__(self):
+        if self.path is None:
+            return False
+        try:
+            st = os.stat(self.path)
+        except OSError:
+            return False
+        sig = (st.st_mtime_ns, st.st_size)
+        if sig != self.seen:
+            data = _read(self.path)
+            if data is None:   # being replaced, or broken: read again on the next pass
+                return self.closed
+            self.seen, self.closed = sig, data.get("status") == "closed"
+        return self.closed
+
+
+def _loop(w, rec, cur, sources, every, hours, once, record_every, coalesce=None, closed=None):
     t0 = time.monotonic()
     next_poll, next_write = t0, t0 + record_every
     coalesce = window("coalesce") if coalesce is None else coalesce
@@ -1136,6 +1195,8 @@ def _loop(w, rec, cur, sources, every, hours, once, record_every, coalesce=None)
                 return _end(cur, sources, f"WATCH END hours {hours:g}", held)
             t0 = now   # work is still open: the clock starts again, the watch goes on
         if now >= next_poll:
+            if closed is not None and closed():   # the task is over: nothing left to watch
+                return _end(cur, sources, "WATCH END closed", held)
             rec["counters"]["polls"] += 1
             events, occurrences = [], [tuple(c) for c in cur.data["carry"]]
             for s in sources:
@@ -2275,17 +2336,14 @@ def _seq(text):
     return int(text)
 
 
-def _parser():
-    p = _Parser(prog="lipok_watch.py", description=__doc__.split("\n\n")[0],
-                formatter_class=argparse.RawDescriptionHelpFormatter)
-    sub = p.add_subparsers(dest="cmd", parser_class=_Parser)
-    sub.required = True
-    w = sub.add_parser("watch", help="watch one task for one Manager session until a batch")
+def _watch_args(w):
+    """The options of `watch` and `arm`."""
     w.add_argument("--repo", required=True)
     w.add_argument("--task", required=True)
     w.add_argument("--session", required=True, help="the Manager's session id")
     w.add_argument("--lanes", type=_lanes, default=[], help="lane numbers, e.g. 1,2")
-    w.add_argument("--adopt", action="store_true", help="take over a live watcher of this session and task")
+    w.add_argument("--adopt", action="store_true", help="take over a live watcher of this session and "
+                   "task (arm: of the task)")
     w.add_argument("--every", type=_at_least(MIN_EVERY_S), default=DEFAULT_EVERY_S, help="seconds between polls")
     w.add_argument("--hours", type=_positive, default=DEFAULT_HOURS, help="after this long a watch with no open work ends; with open work its clock "
                    "starts again")
@@ -2295,6 +2353,17 @@ def _parser():
     w.add_argument("--resume", action="store_true", help="re-arm after a notification")
     w.add_argument("--ack", type=_seq, default=None,
                    help="with --resume: the seq of the notification read (appends watch.acked)")
+
+
+def _parser():
+    p = _Parser(prog="lipok_watch.py", description=__doc__.split("\n\n")[0],
+                formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", parser_class=_Parser)
+    sub.required = True
+    for name, text in (("watch", "watch one task for one Manager session until a batch"),
+                       ("arm", "watch as `watch` does, unless a live watcher of the task runs "
+                               "(any session): then start nothing and name it")):
+        _watch_args(sub.add_parser(name, help=text))
     sub.add_parser("list", help="the registered watchers")
     s = sub.add_parser("stop", help="stop a task's watchers, by identity")
     s.add_argument("--repo", required=True)
@@ -2324,16 +2393,22 @@ def main(argv=None, sources=None):
         pass
     try:
         a = _parser().parse_args(argv)
-        if a.cmd == "watch":
+        if a.cmd in ("watch", "arm"):
             _check_ids(a)
             if a.ack is not None and not a.resume:
                 raise Broken("usage: --ack needs --resume")
             if sources is None:
                 sources = (local_sources(lipok_home(), a.repo, a.task, a.lanes)
                            + github_sources(lipok_home(), a.repo, a.task, a.lanes))
-            code, _ = watch(lipok_home(), a.repo, a.task, a.session, a.lanes, a.every, a.hours,
-                            a.adopt, a.once, a.record_every, sources,
-                            emit=lambda line: print(line, flush=True), ack=a.ack)
+            try:
+                code, _ = watch(lipok_home(), a.repo, a.task, a.session, a.lanes, a.every, a.hours,
+                                a.adopt, a.once, a.record_every, sources,
+                                emit=lambda line: print(line, flush=True), ack=a.ack,
+                                arm=a.cmd == "arm")
+            except Running as r:
+                print(f"WATCH RUNNING {r.rec.get('id')} pid={r.rec.get('pid')} "
+                      f"session={_fmt(r.rec.get('session'))}", flush=True)
+                return 0
             return code
         if a.cmd == "list":
             items = list_watchers()
