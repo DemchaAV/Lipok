@@ -1,5 +1,133 @@
 # Changelog
 
+## 1.2.0 — in progress
+
+An execution state for every task, a dashboard that reads it, and one watcher per task in place of
+the Manager's per-lane watches. The commands that change a task now also record it in an
+append-only task log; their output and exit codes are unchanged. The protocol changes for the
+Manager and the worker are in `skills/lipok`; a task started under 1.1.0 is migrated into the log
+on its first touch. Design: [docs/architecture.md](docs/architecture.md); the log's contract:
+[docs/state/schema.md](docs/state/schema.md).
+
+### Execution state
+- `lipok_state.py`: each task's append-only `events.jsonl` (schema 1, a closed and additive event
+  vocabulary) and the `plan.json` snapshot replaying it gives, plus one `sessions/<id>.json` per
+  Lipok session. The read side skips and counts torn, invalid and other-schema lines; replay is
+  deterministic and byte-stable.
+- The write side (`emit`, `import_plan`, `add`, `set_status`, `rebuild`, `migrate`) works under
+  `plan.json.lock` and replaces `plan.json` atomically; `emit`, `add` and `set_status` check each
+  event against the state before it (the transition rules) before they append. An event's optional `key` makes a second write of the same
+  command append nothing (`DUPLICATE`). `plan.json` records the log offset it was replayed to, so
+  a writer reads only the bytes after it; a snapshot that does not match falls back to a full
+  replay. Past 8 MiB the live log is sealed as `events.<n>.jsonl`, and readers read the segments in
+  order as one file.
+- Checklist import: numbered sub-items whose parents are missing get them made up (named in
+  `plan.imported`'s `synthesized`); a checklist whose numbers repeat is read in file order
+  (`ids: "file-order"`).
+- `migrate R T` builds the log and `plan.json` of a task that ran under 1.1.0 from its plan,
+  briefs, chunk plans, lane states, reports and booked PRs, each record keyed `migrate:…`; the
+  1.1.0 files are only read. A task whose plan file is gone is migrated from its briefs.
+- `session_register`, `session_seen` and `session_ended` write a session file under its own lock
+  and append `session.registered`, `session.seen` (only after an hour's silence) and
+  `session.ended`. No command calls them yet.
+- History events `watch.notified` and `watch.acked` record the watcher's wake-ups and their
+  acknowledgements; replay counts them and changes nothing else.
+- `lipok.py` records its changes in the task log: `task-new` (`task.created` and the plan's
+  import; the plan path stored absolute), `task-close`, `chunk`, `item`, `bump`,
+  `verify-pr --lane` (`pr.verified`, `item.ready`), `book` (`pr.merged`, `item.merged`),
+  `gate-run` (`gate.passed` / `gate.failed`) and `line … CHUNK_DONE` (`chunk.done`), each with an
+  idempotency key. A refusal or an error of the engine is one `STATE <what>: <reason>` line on
+  stderr; stdout and exit codes are unchanged. `task.json` is written under `lipok_state`'s lock.
+- A lane item is a sub-item of the brief item it works in (`item-added:<chunk key>/<slug>`), so
+  its PR readies and merges that piece only. `line … CHUNK_DONE` merges each brief item whose
+  sub-items are all merged or dropped, with the PR of its highest-numbered merged sub-item; one
+  that is not finished stays, and a `STATE` line names it. A lane item dropped through its lane
+  state drops its sub-item.
+
+### The Manager's watcher
+- `lipok_watch.py watch --repo R --task T --session S [--lanes 1,2] [--resume [--ack <seq>]]
+  [--adopt] [--every S] [--hours H] [--record-every S] [--once]`: one watcher per Manager session
+  and task, run in the background. It ends on the first poll with something to act on, with one line
+  `WATCH <seq> <subject>:<EVENT> <ref> · …` (exit 0), or `WATCH END stopped | hours <H> | once`,
+  or `ERROR <reason>` (exit 2).
+- Subjects: `lane<N>` — the worker's transcript and its subagents' (`SESSION-LIMIT`,
+  `SESSION-ERROR`, `SESSION-QUIET`, `SESSION-GONE`, `watch-session.sh`'s rules), the stall rule
+  (`STALL-QUIET`, `STALL-LOOP`, `stall-check`'s), and lines the worker's files show but the
+  Manager never stamped (`UNSEEN-READY`, `UNSEEN-DECISION`, `UNSEEN-BLOCKED`,
+  `UNSEEN-CHUNK_DONE`), with no report while a live executor, gate run, lock or hub job explains a
+  quiet lane; `pr<N>` — every PR a lane names that is not booked, all read in one
+  `gh api graphql` call per read (every 60 s while one is READY, 300 s otherwise, with backoff and
+  rate-limit waits): `MERGED`, `CLOSED`, `NOT-FOUND`, and `CI-FAIL`, `CI-GREEN`, `CI-MISSING` for a
+  READY PR; `github:ERROR <reason>` while GitHub cannot be read, the lanes still watched.
+- A durable cursor per Manager session and task: each batch is appended to the task log as
+  `watch.notified` before it is printed, `--resume --ack <seq>` appends `watch.acked` and re-arms,
+  a batch not acknowledged is printed again with the same seq, and a state is notified once while
+  it stands. A watcher killed at any step loses no notification and logs none twice; one it
+  never saw acknowledged is printed again, with the same seq.
+- A registry under `<LIPOK_HOME>/watchers/` (PID, process start time, memory, CPU, counters):
+  `ERROR duplicate …` for a second watcher of the same session and task (`--adopt` takes it over),
+  `list` (`WATCHERS <n> live=<a> dead=<d>`) and `stop --repo R --task T` (`STOPPED <n>
+  reclaimed=<m>`), always by identity, never by name. `lipok.py` does not wire it yet.
+- `tests/bench/`: the watcher against the 1.1.0 watches on 10 projects × 5 lanes with a fake `gh`.
+  Over 5 steady minutes the watcher with the workers' `wait-pr.sh` up to READY peaked at 948 MB
+  RSS against 3286 MB, used 36 s of CPU against 219 s, and woke the Manager 0 times against 20
+  false wakes; on the scripted timeline every one of its 50 wakes was news (the 1.1.0 watches: 60
+  false of 100, and every unseen line missed), within the latency targets. GitHub reads are
+  higher while READY PRs are open: 1104 an hour against 960 in the steady phase, 962 against 544
+  over the timeline, since a READY PR is read every 60 s for a prompt merge. CI runs the bench's
+  `--self-test` and `--smoke`; the full run is by hand.
+
+### Protocol
+- The Manager arms ONE watcher for the task and its session (`W` beside `A` in the scripts'
+  variables) instead of `watch-session.sh` and `stall-check --watch` per lane, acts on every part
+  of a `WATCH` line, then re-arms with `--resume --ack <seq>`. It stops the watcher by hand at the
+  task's end; automatic stopping comes later.
+- The worker keeps `wait-pr.sh` for its PR until READY. After READY it watches nothing: the
+  Manager books the merge from its watcher's `pr<N>:MERGED` and sends `MERGED <key>`; the worker
+  records it and answers `MERGED <key> — <report>`. CI news on a READY PR is the Manager's, who
+  runs `verify-pr --lane` again.
+- A `BLOCKED` after READY is written to the worker's lane state (`status=BLOCKED`) and the report's
+  `STATUS` before the line is sent, so the watcher reports it as `UNSEEN-BLOCKED` if the line is
+  lost.
+- `watch-session.sh` and `stall-check --watch` still ship; the protocol no longer arms them.
+
+### Hub sessions
+- `hub sessions [--all] [--stale-min N] [--json]` lists the Lipok sessions under
+  `<LIPOK_HOME>/sessions`: active, stale (`last_seen` older than 360 minutes by default) or ended;
+  unusable files as `SKIPPED` with the reason. Last line `SESSIONS shown=<n> active=<a>
+  stale=<s> ended=<e> skipped=<k> stale_after=<m>m`. `hub status` gains a line
+  `sessions: active=<a> stale=<s> ended=<e> stale_after=<m>m` and a `sessions` key in `--json`.
+
+### Dashboard
+- `lipok_dashboard.py`, reached as `lipok.py hub dashboard`: `--html --out FILE [--repo R]
+  [--task T]` writes one self-contained page of the projects, their tasks and plans, the
+  sessions and the machine (`DASHBOARD <FILE> tasks=<n> sessions=<m>`). It reads only: no process
+  started, nothing written under `<LIPOK_HOME>`, `plan.json` never written.
+- "Needs you" first: plan items in decision or blocked, chunks and lanes that say `DECISION` or
+  `BLOCKED`, stalled lanes (`stall-check`'s rule from the files), lost sessions, finished and idle
+  tasks, each with the answer it waits for. Each task has a state (Running, Waiting for CI,
+  Waiting for resources, Waiting for review, Idle, Blocked, Stale, Completed, else Unknown) with
+  the rule that gave it, a "Now:" line, a chip per lane, progress over the plan's leaves, the plan
+  tree with each item's events, and who is working (Manager, workers, executors, the watcher).
+  Sessions are grouped active, paused, lost and ended. The machine panel shows the hub's jobs,
+  the newest sample, the watchers' own memory and CPU, and a table of the watchers. Every value
+  shown goes through a redaction filter for secret-looking text.
+- The page: a summary bar, filters by project and state, task cards that open into their plan
+  tree, completed tasks one line each, light and dark, nothing loaded from outside.
+- `--serve [--idle-min N] [--max-hours N] [--port-file FILE] [--repo R] [--task T]` serves the
+  page on 127.0.0.1 with a random token (`DASHBOARD SERVE http://127.0.0.1:<port>/?t=<token>`; 403 without it, 400 for
+  another Host, 405 for another method) and reloads it when the files it reads change. It stops on
+  Ctrl-C, after `--idle-min` minutes (default 30) with no page request — an open tab that only
+  holds its event stream is idle —, after `--max-hours` (default 12), or once every task it shows
+  is closed, after one of them was seen open: `DASHBOARD STOPPED interrupt | idle | lifetime |
+  closed`.
+
+### Tests
+- `tests/state.sh`, `tests/dashboard.sh` and `tests/watch.sh`, each a CI step on Ubuntu and
+  Windows, and the watcher bench's `--self-test` and `--smoke`. The dashboard's serve checks
+  rewrite `task.json` as the commands do (a temporary file, then a replace), which removes a flaky
+  closed-task check on Windows.
+
 ## 1.1.0 — 2026-12-07
 
 A machine-wide resource hub, and the correctness fixes in Lipok it builds on. `hub run` is off for

@@ -8,8 +8,9 @@ document is the map.
 Lipok is a multi-agent development harness for Claude Code. It takes a task too big for one
 session — a plan of many items — and runs it as **chunks** on parallel **lanes**. Each lane is a
 worker session in its own git worktree; every item ends as a pull request that a human merged.
-Lipok is two skills and a few scripts: no server, no daemon, no database. State is plain files
-under `~/.lipok`; sessions coordinate through one-line messages and background watches.
+Lipok is two skills and a few scripts: no daemon, no database, and no server but an optional
+read-only dashboard. State is plain files under `~/.lipok`; sessions coordinate through one-line
+messages and background watches.
 
 The human keeps three things: approving the cut, answering decisions, and merging. **Nothing
 auto-merges.** No role merges, enables auto-merge or force-pushes, and a PR is called "ready to
@@ -31,12 +32,14 @@ User ── /lipok-task <plan> ──▶ Manager session (the only one the user 
                 │       measure, fix, tests, sabotages,          │
                 │       cold review, commit, draft PR            │
                 │     worker: gate, CI, out of draft, verify-pr  │
-                │     wait-pr.sh ─▶ MERGED ─▶ next item          │
+                │     wait-pr.sh until READY; after it, the      │
+                │     Manager's MERGED line ─▶ next item         │
                 └────────────────────────────────────────────────┘
                 ┌──────── Worker, lane 2 ... (same shape) ───────┐
                 └────────────────────────────────────────────────┘
 
-Manager's watches per lane: watch-session.sh (transcript), stall-check --watch (progress)
+Manager's watcher: one lipok_watch.py per Manager session and task, over every lane
+                   (transcripts, stalls, unstamped lines) and every PR not yet booked
 User: approves the cut and answers decisions in the Manager session, merges PRs on GitHub
 ```
 
@@ -130,7 +133,7 @@ the app wakes a parent session only when all its children are idle.
 | `LANE <N> <folder>` | first turn only: the worker is up; `<folder>` holds its transcript |
 | `PLAN <ck> — <plan.md>` | the chunk plan is written; waiting for `GO` or `REDIRECT` |
 | `READY <key> — <report>` | the PR is out of draft and the worker's own `verify-pr` says `VERIFY OK` |
-| `MERGED <key> — <report>` | the worker's PR watch saw the merge |
+| `MERGED <key> — <report>` | the worker recorded the merge: its own PR watch saw it before READY, or the Manager's `MERGED <key>` told it after |
 | `DECISION <key> — <report>` | the report holds a question for the user |
 | `BLOCKED <key> — <report>` | the work needs an outside action |
 | `PAUSED <ck> — <report or note>` | stopped after `PAUSE <ck>` |
@@ -146,6 +149,7 @@ the app wakes a parent session only when all its children are idle.
 | `REDIRECT <key or ck> — <note>` | a course correction inside the chunk's scope, or a `VERIFY FAIL` |
 | `NOTE <key or ck> — <file>` | a fact from another lane or from the user |
 | `DECISION <key> — <DR>` | the user's answer |
+| `MERGED <key>` | its PR is booked; after READY the worker watches no PR and waits for this line |
 | `SYNC <key>` | another lane's merge moved the base under this lane's open PR, and the files overlap |
 | `PING <key>` | answer with one `ALIVE` line |
 | `PAUSE`, `RESUME <key> — <note>`, `STOP` | the user said so; `RESUME` also after a dead turn or restart |
@@ -167,6 +171,9 @@ absolute path, and none of it can be committed by accident or lost with a worktr
 ```text
 ~/.lipok/
   locks/<resource>/                    machine-wide locks; broken.log records every break
+  sessions/<id>.json                   one file per Lipok session (execution state)
+  watchers/<id>.json, *.cursor         the Manager's watchers: registry records and cursors
+  hub/                                 the resource hub's ledger, queue, history and samples
   projects/<owner>-<repo>/
     project.json                       the project profile
     item-profiles/<name>.md            what items of one kind add to the executor's steps
@@ -174,6 +181,7 @@ absolute path, and none of it can be committed by accident or lost with a worktr
     cut-draft.md, cut-draft-scout.md   the cut before the task exists
     tasks/<id>/
       task.json                        the task record
+      events.jsonl, plan.json          the task log and its snapshot (execution state)
       decomposition/cut.md, scout.md   the approved cut and the scout's map
       decisions/DR-NNN.md              decision records, append only
       reviews/GR-NNN.md                chunk reviewer verdicts
@@ -199,9 +207,38 @@ item level: item, attempt, key, PR, its waits (`watch`, `gate-run`) and `turn`.
 | `plan.md`, `lane-state.md` (`item`, `bump`, `set`), `briefs/`, `done.md` | worker |
 | `reports/<slug>.md` | executor; the worker adds `GATE`, `CI`, `STATUS: REVIEWED` |
 | `reviews/GR-NNN.md` | chunk reviewer |
+| `events.jsonl`, `plan.json` | `lipok_state.py`, called by the commands above and by the Manager's watcher |
 
 Writers of one file are serialised by a lock; `lipok.py set` refuses unknown keys. Every event
 starts by reading these files, so a compacted context loses nothing.
+
+### Execution state
+
+Beside the markdown files the roles read and write, each task keeps an append-only log,
+`tasks/<id>/events.jsonl`, and its snapshot `plan.json`: what replaying the log gives, every item
+of the task's plan with its status, chunk, lane, PR and attempts. `lipok_state.py` is the only
+writer. Each write takes `plan.json.lock`, checks the event against the state before it (a
+closed, additive vocabulary and transition rules), appends, and replaces `plan.json`
+atomically; an event's idempotency `key` makes a command run twice record once. The log rolls
+into sealed segments past 8 MiB, and the snapshot records the log offset it was replayed to, so
+a writer reads only what came after it.
+
+- `task-new` imports the plan's checklist; `chunk`, `item`, `bump`, `verify-pr --lane`, `book`,
+  `line … CHUNK_DONE`, `gate-run` and `task-close` record what they change. A task started
+  under 1.1.0 is migrated into the log on its first touch.
+- A lane item is a sub-item of the brief item it works in, so its PR merges that piece only; the
+  brief item is merged when its chunk's `CHUNK_DONE` is recorded and all its sub-items are
+  merged or dropped.
+- A refusal or an error of the engine never changes a command's output or exit code: it is one
+  `STATE …` line on stderr.
+- The Manager's watcher records each wake-up (`watch.notified`) and its acknowledgement
+  (`watch.acked`) in the same log.
+- Session files (`sessions/<id>.json`) have their own lock and `session.*` events; no command
+  writes them yet.
+
+The marks in the task's plan file are still set by the Manager. The dashboard reads both the
+markdown files and the log. The contract, with every event and field:
+[state/schema.md](state/schema.md).
 
 ## Lifecycle of a chunk
 
@@ -209,7 +246,8 @@ starts by reading these files, so a compacted context loses nothing.
    chunk not yet handed out whose `AFTER` chunks are all done. `lipok.py chunk` makes the chunk
    key, its folders and the worker's `lane-state.md`, and sets `chunk-status` to `BRIEFED`. The Manager
    marks the items `[~]` in the task's plan, writes the brief (items verbatim, the cut's `AREA:`,
-   `CONTRACTS:`, `KNOWN:` facts and decisions, `DONE WHEN:`), sends `CHUNK` and arms its watches.
+   `CONTRACTS:`, `KNOWN:` facts and decisions, `DONE WHEN:`) and sends `CHUNK`; its watcher,
+   armed once for the task, already covers the lane.
 2. **Plan.** The worker reads the brief and its area's code and writes `plan.md`: a `## Progress`
    checklist, one line per item with the paths it touches, its dependencies, its contracts and,
    for an item run in planned batches, `· attempts: <n>`. It sends `PLAN`.
@@ -242,16 +280,21 @@ starts by reading these files, so a compacted context loses nothing.
    gate's own. `gate.txt` goes into the report's `GATE:`. With
    `gate_when: before_push`, the executor commits without pushing (`ITEM COMMITTED`), the worker
    gates that commit, and a new executor (`START AT: 9.4`) pushes and opens the PR.
-4. **CI**, read once with `gh pr checks`; pending CI is left to the PR watch.
+4. **CI**, read once with `gh pr checks`; pending CI is left to the worker's PR watch
+   (`wait-pr.sh`), which is the worker's until READY.
 5. **Out of draft**: `gh pr ready`, report `STATUS: REVIEWED`.
 6. **Self-check**: the worker runs `verify-pr` as the Manager will, and sends `READY` on `VERIFY OK`.
+   From then on nothing of the worker's watches the PR: the Manager's watcher does.
 7. **Verification.** The Manager runs `verify-pr --lane`. `VERIFY OK` sets `pr-status=READY`, marks
    the item `[>]`, queues the PR and notifies the user — only now is it "ready to merge".
    `VERIFY FAIL` sets `pr-status=REDIRECTED` and returns as a `REDIRECT` with every failing point.
-8. **Merge.** The user merges. The worker's `wait-pr.sh` prints `MERGED <sha>`; the worker marks
-   the item `[x]` and sends `MERGED`. The Manager's `lipok.py book` confirms the merge on GitHub
-   (`BOOKED <pr> <sha> <date>`, `ALREADY BOOKED` or `NOT MERGED`), marks the task's plan, and sends
-   `SYNC` to any other lane whose open PR touches the same files.
+8. **Merge.** The user merges. The Manager's watcher reports `pr<N>:MERGED` (a merge before
+   READY comes as the worker's own `MERGED` line, from its `wait-pr.sh`; the user's "merged" also
+   counts). The Manager's `lipok.py book` confirms the merge on GitHub (`BOOKED <pr> <sha> <date>`,
+   `ALREADY BOOKED` or `NOT MERGED`), marks the task's plan, sends `MERGED <key>` to the worker
+   when the merge did not come as its own line, and sends `SYNC` to any other lane whose open PR
+   touches the same files. The worker marks the item `[x]`, answers `MERGED <key> — <report>`,
+   and goes on to its next item.
 
 A red gate, a CI failure caused by the change, or a `SYNC` loops back as a new attempt
 (`lipok.py bump`) and a new executor. A CI failure matching the profile's `infra_failures` is
@@ -286,39 +329,79 @@ check before `READY`, so a `VERIFY FAIL` at the Manager is rare and meaningful.
 ## Supervision
 
 Nothing a worker does inside a chunk reaches the Manager except its lines, so silence must be
-caught by a watch, not by waiting. Three watches run with `run_in_background`, so their exit wakes
-the session that armed them; each prints one line.
+caught by a watch, not by waiting. Two kinds of watch run with `run_in_background`, so their exit
+wakes the session that armed them; each prints one line.
 
 | Watch | Whose | Detects |
 |---|---|---|
-| `wait-pr.sh <pr> --repo R` | the worker's, per open PR | `MERGED <sha>`, `CLOSED`, `CI-GREEN <head>` (once every required check reported), `CI-FAIL <head> <runs> <checks>`, `CI-MISSING <head> <names>`, `OPEN after <H>h`, `ERROR` |
-| `watch-session.sh <worker-dir> --quiet-min N` | the Manager's, per lane | over the worker's transcript and its subagents': `SESSION LIMIT`, `SESSION ERROR`, `SESSION QUIET`, `SESSION GONE`, `SESSION OK` |
-| `lipok.py stall-check --watch` | the Manager's, per lane | `STALL QUIET` (no progress line — `PLAN`, `READY`, `MERGED`, `CHUNK_DONE` — for `progress_window_h`), `STALL LOOP <key>` (past the planned attempts plus `max_attempts - 1` retries), `STALL IDLE` (paused, done, or waiting on the Manager or the user) |
+| `wait-pr.sh <pr> --repo R` | the worker's, for its open PR until READY | `MERGED <sha>`, `CLOSED`, `CI-GREEN <head>` (once every required check reported), `CI-FAIL <head> <runs> <checks>`, `CI-MISSING <head> <names>`, `OPEN after <H>h`, `ERROR` |
+| `lipok_watch.py watch --repo R --task T --session S` | the Manager's: one per Manager session and task, over every lane | `WATCH <seq> <subject>:<EVENT> <ref> · <subject>:<EVENT> <ref> …`, every part one poll found; or `WATCH END stopped`, `WATCH END hours <H>`, `WATCH END once`; or `ERROR <reason>` |
 
-The PR watch is the only CI poller; nobody else reads CI repeatedly or turns on the app's CI monitor.
+The watcher polls every 30 seconds by default, in its own process; it reads the local files
+without starting a process on Windows or Linux, and GitHub through `gh`. Its subjects:
 
-**Waiting is not idling.** A worker waiting on its PR watch or gate names the wait in its lane
-state (`watch`, `gate-run`); a lane waiting on the user (a plan, a decision, a READY PR) is waiting
-too. The Manager checks these facts and `get_session` before reacting. What it must catch is the
+- `lane<N>` — the worker's transcript and its subagents' (`SESSION-LIMIT`, `SESSION-ERROR`,
+  `SESSION-QUIET`, `SESSION-GONE`); the stall rule of `lipok.py stall-check` (`STALL-QUIET`: no
+  progress line — `PLAN`, `READY`, `MERGED`, `CHUNK_DONE` — for `progress_window_h`;
+  `STALL-LOOP <key>`: past the planned attempts plus `max_attempts - 1` retries); and a line the
+  worker's files show that the Manager has not stamped 10 minutes after the change
+  (`UNSEEN-READY`, `UNSEEN-DECISION`, `UNSEEN-BLOCKED`, `UNSEEN-CHUNK_DONE`). A quiet or stalled
+  lane is not reported while a live process is the reason (an executor's transcript, a gate run,
+  a lane's lock or hub job alive by PID and start time), nor while the lane is idle (paused, no
+  chunk or a finished one, or waiting on a plan check, a decision, a block or a READY PR's merge).
+- `pr<N>` — every PR a lane names that the Manager has not booked, all read in one
+  `gh api graphql` call per read (every 60 seconds while a PR is READY, every 300 otherwise):
+  `MERGED`, `CLOSED`, `NOT-FOUND`, and for a READY PR only `CI-FAIL`, `CI-GREEN`, `CI-MISSING`.
+- `github:ERROR <reason>` (`no-gh`, `auth`, `repository-not-found`, `reads-failing`,
+  `profile-unreadable`) — GitHub cannot be read. It stands until the next good read and does not
+  stop the watcher: the lanes are still read.
+
+A part is notified once while it stands; one that clears and comes back is notified again. Each
+batch is appended to the task log as `watch.notified` before it is printed, so a watcher killed
+at any step leaves it for the next start. The Manager acts on every part, then re-arms with
+`--resume --ack <seq>`, which records `watch.acked`; a batch not acknowledged is printed again,
+with the same seq, by the next arm. A cursor per Manager session and task under
+`~/.lipok/watchers/` carries this across processes. Each watcher registers there with its PID and
+process start time: a second one for the same session and task is refused (`ERROR duplicate …`;
+`--adopt` takes over the Manager's own), and `lipok_watch.py list` and
+`stop --repo R --task T` find and stop watchers by that identity, never by name. Stopping the
+watcher at the task's end is by hand for now; automatic stopping comes later. `lipok.py` does not
+wire the watcher yet: the protocol calls the script itself.
+
+The worker's `wait-pr.sh` before READY and the Manager's watcher after it are the only CI
+pollers; nobody else reads CI repeatedly or turns on the app's CI monitor.
+
+**Waiting is not idling.** A worker waiting on its PR watch (before READY) or its gate names the
+wait in its lane state (`watch`, `gate-run`); after READY it watches nothing and waits for the
+Manager's `MERGED`. A lane waiting on the user (a plan, a decision, a READY PR) is waiting too.
+The Manager checks these facts and `get_session` before reacting. What it must catch is the
 **silent idle**: the worker is not running, names no wait, holds an unfinished item, and has sent
 nothing.
 
-| Signal | Manager's response |
+| Part of a `WATCH` line | Manager's response |
 |---|---|
-| `SESSION LIMIT` | a usage limit, not a failure: a timer until the reset, then `RESUME` |
-| `SESSION ERROR` | the turn died on the model: `RESUME` with a note; a second death on the same item (`death-turn`) switches the worker's model (`set_session_model`) and tells the user |
-| `SESSION QUIET` with a running turn or a live wait | re-arm silently |
-| `SESSION QUIET`, silent idle | `RESUME` asking for the report and a line; twice in a row, tell the user |
-| `SESSION QUIET` otherwise; `STALL QUIET` | `PING`; no `ALIVE` before the next stall line → a dead turn |
-| `SESSION GONE` | replace the worker |
-| `STALL LOOP` | `PAUSE <ck>` and tell the user; if they say go on, `loop-ack=<key>` and `RESUME` |
-| `ALIVE` | read against the facts; the same fix over and over, or work outside the chunk → `REDIRECT` or a decision |
+| `SESSION-LIMIT` | a usage limit, not a failure: a timer until the reset, then `RESUME` |
+| `SESSION-ERROR` | the turn died on the model: `RESUME` with a note; a second death on the same item (`death-turn`) switches the worker's model (`set_session_model`) and tells the user |
+| `SESSION-QUIET` with a running turn or a live wait | nothing more |
+| `SESSION-QUIET`, silent idle | `RESUME` asking for the report and a line; twice in a row, tell the user |
+| `SESSION-QUIET` otherwise; `STALL-QUIET` | `PING`, with a timer of `quiet_window_min`; no `ALIVE` by then → a dead turn |
+| `SESSION-GONE` | replace the worker |
+| `STALL-LOOP` | `PAUSE <ck>` and tell the user; if they say go on, `loop-ack=<key>` and `RESUME` |
+| `UNSEEN-…` | the line was lost: stamp it with `lipok.py line` and act as on the line itself |
+| `pr<N>:MERGED` | book the merge ("Lifecycle of an item", step 8) |
+| `pr<N>:CLOSED` | before READY the worker's PR watch answers it with `BLOCKED`; after it, the user decides (reopen, redo or drop) |
+| `pr<N>:NOT-FOUND` | a lane names a wrong PR number: the Manager corrects its own lane state, or sends the worker a `NOTE` to correct its lane state |
+| `pr<N>:CI-…` | CI changed under a READY PR: `verify-pr --lane` again; `VERIFY FAIL` → `REDIRECT` |
+| `github:ERROR` | tell the user (`no-gh`, `auth`: until `gh` works, a merge is booked on the user's "merged") |
+| `ALIVE` (a line) | read against the facts; the same fix over and over, or work outside the chunk → `REDIRECT` or a decision |
 
 A gone worker is **replaced**, on the user's turn, by a new session (`lipok-<tid>-l<N>-r<k>`) that
-continues from `lane-state.md`, `plan.md` and the open PR; uncommitted work is lost. After a restart
-all watches are gone: the user's "resume" makes the Manager re-read the state, re-verify READY PRs,
-re-arm the watches, send `RESUME` to each worker, and break the `lock acquire` locks of workers
-that no longer run (a `lock run` lock reclaims itself once its owner is provably dead).
+continues from `lane-state.md`, `plan.md` and the open PR; uncommitted work is lost. The watcher
+follows the new worker from its `worker-dir`. After a restart all background runs are gone: the
+user's "resume" makes the Manager re-read the state, re-verify READY PRs, re-arm the watcher (its
+cursor keeps a batch that was never acknowledged), send `RESUME` to each worker, and break the
+`lock acquire` locks of workers that no longer run (a `lock run` lock reclaims itself once its
+owner is provably dead).
 
 ## Decisions and blocking
 
@@ -342,7 +425,10 @@ change, or a plan rule the measurements contradict. The Manager alone may `GO` a
 `BLOCKED` takes the same path for things needing an outside action: a closed PR, a review thread a
 person opened, a required check that never started, a repeated infrastructure failure. The answer
 returns as `RESUME <key> — <note>` or `DECISION`, or as a drop: a `REDIRECT` dropping the item, or
-`STOP` and `chunk-status=DROPPED` for the chunk.
+`STOP` and `chunk-status=DROPPED` for the chunk. A `BLOCKED` after READY is written to disk
+before it is sent — `status=BLOCKED` in the worker's lane state and `STATUS: BLOCKED` in the
+report, with the same key — so a line that never arrives still reaches the Manager as the
+watcher's `UNSEEN-BLOCKED`.
 
 ## Parallel lanes and collisions
 
@@ -369,11 +455,35 @@ returns as `RESUME <key> — <note>` or `DECISION`, or as a drop: a `REDIRECT` d
 - **Per-lane environment**: `lane_env` gives each lane its own values (a port) via
   `lipok.py lane-env`; `lane_setup` and `lane_teardown` run per lane.
 
+## Dashboard
+
+`lipok.py hub dashboard` (`lipok_dashboard.py`) shows the projects, tasks, sessions and machine
+under `~/.lipok` on one page, from the state files alone. "Needs you" comes first: decisions,
+blocks, stalled lanes, lost sessions, finished and idle tasks, each with the answer it waits for.
+Each task has a state (Running, Waiting for CI, Waiting for resources, Waiting for review, Idle,
+Blocked, Stale, Completed, else Unknown) with the rule that gave it, its plan tree, and who is
+working on it (Manager, workers, executors, the watcher); the machine panel shows the hub's jobs,
+the newest sample and the watchers' own memory and CPU. It starts no process, never changes or
+creates a file under `~/.lipok`, and never writes `plan.json`; agents never talk to it.
+
+- `--html --out FILE` writes one static page; its last line is `DASHBOARD <FILE> tasks=<n>
+  sessions=<m>`.
+- `--serve` serves the page on 127.0.0.1, on a port the system picks, and prints
+  `DASHBOARD SERVE http://127.0.0.1:<port>/?t=<token>`: every request needs the random token,
+  and the page reloads itself when the files it reads change. It stops at the first of: Ctrl-C
+  (`DASHBOARD STOPPED interrupt`); `--idle-min N` minutes (default 30) with no page request — a
+  tab that only holds its event stream is idle (`DASHBOARD STOPPED idle`); `--max-hours N` hours
+  since it started (default 12; `DASHBOARD STOPPED lifetime`); every task it shows closed, once
+  one of them was seen open (`DASHBOARD STOPPED closed`).
+
 ## Cost
 
 The Manager wakes only on events — a worker's line or a watch's exit — and reads a few lines each
-time; watches cost nothing while they wait. Workers spend their turns on coordination. Executors
-do the bulk of the tokens.
+time; watches cost no tokens while they wait. On a bench of 10 projects × 5 lanes the one watcher
+per task (with the workers' `wait-pr.sh` up to READY) used under a third of the memory and a sixth
+of the CPU of the per-lane watches it replaced, and woke the Manager only with news
+(`tests/bench/run.sh`). Workers spend their turns on coordination. Executors do the bulk of the
+tokens.
 
 `lipok.py usage <task> --manager <the Manager's working directory>` measures the split from the
 transcripts on disk, with no model call: manager, worker (own turns) and executors, each with a

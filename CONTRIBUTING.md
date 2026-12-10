@@ -7,11 +7,21 @@ bash tests/run.sh    "$PWD/skills/lipok/scripts/lipok.py"        /tmp/lipok-test
 bash tests/runner.sh "$PWD/skills/lipok/scripts/lipok_runner.py" /tmp/lipok-runner-tests
 bash tests/hub.sh    "$PWD/skills/lipok/scripts/lipok_hub.py"    /tmp/lipok-hub-tests
 bash tests/hub_report.sh "$PWD/skills/lipok/scripts/lipok_hub_report.py" /tmp/lipok-hub-report-tests
+bash tests/state.sh  "$PWD/skills/lipok/scripts/lipok_state.py"  /tmp/lipok-state-tests
+bash tests/dashboard.sh "$PWD/skills/lipok/scripts/lipok_dashboard.py" /tmp/lipok-dashboard-tests
+bash tests/watch.sh  "$PWD/skills/lipok/scripts/lipok_watch.py"  /tmp/lipok-watch-tests
+bash tests/bench/run.sh --self-test
+bash tests/bench/run.sh --smoke
 ```
 
-`run.sh` covers `lipok.py` and the watch scripts, `runner.sh` the job runner, `hub.sh` the
-resource hub, `hub_report.sh` its report page. Each one works under a temporary `LIPOK_HOME`
-inside its test folder and never touches `~/.lipok`.
+`run.sh` covers `lipok.py`, `wait-pr.sh` and `watch-session.sh`, `runner.sh` the job runner,
+`hub.sh` the resource hub, `hub_report.sh` its report page, `state.sh` the task log and its
+snapshot (`lipok_state.py`), `dashboard.sh` the dashboard, `watch.sh` the Manager's watcher.
+Each one works under a temporary `LIPOK_HOME` inside its test folder and never touches
+`~/.lipok`. `tests/bench/run.sh` measures the watcher against the 1.1.0 watches on a synthetic
+machine with a fake `gh`, in a temporary folder: `--self-test` tests the bench itself (seconds),
+`--smoke` runs the watcher's scripted timeline alone (about a minute), and with no flag it runs
+the full comparison (about 20 minutes).
 
 On Windows (Git Bash) pass Windows-form paths, as CI does:
 
@@ -19,7 +29,7 @@ On Windows (Git Bash) pass Windows-form paths, as CI does:
 bash tests/run.sh "$(cygpath -w "$PWD/skills/lipok/scripts/lipok.py")" "$(cygpath -m "$TEMP/lipok-tests")"
 ```
 
-(and the same for `runner.sh`, `hub.sh` and `hub_report.sh`). When Python or PowerShell starts
+(and the same for every other `tests/<name>.sh`). When Python or PowerShell starts
 the tests, call Git Bash by its full path (`"C:/Program Files/Git/bin/bash.exe"`): a bare `bash` there may start
 WSL's instead.
 
@@ -27,8 +37,9 @@ WSL's instead.
 it creates itself. It refuses a non-empty folder without that marker, so pass an empty or new
 folder; a folder left by a run from before the marker existed needs clearing once by hand.
 
-The last line of each must read `FAIL=0`. CI runs all four on Ubuntu and Windows
-([.github/workflows/test.yml](.github/workflows/test.yml)). The tests need GNU `touch -d`,
+The last line of each must read `FAIL=0`. CI runs all seven, then the bench's `--self-test` and
+`--smoke`, on Ubuntu and Windows ([.github/workflows/test.yml](.github/workflows/test.yml)); the
+full bench is run by hand. The tests need GNU `touch -d`,
 `sed -i` and `timeout`; on macOS install coreutils and gnu-sed first.
 
 Install your working copy into Claude Code with `bash install.sh` (or
