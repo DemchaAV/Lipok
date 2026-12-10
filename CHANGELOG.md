@@ -208,6 +208,8 @@ on its first touch. Design: [docs/architecture.md](docs/architecture.md); the lo
 - `tests/run.sh` covers the session registration and wait lines, the lock holder race (a release
   made to land between the look and the read), the `plan` commands and the marks; its
   instruction-phrase checks pin the protocol's new sentences to the scripts' own text.
+- `tests/acceptance/run.sh`, a CI step on Ubuntu and Windows: whole flows of the roles through the
+  public commands, starting with two repositories at once and `plan add` while lanes hold items.
 
 ## 1.1.0 — 2026-12-07
 
