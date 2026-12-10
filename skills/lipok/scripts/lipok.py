@@ -4390,7 +4390,7 @@ def line_with(st, text, item_id, parent, title, plan):
     Read back through parse_checklist, every other line must keep its id, title and mark and the new line must
     be the item, title as given: else the other form (numbered or not) is tried, then none
     (lipok_state.Refused propagates: a checklist that does not parse)."""
-    body = text[1:] if text.startswith("﻿") else text
+    body = text[1:] if text.startswith("\ufeff") else text
     entries = st.parse_checklist(body)
     same = next((e for e in entries if e["id"] == item_id), None)
     if same is not None:
@@ -4406,11 +4406,26 @@ def line_with(st, text, item_id, parent, title, plan):
              and e["id"] != parent]
     before = [e for e in under if id_sort(child(e["id"])) < id_sort(item_id)]
     own = next((e for e in entries if e["id"] == parent), None) if parent else None
+    # the renderer's rule (marks_edits): a line whose title is not its item's moves every later
+    # line whose id is its place, not its own number; the parent's line and those under it, on
+    # which the place depends, must be neither
     titles = {i.get("id"): i.get("title") for i in plan.get("items") or () if isinstance(i, dict)}
-    moved = [e for e in ([own] if own is not None and own.get("line") is not None else []) + under
-             if titles.get(e["id"]) != e["title"]]
-    if moved:
-        return None, f"line {moved[0]['line']} is not item {moved[0]['id']}'s"
+    moved, shifted = {}, False
+    for e in entries:
+        if e.get("line") is None:
+            continue
+        num = st.NUMBER_RE.fullmatch(st.ITEM_LINE_RE.fullmatch(bare(lines[e["line"] - 1])).group(3))
+        numbered = num is not None and num.group(1) == e["id"] and bool(num.group(2) or "." in e["id"])
+        if titles.get(e["id"]) != e["title"]:
+            shifted = True
+            if not numbered:
+                moved[e["id"]] = e["line"]
+        elif shifted and not numbered:
+            moved[e["id"]] = e["line"]
+    bad = [e for e in ([own] if own is not None and own.get("line") is not None else []) + under
+           if e["id"] in moved]
+    if bad:
+        return None, f"line {bad[0]['line']} is not item {bad[0]['id']}'s"
     sibs = [e for e in under if "." not in e["id"][len(prefix):]]
     sib = ([e for e in sibs if e in before] or sibs or [None])[-1]
     if before:
@@ -4462,7 +4477,7 @@ def line_with(st, text, item_id, parent, title, plan):
             new.insert(at + 1, start + form + eol[:-1])
         out = "\n".join(new)
         try:
-            got = st.parse_checklist(out[1:] if out.startswith("﻿") else out)
+            got = st.parse_checklist(out[1:] if out.startswith("\ufeff") else out)
         except st.Refused:
             continue
         mine = [e for e in got if e.get("line") == at + 2]

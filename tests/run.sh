@@ -2726,6 +2726,19 @@ mkp sub "$PH" "- [ ] One" "- [ ] Hand added|- [ ] One"; mkp sub "$PH" "|- [ ] On
 PHFP=$(mkp fp "$PH")
 t pl-moved 0 "STATE marks: PLH.md: no line written for 2.2: line 3 is not item 2's" -- mklines plan add --repo o/r --parent 2 "New"
 t pl-moved-kept 0 "$PHFP" -- mkp fp "$PH"
+# a shift from above the parent is seen too, when the titles under the shifted id repeat
+PR2="$MK/plans/PLR.md"; printf '## Progress\n- [ ] Phase\n  - [ ] Tests\n- [ ] Phase\n  - [ ] Tests\n' > "$PR2"
+plnew "$PR2"
+mkp sub "$PR2" "## Progress" $'## Progress\n- [ ] Hand'
+PRFP=$(mkp fp "$PR2")
+t pl-moved-above 0 "no line written for 2.2: line 3 is not item 2's" -- mklines plan add --repo o/r --parent 2 "X"
+t pl-moved-above-kept 0 "$PRFP" -- mkp fp "$PR2"
+# a numbered line with an edited title keeps its id: it moves nothing, the add is written
+PE="$MK/plans/PLE.md"; printf '## Progress\n- [ ] 1. A\n- [ ] 2. B\n' > "$PE"
+plnew "$PE"
+mkp sub "$PE" "1. A" "1. A edited"
+MA plan add --repo o/r --parent - "C" >/dev/null 2>&1
+t pl-numbered-edited 0 "b'## Progress\\n- [ ] 1. A edited\\n- [ ] 2. B\\n- [ ] 3. C\\n'" -- python -I -c "import sys; print(open(sys.argv[1],'rb').read())" "$PE"
 # lines without numbers: the line has none either, its id is its place; a checklist read in file
 # order (its numbers repeat) gets a line without a number, never one that would read as a title
 PU="$MK/plans/PLU.md"; printf '## Progress\n* [ ] A\n  * [ ] a1\n* [ ] B\n' > "$PU"
