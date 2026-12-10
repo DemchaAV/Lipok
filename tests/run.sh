@@ -2781,6 +2781,140 @@ MGA set "$MGL" pr=7 >/dev/null 2>&1
 rm -f "$MG/gh/merged"; MGA set "$MGL" booked=none >/dev/null 2>&1; mgvp >/dev/null 2>&1
 t mg-merge-last-line 0 "BOOKED 7 fedcba9 2026-01-01" -- bash -c "LIPOK_HOME='$MG/home' LIPOK_GH='python -I $MGH/gh.py' MG_DIR='$MGH/gh' python -I '$PY' merge 7 --repo o/r --report '$MGR' --lane '$MGL' --sha $H40 2>&1 | tr -d '\r' | tail -n 1"
 
+# --- task-close stops the task's watchers, each by identity (lipok_watch.py beside lipok.py) ------
+# Every process a case starts is started by wl.py, recorded with its pid and start time, and ended
+# in its finally by that identity - never by name. Each case has its own LIPOK_HOME.
+WL="$T/home/wl"; rm -rf "$WL"; mkdir -p "$WL"
+cat > "$WL/wl.py" <<'P'
+import importlib.util, json, os, pathlib, shutil, subprocess, sys, time
+sys.dont_write_bytecode = True
+lipok, base, case = pathlib.Path(sys.argv[1]), pathlib.Path(sys.argv[2]), sys.argv[3]
+scripts = lipok.resolve().parent
+spec = importlib.util.spec_from_file_location("lipok_watch", scripts / "lipok_watch.py")
+W = importlib.util.module_from_spec(spec); spec.loader.exec_module(W)
+R = W._runner()
+home = base / case / "home"; shutil.rmtree(base / case, ignore_errors=True)
+(home / "projects" / "o-r").mkdir(parents=True)
+shutil.copy(base.parent / "projects" / "o-r" / "project.json", home / "projects" / "o-r")
+env = dict(os.environ, LIPOK_HOME=str(home), LIPOK_GH=f'"{sys.executable}" -c "import sys; sys.exit(1)"')
+started = []
+def start(argv, out):
+    kw = {"creationflags": 0x200 | 0x08000000} if os.name == "nt" else {"start_new_session": True}
+    with open(out, "wb") as f:
+        p = subprocess.Popen(argv, stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, env=env, **kw)
+    s = R.process_start(p.pid); started.append((p.pid, s)); return p.pid, s
+def alive(pid, s):
+    return R.process_start(pid) == s
+def wait(cond, secs):
+    end = time.time() + secs
+    while not cond() and time.time() < end:
+        time.sleep(0.1)
+    return cond()
+def recs():
+    d = home / "watchers"
+    return {p.stem: json.loads(p.read_text(encoding="utf-8")) for p in d.glob("*.json")} if d.is_dir() else {}
+def rec_of(pid):
+    wait(lambda: any(r.get("pid") == pid for r in recs().values()), 20)
+    return next(i for i, r in recs().items() if r.get("pid") == pid)
+def lp(*a, lipok=lipok):
+    r = subprocess.run([sys.executable, "-I", str(lipok), *a], env=env, capture_output=True, text=True,
+                       encoding="utf-8")
+    return r.returncode, r.stdout.splitlines(), [l for l in r.stderr.splitlines() if l.strip()]
+def arm(task, session, out):
+    return start([sys.executable, "-I", str(scripts / "lipok_watch.py"), "arm", "--repo", "o/r", "--task", task,
+                  "--session", session, "--every", "1", "--record-every", "1", "--hours", "0.05"], out)
+def events(task, name):
+    p = home / "projects" / "o-r" / "tasks" / task / "events.jsonl"
+    return [r for r in (json.loads(l) for l in p.read_text(encoding="utf-8").splitlines() if l.strip())
+            if r["event"] == name]
+def check(cond, *what):
+    if not cond:
+        print("WL BAD", case, *what); sys.exit(1)
+try:
+    assert lp("task-new", "--repo", "o/r", "--title", "W")[0] == 0
+    if case == "close":
+        # a live watcher of the task is stopped by identity; one of another task runs on
+        apid, astart = arm("t1", "m1", base / case / "a.out"); aid = rec_of(apid)
+        bpid, bstart = arm("t9", "m1", base / case / "b.out"); bid = rec_of(bpid)
+        rc, out, err = lp("task-close", "--repo", "o/r")
+        check(rc == 0 and out == [f"STOPPED {aid} pid={apid}", "CLOSED t1"] and err == [], rc, out, err)
+        check(wait(lambda: not alive(apid, astart), 5), "watcher alive")
+        said = (base / case / "a.out").read_text(encoding="utf-8").splitlines()[-1:]
+        check(said in (["WATCH END stopped"], ["WATCH END closed"]), said)
+        check(aid not in recs() and bid in recs() and alive(bpid, bstart), recs())
+        stops = [(r["watcher"], r["verdict"], r["key"]) for r in events("t1", "watch.stopped")]
+        check(stops == [(W.watcher_id("t1", "m1"), "stopped", f"watch-stopped:{aid}")], stops)
+        # closed again: nothing left to stop, nothing printed but CLOSED, nothing recorded twice
+        (home / "projects" / "o-r" / "active").write_text("t1\n", encoding="utf-8")
+        rc, out, err = lp("task-close", "--repo", "o/r")
+        check(rc == 0 and out == ["CLOSED t1"] and err == [], "again", rc, out, err)
+        check(len(events("t1", "watch.stopped")) == 1, "again", events("t1", "watch.stopped"))
+        W.stop_task_watchers("o/r", "t9", home=home)
+    elif case == "reused":
+        # a record whose pid now runs with another start time, and one whose process is gone:
+        # reclaimed, and the process holding the reused pid is never signalled
+        spid, sstart = start([sys.executable, "-c", "import time; time.sleep(120)"], base / case / "s.out")
+        d = home / "watchers"; d.mkdir()
+        base_rec = {"schema": 1, "pid_space": W.pid_space(), "session": "m1", "project": "o/r", "task": "t1",
+                    "lanes": [], "seq": 0, "counters": {}}
+        (d / "w-reused.json").write_text(json.dumps(dict(base_rec, id="w-reused", pid=spid, pid_start=sstart + 1)))
+        dpid, dstart = start([sys.executable, "-c", "pass"], base / case / "d.out")
+        check(wait(lambda: not alive(dpid, dstart), 10), "short process alive")
+        (d / "w-dead.json").write_text(json.dumps(dict(base_rec, id="w-dead", pid=dpid, pid_start=dstart)))
+        rc, out, err = lp("task-close", "--repo", "o/r")
+        check(rc == 0 and out == [f"RECLAIMED w-dead pid={dpid}", f"RECLAIMED w-reused pid={spid}", "CLOSED t1"]
+              and err == [], rc, out, err)
+        check(alive(spid, sstart) and recs() == {}, "reused pid signalled or record left", recs())
+        stops = sorted((r["watcher"], r["verdict"], r["key"]) for r in events("t1", "watch.stopped"))
+        want = [(W.watcher_id("t1", "m1"), "reclaimed", "watch-stopped:w-dead"),
+                (W.watcher_id("t1", "m1"), "reclaimed", "watch-stopped:w-reused")]
+        check(stops == want, stops)
+        # the same records met again (closed again): reclaimed again, recorded once; a record
+        # without an id or a session is reclaimed and is one STATE line, recorded nothing
+        (d / "w-reused.json").write_text(json.dumps(dict(base_rec, id="w-reused", pid=spid, pid_start=sstart + 1)))
+        (d / "w-dead.json").write_text(json.dumps(dict(base_rec, id="w-dead", pid=dpid, pid_start=dstart)))
+        (d / "w-nosess.json").write_text(json.dumps(dict(base_rec, id="w-nosess", pid=dpid, pid_start=dstart,
+                                                          session=None)))
+        (d / "w-noid.json").write_text(json.dumps(dict(base_rec, pid=dpid, pid_start=dstart)))
+        (home / "projects" / "o-r" / "active").write_text("t1\n", encoding="utf-8")
+        rc, out, err = lp("task-close", "--repo", "o/r")
+        check(rc == 0 and out == [f"RECLAIMED w-dead pid={dpid}", f"RECLAIMED None pid={dpid}",
+                                  f"RECLAIMED w-nosess pid={dpid}", f"RECLAIMED w-reused pid={spid}", "CLOSED t1"]
+              and err == [f"STATE watch.stopped: a watcher record of pid {dpid} has no id",
+                          "STATE watch.stopped: watcher w-nosess has no session"], "again", rc, out, err)
+        stops = sorted((r["watcher"], r["verdict"], r["key"]) for r in events("t1", "watch.stopped"))
+        check(stops == want and alive(spid, sstart) and recs() == {}, "again", stops, recs())
+    elif case in ("fail", "raise", "lazy"):
+        # lipok.py beside a lipok_watch.py that cannot stop a watcher, or raises: one STATE line,
+        # task-close's result stands; with no watcher record, the module is never loaded
+        stub = base / case / "stub"; stub.mkdir()
+        for f in ("lipok.py", "lipok_state.py", "lipok_runner.py"):
+            shutil.copy(scripts / f, stub / f)
+        mark = base / case / "mark"
+        body = {"fail": "def stop_task_watchers(repo, task, home=None):\n"
+                        "    return {'stopped': [], 'reclaimed': [], 'failed': [({'id': 'w1', 'pid': 7}, 'still running')]}\n",
+                "raise": "raise RuntimeError('watch broken')\n",
+                "lazy": "raise RuntimeError('loaded')\n"}[case]
+        (stub / "lipok_watch.py").write_text(f"open({str(mark)!r}, 'a').write('loaded')\n" + body, encoding="utf-8")
+        if case != "lazy":
+            (home / "watchers").mkdir(); (home / "watchers" / "w1.json").write_text("{}")
+        rc, out, err = lp("task-close", "--repo", "o/r", lipok=stub / "lipok.py")
+        want = {"fail": ["STATE watch: FAILED w1 pid=7: still running"],
+                "raise": ["STATE watch: RuntimeError: watch broken"], "lazy": []}[case]
+        check(rc == 0 and out == ["CLOSED t1"] and err == want, rc, out, err)
+        check(mark.exists() == (case != "lazy"), "loaded", mark.exists())
+    print("WL OK", case)
+finally:
+    for pid, s in started:
+        if s is not None and alive(pid, s):
+            W._terminate_identity(pid, s, R)
+P
+t wl-close-stops 0 "WL OK close" -- python -I "$WL/wl.py" "$PY" "$WL" close
+t wl-close-reused 0 "WL OK reused" -- python -I "$WL/wl.py" "$PY" "$WL" reused
+t wl-close-stop-fails 0 "WL OK fail" -- python -I "$WL/wl.py" "$PY" "$WL" fail
+t wl-close-module-raises 0 "WL OK raise" -- python -I "$WL/wl.py" "$PY" "$WL" raise
+t wl-close-lazy 0 "WL OK lazy" -- python -I "$WL/wl.py" "$PY" "$WL" lazy
+
 # the reset list names every path this script creates in the test dir, so a rerun starts clean
 # (paths are always written "$T/<literal name>", never "$T/$var")
 USED=$(grep -oE '\$\{?T\}?"?/[A-Za-z0-9_.-]*' "$0" | sed -E 's|^\$\{?T\}?"?/||; /^$/d; /^\.lipok-tests$/d' | LC_ALL=C sort -u | tr '\n' ' ')

@@ -21,7 +21,10 @@ Commands (each prints its result; the last line is the one to read):
                                                (flat scheme only; the three-level one is deferred)
   task-active --repo R                         the active task folder
   task-set    --repo R key=value ...           set fields of the active task's task.json
-  task-close  --repo R                         mark the active task closed and clear `active`
+  task-close  --repo R                         mark the active task closed and clear `active`;
+                                               stop the task's watchers (lipok_watch.py), each
+                                               by identity: one line STOPPED or RECLAIMED
+                                               <id> pid=<pid> each, before CLOSED <task>
   chunk <state.md> --chunk K<n> [--force]     the Manager starts a chunk on a lane: chunk key,
                                                the chunk's folders and the worker's lane-state.md;
                                                refuses a lane whose chunk is not finished
@@ -188,7 +191,8 @@ item/bump/set/task-set/task-close serialise on a lock file beside the file they 
 Execution state. The commands that change a task also record it in the task's log
 (events.jsonl and plan.json, docs/state/schema.md) through lipok_state.py beside this file, which
 only those commands load: task-new (task.created, then the import of the plan task.json names,
-stored as an absolute path), task-close (task.closed), chunk (chunk.handed_out; item.handed_out
+stored as an absolute path), task-close (watch.stopped for each watcher of the task it stops or
+reclaims, then task.closed), chunk (chunk.handed_out; item.handed_out
 for the items its brief.md names, recorded by item when the brief comes later), item and bump
 (item.started, attempt N from the lane state; item also item.dropped for the lane item it
 replaces when that one is DROPPED), verify-pr --lane on VERIFY OK (pr.verified, item.ready),
@@ -198,7 +202,7 @@ all finished, one at least merged with a PR) and gate-run (gate.passed / gate.fa
 repository's active task). Each event carries an idempotency key from what makes it unique
 (task-new:<task>, chunk:<chunk key>[:<id>], item:<item key>, drop:<item key>, verify:<pr>:<sha>,
 ready:<pr>:<sha>, book:<pr>[:item], chunk-done:<chunk key>[:<id>], task-close:<task>,
-gate:<job>), so a command run again records nothing twice. A lane item is a sub-item of the
+watch-stopped:<watcher record id>, gate:<job>), so a command run again records nothing twice. A lane item is a sub-item of the
 brief's item it works: the brief's one item, or, of several, the one whose title stands whole
 in its line. item and bump add the sub-item when it has none (item.added, key
 item-added:<chunk key>/<slug>, and its item.handed_out), so its merged PR finishes that piece
@@ -1123,6 +1127,10 @@ def cmd_task_close(args):
     no_rest(args)
     t = need_active(repo)
     log = state_log(t, "manager", "task-close")   # a 1.1.0 task is migrated before it closes
+    # before the status is written: a watcher that saw "closed" first would end by itself
+    # unrecorded, so every watcher live when the stop runs is stopped and recorded here (one
+    # armed during the stop ends by itself on `closed`, unrecorded)
+    stop_watchers(t, repo, t.name, log)
     tj = t / "task.json"
     with file_lock(tj):
         data = read_json(tj)
@@ -1132,6 +1140,51 @@ def cmd_task_close(args):
     record(log, "task.closed", lambda lg: lg.emit("task.closed", f"task-close:{lg.task}"))
     record(log, "session.ended", record_sessions_ended)
     print(f"CLOSED {data['id']}")
+
+
+def stop_watchers(tdir, repo, task, log):
+    """Stop the task's watchers (lipok_watch.stop_task_watchers: each by its pid and start time;
+    a dead record removed, nothing killed) as the task closes, printing `STOPPED <id>
+    pid=<pid>` or `RECLAIMED <id> pid=<pid>` for each and recording it in the task log as
+    watch.stopped {watcher, verdict: stopped|reclaimed} under the key `watch-stopped:<id>` (a
+    record met again records nothing twice; one the log refuses, or a record without an id or a
+    session, is its own `STATE watch.stopped` line). With no watcher record under <LIPOK_HOME>/watchers
+    nothing is loaded. One the watcher module cannot stop, or a module that
+    cannot be loaded, is one `STATE watch: ...` line: task-close's result stands. A watcher that
+    missed the stop still ends by itself on its next poll (it reads task.json's status)."""
+    home = pathlib.Path(tdir).parent.parent.parent.parent
+    try:
+        if not any(p.suffix == ".json" for p in (home / "watchers").iterdir()):
+            return
+    except OSError:   # no registry: no watcher ever ran on this home
+        return
+    try:
+        watch = load_beside("lipok_watch")
+        res = watch.stop_task_watchers(repo, task, home=home)
+    except Exception as e:
+        state_warn("watch", e)
+        return
+    for kind in ("stopped", "reclaimed"):
+        for r in res[kind]:
+            print(f"{kind.upper()} {r.get('id')} pid={r.get('pid')}")
+            record(log, "watch.stopped", record_watch_stopped, watch, task, r, kind)
+    if res["failed"]:
+        state_warn("watch", "; ".join(f"FAILED {r.get('id')} pid={r.get('pid')}: {why}"
+                                      for r, why in res["failed"]))
+
+
+def record_watch_stopped(log, watch, task, rec, verdict):
+    """watch.stopped for the watcher record `rec` that task-close stopped or reclaimed; its
+    `watcher` is the name the watcher writes its own events under (lipok_watch.watcher_id)."""
+    session, rid = rec.get("session"), rec.get("id")
+    if not isinstance(rid, str) or not rid:
+        state_warn("watch.stopped", f"a watcher record of pid {rec.get('pid')} has no id")
+        return
+    if not isinstance(session, str) or not session:
+        state_warn("watch.stopped", f"watcher {rid} has no session")
+        return
+    log.emit("watch.stopped", f"watch-stopped:{rid}",
+             watcher=watch.watcher_id(task, session), verdict=verdict)
 
 
 def record_sessions_ended(log):

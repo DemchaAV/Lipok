@@ -54,7 +54,7 @@ import time
 SCHEMA = 1
 MAX_LINE = 4096   # bytes of one log line, its newline included
 KEY_MAX = 200     # characters of an idempotency key (docs/state/schema.md, "Idempotency keys")
-WATCHER_MAX = 128   # characters of a watcher id (watch.notified, watch.acked)
+WATCHER_MAX = 128   # characters of a watcher id (watch.notified, watch.acked, watch.stopped)
 BATCH_MAX = 3072    # characters of watch.notified's batch; the whole line still within MAX_LINE
 LOG_WINDOW = 64   # bytes before a snapshot's offset whose hash it records ("The plan")
 DUPLICATE = "duplicate"   # what emit, add and set_status return for a key already in the log
@@ -85,7 +85,7 @@ EVENTS = frozenset({
     "pr.opened", "pr.verified", "pr.merged",
     "session.registered", "session.seen", "session.ended",
     "lane.deployed", "lane.paused", "lane.resumed",
-    "watch.notified", "watch.acked",
+    "watch.notified", "watch.acked", "watch.stopped",
 })
 STATUSES = ("pending", "handed_out", "working", "ready", "merged", "blocked", "decision", "dropped")
 # The status an item event leaves its item in.
@@ -1063,6 +1063,7 @@ REQUIRED = {
     "session.registered": ("sid",), "session.seen": ("sid",), "session.ended": ("sid",),
     "lane.deployed": ("lane",), "lane.paused": ("lane",), "lane.resumed": ("lane",),
     "watch.notified": ("seq", "batch", "watcher"), "watch.acked": ("seq", "watcher"),
+    "watch.stopped": ("watcher", "verdict"),
 }
 ONE_OF = {"item.moved": ("chunk", "lane"), "item.edited": ("title", "deps")}
 # The fields each event may carry (its Required and Optional columns; any item event also the

@@ -148,6 +148,7 @@ any of the five item fields of the rule below may ride on any item event.
 | `lane.deployed` / `paused` / `resumed` | a lane changes | `lane` | — | history |
 | `watch.notified` | a watcher wakes a session, before the watcher exits (Watch events) | `seq`, `batch`, `watcher` | — | history |
 | `watch.acked` | the woken session acknowledges a notification (Watch events) | `seq`, `watcher` | — | history |
+| `watch.stopped` | `task-close` stops a watcher of the task (`verdict` `stopped`), or removes the record of one that no longer runs (`reclaimed`) | `watcher`, `verdict` | — | history |
 
 One rule sets an item's fields, for every item event (`item.*`, and `pr.merged` with an `id`):
 each of `chunk`, `lane`, `owner`, `pr` and `sha` the event carries with a value sets the item's;
