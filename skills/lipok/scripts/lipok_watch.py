@@ -128,7 +128,9 @@ Per lane, subject `lane<N>`, ref in brackets:
         other and no file of its name is in any project folder (one there, or a newer one in the
         folder, is followed), or the folder has held no transcript for 30 minutes.
   None of the four while the lane's chunk-status is DONE or DROPPED: the chunk is over, and its
-  transcript record is dropped from the cursor, so a later chunk on the lane is watched afresh.
+  transcript record is dropped from the cursor, so a later chunk on the lane is watched afresh
+  (a transcript that vanished meanwhile is then not SESSION-GONE: the folder's newest is read, and
+  a worker that wrote nothing is SESSION-QUIET after the quiet window).
 - The stall rule, `lipok.py stall-check`'s (the lane-state is the file state.md's `lane-state`
   names): STALL-LOOP [<item key>] (the lane-state's attempt past
   max_attempts above loop-ack, or past its planned attempts plus max_attempts - 1), STALL-QUIET
@@ -152,7 +154,8 @@ Per lane, subject `lane<N>`, ref in brackets:
   a lock under <LIPOK_HOME>/locks held for `<repo>:<task>/L<N>/...` whose lock run or command is
   alive by pid and start time (lipok_hub.why_lock); a ticket of such a holder in a lock queue
   (<LIPOK_HOME>/locks/.queue/<res>/: a lock run waiting its turn) whose owner is alive by pid and
-  start time (lipok_hub.queue_tickets, lipok.py's live_tickets rule, nothing removed) - a wait
+  start time (lipok_hub.queue_tickets: liveness as lipok.py's live_tickets judges it; an owner
+  that cannot be proven alive does not count; nothing removed) - a wait
   in a queue is live as long as its owner is, with no other bound; a hub
   ledger job whose pid is alive (lipok_hub.ledger_view) and whose output lies in the lane's chunk
   folder (a job still queued has no output in its record, so it is not tied to a lane).
@@ -1666,8 +1669,8 @@ class LocalSource:
         """A lock under <LIPOK_HOME>/locks whose holder starts with one of `holders` and whose
         lock run (or its command) is alive by pid and start time (lipok_hub.why_lock), or a
         ticket of such a holder in a lock queue (locks/.queue/<res>/: a lock run waiting its
-        turn) whose owner is alive by pid and start time (lipok_hub.queue_tickets, as lipok.py's
-        live_tickets judges it; nothing is removed)."""
+        turn) whose owner is alive by pid and start time (lipok_hub.queue_tickets, liveness as
+        lipok.py's live_tickets judges it; nothing is removed)."""
         locks = self.home / "locks"
         prefix = tuple(holders)
         try:
