@@ -1148,11 +1148,17 @@ hub_exit_codes() {
 }
 ok phrase-hub-exit-codes hub_exit_codes
 # the task plan's marks are rendered from plan.json, never set by hand; items and statuses go
-# through plan add / plan set; a note is a line of its own (the renderer keeps a line whose title is its item's)
+# through plan add (which writes the item's line) / plan set; a note is a line of its own (the renderer
+# keeps a line whose title is its item's)
 SK1="$RF/../SKILL.md"; LP="$RF/../scripts/lipok.py"; WP="$RF/../scripts/lipok_watch.py"
 plan_marks() {
   has 'Nobody sets them: every command that changes an item'"'"'s status renders them from plan.json, `$A plan render --repo <repo>` on demand' "$SK1" &&
-  has 'A new item goes through `plan add`, a status no command sets through `plan set`' "$SK1" &&
+  has 'A new item goes through `plan add`, which writes its line itself: under its parent, after the sub-items with lower ids' "$SK1" &&
+  has 'plan add writes the new item'"'"'s line into that checklist before it renders: under its parent, after the parent'"'"'s sub-items with lower ids' "$LP" &&
+  has '(when it cannot, one `STATE marks: <file>: no line written for <id>: <reason>` line says why)' "$SK1" &&
+  has '`STATE marks: <file>: no line written for <id>: <reason>` line' "$LP" &&
+  has 'A status no command sets goes through `plan set`' "$SK1" &&
+  hasnt 'is no longer rendered' "$SK1" &&
   has 'is a line of its own under it, with no checkbox' "$SK1" &&
   has 'A brief'"'"'s item turns `[x]` at `CHUNK_DONE`' "$SK1" &&
   has 'chunk, item, bump, verify-pr --lane, book, line DECISION|BLOCKED|ANSWERED|CHUNK_DONE, plan add, plan set' "$LP" &&
