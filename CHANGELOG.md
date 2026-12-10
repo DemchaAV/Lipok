@@ -64,6 +64,11 @@ on its first touch. Design: [docs/architecture.md](docs/architecture.md); the lo
   lock's queue, or on a gate run that prints nothing while its `gate-run/<job>` lock run lives; no
   `SESSION-*` event for a lane whose chunk is `DONE` or `DROPPED`; and `WATCH END hours` only when
   no lane works and no PR waits to be booked (otherwise the clock starts again).
+- Each notification once, on time, with its report: a part may end in `report=<path>` (the item
+  report of `STALL-LOOP`, `UNSEEN-*` and `pr<N>` events; parts without it still parse); a
+  `pr<N>:MERGED -` stays `-` when the merge commit appears later; a `github:ERROR` ends only after
+  3 good reads over 10 minutes, so one that flaps is notified once; an `UNSEEN-DECISION` or
+  `UNSEEN-BLOCKED` raised after READY comes on the first poll, not 10 minutes later.
 - A durable cursor per Manager session and task: each batch is appended to the task log as
   `watch.notified` before it is printed, `--resume --ack <seq>` appends `watch.acked` and re-arms,
   a batch not acknowledged is printed again with the same seq, and a state is notified once while

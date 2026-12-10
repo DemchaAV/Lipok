@@ -938,11 +938,11 @@ t local-read-once 0 "OK" -- python -I "$T/reads.py" "$M" "$H" "$PJ" "$NORMAL"
 
 # the stall rule: lipok.py stall-check's words, the profile's windows
 scene loop; lane 1; lstate attempt=4 "key=t1/L1/K1/x#4"
-t local-loop 0 "WATCH 0 lane1:STALL-LOOP t1/L1/K1/x#4" -- lw -- --once
+t local-loop 0 "WATCH 0 lane1:STALL-LOOP t1/L1/K1/x#4 report=*/chunks/K1/reports/x.md" -- lw -- --once
 scene loop-ack; lane 1 "loop-ack=t1/L1/K1/x#4"; lstate attempt=6 "key=t1/L1/K1/x#6"
 t local-loop-acked 0 "WATCH END once" -- lw -- --once
 scene loop-ack2; lane 1 "loop-ack=t1/L1/K1/x#4"; lstate attempt=8 "key=t1/L1/K1/x#8"
-t local-loop-past-ack 0 "WATCH 0 lane1:STALL-LOOP t1/L1/K1/x#8" -- lw -- --once
+t local-loop-past-ack 0 "WATCH 0 lane1:STALL-LOOP t1/L1/K1/x#8 report=*/chunks/K1/reports/x.md" -- lw -- --once
 scene loop-planned; lane 1; lstate attempt=5 "key=t1/L1/K1/x#5" planned-attempts=3
 t local-loop-planned 0 "WATCH END once" -- lw -- --once
 scene loop-prof; lane 1; lstate attempt=4 "key=t1/L1/K1/x#4"; echo '{"max_attempts": 5}' > "$H/projects/o-r/project.json"
@@ -1033,22 +1033,22 @@ t local-pr-watch-session-ended 0 "WATCH 0 lane1:SESSION-QUIET s1@*" -- lw LIPOK_
 U0=(LIPOK_WATCH_UNSEEN_S=0)
 scene ready; lane 1 last-line=ago:3000 progress-line=ago:3000; lstate status=REVIEWED pr=7
 t local-unseen-settle 0 "WATCH END once" -- lw -- --once
-t local-unseen-ready 0 "WATCH 0 lane1:UNSEEN-READY t1/L1/K1/x#1" -- lw "${U0[@]}" -- --once
+t local-unseen-ready 0 "WATCH 0 lane1:UNSEEN-READY t1/L1/K1/x#1 report=*/chunks/K1/reports/x.md" -- lw "${U0[@]}" -- --once
 t local-unseen-dedup 0 "WATCH END once" -- lw "${U0[@]}" -- --resume --ack 0 --once
 scene ready-seen; lane 1 last-line=ago:30 progress-line=ago:30; lstate status=REVIEWED pr=7
 t local-ready-stamped 0 "WATCH END once" -- lw "${U0[@]}" -- --once
 # an ALIVE stamped after the change (last-line only) does not answer a READY
 scene ready-alive; lane 1 last-line=ago:30 progress-line=ago:3000; lstate status=REVIEWED pr=7
-t local-ready-alive 0 "WATCH 0 lane1:UNSEEN-READY t1/L1/K1/x#1" -- lw "${U0[@]}" -- --once
+t local-ready-alive 0 "WATCH 0 lane1:UNSEEN-READY t1/L1/K1/x#1 report=*/chunks/K1/reports/x.md" -- lw "${U0[@]}" -- --once
 scene ready-other-pr; lane 1 progress-line=ago:3000 pr=8 pr-status=READY; lstate status=REVIEWED pr=7
-t local-ready-other-pr 0 "WATCH 0 lane1:UNSEEN-READY t1/L1/K1/x#1" -- lw "${U0[@]}" -- --once
+t local-ready-other-pr 0 "WATCH 0 lane1:UNSEEN-READY t1/L1/K1/x#1 report=*/chunks/K1/reports/x.md" -- lw "${U0[@]}" -- --once
 scene ready-verified; lane 1 progress-line=ago:3000 pr=7 pr-status=READY; lstate status=REVIEWED pr=7
 t local-ready-verified 0 "WATCH END once" -- lw "${U0[@]}" -- --once
 # BLOCKED raised in the report after READY (the lane-state still REVIEWED) is its own line
 lx report "$TD/chunks/K1/reports/x.md" BLOCKED "t1/L1/K1/x#1"
-t local-blocked-after-ready 0 "WATCH 0 lane1:UNSEEN-BLOCKED t1/L1/K1/x#1" -- lw "${U0[@]}" -- --once
+t local-blocked-after-ready 0 "WATCH 0 lane1:UNSEEN-BLOCKED t1/L1/K1/x#1 report=*/chunks/K1/reports/x.md" -- lw "${U0[@]}" -- --once
 scene decision; lane 1 last-line=ago:3000; lstate status=DECISION
-t local-unseen-decision 0 "WATCH 0 lane1:UNSEEN-DECISION t1/L1/K1/x#1" -- lw "${U0[@]}" -- --once
+t local-unseen-decision 0 "WATCH 0 lane1:UNSEEN-DECISION t1/L1/K1/x#1 report=*/chunks/K1/reports/x.md" -- lw "${U0[@]}" -- --once
 scene decision-seen; lane 1 last-line=ago:3000 wait-kind=decision wait-since=ago:3000; lstate status=DECISION
 t local-decision-waiting 0 "WATCH END once" -- lw "${U0[@]}" -- --once
 # the Manager answers (ANSWERED closes the wait, chunk WORKING) before the report is rewritten
@@ -1061,20 +1061,20 @@ t local-blocked-merge-wait 0 "WATCH END once" -- lw "${U0[@]}" -- --once
 scene decision-chunk; lane 1 chunk-status=DECISION wait-kind=merge wait-since=ago:3000; lstate status=DECISION
 t local-decision-chunk-status 0 "WATCH END once" -- lw "${U0[@]}" -- --once
 scene blocked-other-status; lane 1 chunk-status=DECISION wait-kind=merge wait-since=ago:3000; lstate status=BLOCKED
-t local-blocked-other-status 0 "WATCH 0 lane1:UNSEEN-BLOCKED t1/L1/K1/x#1" -- lw "${U0[@]}" -- --once
+t local-blocked-other-status 0 "WATCH 0 lane1:UNSEEN-BLOCKED t1/L1/K1/x#1 report=*/chunks/K1/reports/x.md" -- lw "${U0[@]}" -- --once
 scene blocked-report; lane 1 last-line=ago:3000; lstate; lx report "$TD/chunks/K1/reports/x.md" BLOCKED "t1/L1/K1/x#1"
-t local-unseen-blocked-report 0 "WATCH 0 lane1:UNSEEN-BLOCKED t1/L1/K1/x#1" -- lw "${U0[@]}" -- --once
+t local-unseen-blocked-report 0 "WATCH 0 lane1:UNSEEN-BLOCKED t1/L1/K1/x#1 report=*/chunks/K1/reports/x.md" -- lw "${U0[@]}" -- --once
 scene report-old; lane 1 last-line=ago:3000; lstate; lx report "$TD/chunks/K1/reports/x.md" BLOCKED "t1/L1/K1/x#0"
 t local-report-other-key 0 "WATCH END once" -- lw "${U0[@]}" -- --once
 scene done; lane 1 progress-line=ago:3000; lstate status=MERGED; echo done > "$TD/chunks/K1/done.md"
-t local-unseen-chunk-done 0 "WATCH 0 lane1:UNSEEN-CHUNK_DONE t1/L1/K1" -- lw "${U0[@]}" -- --once
+t local-unseen-chunk-done 0 "WATCH 0 lane1:UNSEEN-CHUNK_DONE t1/L1/K1 report=*/chunks/K1/reports/x.md" -- lw "${U0[@]}" -- --once
 scene done-seen; lane 1 progress-line=ago:3000 chunk-status=DONE; lstate status=MERGED; echo done > "$TD/chunks/K1/done.md"
 t local-chunk-done-booked 0 "WATCH END once" -- lw "${U0[@]}" -- --once
 # the settle window counts from the change, across watcher processes (the cursor keeps it)
 scene unseen-late; lane 1 last-line=ago:3000; lstate status=DECISION
 t local-unseen-late-1 0 "WATCH END once" -- lw LIPOK_WATCH_UNSEEN_S=1.5 -- --once
 S0=$(now_ms)
-t local-unseen-late 0 "WATCH 0 lane1:UNSEEN-DECISION t1/L1/K1/x#1" -- lw LIPOK_WATCH_UNSEEN_S=1.5 -- --every 0.2 --hours 0.01
+t local-unseen-late 0 "WATCH 0 lane1:UNSEEN-DECISION t1/L1/K1/x#1 report=*/chunks/K1/reports/x.md" -- lw LIPOK_WATCH_UNSEEN_S=1.5 -- --every 0.2 --hours 0.01
 within local-unseen-latency 6500 "$S0"   # the settle window + one poll (+ start-up)
 # an error is found as soon as the transcript has been still for the window, + one poll
 scene error-late; lane 1 worker-dir=wk1; lstate; lx transcript "$PJ/wk1" error s1 >/dev/null
@@ -1104,7 +1104,7 @@ t local-coalesce-deadline 0 "WATCH END hours 0.0008" -- env LIPOK_HOME="$H" WATC
 t local-coalesce-kept 0 "WATCH 0 lane4:PING k2" -- env LIPOK_HOME="$H" WATCH_TAIL="$SC/tail.txt" LIPOK_WATCH_COALESCE_S=0 python -I "$RUNF" run "$M" watch --repo o/r --task t1 --session m --once
 # several lanes, several events: one line, lanes in order; the module's own docs name them
 scene many; lane 1 worker-dir=wk1; lane 2 progress-line=ago:11000; lx transcript "$PJ/wk1" error s1 300 >/dev/null; lstate attempt=4 "key=t1/L1/K1/x#4"
-t local-many 0 "WATCH 0 lane1:STALL-LOOP t1/L1/K1/x#4 · lane1:SESSION-ERROR s1@* · lane2:STALL-QUIET 20*Z" -- lw -- --once
+t local-many 0 "WATCH 0 lane1:STALL-LOOP t1/L1/K1/x#4 report=*/chunks/K1/reports/x.md · lane1:SESSION-ERROR s1@* · lane2:STALL-QUIET 20*Z" -- lw -- --once
 t local-docs 0 "OK" -- python -I -c 'import sys
 s = open(sys.argv[1], encoding="utf-8").read()
 for w in ("SESSION-LIMIT", "SESSION-ERROR", "SESSION-QUIET", "SESSION-GONE", "STALL-LOOP", "STALL-QUIET",
@@ -1190,6 +1190,99 @@ for w in ("MERGED", "CLOSED", "NOT-FOUND", "CI-FAIL", "CI-GREEN", "CI-MISSING", 
           "no-gh", "auth", "repository-not-found", "reads-failing", "profile-unreadable"):
     assert w in s, w
 print("OK")' "$M"
+
+# --- each notification once, on time, with its report --------------------------------------------
+# the report token: written after the ref, read with or without it (the old three-token part too),
+# the path with a ref's escaping, and no part of what is compared
+cat > "$T/report.py" <<'PYEOF'
+import contextlib, importlib.util, io, os, pathlib, sys
+sys.dont_write_bytecode = True
+path, home = sys.argv[1], pathlib.Path(sys.argv[2])
+os.environ["LIPOK_HOME"] = str(home)
+spec = importlib.util.spec_from_file_location("lipok_watch", path)
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+rp = m.report_token("C:/Users/A B/t1/re ports/x\u00b7y.md")
+assert rp == "C:/Users/A-B/t1/re-ports/x-y.md", rp
+assert m.report_token("none") is None and m.report_token(None) is None and m.report_token("") is None
+assert m.report_token("r" * 256) == "r" * 256 and m.report_token("r" * 257) is None
+line = m.format_batch(4, [("lane1", "STALL-LOOP", "t1/L1/K1/x#4", rp), ("pr7", "MERGED", "-"),
+                          ("pr8", "CLOSED", "8", None)])
+assert line == f"WATCH 4 lane1:STALL-LOOP t1/L1/K1/x#4 report={rp} · pr7:MERGED - · pr8:CLOSED 8", line
+batch = line.split(" ", 2)[2]
+assert m.parse_batch(batch) == [("lane1", "STALL-LOOP", "t1/L1/K1/x#4"), ("pr7", "MERGED", "-"),
+                                 ("pr8", "CLOSED", "8")], m.parse_batch(batch)
+assert m.parse_batch(batch + " · +2 more", reports=True) == [
+    ("lane1", "STALL-LOOP", "t1/L1/K1/x#4", rp), ("pr7", "MERGED", "-", None),
+    ("pr8", "CLOSED", "8", None)], m.parse_batch(batch, reports=True)
+# the three-token form written before the token still parses
+assert m.parse_batch("a:B r1 · c:D r:2", reports=True) == [("a", "B", "r1", None), ("c", "D", "r:2", None)]
+for bad in [("lane1", "E", "k", "a b"), ("lane1", "E", "k", "a\u00b7b"), ("lane1", "E", "k", "r" * 257),
+            ("lane1", "E", "k", ""), ("lane1", "E"), ("lane1", "E", "k", "r", "x")]:
+    try:
+        m.format_batch(0, [bad]); raise AssertionError(bad)
+    except (ValueError, TypeError):
+        pass
+# a pair notified with one report is not news with another; a new pair carries its report
+cur = m.Cursor(home, "o/r", "t1", "rep")
+cur.data = cur._fresh()
+cur._mark(batch)
+new, kept = cur.changes([("lane1", "STALL-LOOP", "t1/L1/K1/x#4", "C:/other.md"), ("pr7", "MERGED", "-"),
+                         ("pr9", "CLOSED", "9", "C:/r9.md")])
+assert new == [("pr9", "CLOSED", "9", "C:/r9.md")], new
+assert kept == {"lane1": [["STALL-LOOP", "t1/L1/K1/x#4"]], "pr7": [["MERGED", "-"]]}, kept
+# end to end: the line carries the token; a re-arm with another report for the same pair is quiet
+class Src:
+    def __init__(self, polls): self.polls = list(polls)
+    def poll(self, now): return self.polls.pop(0) if self.polls else []
+def run(argv, sources):
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+        code = m.main(argv, sources=sources)
+    return code, out.getvalue().strip().splitlines()[-1]
+(home / "projects" / "o-r" / "tasks" / "t1").mkdir(parents=True)
+arm = ["watch", "--repo", "o/r", "--task", "t1", "--session", "rp", "--once"]
+code, line = run(arm, [Src([[("lane1", "UNSEEN-BLOCKED", "t1/L1/K1/x#1", "C:/a.md")]])])
+assert (code, line) == (0, "WATCH 0 lane1:UNSEEN-BLOCKED t1/L1/K1/x#1 report=C:/a.md"), line
+code, line = run(arm + ["--resume", "--ack", "0"], [Src([[("lane1", "UNSEEN-BLOCKED", "t1/L1/K1/x#1", "C:/b.md")]])])
+assert (code, line) == (0, "WATCH END once"), line
+print("OK")
+PYEOF
+t report-token 0 "OK" -- python -I "$T/report.py" "$M" "$T/report-home"
+# STALL-LOOP and UNSEEN-* carry the lane-state's report, a path with a space or "·" escaped
+RPT='report=*/chunks/K1/reports/x.md'
+scene report-escaped; lane 1; lstate attempt=4 "key=t1/L1/K1/x#4"
+python -I -c 'import sys, pathlib; p = pathlib.Path(sys.argv[1]); t = p.read_text(encoding="utf-8")
+p.write_text(t.replace("reports/x.md", "re ports/x\u00b7y.md"), encoding="utf-8")' "$TD/chunks/K1/lane-state.md"
+t report-escaped 0 "WATCH 0 lane1:STALL-LOOP t1/L1/K1/x#4 report=*/chunks/K1/re-ports/x-y.md" -- lw -- --once
+# a pr<N> event carries the report of the lane-state naming that PR
+scene gh-report; lane 1 pr=7; lstate pr=7; gcase '{"prs": {"7": {"state": "CLOSED"}}}'
+t gh-report 0 "WATCH 0 pr7:CLOSED 7 $RPT" -- gw -- --once
+# a merge said without its sha is the same merge when the sha appears: no second wake
+scene gh-nosha; lane 1 pr=7; lstate; gcase '{"prs": {"7": {"state": "MERGED", "merged_ago": 120}}}'
+t gh-merge-nosha 0 "WATCH 0 pr7:MERGED -" -- gw -- --once
+gcase '{"prs": {"7": {"state": "MERGED", "merge": "c3c3c3c3", "merged_ago": 120}}}'
+t gh-merge-sha-later 0 "WATCH END once" -- gw -- --resume --ack 0 --once
+# a github:ERROR that flaps (error, good read, error) is notified once; another reason is news
+scene gh-flap; lane 1 pr=7; lstate; gcase '{"mode": "auth"}'
+GF=(LIPOK_WATCH_GH_SLOW_S=0.01 LIPOK_WATCH_GH_BACKOFF_MAX_S=0.01)
+t gh-flap-error 0 "WATCH 0 github:ERROR auth" -- gw "${GF[@]}" -- --once
+gcase '{}'
+t gh-flap-good 0 "WATCH END once" -- gw "${GF[@]}" -- --resume --ack 0 --once
+gcase '{"mode": "auth"}'
+t gh-flap-once 0 "WATCH END once" -- gw "${GF[@]}" -- --resume --once
+gcase '{"mode": "norepo"}'
+t gh-flap-other-reason 0 "WATCH 1 github:ERROR repository-not-found" -- gw "${GF[@]}" -- --resume --once
+t gh-flap-calls 0 "4" -- sh -c 'tr -d "\r" < "$0" | wc -l | tr -d " "' "$SC/calls.log"
+# a DECISION or BLOCKED raised after READY is told on the first poll that sees it (the settle
+# window at its default); before READY, or with another PR READY, the window still holds
+scene blocked-ready-now; lane 1 progress-line=ago:3000 pr=7 pr-status=READY; lstate status=REVIEWED pr=7; lx report "$TD/chunks/K1/reports/x.md" BLOCKED "t1/L1/K1/x#1"
+t local-blocked-after-ready-now 0 "WATCH 0 lane1:UNSEEN-BLOCKED t1/L1/K1/x#1 $RPT" -- lw -- --once
+scene decision-ready-now; lane 1 progress-line=ago:3000 pr=7 pr-status=READY; lstate status=REVIEWED pr=7; lx report "$TD/chunks/K1/reports/x.md" DECISION "t1/L1/K1/x#1"
+t local-decision-after-ready-now 0 "WATCH 0 lane1:UNSEEN-DECISION t1/L1/K1/x#1 $RPT" -- lw -- --once
+scene decision-before-ready; lane 1 last-line=ago:3000 pr=7; lstate status=REVIEWED pr=7; lx report "$TD/chunks/K1/reports/x.md" DECISION "t1/L1/K1/x#1"
+t local-decision-before-ready-waits 0 "WATCH END once" -- lw -- --once
+scene decision-other-ready; lane 1 last-line=ago:3000 pr=8 pr-status=READY; lstate status=DECISION pr=7
+t local-decision-other-pr-waits 0 "WATCH END once" -- lw -- --once
 
 # --- the CI workflow: this file runs on both OSes; every step prints its output on failure -------
 WF="$(cd "$(dirname "$0")/.." && pwd)/.github/workflows/test.yml"
