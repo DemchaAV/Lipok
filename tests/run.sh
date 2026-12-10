@@ -1696,6 +1696,7 @@ t d6-lines-merged 0 "1:merged 1.1:merged 1.2:merged" -- pst "$DL/plan.json" 1 1.
 printf '# P\n## Progress\n- [ ] 1. Lexer\n- [ ] 2. Printer\n' > "$SE/plans/D6F.md"
 DF=$(newtask "$SE/plans/D6F.md" "1. Lexer" "2. Printer"); KF="$(basename "$DF")/L1/K1"; SLF="$DF/chunks/K1/lane-state.md"
 SA item "$SLF" --chunk K1 --slug tok --item "tok — 1. Lexer: tokens" >/dev/null 2>&1
+printf '# P\n## Progress\n- [ ] 1. Lexer\n- [ ] 2. Printer\n' > "$SE/plans/D6F.md"
 rm -f "$DF/events.jsonl" "$DF/plan.json"
 mkdir -p "$DF/chunks/K1/reports"; okrep "$DF/chunks/K1/reports/tok.md"
 FAKE_GH_CASE=good LIPOK_HOME="$SE/home" $A verify-pr 81 --repo o/r --report "$DF/chunks/K1/reports/tok.md" --lane "$DF/lanes/1/state.md" >/dev/null 2>&1
@@ -2195,6 +2196,7 @@ t pc-old-nothing 0 "$FP4" -- fp "$OT"
 # task.json naming its plan by a relative path: the engine refuses; --plan gives the file
 python -I -c "import json,sys; p=sys.argv[1]; d=json.load(open(p)); d['plan']='PLAN.md'; open(p,'w').write(json.dumps(d))" "$OT/task.json"
 t pc-old-relative 4 "REFUSED no plan" -- PA plan import --repo o/q
+printf '# P\n## Progress\n- [x] 1. Parser\n- [ ] 2. Renderer\n- [ ] 2.1 Fonts\n- [ ] 2.2 Images\n- [ ] 3. Docs\n- [ ] 4. Release\n- [ ] 6.1 Bench\n- [ ] 6.2 Profile\n' > "$PC/plans/PLAN.md"
 t pc-old-import 0 "MIGRATED t2 " -- PA plan import --repo o/q --plan "$PC/plans/PLAN.md"
 FP5=$(fp "$OT")
 t pc-old-import-again 0 "ALREADY IMPORTED t2 PLAN.md" -- PA plan import --repo o/q --plan "$PC/plans/PLAN.md"
