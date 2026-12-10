@@ -167,9 +167,9 @@ of them a command writes today is in What the commands record (below). Not
 covered yet, and added as names of their own when a writer needs them: the other keys `task-set`
 and `set` change (they stay in `task.json` and lane state as today). A change of an item's title
 or deps after `item.added` is `item.edited` (added after the first version of this page: a
-reader that predates it counts it in `unknown`). `watch.notified` and `watch.acked` were added
-later still; theirs is not a plan family, so a reader that predates them takes them as history
-and its plan is the same as this reader's. Because replay counts every name of the `plan.`, `item.` or
+reader that predates it counts it in `unknown`). `watch.notified`, `watch.acked` and
+`watch.stopped` were added later still; theirs is not a plan family, so a reader that predates
+them takes them as history and its plan is the same as this reader's. Because replay counts every name of the `plan.`, `item.` or
 `chunk.` family it does not know (`unknown`, below), such an addition there is visible to an
 older reader rather than silently lost.
 
@@ -185,12 +185,17 @@ watcher's end and the session's start; the session acknowledges what it read.
   `seq` and `watcher` of the notification it acknowledges. Either may carry a `key` (Idempotency
   keys), as any event may: a watcher that writes its notification again after a restart gives
   it the same key and the log keeps one.
-- **The writer** is `lipok_watch.py` (one watcher per Manager session and task): its records carry
-  the Manager's session id as `session` and role `manager`; `watcher` is `<task>.<session>`, or
-  `<task>.h` and the first 24 hex digits of the session id's SHA-256 when `<task>.<session>` is
+- **The writer** of `watch.notified` and `watch.acked` is `lipok_watch.py` (one watcher per
+  Manager session and task): its records carry the Manager's session id as `session` and role
+  `manager`; `watcher` is `<task>.<session>`, or `<task>.h` and the first 24 hex digits of the session id's SHA-256 when `<task>.<session>` is
   not of a session id's shape or is longer than 128 characters (`watcher_id`); `watch.notified` is keyed `watch:<watcher>:<seq>` and `watch.acked`
   `watch:<watcher>:ack:<seq>`. Its first `seq` is `0`. A batch that would pass `batch`'s bounds
   is cut to its first parts and `+<n> more` before it is written.
+- `watch.stopped` is written by `lipok.py task-close`, not by the watcher (role `manager`, no
+  `session`): one per watcher of the task it stops or reclaims, keyed
+  `watch-stopped:<watcher record id>`, with the `watcher` name that watcher writes under and
+  `verdict` `stopped` or `reclaimed` (What the commands record); a watcher record without an id
+  or a session records none.
 - **Bounds.** `batch` is 1 to 3072 characters (`bad field` past that), `watcher` 1 to 128. The
   whole line is still checked against 4096 bytes after JSON escaping, which can take a shorter
   `batch` past it (a non-ASCII character is written as a 6-byte `\uXXXX`, a quote or a control
@@ -201,7 +206,7 @@ watcher's end and the session's start; the session acknowledges what it read.
 - **The engine does not check the sequence.** Neither the writer nor replay checks that a
   `seq` grows, that a `watch.acked` names a `seq` notified earlier, or that it is acknowledged
   once: the watcher owns its cursor, and what an ack of an unknown `seq` means is its rule.
-- **No plan effect.** Both are history (Replay): replay counts them in `events` and nothing
+- **No plan effect.** All three are history (Replay): replay counts them in `events` and nothing
   else. A `key` they carry joins `keys` (it is taken, as any key). Items, chunks, `applied`,
   `ignored`, `unknown` and `imported_at` are what the log without them gives, and a watch event
   on a task whose plan is not imported yet does not import it. They stay in the log, in file

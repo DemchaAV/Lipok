@@ -131,9 +131,10 @@ covers this sequence, which takes milliseconds and calls no subprocess:
    attempt fails.
 
 A job that does not fit writes `queue/<job>.json` (priority, enqueued, its vector, the reason it
-waits, its process and heartbeat) and sleeps in its own process. It retries every 15–30 s with a
-little jitter. A waiter that is provably dead, or not provably alive and quiet for 5 minutes, is
-dropped from the queue.
+waits, its process and heartbeat, and `output`: the path its output will be written to, as the
+ledger entry has it once admitted; a reservation's entry has none) and sleeps in its own process.
+It retries every 15–30 s with a little jitter. A waiter that is provably dead, or not provably
+alive and quiet for 5 minutes, is dropped from the queue.
 
 `"schedule": true` in a repository's `hub.json` turns admission on for that repository's runs and
 needs `machine.json`. Without it `hub run` is record-only: it records the run and never waits for
