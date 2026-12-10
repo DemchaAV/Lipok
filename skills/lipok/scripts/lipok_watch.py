@@ -1845,7 +1845,9 @@ class LocalSource:
                 return sorted(p for p in d.iterdir() if p.suffix == ".json")
             except (FileNotFoundError, NotADirectoryError):
                 return []
-        entries, waiters = jsons(ledger), jsons(queue)
+        # the queue is listed first: admission writes the ledger entry before it removes the
+        # queue entry, so a job admitted between the two listings is in one of them
+        waiters, entries = jsons(queue), jsons(ledger)
         if not entries and not waiters:
             return False
         hub = _load("lipok_hub")

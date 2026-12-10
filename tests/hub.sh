@@ -2241,7 +2241,7 @@ elif check == "queue-output":
     # the readers take the field: hub status lists the waiters, hub why explains one
     view = m.ledger_view(home, m.time.time())
     assert [w["job"] for w in view["queue"]] == ["h-20260101-000000-00000a", "r-20260101-000000-00000b"], view
-    assert m.why_job(home, "h-20260101-000000-00000a") is not None
+    assert m.why_job(home, "h-20260101-000000-00000a")["state"] == "queued"
 else:
     raise SystemExit("unknown check " + check)
 print("OK " + check)
