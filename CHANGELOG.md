@@ -125,10 +125,11 @@ on its first touch. Design: [docs/architecture.md](docs/architecture.md); the lo
   `--self-test` and `--smoke`; the full run is by hand.
 
 ### Protocol
-- The Manager arms ONE watcher for the task and its session (`W` beside `A` in the scripts'
-  variables) instead of `watch-session.sh` and `stall-check --watch` per lane, acts on every part
-  of a `WATCH` line, then re-arms with `--resume --ack <seq>`. It stops the watcher by hand at the
-  task's end; automatic stopping comes later.
+- The Manager arms ONE watcher for the task (`W` beside `A` in the scripts' variables) instead of
+  `watch-session.sh` and `stall-check --watch` per lane, with `lipok_watch.py arm` on every
+  (re)start (`WATCH RUNNING`: one runs already; a Manager that did not arm it since its own (re)start adds `--adopt`),
+  acts on every part of a `WATCH` line, then re-arms with `--resume --ack <seq>`. `task-close`
+  stops it at the task's end; the Manager stops it itself only to pause.
 - The worker keeps `wait-pr.sh` for its PR until READY. After READY it watches nothing: the
   Manager books the merge from its watcher's `pr<N>:MERGED` and sends `MERGED <key>`; the worker
   records it and answers `MERGED <key> — <report>`. CI news on a READY PR is the Manager's, who
@@ -140,7 +141,11 @@ on its first touch. Design: [docs/architecture.md](docs/architecture.md); the lo
 - `verify-pr --lane` refuses a lane whose chunk is BLOCKED or DECISION, or whose lane-state is not
   REVIEWED under the report's `KEY:`, and `VERIFY OK` prints the full head sha; the new `merge`
   command re-checks all of it, merges with `gh pr merge --squash --match-head-commit <sha>`, then
-  books.
+  books. Where a project's rules let the Manager merge, it merges only with `merge`, never with
+  `gh pr merge` by hand.
+- An answer to a `BLOCKED` after READY that keeps the PR sets `pr-status=REDIRECTED`; the worker
+  sets `REVIEWED` and sends `READY` again, also when the PR stays as it was, and the Manager
+  verifies it anew then.
 - Nobody marks the task's plan by hand: the commands render the marks, items are added with
   `plan add` and statuses no command sets go through `plan set`, and a note on an item is a line
   of its own under it. A chunk's own `plan.md` stays the worker's, marked by hand.

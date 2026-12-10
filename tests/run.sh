@@ -1221,6 +1221,46 @@ ok phrase-reviewed-first reviewed_first
 ok phrase-reviewed-first-order has '`VERIFY OK` → first `$A set $LS status=REVIEWED pr=<n> watch=none` (`TaskStop` a PR watch still running), then `READY <key> — <report>`' "$RF/worker.md"
 ok phrase-blocked-answer-order has 'With the answer, set both back before any line upward' "$RF/worker.md"
 ok phrase-ready-old-order hasnt '`VERIFY OK` → `READY <key> — <report>`; `$A set $LS status=REVIEWED' "$RF/worker.md"
+# the Manager merges only through lipok.py merge, pinned to the full sha VERIFY OK prints; the
+# merge books itself; gh pr merge is named once in the role texts, as what never to run by hand
+merge_cmd() {
+  has '$A merge <n> --repo <repo> --report <report> --lane $L --sha <the full sha VERIFY OK printed>' "$RF/lane.md" &&
+  has 'merge <pr> --repo R --report F --lane <lanes/N/state.md> --sha <full sha>' "$LP" &&
+  has 'Only a READY PR, and never with `gh pr merge` by hand' "$RF/lane.md" &&
+  has '→ "When a PR is merged", from step 2' "$RF/lane.md" &&
+  has 'VERIFY OK <pr> <full head sha>' "$SK1" && has 'VERIFY OK <pr> <full head sha>' "$LP" &&
+  has '`MERGE REFUSED <pr>: <reasons>` (exit 4)' "$RF/lane.md" && has 'MERGE REFUSED {pr}: {why}' "$LP" &&
+  has 'print(f"MERGE OK {pr} {sha}")' "$LP"
+}
+ok phrase-merge-cmd merge_cmd
+ok phrase-no-hand-merge test "$(for f in "$RF"/*.md "$SK1" "$RF/../../lipok-task/SKILL.md"; do flat "$f"; echo; done | grep -oF 'gh pr merge' | wc -l | tr -d ' ')" = 1
+# the watcher is armed with arm on every (re)start; task-close stops it, a closed task ends it;
+# the Manager stops it by hand only to pause
+watch_arm() {
+  has '$W arm --repo <repo> --task <tid> --session <your local id>' "$RF/lane.md" &&
+  has '$W arm --repo <repo> --task <tid> --session <your local id> --resume --ack <seq>' "$RF/lane.md" &&
+  has '`WATCH RUNNING <id> pid=<pid> session=<s>`' "$SK1" && has 'WATCH RUNNING <id> pid=<pid> session=<its session>' "$WP" &&
+  has 'the watcher is an earlier Manager'"'"'s) → check the `--session` you passed is your own, then arm again with the same flags plus `--adopt`' "$RF/lane.md" &&
+  has '`arm --adopt` stops every live watcher of the task by identity' "$WP"
+}
+ok phrase-watch-arm watch_arm
+ok phrase-no-watch-cmd test "$(for f in "$RF"/*.md "$SK1" "$RF/../../lipok-task/SKILL.md"; do flat "$f"; echo; done | grep -cE '\$W watch|`watch --repo')" = 0
+watch_close() {
+  has '`lipok.py task-close` stops the task'"'"'s watchers' "$SK1" &&
+  has 'what "pause" does except stopping the watcher' "$RF/manager.md" &&
+  has 'Stop it only to pause; at the task'"'"'s end `task-close` stops it' "$RF/lane.md" &&
+  has '| `WATCH END closed` | the task is closed: nothing; never re-arm |' "$RF/lane.md" &&
+  has 'stop the task'"'"'s watchers (lipok_watch.py), each by identity' "$LP" && has 'WATCH END closed' "$WP"
+}
+ok phrase-watch-close watch_close
+ok phrase-no-hand-stop test "$(for f in "$RF"/*.md "$SK1" "$RF/../../lipok-task/SKILL.md"; do flat "$f"; echo; done | grep -cE 'by hand for now|does not wire it|TaskStop` the task id `worker-watch`')" = 0
+# an answer to a BLOCKED after READY sends the PR back; the worker sets REVIEWED, then READY again
+blocked_ready_again() {
+  has 'Every answer that keeps the PR also sets `$A set $L pr-status=REDIRECTED`' "$RF/lane.md" &&
+  has '`REVIEWED` while the PR stands as it was, then `READY <key> — <report>` again' "$RF/worker.md" &&
+  has 'lane-state status is {st}, not REVIEWED' "$LP"
+}
+ok phrase-blocked-ready-again blocked_ready_again
 # end instruction phrases
 
 # lipok.py hub: the arguments go to lipok_hub.py beside lipok.py unchanged; its stdout, stderr,

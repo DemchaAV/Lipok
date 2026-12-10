@@ -16,14 +16,14 @@ SK="$HOME/.claude/skills/lipok/scripts"; A="$(command -v python || command -v py
   `<ck>`, `<key>` — SKILL.md, "Keys".
 - `$L` — **your** lane state, chunk level: `worker`, `worker-dir`, `branch-name`, `chunk`,
   `chunk-key`, `chunk-status` (SKILL.md, "Statuses"), `lane-state` (the worker's file), `pr`, `pr-status`, `booked`,
-  `worker-watch` (the task id of your watcher — one watcher for the task, so the same id on
-  every lane), `stall-watch` (`none`: the watcher applies the stall rule), `pending`, `last-line`
+  `worker-watch` and `stall-watch` (`none`; an older lane may still name a watch: `manager.md`,
+  "Resume"), `pending`, `last-line`
   (any line from the worker), `progress-line` (the last `PLAN`, `READY`, `MERGED` or
   `CHUNK_DONE` — what the stall rule measures), `loop-ack` (`<item key>` whose loop the user let go on), `death-turn` (the item key
   of the last dead turn), `paused`, `wait-since` / `wait-kind` (`merge` from `VERIFY OK` to the
   merge, `decision` from a `DECISION`/`BLOCKED` to your answer), `merge-wait-min`,
   `decision-wait-min` (the minutes the lane has waited, summed — the task's metrics). Write it
-  only with `$A chunk`, `$A line`, `$A verify-pr --lane`, `$A book` and `$A set`, with `--expect`
+  only with `$A chunk`, `$A line`, `$A verify-pr --lane`, `$A merge`, `$A book` and `$A set`, with `--expect`
   where another event could have moved the field. Never stamp `last-line` or `progress-line` by
   hand: `$A line` does it — a forgotten stamp raises a false `STALL QUIET` (the watcher's `STALL-QUIET`).
 - The worker's `lane-state.md` is **its** file: you read fields from it (`$A get`), never write it.
@@ -116,8 +116,9 @@ Both set, lipok.py registers the worker's session (`task-set manager=` registere
    is closed; work only on this one."
 6. **Send** "Use the `lipok` skill, role worker. CHUNK <ck> — <brief path>" (`$A chunk` has
    already stamped `last-line` and `progress-line`).
-7. **The watcher** ("Supervision" below) watches every lane already; arm it only if `$W list` shows no
-   `live` record of this task with your `session=`.
+7. **The watcher** ("Supervision" below) watches every lane already; if in doubt, arm it as
+   there — it starts nothing while one runs (while acting on a `WATCH <seq>`, that arm is the
+   re-arm with `--resume --ack <seq>`).
 
 ## When the worker sends a line
 
@@ -147,27 +148,29 @@ a `PLAN`, `READY`, `MERGED` or `CHUNK_DONE`), clears `death-turn`, opens the dec
     name another chunk expects, a contract, a DR) and send `NOTE`/`REDIRECT` where it clashes (a `REDIRECT` puts the worker back on the PR: it
     carries the item key, and also `$A set $L pr-status=REDIRECTED`);
     the merge queue (`manager.md`); chat: the `<note_field>` line and the PR link;
-    `PushNotification` "PR #<n> ready to merge: <one line>; CI green".
+    `PushNotification` "PR #<n> ready to merge: <one line>; CI green". The project's rules
+    (SKILL.md) let you merge → "When the Manager merges", in the queue's order.
   - `VERIFY FAIL` → a note with every failing point; `REDIRECT <key> — <note>`. Never "ready to
     merge" on a `FAIL`. A `required check not registered` point is CI that never started (the
-    worker's watch says `CI-MISSING`): the note says so, not "fix the code".
+    worker's watch says `CI-MISSING`): the note says so, not "fix the code". A point naming
+    `BLOCKED` or `DECISION` (the lane guard) is no `REDIRECT`: act on that line (the worker's, or
+    the watcher's `UNSEEN-*`).
 - **`MERGED <key> — <report>`**, the watcher's `pr<N>:MERGED` or the user's "merged" — "When a
   PR is merged".
 - **`DECISION <key> — <report>`** — read the report's `DECISION:` block (a chunk-level
   `DECISION <ck> — <note>` from the plan stage: the note holds it); `$A set $L
   chunk-status=DECISION`; `manager.md`, "Decisions".
 - **`BLOCKED <key> — <report>`** — read the report's user block (or the chunk note); `$A set $L chunk-status=BLOCKED`; post it; `PushNotification` "Blocked: <item>"; ask the user. **The answer** goes back the way a decision does (`manager.md`, "Decisions", steps 3–4; a DR only when it decides something), as `RESUME <key> — <note with the answer>` (or `DECISION <key> — <DR>`). The answer is to drop it: for an item, `REDIRECT <key> — <note: drop this item, mark it dropped in plan.md, go on with the next>`; for the chunk, `STOP <ck>` and `$A set $L chunk-status=DROPPED`, and each of its items no later chunk will take, open sub-items first, deepest first: `$A plan set --repo <repo> <id> dropped` (an item another live item depends on is refused: re-plan that one first) (`$A plan show --repo <repo> --chunk K<n>` lists the chunk's items and sub-items).
-  A `BLOCKED` after READY (`pr-status: READY`): before the line, the worker wrote
+  A `BLOCKED` after READY (`pr-status: READY`, or `REDIRECTED` by a lane-guard point): before the line, the worker wrote
   `status=BLOCKED` into its lane-state and `STATUS: BLOCKED` into the report, with the same key —
   so a line that never arrives still reaches you as the watcher's `UNSEEN-BLOCKED`. The PR stays
-  open; do not call it ready to merge until the answer. An answer that puts the worker back on the
-  PR (a new attempt, a `REDIRECT`) also sets `$A set $L pr-status=REDIRECTED`: the PR comes back as
-  `READY`, and meanwhile the stall rule and the worker's own PR watch apply again. The watcher
+  open; do not call it ready to merge until the answer. Every answer that keeps the PR also sets
+  `$A set $L pr-status=REDIRECTED`: the PR comes back as `READY`, also when the answer leaves it
+  as it was; verify it only on that line. Meanwhile the stall rule applies again (and the worker's own PR watch, when the
+  answer puts it back on the PR). The watcher
   takes `REDIRECTED` as an answer to the next `READY` of that PR, so a lost second `READY` shows
   only as `SESSION-QUIET` (the lane's `STALL-QUIET` may have been sent already and stand, or come
-  later), and the `RESUME` in that row recovers it. An answer that leaves the PR `READY` as it was →
-  `verify-pr … --lane $L` again before calling it ready to merge: CI news that came meanwhile was
-  set aside (the CI row below) and is not reported again. `VERIFY FAIL` → as the CI row's.
+  later), and the `RESUME` in that row recovers it.
 - **`PAUSED`** — one chat line with what it stopped.
 - **`ALIVE <key> — <text>`** — the answer to `PING`: "Supervision".
 - **`CHUNK_DONE <ck> — <done.md>`** — read `done.md`; `$A set $L chunk-status=DONE` (the
@@ -178,6 +181,26 @@ a `PLAN`, `READY`, `MERGED` or `CHUNK_DONE`), clears `death-turn`, opens the dec
   again, before the lane's next `chunk`; no merged sub-item with a PR → ask the user: drop it or
   hand it out again. Tell the user in three to five lines (what was done, PRs, decisions, `P1:` found);
   a chunk the user asked to review: the chunk reviewer (`manager.md`; contract and assembly PRs were reviewed at their `READY`); then the next chunk, or the task's end.
+
+## When the Manager merges
+
+Only a READY PR, and never with `gh pr merge` by hand:
+
+```bash
+$A merge <n> --repo <repo> --report <report> --lane $L --sha <the full sha VERIFY OK printed> --area "<the brief's AREA>"
+```
+
+It runs `verify-pr --lane`'s checks again, checks the head is still `<sha>`, merges with
+`--squash --match-head-commit <sha>` and books.
+
+- Last line `BOOKED <pr> <sha> <date>` (after `MERGE OK <pr> <sha>`, or alone for a PR merged
+  already) → "When a PR is merged", from step 2. `ALREADY BOOKED` → nothing more.
+- `MERGE REFUSED <pr>: <reasons>` (exit 4) — nothing merged. `… not #<pr> READY` → nothing more.
+  `… merged but not booked …` → `$A book` it once `$L` no longer holds the other PR. `pr-status`
+  now `REDIRECTED` (a check failed) → as a `VERIFY FAIL`. Still `READY` (a stale `--sha`, or GitHub refused the merge) → `verify-pr …
+  --lane $L` again (no new note or notification) and merge with the sha it prints; refused again → tell the user.
+- `MERGE OK`, then `NOT MERGED <pr> <state>` (exit 4) — GitHub has not finished the merge (a merge
+  queue): book it on the watcher's `pr<N>:MERGED`.
 
 ## When a PR is merged
 
@@ -206,17 +229,16 @@ READY), or the user's "merged". The lane is the one that sent the line, or whose
 ## Supervision
 
 Nothing the worker does inside a chunk reaches you except its lines, so you watch that it is alive
-and moving, and, after READY, its PR. **One watcher** for the task and your session, over every
-lane (SKILL.md, "Watches and background runs"; "Stopping the watcher" below), with
-`run_in_background`:
+and moving, and, after READY, its PR. **One watcher** for the task, over every lane (SKILL.md,
+"Watches and background runs"), armed with `run_in_background` on every (re)start of yours:
 
 ```bash
-$W watch --repo <repo> --task <tid> --session <your local id>                        # arm
-$W watch --repo <repo> --task <tid> --session <your local id> --resume --ack <seq>   # after acting on WATCH <seq>
+$W arm --repo <repo> --task <tid> --session <your local id>                        # arm
+$W arm --repo <repo> --task <tid> --session <your local id> --resume --ack <seq>   # after acting on WATCH <seq>
 ```
 
-then `$A set <task>/lanes/<N>/state.md worker-watch=<task id>` on every lane — each arm is a new
-background task, so the field is written again on every re-arm. It watches every
+`arm` starts nothing while a live watcher of the task runs (`WATCH RUNNING`, below), so arming
+again is safe. It watches every
 `lanes/<N>` of the task, a lane added later included (`--lanes 1,2` only to watch fewer). Per lane
 it reads the worker's transcript and its subagents' (an executor at work is not quiet), both lane
 states, the item report and `done.md`, the lane's locks and hub jobs; on GitHub, in one call per
@@ -261,8 +283,9 @@ The watcher's other lines:
 
 | Line | What to do |
 |---|---|
-| `WATCH END stopped`, `WATCH END hours <H>`, `WATCH END once` | nothing to act on: re-arm (`--resume`), unless you stopped it to pause or close the task |
-| `ERROR duplicate <id> pid=<pid> …` | a live watcher holds this task and session. `$W list`: its `session=` is your own id (an earlier watcher of this session whose end you never saw) → arm again with the same flags plus `--adopt`. Not your id → the `--session` you passed is wrong: fix it; never adopt |
+| `WATCH END stopped`, `WATCH END hours <H>`, `WATCH END once` | nothing to act on: re-arm (`--resume`), unless the task is paused or closed |
+| `WATCH END closed` | the task is closed: nothing; never re-arm |
+| `WATCH RUNNING <id> pid=<pid> session=<s>` | a watcher of the task runs already; nothing was started. `<s>` is your own id and you armed it since your last (re)start → nothing more: it wakes you. Otherwise (left from before a restart of yours, or the watcher is an earlier Manager's) → check the `--session` you passed is your own, then arm again with the same flags plus `--adopt` |
 | `ERROR ack-old <seq>: …`, `ERROR ack-unknown <seq>: …` | a wrong seq: re-arm with `--resume` alone; a pending batch is printed again |
 | `ERROR unreadable <path>: …` | a lane file could not be read: re-arm once; again → tell the user with the path |
 | `ERROR cursor-broken <path>: …` | tell the user; on their yes remove that one file and re-arm — the next start rebuilds it from the task log |
@@ -273,12 +296,9 @@ limit; a loop; a worker that does not answer `PING`; a PR closed after READY.
 
 ## Stopping the watcher
 
-`TaskStop` the task id `worker-watch` names, then `$W stop --repo <repo> --task <tid>` (it stops
-the task's watchers by identity: `STOPPED <n> reclaimed=<m>`; exit 4 names a `FAILED` one) and
-`$W list` — no `live` record of the task may remain. Kill a survivor (SKILL.md, "Watches and
-background runs") only if its arguments are this task's and your session's (`--task <tid>
---session <your local id>`). Set `worker-watch=none` on every lane. Stopping at the task's end is by hand for now;
-automatic stopping comes later.
+Stop it only to pause; at the task's end `task-close` stops it. `$W stop --repo <repo> --task <tid>` stops
+the task's watchers by identity: `STOPPED <n> reclaimed=<m>`, and the watcher's own last line
+`WATCH END stopped`. Exit 4 names a `FAILED` one: tell the user the line.
 
 ## Replace a worker
 
