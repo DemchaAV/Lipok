@@ -1696,6 +1696,7 @@ t d6-lines-merged 0 "1:merged 1.1:merged 1.2:merged" -- pst "$DL/plan.json" 1 1.
 printf '# P\n## Progress\n- [ ] 1. Lexer\n- [ ] 2. Printer\n' > "$SE/plans/D6F.md"
 DF=$(newtask "$SE/plans/D6F.md" "1. Lexer" "2. Printer"); KF="$(basename "$DF")/L1/K1"; SLF="$DF/chunks/K1/lane-state.md"
 SA item "$SLF" --chunk K1 --slug tok --item "tok — 1. Lexer: tokens" >/dev/null 2>&1
+printf '# P\n## Progress\n- [ ] 1. Lexer\n- [ ] 2. Printer\n' > "$SE/plans/D6F.md"
 rm -f "$DF/events.jsonl" "$DF/plan.json"
 mkdir -p "$DF/chunks/K1/reports"; okrep "$DF/chunks/K1/reports/tok.md"
 FAKE_GH_CASE=good LIPOK_HOME="$SE/home" $A verify-pr 81 --repo o/r --report "$DF/chunks/K1/reports/tok.md" --lane "$DF/lanes/1/state.md" >/dev/null 2>&1
@@ -2195,6 +2196,7 @@ t pc-old-nothing 0 "$FP4" -- fp "$OT"
 # task.json naming its plan by a relative path: the engine refuses; --plan gives the file
 python -I -c "import json,sys; p=sys.argv[1]; d=json.load(open(p)); d['plan']='PLAN.md'; open(p,'w').write(json.dumps(d))" "$OT/task.json"
 t pc-old-relative 4 "REFUSED no plan" -- PA plan import --repo o/q
+printf '# P\n## Progress\n- [x] 1. Parser\n- [ ] 2. Renderer\n- [ ] 2.1 Fonts\n- [ ] 2.2 Images\n- [ ] 3. Docs\n- [ ] 4. Release\n- [ ] 6.1 Bench\n- [ ] 6.2 Profile\n' > "$PC/plans/PLAN.md"
 t pc-old-import 0 "MIGRATED t2 " -- PA plan import --repo o/q --plan "$PC/plans/PLAN.md"
 FP5=$(fp "$OT")
 t pc-old-import-again 0 "ALREADY IMPORTED t2 PLAN.md" -- PA plan import --repo o/q --plan "$PC/plans/PLAN.md"
@@ -2229,6 +2231,314 @@ t pc-bare-already 0 "ALREADY IMPORTED t3 (migrated)" -- PA plan import --repo o/
 t pc-bare-import 0 "IMPORTED t3 2 items from DONE.md" -- PA plan import --repo o/q --plan "$PC/plans/DONE.md"
 t pc-bare-import-again 0 "ALREADY IMPORTED t3 DONE.md" -- PA plan import --repo o/q --plan "$PC/plans/DONE.md"
 
+# --- marks: the checklist a task imported shows its items' statuses as marks, set from plan.json
+# after the commands that change a status and by `plan render`; only mark characters change.
+MK="$T/home/mk"; rm -rf "$MK"; mkdir -p "$MK/home/projects/o-r" "$MK/plans" "$MK/away"
+cp "$LIPOK_HOME/projects/o-r/project.json" "$MK/home/projects/o-r/"
+MA() { LIPOK_HOME="$MK/home" $A "$@"; }
+mkerr() { LIPOK_HOME="$MK/home" $A "$@" 2>&1 >/dev/null | tr -d '\r'; }   # its stderr alone
+mklines() { local e; e=$(mkerr "$@"); printf '%s:%s\n' "$(printf '%s' "$e" | grep -c .)" "$e"; }
+MPS() { LIPOK_HOME="$MK/home" python -I "$(dirname "$PY")/lipok_state.py" "$@" >/dev/null 2>&1; }
+cat > "$MK/mk.py" <<'P'
+import hashlib, os, sys
+# mk.py write <file> <name>: write fixture <name>
+# mk.py marks <file>: each item line's mark and title, "|"-separated ("x:1. Parser|~:2. Renderer")
+# mk.py diff <a> <b>: "same <n>" when b differs from a only in mark characters ([m] boxes), n of them
+# mk.py set <file> <title> <mark>: set the mark of the line holding <title> (a hand edit)
+# mk.py sub <file> <old> <new>: replace the bytes once (a hand edit)
+# mk.py fp <file>: size, mtime and hash
+sys.stdout.reconfigure(encoding="utf-8")
+cmd, path = sys.argv[1], sys.argv[2]
+FIX = {
+    # a BOM, CRLF and LF lines mixed, an indented line, a heading over a made-up parent (6),
+    # a fenced block, and no line end at the end of the file
+    "mixed": "﻿# P\r\n## Progress\r\n- [ ] 1. Parser\r\n- [ ] 2. Renderer\n  - [ ] 2.1 Fonts\r\n"
+             "- [ ] 3. Docs\n### Bench\r\n- [ ] 6.1 Bench\r\n```\r\n- [ ] 7. Not an item\r\n```\r\n"
+             "- [ ] 4. Release\r\n- [ ] 5. Notes\r\n## Later\r\n- [ ] 8. After the section",
+    # numbers that are not ids (2.5.5 twice): read in file order; the same line twice
+    "fileorder": "# F\r\n## Progress\r\n- [ ] 1. Stage\r\n  - [ ] 2.5.5 — speed\r\n- [ ] 2. Stage\r\n"
+                 "  - [ ] 2.5.5 — speed\r\n",
+    # the same line twice, one CRLF and one LF, after lines whose ends differ
+    "twice": "# W\n## Progress\n- [ ] A\n- [ ] B\n  - [ ] same\n- [ ] A\r\n- [ ] B\n  - [ ] same\n",
+    # the lane items' lines under the brief's item (the commands' own changes land on lines)
+    "cmds": "# C\n## Progress\n- [ ] 1. Parser\n  - [ ] 1.1 p — the parser core\n- [ ] 2. Renderer\n",
+}
+if cmd == "write":
+    open(path, "wb").write(FIX[sys.argv[3]].encode("utf-8"))
+elif cmd == "marks":
+    import re
+    out = []
+    for line in open(path, "rb").read().decode("utf-8").split("\n"):
+        m = re.match(r"﻿?[ \t]*[-*+][ \t]+\[(.)\][ \t]+(.*?)\r?$", line)
+        if m:
+            out.append(f"{m.group(1)}:{m.group(2)}")
+    print("|".join(out))
+elif cmd == "diff":
+    a, b = open(path, "rb").read(), open(sys.argv[3], "rb").read()
+    diff = [i for i in range(len(a)) if i < len(b) and a[i] != b[i]]
+    ok = len(a) == len(b) and all(a[i - 1:i] == b"[" and a[i + 1:i + 2] == b"]" and chr(b[i]) in " ~>xX"
+                                  for i in diff)
+    print(f"same {len(diff)}" if ok else f"differs {len(a)} {len(b)} {diff[:5]}")
+elif cmd == "set":
+    title, mark = sys.argv[3], sys.argv[4]
+    lines = open(path, "rb").read().decode("utf-8").split("\n")
+    n = [i for i, l in enumerate(lines) if title in l]
+    assert len(n) == 1, n
+    i = lines[n[0]].index("[") + 1
+    lines[n[0]] = lines[n[0]][:i] + mark + lines[n[0]][i + 1:]
+    open(path, "wb").write("\n".join(lines).encode("utf-8"))
+elif cmd == "sub":
+    b = open(path, "rb").read()
+    old, new = sys.argv[3].encode("utf-8"), sys.argv[4].encode("utf-8")
+    assert b.count(old) == 1
+    open(path, "wb").write(b.replace(old, new))
+elif cmd == "fp":
+    s = os.stat(path)
+    print(s.st_size, s.st_mtime_ns, hashlib.sha256(open(path, "rb").read()).hexdigest())
+P
+mkp() { python -I "$MK/mk.py" "$@" | tr -d '\r'; }
+MP="$MK/plans/PLAN.md"; mkp write "$MP" mixed; cp "$MP" "$MK/orig.md"
+MA task-new --repo o/r --title Mk --plan "$MP" >/dev/null 2>&1
+MT="$MK/home/projects/o-r/tasks/t1"
+# an import's checklist already shows its marks: nothing set, the file not written
+MFP0=$(mkp fp "$MP")
+t mk-render-none 0 "MARKS t1 PLAN.md set=0 kept=7 left=0" -- MA plan render --repo o/r
+t mk-render-none-nowrite 0 "$MFP0" -- mkp fp "$MP"
+t mk-render-task 0 "MARKS t1 PLAN.md set=0" -- MA plan render --repo o/r --task t1
+# every status: its mark ([ ] pending; [~] handed_out, working, blocked, decision; [>] ready; [x] merged)
+mkst() { MPS set o/r t1 "$@"; MA plan render --repo o/r >/dev/null 2>&1; mkp marks "$MP"; }
+t mk-pending 0 "| :3. Docs|" -- mkp marks "$MP"
+t mk-handed-out 0 "|~:3. Docs|" -- mkst 3 handed_out chunk=K1 lane=1
+t mk-working 0 "|~:3. Docs|" -- mkst 3 working
+t mk-blocked 0 "|~:3. Docs|" -- mkst 3 blocked
+t mk-answered 0 "|~:3. Docs|" -- mkst 3 working
+t mk-decision 0 "|~:3. Docs|" -- mkst 3 decision
+MPS set o/r t1 3 working
+t mk-ready 0 "|>:3. Docs|" -- mkst 3 ready pr=5 sha=abc1234
+t mk-merged 0 "|x:3. Docs|" -- mkst 3 merged
+# dropped keeps the mark the line has: [ ] from pending, [~] from handed out
+t mk-dropped-pending 0 "| :5. Notes|" -- mkst 5 dropped
+MPS set o/r t1 4 handed_out chunk=K1 lane=1; MA plan render --repo o/r >/dev/null 2>&1
+t mk-dropped-out 0 "|~:4. Release|" -- mkst 4 dropped
+# only mark characters changed: BOM, CRLF and LF lines, the fenced line, the last line without
+# an end and the line after the section are byte for byte as they were
+t mk-bytes 0 "same 2" -- mkp diff "$MK/orig.md" "$MP"
+t mk-bom 0 "1" -- python -I -c "import sys; print(int(open(sys.argv[1],'rb').read().startswith(b'\xef\xbb\xbf# P')))" "$MP"
+t mk-eol-count 0 "12 2" -- python -I -c "import sys; b=open(sys.argv[1],'rb').read(); print(b.count(b'\r\n'), b.count(b'\n') - b.count(b'\r\n'))" "$MP"
+t mk-fence-kept 0 "- [ ] 7. Not an item" -- cat "$MP"
+t mk-after-section-kept 0 " :8. After the section" -- mkp marks "$MP"
+# a made-up parent has no line: 6 is derived from 6.1, only 6.1's line changes
+t mk-synth 0 "|~:6.1 Bench|" -- mkst 6.1 working
+t mk-synth-heading 0 "### Bench" -- cat "$MP"
+# idempotent: rendering again changes nothing and writes nothing
+MFP1=$(mkp fp "$MP")
+t mk-again 0 "MARKS t1 PLAN.md set=0 kept=7 left=0" -- MA plan render --repo o/r
+t mk-again-nowrite 0 "$MFP1" -- mkp fp "$MP"
+# a hand edit of a mark is set back; the file's other bytes stay
+mkp set "$MP" "1. Parser" x; cp "$MP" "$MK/edited.md"
+t mk-hand-mark 0 "MARKS t1 PLAN.md set=1 kept=6 left=0" -- MA plan render --repo o/r
+t mk-hand-mark-bytes 0 "same 1" -- mkp diff "$MK/edited.md" "$MP"
+# a title edited by hand: that line keeps its mark, one STATE line names it, the others are set
+mkp sub "$MP" "2.1 Fonts" "2.1 Typefaces"; MPS set o/r t1 2.1 working; MPS set o/r t1 1 handed_out chunk=K1 lane=1
+cp "$MP" "$MK/retitled.md"
+t mk-edited 0 "MARKS t1 PLAN.md set=1 kept=5 left=1" -- MA plan render --repo o/r
+t mk-edited-kept 0 " :2.1 Typefaces" -- mkp marks "$MP"
+t mk-edited-others 0 "~:1. Parser" -- mkp marks "$MP"
+t mk-edited-state 0 "1:STATE marks: PLAN.md lines left as they are: 5" -- mklines plan render --repo o/r
+# a command's render says the same in one STATE line; its own result stands
+t mk-edited-cmd 0 "1:STATE marks: PLAN.md lines left as they are: 5" -- mklines plan set --repo o/r 2 working
+t mk-edited-cmd-out 0 "ALREADY WORKING 2" -- MA plan set --repo o/r 2 working
+t mk-edited-cmd-mark 0 "~:2. Renderer" -- mkp marks "$MP"
+mkp sub "$MP" "2.1 Typefaces" "2.1 Fonts"
+t mk-unedited 0 "MARKS t1 PLAN.md set=1 kept=6 left=0" -- MA plan render --repo o/r
+# a line added by hand (no item of the plan) is left too
+mkp sub "$MP" "- [ ] 5. Notes" "- [ ] 5. Notes|- [x] 9. Added by hand"; mkp sub "$MP" "|- [x]" $'\r\n- [x]'
+t mk-added-line 0 "set=0 kept=7 left=1" -- MA plan render --repo o/r
+t mk-added-line-kept 0 "|x:9. Added by hand|" -- mkp marks "$MP"
+mkp sub "$MP" $'\r\n- [x] 9. Added by hand' ""
+# a missing checklist: plan render NO CHECKLIST (exit 3); a command says one STATE line and stands
+mv "$MP" "$MK/away/PLAN.md"
+t mk-missing-render 3 "NO CHECKLIST t1: no checklist" -- MA plan render --repo o/r
+t mk-missing-cmd 0 "1:STATE marks: no checklist" -- mklines plan set --repo o/r 6.1 blocked
+t mk-missing-cmd-out 0 "ALREADY BLOCKED 6.1" -- MA plan set --repo o/r 6.1 blocked
+t mk-missing-not-made 1 "" -- test -e "$MP"
+MPS set o/r t1 1 merged pr=9
+mv "$MK/away/PLAN.md" "$MP"
+t mk-back 0 "set=1" -- MA plan render --repo o/r
+t mk-back-mark 0 "x:1. Parser|" -- mkp marks "$MP"
+# a checklist that no longer parses (no Progress section): REFUSED, nothing written
+cp "$MP" "$MK/away/keep.md"; mkp sub "$MP" "## Progress" "## Progres"; MFP2=$(mkp fp "$MP")
+t mk-unparsable 4 "REFUSED bad checklist" -- MA plan render --repo o/r
+t mk-unparsable-nowrite 0 "$MFP2" -- mkp fp "$MP"
+t mk-unparsable-cmd 0 "1:STATE marks: bad checklist" -- mklines plan set --repo o/r 6.1 working
+cp "$MK/away/keep.md" "$MP"
+# not UTF-8: unreadable (exit 1); a command says one STATE line
+printf '\xff' >> "$MP"
+t mk-not-utf8 1 "ERROR " -- MA plan render --repo o/r
+t mk-not-utf8-cmd 0 "1:STATE marks: " -- mklines plan set --repo o/r 6.1 blocked
+cp "$MK/away/keep.md" "$MP"
+# task.json naming another file than the one imported: NO CHECKLIST, the other file untouched
+cp "$MP" "$MK/plans/OTHER.md"; MFP3=$(mkp fp "$MK/plans/OTHER.md")
+python -I -c "import json,sys; p=sys.argv[1]; d=json.load(open(p)); d['plan']=sys.argv[2]; open(p,'w').write(json.dumps(d))" "$MT/task.json" "$MK/plans/OTHER.md"
+t mk-other-file 3 "NO CHECKLIST t1: task.json names" -- MA plan render --repo o/r
+t mk-other-file-kept 0 "$MFP3" -- mkp fp "$MK/plans/OTHER.md"
+python -I -c "import json,sys; p=sys.argv[1]; d=json.load(open(p)); d['plan']=sys.argv[2]; open(p,'w').write(json.dumps(d))" "$MT/task.json" "$MP"
+# no plan.json: NO PLAN (exit 3)
+mv "$MT/plan.json" "$MK/away/plan.json"
+t mk-no-plan 3 "NO PLAN t1" -- MA plan render --repo o/r
+mv "$MK/away/plan.json" "$MT/plan.json"
+# a stale plan.json (a record appended after it): the log after its offset is read, as plan show does
+printf '{"schema":1,"ts":"2026-12-01T00:00:00Z","event":"item.merged","task":"t1","session":null,"role":"user","id":"2.1","pr":11}\n' >> "$MT/events.jsonl"
+t mk-stale-plan 0 "MARKS t1 PLAN.md set=1" -- MA plan render --repo o/r
+t mk-stale-mark 0 "|x:2.1 Fonts|" -- mkp marks "$MP"
+t mk-usage 2 "unexpected arguments" -- MA plan render --repo o/r extra
+t mk-no-task 3 "NO TASK t9" -- MA plan render --repo o/r --task t9
+# a task with no checklist imported: plan render NO CHECKLIST; its commands say nothing about marks
+MA task-close --repo o/r >/dev/null 2>&1; MA task-new --repo o/r --title Bare >/dev/null 2>&1
+t mk-bare 3 "NO CHECKLIST t2: t2 imported no checklist" -- MA plan render --repo o/r
+t mk-bare-add 0 "0:" -- mklines plan add --repo o/r --parent - "Later"
+
+
+# file order: the numbers are no ids (2.5.5 twice); each line's own item, the same text found by
+# the line above it
+MA task-close --repo o/r >/dev/null 2>&1
+MF="$MK/plans/FO.md"; mkp write "$MF" fileorder; cp "$MF" "$MK/fo-orig.md"
+MA task-new --repo o/r --title Fo --plan "$MF" >/dev/null 2>&1
+MPS set o/r t3 2.1 working
+t mk-fo 0 "MARKS t3 FO.md set=1 kept=3 left=0" -- MA plan render --repo o/r
+t mk-fo-marks 0 " :1. Stage| :2.5.5 — speed| :2. Stage|~:2.5.5 — speed" -- mkp marks "$MF"
+t mk-fo-bytes 0 "same 1" -- mkp diff "$MK/fo-orig.md" "$MF"
+MPS set o/r t3 1.1 merged pr=4
+t mk-fo-first 0 "x:2.5.5 — speed| :2. Stage|~:2.5.5" -- bash -c "LIPOK_HOME='$MK/home' python -I '$PY' plan render --repo o/r >/dev/null 2>&1; python -I '$MK/mk.py' marks '$MF'"
+# the same lines twice, the second time with line ends mixed (CRLF, LF): the second "same" alone
+# is in two places, with B above it too, and with A as well its context matches no form (the
+# first block's form is found, not here): it is left and named, never the first block's line set
+MA task-close --repo o/r >/dev/null 2>&1
+MW="$MK/plans/TW.md"; mkp write "$MW" twice; cp "$MW" "$MK/tw-orig.md"
+MA task-new --repo o/r --title Tw --plan "$MW" >/dev/null 2>&1
+MPS set o/r t4 4.1 working
+MFP5=$(mkp fp "$MW")
+t mk-twice 0 "MARKS t4 TW.md set=0 kept=5 left=1" -- MA plan render --repo o/r
+t mk-twice-marks 0 " :A| :B| :same| :A| :B| :same" -- mkp marks "$MW"
+t mk-twice-nowrite 0 "$MFP5" -- mkp fp "$MW"
+t mk-twice-left 0 "1:STATE marks: TW.md lines left as they are: 8" -- mklines plan render --repo o/r
+# once the first one's mark differs, the second is one place by itself
+MPS set o/r t4 2.1 working
+t mk-twice-both 0 "MARKS t4 TW.md set=2 kept=4 left=0" -- MA plan render --repo o/r
+t mk-twice-both-marks 0 " :A| :B|~:same| :A| :B|~:same" -- mkp marks "$MW"
+t mk-twice-bytes 0 "same 2" -- mkp diff "$MK/tw-orig.md" "$MW"
+# a BOM right before the Progress heading: the import read the heading (UTF-8 with a BOM); so does the render
+MA task-close --repo o/r >/dev/null 2>&1
+MB="$MK/plans/BOM.md"; printf '\xef\xbb\xbf## Progress\r\n- [ ] 1. A\r\n' > "$MB"
+MA task-new --repo o/r --title Bom --plan "$MB" >/dev/null 2>&1
+MPS set o/r t5 1 working
+t mk-bom-first 0 "MARKS t5 BOM.md set=1 kept=0 left=0" -- MA plan render --repo o/r
+t mk-bom-first-bytes 0 "b'\\xef\\xbb\\xbf## Progress\\r\\n- [~] 1. A\\r\\n'" -- python -I -c "import sys; print(open(sys.argv[1],'rb').read())" "$MB"
+# an edit of the checklist between the read and the write (the user's editor saves): nothing of it
+# is lost - the file is read and rendered again (lipok.py loaded as a module, its read wrapped)
+cat > "$MK/race.py" <<'P'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("lipok", sys.argv[1])
+lipok = importlib.util.module_from_spec(spec); spec.loader.exec_module(lipok)
+real, calls, path = lipok.read_bytes, [], sys.argv[2]
+def read_bytes(p):
+    calls.append(p)
+    if len(calls) == 2:   # the check before the write: a hand edit lands first
+        b = real(p); open(p, "wb").write(b.replace(b"## Progress", b"## Progress (edited)"))
+    return real(p)
+lipok.read_bytes = read_bytes
+rc = lipok.main(["lipok.py", "plan", "render", "--repo", "o/r"])
+print(f"rc={rc} reads={len(calls)}")
+P
+MPS set o/r t5 1 ready pr=3 sha=abc1234
+t mk-race 0 "rc=0 reads=4" -- env LIPOK_HOME="$MK/home" python -I "$MK/race.py" "$PY" "$MB"
+t mk-race-kept 0 "b'\\xef\\xbb\\xbf## Progress (edited)\\r\\n- [>] 1. A\\r\\n'" -- python -I -c "import sys; print(open(sys.argv[1],'rb').read())" "$MB"
+
+# each command that changes a status renders: chunk, item, bump, line DECISION / BLOCKED /
+# ANSWERED / CHUNK_DONE, verify-pr --lane, book; plan add, set, import (above: plan set)
+MA task-close --repo o/r >/dev/null 2>&1
+MC="$MK/plans/CMD.md"; mkp write "$MC" cmds
+MA task-new --repo o/r --title Cmd --plan "$MC" >/dev/null 2>&1
+MCT="$MK/home/projects/o-r/tasks/t6"; MCL="$MCT/lanes/1/state.md"; MCS="$MCT/chunks/K1/lane-state.md"
+MA set "$MCL" worker=wk-1 >/dev/null 2>&1
+MA chunk "$MCL" --chunk K1 >/dev/null 2>&1
+printf 'CHUNK: t6/L1/K1\nITEMS:\n- [ ] 1. Parser\nAREA: x\n' > "$MCT/chunks/K1/brief.md"
+MA set "$MCL" chunk-status=DONE >/dev/null 2>&1
+t mk-cmd-chunk 0 "~:1. Parser| :1.1 p — the parser core| :2. Renderer" -- bash -c "LIPOK_HOME='$MK/home' python -I '$PY' chunk '$MCL' --chunk K1 --force >/dev/null 2>&1; python -I '$MK/mk.py' marks '$MC'"
+t mk-cmd-item 0 "~:1.1 p — the parser core" -- bash -c "LIPOK_HOME='$MK/home' python -I '$PY' item '$MCS' --chunk K1 --slug p --item 'p — the parser core' >/dev/null 2>&1; python -I '$MK/mk.py' marks '$MC'"
+mkp set "$MC" "1.1 p" " "
+t mk-cmd-bump 0 "~:1.1 p — the parser core" -- bash -c "LIPOK_HOME='$MK/home' python -I '$PY' bump '$MCS' >/dev/null 2>&1; python -I '$MK/mk.py' marks '$MC'"
+MA set "$MCL" chunk-status=WORKING >/dev/null 2>&1
+for kind in DECISION BLOCKED; do
+  mkp set "$MC" "1.1 p" " "
+  t "mk-cmd-line-$kind" 0 "~:1.1 p — the parser core" -- bash -c "LIPOK_HOME='$MK/home' python -I '$PY' line '$MCL' $kind t6/L1/K1 >/dev/null 2>&1; python -I '$MK/mk.py' marks '$MC'"
+done
+mkp set "$MC" "1.1 p" " "
+t mk-cmd-answered 0 "~:1.1 p — the parser core" -- bash -c "LIPOK_HOME='$MK/home' python -I '$PY' line '$MCL' ANSWERED >/dev/null 2>&1; python -I '$MK/mk.py' marks '$MC'"
+# a line that changes no status renders nothing: its hand-edited mark stays
+mkp set "$MC" "1.1 p" " "
+t mk-cmd-alive 0 " :1.1 p — the parser core" -- bash -c "LIPOK_HOME='$MK/home' python -I '$PY' line '$MCL' ALIVE >/dev/null 2>&1; python -I '$MK/mk.py' marks '$MC'"
+mkdir -p "$MCT/chunks/K1/reports"; MCR="$MCT/chunks/K1/reports/p.md"
+printf 'STATUS: REVIEWED\nHEAD: abc1234\nTESTS: run 3, failed 0\nSABOTAGES: caught 1 of 1\nREVIEW: rounds 1, open majors 0\nBOTS: answered 0 of 0\nGATE: %s\n---\nu\n---\nPLAN-NOTE: n\n' "$G" > "$MCR"
+t mk-cmd-verify 0 ">:1.1 p — the parser core" -- bash -c "FAKE_GH_CASE=good LIPOK_HOME='$MK/home' python -I '$PY' verify-pr 7 --repo o/r --report '$MCR' --lane '$MCL' >/dev/null 2>&1; python -I '$MK/mk.py' marks '$MC'"
+t mk-cmd-book 0 "x:1.1 p — the parser core" -- bash -c "FAKE_GH_CASE=merged LIPOK_HOME='$MK/home' python -I '$PY' book '$MCL' 7 --repo o/r >/dev/null 2>&1; python -I '$MK/mk.py' marks '$MC'"
+MA set "$MCS" status=MERGED >/dev/null 2>&1
+t mk-cmd-chunk-done 0 "x:1. Parser|x:1.1 p" -- bash -c "LIPOK_HOME='$MK/home' python -I '$PY' line '$MCL' CHUNK_DONE t6/L1/K1 >/dev/null 2>&1; python -I '$MK/mk.py' marks '$MC'"
+mkp set "$MC" "2. Renderer" x
+t mk-cmd-add 0 " :2. Renderer" -- bash -c "LIPOK_HOME='$MK/home' python -I '$PY' plan add --repo o/r --parent 2 'Later piece' >/dev/null 2>&1; python -I '$MK/mk.py' marks '$MC'"
+# the commands' stdout stays theirs: the render prints nothing there
+t mk-cmd-quiet 0 "SET 2 working" -- bash -c "LIPOK_HOME='$MK/home' python -I '$PY' plan set --repo o/r 2 working 2>/dev/null | tr -d '\r'"
+# plan import of a task created without a plan: the import reads the marks, nothing to set
+MA task-close --repo o/r >/dev/null 2>&1; MA task-new --repo o/r --title Imp >/dev/null 2>&1
+MI="$MK/plans/IMP.md"; printf '# I\n## Progress\n- [x] 1. Done\n- [>] 2. Out #12 abc1234\n- [ ] 3. Not yet\n' > "$MI"
+MA task-set --repo o/r "plan=$MI" >/dev/null 2>&1; MFP4=$(mkp fp "$MI")
+t mk-import 0 "0:" -- mklines plan import --repo o/r
+t mk-import-nowrite 0 "$MFP4" -- mkp fp "$MI"
+t mk-import-render 0 "MARKS t7 IMP.md set=0 kept=3 left=0" -- MA plan render --repo o/r
+# a migration by plan import (a task of Lipok 1.1.0: no log) sets what it read: a ready line whose
+# PR the lane booked is merged
+MA set "$MK/home/projects/o-r/tasks/t7/lanes/1/state.md" booked=12 >/dev/null 2>&1
+rm -f "$MK/home/projects/o-r/tasks/t7/events.jsonl" "$MK/home/projects/o-r/tasks/t7/plan.json"
+t mk-migrate 0 "MIGRATED t7 " -- MA plan import --repo o/r
+t mk-migrate-mark 0 "x:1. Done|x:2. Out #12 abc1234| :3. Not yet" -- mkp marks "$MI"
+# crlf-replace.py's own command line is as it was: exactly once, line ends kept, nothing written on a miss
+printf 'a\r\nb\nc\r\n' > "$MK/cr.txt"; printf '[{"old":"a\\nb","new":"A\\nB"}]' > "$MK/cr1.json"
+t mk-crlf-cli 0 "applied 1 edits" -- python -I "$(dirname "$PY")/crlf-replace.py" "$MK/cr.txt" "$MK/cr1.json"
+t mk-crlf-cli-bytes 0 "b'A\\r\\nB\\nc\\r\\n'" -- python -I -c "import sys; print(open(sys.argv[1],'rb').read())" "$MK/cr.txt"
+printf '[{"old":"c","new":"C"},{"old":"zz","new":"y"}]' > "$MK/cr2.json"
+t mk-crlf-cli-miss 1 "edit 2: 'old' occurs 0 times, nothing written" -- python -I "$(dirname "$PY")/crlf-replace.py" "$MK/cr.txt" "$MK/cr2.json"
+t mk-crlf-cli-unchanged 0 "b'A\\r\\nB\\nc\\r\\n'" -- python -I -c "import sys; print(open(sys.argv[1],'rb').read())" "$MK/cr.txt"
+printf 'b\nb\n' > "$MK/cr3.txt"; printf '[{"old":"b","new":"B"}]' > "$MK/cr3.json"
+t mk-crlf-cli-twice 1 "edit 1: 'old' occurs 2 times, nothing written" -- python -I "$(dirname "$PY")/crlf-replace.py" "$MK/cr3.txt" "$MK/cr3.json"
+t mk-crlf-cli-usage 2 "crlf-replace.py <file> <edits.json>" -- python -I "$(dirname "$PY")/crlf-replace.py"
+
+# ids by position move when a line is added above: a repeated title ("Tests") under the moved id is
+# left, never given the other item's mark; lines with their own number are still set
+MA task-close --repo o/r >/dev/null 2>&1
+MS="$MK/plans/SH.md"; printf '# S\n## Progress\n- [ ] A\n  - [ ] Tests\n- [ ] B\n  - [ ] Tests\n- [ ] 9.1 Numbered\n' > "$MS"
+MA task-new --repo o/r --title Sh --plan "$MS" >/dev/null 2>&1
+MSN=$(basename "$(MA task-active --repo o/r 2>/dev/null | tr -d '\r')")
+MPS set o/r "$MSN" 1.1 merged pr=5; MPS set o/r "$MSN" 9.1 working
+t mk-shift-before 0 "set=2" -- MA plan render --repo o/r
+mkp sub "$MS" "- [ ] A" "- [ ] Z new|- [ ] A"; mkp sub "$MS" "|- [ ] A" $'\n- [ ] A'
+MPS set o/r "$MSN" 9.1 blocked; mkp set "$MS" "9.1 Numbered" " "
+cp "$MS" "$MK/sh-edited.md"
+t mk-shift 0 "set=1 kept=0 left=5" -- MA plan render --repo o/r
+t mk-shift-marks 0 " :Z new| :A|x:Tests| :B| :Tests|~:9.1 Numbered" -- mkp marks "$MS"
+t mk-shift-state 0 "1:STATE marks: SH.md lines left as they are: 3, 4, 5, 6, 7" -- mklines plan render --repo o/r
+# a read-only checklist is left as it is: one STATE line, no stray file beside it
+mkp set "$MS" "9.1 Numbered" " "; python -I -c "import os,stat,sys; os.chmod(sys.argv[1], stat.S_IREAD)" "$MS"; MFP6=$(mkp fp "$MS")
+t mk-readonly 4 "REFUSED SH.md is read-only" -- MA plan render --repo o/r
+t mk-readonly-cmd 0 "1:STATE marks: SH.md is read-only" -- mklines plan set --repo o/r 9.1 working
+t mk-readonly-kept 0 "$MFP6" -- mkp fp "$MS"
+t mk-readonly-no-tmp 0 "0" -- bash -c "ls '$MK/plans' | grep -c '\.tmp$'; exit 0"
+python -I -c "import os,stat,sys; os.chmod(sys.argv[1], stat.S_IREAD | stat.S_IWRITE)" "$MS"
+# a checklist imported by plan import --plan FILE, task.json naming no plan: nothing rendered, nothing said
+MA task-close --repo o/r >/dev/null 2>&1; MA task-new --repo o/r --title NoName >/dev/null 2>&1
+printf '# N\n## Progress\n- [ ] 1. One\n' > "$MK/plans/NN.md"
+MA plan import --repo o/r --plan "$MK/plans/NN.md" >/dev/null 2>&1
+t mk-unnamed 3 "NO CHECKLIST" -- MA plan render --repo o/r
+t mk-unnamed-cmd 0 "0:" -- mklines plan set --repo o/r 1 working
 # the reset list names every path this script creates in the test dir, so a rerun starts clean
 # (paths are always written "$T/<literal name>", never "$T/$var")
 USED=$(grep -oE '\$\{?T\}?"?/[A-Za-z0-9_.-]*' "$0" | sed -E 's|^\$\{?T\}?"?/||; /^$/d; /^\.lipok-tests$/d' | LC_ALL=C sort -u | tr '\n' ' ')

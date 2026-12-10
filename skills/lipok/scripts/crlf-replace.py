@@ -7,11 +7,15 @@ turn comes, written with plain \\n line ends. An "old" is matched with the file'
 never rewritten, also in a file with mixed line ends. Nothing is written unless every edit applies;
 the file is replaced atomically.
 """
+# lipok.py loads this file (find_once, apply_edits, write_atomic) to render a checklist's marks
+# by the same rules; the command line above is unchanged by that.
 import json
 import os
 import pathlib
+import stat
 import sys
 import tempfile
+import time
 
 
 def line_end_at(text, i):
@@ -20,6 +24,61 @@ def line_end_at(text, i):
     if j == -1:
         return "\r\n" if "\r\n" in text else "\n"
     return "\r\n" if j > 0 and text[j - 1] == "\r" else "\n"
+
+
+def find_once(text, old):
+    """Where `old` (plain \\n line ends) occurs in `text` by the exactly-once rule: an `old` with a
+    line end is matched as CRLF and as LF, and the forms' occurrences are counted together.
+    (index, form, total): index and form of the one occurrence when total is 1, else None, None."""
+    forms = [old] if "\n" not in old else [old.replace("\n", "\r\n"), old]
+    found = [(f, text.count(f)) for f in forms]
+    total = sum(c for _, c in found)
+    if total != 1:
+        return None, None, total
+    form = next(f for f, c in found if c == 1)
+    return text.index(form), form, 1
+
+
+def apply_edits(text, edits):
+    """`text` with `edits` ([{"old", "new"}] of str) applied in turn, each "old" exactly once
+    (find_once) and its "new" given the line end of the place it lands. (new text, None), or
+    (None, the message of the first edit that does not apply): then nothing is applied."""
+    for number, edit in enumerate(edits, 1):
+        old, new = edit["old"].replace("\r\n", "\n"), edit["new"].replace("\r\n", "\n")
+        if not old:
+            return None, f"edit {number}: 'old' is empty, nothing written"
+        i, form, total = find_once(text, old)
+        if total != 1:
+            return None, f"edit {number}: 'old' occurs {total} times, nothing written: {old[:80]!r}"
+        eol = "\r\n" if "\r\n" in form else ("\n" if "\n" in form else line_end_at(text, i))
+        text = text[:i] + new.replace("\n", eol) + text[i + len(form):]
+    return text, None
+
+
+def write_atomic(path, data, keep_mode=False, retries=0):
+    """Replace `path` with the bytes `data` through a temporary file beside it. `keep_mode`: the
+    new file gets the permission bits of the one it replaces. `retries`: times a replace Windows
+    refuses (another process has the file open) is tried again, 50 ms apart."""
+    path = pathlib.Path(path)
+    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        if keep_mode:
+            os.chmod(tmp, stat.S_IMODE(os.stat(path).st_mode))
+        for i in range(retries + 1):
+            try:
+                os.replace(tmp, path)
+                break
+            except PermissionError:
+                if i == retries:
+                    raise
+                time.sleep(0.05)
+    finally:
+        if os.path.exists(tmp):
+            if keep_mode:   # a read-only mode copied to it: Windows refuses to delete it so
+                os.chmod(tmp, stat.S_IWRITE | stat.S_IREAD)
+            os.unlink(tmp)
 
 
 def main(argv):
@@ -44,29 +103,11 @@ def main(argv):
             for e in edits):
         print('ERROR edits.json must be a list of {"old": "...", "new": "..."}')
         return 2
-    for number, edit in enumerate(edits, 1):
-        old, new = edit["old"].replace("\r\n", "\n"), edit["new"].replace("\r\n", "\n")
-        if not old:
-            print(f"edit {number}: 'old' is empty, nothing written")
-            return 1
-        forms = [old] if "\n" not in old else [old.replace("\n", "\r\n"), old]
-        found = [(f, text.count(f)) for f in forms]
-        total = sum(c for _, c in found)
-        if total != 1:
-            print(f"edit {number}: 'old' occurs {total} times, nothing written: {old[:80]!r}")
-            return 1
-        form = next(f for f, c in found if c == 1)
-        i = text.index(form)
-        eol = "\r\n" if "\r\n" in form else ("\n" if "\n" in form else line_end_at(text, i))
-        text = text[:i] + new.replace("\n", eol) + text[i + len(form):]
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=path.name + ".", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(text.encode("utf-8"))
-        os.replace(tmp, path)
-    finally:
-        if os.path.exists(tmp):
-            os.unlink(tmp)
+    text, err = apply_edits(text, edits)
+    if err is not None:
+        print(err)
+        return 1
+    write_atomic(path, text.encode("utf-8"))
     print(f"applied {len(edits)} edits to {path} (line ends kept)")
     return 0
 
