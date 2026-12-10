@@ -2677,6 +2677,7 @@ t mg-merge-still-none 0 "0" -- mgmerges
 # a stale or mistyped --sha (the PR head is still the report's): refused, the lane stays READY
 t mg-merge-wrong-sha 4 "MERGE REFUSED 7: the head moved since verify: 1234567 was verified, the PR head is abcdef0" -- mgmerge "$H40B"
 t mg-merge-wrong-sha-ready 0 "READY" -- MGA get "$MGL" pr-status
+t mg-merge-wrong-sha-none 0 "0" -- mgmerges
 # a head that moves between the last check and the merge: gh refuses it (--match-head-commit)
 : > "$MG/gh/move"
 t mg-merge-moved-gh 4 "MERGE REFUSED 7: gh pr merge --match-head-commit abcdef0 failed (exit 1; a head that moved is refused here): GraphQL: Head branch was modified" -- mgmerge
@@ -2702,6 +2703,7 @@ t mg-merge-rerun-moved-on 0 "ALREADY BOOKED 7" -- mgmerge
 MGA set "$MGL" booked=none >/dev/null 2>&1
 t mg-merge-merged-other 4 "MERGE REFUSED 7: PR #7 is merged but not booked, and the lane holds PR #9 READY: book #7 once the lane no longer holds it" -- mgmerge
 t mg-merge-merged-other-kept 0 "none" -- MGA get "$MGL" booked
+t mg-merge-merged-other-pr 0 "pr: 9|pr-status: READY" -- bash -c "grep -E '^pr(-status)?:' '$MGL' | tr -d '' | paste -sd'|'"
 MGA set "$MGL" pr=7 >/dev/null 2>&1
 # the last line is book's
 rm -f "$MG/gh/merged"; MGA set "$MGL" booked=none >/dev/null 2>&1; mgvp >/dev/null 2>&1

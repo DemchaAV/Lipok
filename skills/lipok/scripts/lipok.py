@@ -1974,8 +1974,9 @@ def cmd_merge(args):
     except Refused as e:
         why = str(e).split(": ", 1)[-1]
         if moved and why == moved[0]:
-            # only --sha differs (the report's HEAD is still the PR head): a stale or mistyped
-            # sha, not a PR that changed - the lane stays READY
+            # only --sha differs, and the report's HEAD is still the PR head: a stale or mistyped
+            # --sha, or a head the worker moved and reported (not checked by verify-pr yet - the
+            # merge re-ran every check on it, so READY stays and a merge with that sha may follow)
             raise refuse(why)
         with file_lock(lane):
             g = read_fields(lane)
