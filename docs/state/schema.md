@@ -6,7 +6,8 @@ the write side of the task log and its snapshot, and the migration of a task tha
 its log existed, and the writers of session files are built (`skills/lipok/scripts/lipok_state.py`:
 the read API and the write API, below). The commands of `lipok.py` that change a task record it
 through the write side (What the commands record, below), and so does the watcher
-(`lipok_watch.py`: Watch events); no command calls the session writers yet. The
+(`lipok_watch.py`: Watch events); `lipok.py` also registers, marks seen and ends the sessions
+of a task's Manager and workers through the session writers. The
 fixtures in `tests/fixtures/state/` are this page in files, and `tests/state.sh` holds the code
 to both.
 
@@ -373,10 +374,15 @@ which a later `N.1` then uses as its parent.
 the import's `item.added` lines record each id with its title and `source`, and `parse_checklist`
 gives every line of an unchanged checklist the id it gave it at import, so a renderer re-parses
 the file, matches each line to its item by id, and sets the line's mark from the item's
-`status` in `plan.json` (the mark for each status is the renderer's choice). A line whose title
-differs from its item's (the file or the item was edited since the import) is the renderer's to
-settle. Items added later (`item.added` without a `source`) are not lines of the checklist. No
-writer renders marks back yet: the checklist file is not changed by the engine or the commands.
+`status` in `plan.json`. Items added later (`item.added` without a `source`) and made-up parents
+are not lines of the checklist. `lipok.py` is that renderer (its usage, "marks rules"): after a
+command records a status change, and on `plan render`, it writes `[ ]` for `pending`, `[~]` for
+`handed_out`, `working`, `blocked` and `decision`, `[>]` for `ready` and `[x]` for `merged` (an
+`[X]` is kept), and leaves the mark of a `dropped` item as it is. It renders only the checklist
+the absolute path `task.json` names, when its base name is the import's `source`; a line whose
+title is no longer its item's (edited by hand, or added since the import) keeps its mark and is
+named in a `STATE marks:` line. Only mark characters change; the file is replaced atomically, only
+when a mark changes, and never created. The engine itself never writes the checklist.
 
 **An unfinished import** is the `item.added` lines carrying a `source` after the log's last
 `plan.imported` (or in a log without one); a log with no `plan.imported` at all — missing, or
@@ -393,8 +399,9 @@ migration's (its records carry `migrate:` keys: `migrate` finishes it); any othe
 writes `plan.imported` with `items: 0` and a null `source` when it names none (no `task.json`,
 or an empty `plan`) or the plan it names has no Progress section. A `plan` that is not an
 absolute path to a file (a relative one would depend on the folder the writer runs in, so two
-writers could disagree) is refused (`no plan`) and nothing is written: a person imports it with
-`import_plan`. Lines already in
+writers could disagree) is refused (`no plan`) and nothing is written: a person names the file
+(`lipok.py plan import --plan FILE`; its marks render once `task.json` names its absolute path,
+`task-set plan=<path>`). Lines already in
 the log stay. When that source is gone or no longer holds the items already added (their ids and
 titles), the writer stops with an error (`unfinished import`, `source changed`) and changes
 nothing, for a person to decide. History events need no import and do not trigger one.
@@ -536,22 +543,33 @@ the same command, and means the same command whatever event carries it.
 
 ### What the commands record
 
-The commands of `lipok.py` that change a task append these records through `emit`, `add` and
-`import_plan` (the write API), each with an idempotency key built from what makes it unique, so
-a command run again records nothing twice. A chunk key is `<task>/L<lane>/<chunk>`; an item key
+The commands of `lipok.py` that change a task append these records through `emit`, `add`,
+`set_status`, `import_plan`, `migrate` and the session writers (the write API), keyed as noted
+below with what makes each unique, so a command run again records nothing twice. A chunk key is `<task>/L<lane>/<chunk>`; an item key
 (a lane item's, as the lane state holds it) is `<chunk key>/<slug>#<attempt>`. Every record of a
-command has a null `session` (no command passes one) and the role given here.
+command has the role given here and a null `session`, except the `plan` commands', which carry
+`--role` (default `manager`) and `--session` (default none); `plan add`'s item records that
+session as `added_by`; and the `session.*` records, which carry the session's own id and role
+(Session writes).
 
 | Command | Role | Records (key) |
 |---|---|---|
 | `task-new` | `manager` | `task.created` (`title`; `task-new:<task>`), then the import of the plan `task.json` names (`import_plan`; `plan.imported` with `items: 0` and a null `source` when it names none). The import's records carry no key |
-| `task-close` | `manager` | `task.closed` (`task-close:<task>`) |
+| `task-close` | `manager` | `task.closed` (`task-close:<task>`), then `session_ended` for every session registered to the task that has not ended (the Manager and each lane's worker; one the engine refuses is its own `STATE` line, the others are still ended). A replaced worker or Manager is ended only here |
+| `task-set manager=<id>` | `manager` | `session_register` of `<id>`: role `manager`, the task, and the folder `task-set` runs in; for a session that runs, a sign of life. No other key, and not `manager=none`, records anything |
+| `set <lanes/N/state.md>` of `worker` or `worker-dir` | `worker` | `session_register` of the lane's worker once the lane state names both: role `worker`, the task, the lane, and `worker-dir` as its folder. A set of any other key records nothing |
 | `chunk` | `manager` | `chunk.handed_out` (`chunk`, `lane`; `chunk:<chunk key>`), then, when the chunk's `brief.md` is written, `item.handed_out` (`id`, `chunk`, `lane`, `owner` the lane's `worker`; `chunk:<chunk key>:<id>`) for each item its `ITEMS:` names that is not final and not out to this chunk and lane already; `item` writes them, with the same keys, when the brief came later |
 | `item` | `worker` | `item.dropped` for the lane item it replaces when that one's lane state is `DROPPED` (`drop:<item key>`; when the item is the lane item's own line, the lines under it that are not final first, deepest first, `drop:<item key>:<id>`); the chunk's hand-out, as `chunk`; the lane item's sub-item (below); `item.started` (`id`, `attempt`, `chunk`, `lane`, `owner`; `item:<item key>`) |
 | `bump` | `worker` | the lane item's sub-item (below), and `item.started` at the lane state's new attempt (`item:<item key>`) |
-| `verify-pr --lane`, on `VERIFY OK` | `manager` | `pr.verified` (`pr`, `sha` the PR's head, `verdict` `OK`, `id` when the lane item maps to an item; `verify:<pr>:<sha>`), then `item.ready` (`id`, `pr`, `sha`; `ready:<pr>:<sha>`) when it maps to one |
+| `verify-pr --lane`, on `VERIFY OK` | `manager` | `pr.verified` (`pr`, `sha` the PR's head, `verdict` `OK`, `id` when the lane item maps to an item; `verify:<pr>:<sha>`), then `item.ready` (`id`, `pr`, `sha`; `ready:<pr>:<sha>`) when it maps to one; verified again on the same head after the item left `ready` (a `BLOCKED` after READY, answered), `item.ready` again under `ready:<pr>:<sha>#<n>` (n from 2) |
 | `book`, on `BOOKED` | `manager` | `pr.merged` without an `id` (`pr`, `sha` the merge commit's first 7 hex digits; `book:<pr>`), then `item.merged` (`id`, `pr`, `sha`; `book:<pr>:item`) for the one item, not final, whose `pr` it is, else the lane's item when its lane state names the PR |
 | `line … CHUNK_DONE` | `manager` | `chunk.done` (`chunk`, `lane`; `chunk-done:<chunk key>`) unless the plan has the chunk done; the chunk's last lane item dropped as `item` drops it; then, for each item its brief names (deepest first), `item.merged` (`chunk-done:<chunk key>:<id>`) once every sub-item of it is `merged` or `dropped` and one at least is merged with a PR: it carries the `pr` and `sha` of the merged sub-item with the highest PR number. Made-up parents are not counted as sub-items, and a line under a finished lane item's own line counts as finished with it. A brief item that does not qualify stays as it is (a `STATE` line names it); the line sent again later merges it then |
+| `line DECISION\|BLOCKED <key>` | `manager` | `item.decision` or `item.blocked` (`id`; `<decision\|blocked>:<line key>:<id>#<n>`, n counting the times that line put the item there) for the lane's item when the key is an item key; for a chunk key or none, for each item the chunk's brief names that is out and not finished (its hand-out recorded first when the brief came after `chunk`, with `chunk`'s keys). An item already in that status is passed over |
+| `line ANSWERED` | `manager` | for each item of the lane's chunk, out to this lane, that waits on a decision or is blocked: `item.answered` when it was started since its hand-out, else `item.handed_out` to the same chunk and lane (`answered:<id>#<n>`) |
+| every `line` (not a `LATE` one) | the session's | `session_seen` of the lane's worker (`ANSWERED` excepted: the Manager's own mark), registering it when the lane state names its folder and it has no session file yet; and `session_seen` of the Manager that `task.json` names, when it is registered and has not ended |
+| `plan add` | `--role` | `item.added` (`plan-add:<parent>:<first 32 hex of sha256 of parent, title, sorted deps>`, or `plan-add:key:<K>` with `--key`) |
+| `plan set` | `--role` | the event `set_status` takes the item to `working`, `blocked`, `decision` or `dropped` with (`plan-set:<id>:<status>:<events>`, `events` the plan's count when the command read it) |
+| `plan import` | `--role` | a migration (`migrate`) for a task with no `plan.imported`; else `import_plan` of `--plan FILE` or the plan `task.json` names into a log with an empty import. The migration's records carry its `migrate:` keys, the import's none |
 | `gate-run` | `worker` | `gate.passed` (`verdict` `PASS`) or `gate.failed` (`verdict` `KILLED`, `TIMEOUT`, `INVALID`, `FAIL` or `RESULT MISMATCH`), with `sha` (`gate:<job>`), in the log of the repository's active task; nothing without one |
 
 - **A lane item is a sub-item** of the brief's item it works: the brief's one item, or, of
@@ -563,15 +581,18 @@ command has a null `session` (no command passes one) and the role given here.
   brief's item is merged by `CHUNK_DONE` (above). A lane item of a brief of several items, in
   flight with no sub-item (a migrated 1.1.0 task), gets one, and its `item.started`, from
   `verify-pr --lane` or `book`. A lane item that maps to no item records its history events only.
-- **First touch.** Every command above but `task-new` migrates a task (`migrate`) before it
-  records, when the task has no `plan.json` or its plan has no `plan.imported`.
+- **First touch.** Every command above but `task-new` and the `plan` commands migrates a task
+  (`migrate`) before it records, when the task has no `plan.json` or its plan has no
+  `plan.imported`. `plan add` and `plan set` answer `NO PLAN` for a task with no plan imported;
+  `plan import` is that migration.
 - **Never the command's result.** A refusal or an error of the engine is one
   `STATE <what>: <reason>` line on stderr; the command's own output and exit code stay what they
   were.
-- **Not written by any command yet:** `item.moved`, `item.edited`, `item.blocked`,
-  `item.decision`, `item.answered`, `pr.opened`, `lane.*` and `session.*`. The `DECISION`,
-  `BLOCKED`, `ANSWERED`, `LANE` and `ALIVE` lines and `task-set` / `set` record nothing in the log;
-  `line` records only `CHUNK_DONE`.
+- **Marks.** After it records, a command that changes an item's status renders the checklist's
+  marks (Rendering marks back); its failure is a `STATE marks:` line, never the command's.
+- **Not written by any command yet:** `item.moved`, `item.edited`, `pr.opened` and `lane.*`.
+  Lines other than `DECISION`, `BLOCKED`, `ANSWERED` and `CHUNK_DONE` record only the sessions'
+  signs of life; `task-set` and `set` of other keys record nothing.
 
 ## The plan (`plan.json`)
 
@@ -826,8 +847,8 @@ not session files.
   reader's, passed in (a dashboard, `hub sessions`): the file holds no clock, and a session
   being stale does not end it. `session_state(rec, now, stale_after)` applies this rule.
 - **What updates what.** Every time a session is heard from, its writer (`session_seen`)
-  rewrites `last_seen` in the file, and appends nothing to the log. (No command calls the
-  session writers yet: a `line` stamp or an `ALIVE` changes no session file today.) It appends
+  rewrites `last_seen` in the file, and appends nothing to the log (`lipok.py` calls it on every
+  `line` the Manager runs: What the commands record). It appends
   `session.seen` only when the session comes back after a silence of an hour or more (the
   previous `last_seen` an hour or more before now, or not a time): so the log gets at most one
   `session.seen` per session per hour, and never one per `ALIVE`. `session.registered` is

@@ -202,12 +202,12 @@ item level: item, attempt, key, PR, its waits (`watch`, `gate-run`) and `turn`.
 
 | File | Writer |
 |---|---|
-| `task.json` (`lipok.py task-set`), the task's plan, `brief.md`, `notes/`, `decisions/` | Manager (the worker adds plan-stage decision notes to `notes/`) |
+| `task.json` (`lipok.py task-set`), the task's plan (note lines; `lipok.py` renders its marks), `brief.md`, `notes/`, `decisions/` | Manager (the worker adds plan-stage decision notes to `notes/`) |
 | `lanes/<N>/state.md` (`chunk`, `line`, `verify-pr --lane`, `book`, `set`) | Manager |
 | `plan.md`, `lane-state.md` (`item`, `bump`, `set`), `briefs/`, `done.md` | worker |
 | `reports/<slug>.md` | executor; the worker adds `GATE`, `CI`, `STATUS: REVIEWED` |
 | `reviews/GR-NNN.md` | chunk reviewer |
-| `events.jsonl`, `plan.json` | `lipok_state.py`, called by the commands above and by the Manager's watcher |
+| `events.jsonl`, `plan.json` | `lipok_state.py`, called by the commands above, `lipok.py plan` and the Manager's watcher |
 
 Writers of one file are serialised by a lock; `lipok.py set` refuses unknown keys. Every event
 starts by reading these files, so a compacted context loses nothing.
@@ -224,8 +224,13 @@ into sealed segments past 8 MiB, and the snapshot records the log offset it was 
 a writer reads only what came after it.
 
 - `task-new` imports the plan's checklist; `chunk`, `item`, `bump`, `verify-pr --lane`, `book`,
-  `line … CHUNK_DONE`, `gate-run` and `task-close` record what they change. A task started
-  under 1.1.0 is migrated into the log on its first touch.
+  `line … DECISION|BLOCKED|ANSWERED|CHUNK_DONE`, `gate-run` and `task-close` record what they
+  change. A task started under 1.1.0 is migrated into the log on its first touch, or by
+  `lipok.py plan import`.
+- `lipok.py plan show|next` read the live plan without writing (`show` the items and their
+  statuses, `next` the items free to start); `plan add` adds an item (run again, it adds nothing:
+  `ALREADY ADDED <id>`), `plan set` sets `working`, `blocked`, `decision` or `dropped` by
+  hand (the other statuses are refused, naming their command).
 - A lane item is a sub-item of the brief item it works in, so its PR merges that piece only; the
   brief item is merged when its chunk's `CHUNK_DONE` is recorded and all its sub-items are
   merged or dropped.
@@ -233,21 +238,29 @@ a writer reads only what came after it.
   `STATE …` line on stderr.
 - The Manager's watcher records each wake-up (`watch.notified`) and its acknowledgement
   (`watch.acked`) in the same log.
-- Session files (`sessions/<id>.json`) have their own lock and `session.*` events; no command
-  writes them yet.
+- Session files (`sessions/<id>.json`) have their own lock and `session.*` events.
+  `task-set manager=` registers the Manager, the `set` that gives a lane both `worker` and
+  `worker-dir` registers its worker, every `line` the Manager runs (not a `LATE` one) is a sign
+  of life of the lane's worker and the Manager (`ANSWERED` of the Manager only), and
+  `task-close` ends the task's sessions.
 
-The marks in the task's plan file are still set by the Manager. The dashboard reads both the
-markdown files and the log. The contract, with every event and field:
+The marks in the task's plan file follow `plan.json`: every command that changes an item's
+status renders them (`[ ]` pending, `[~]` handed out, working, blocked or decision, `[>]` ready,
+`[x]` merged; a dropped item keeps its mark) in the checklist `task.json` names, and
+`plan render` does it on demand. Only the mark characters of lines whose title is still their item's change; a line edited by hand keeps its mark and is
+named in a `STATE marks:` line. A note on an item goes on a line of its own under it. A
+chunk's `plan.md` is the worker's and marked by hand. The dashboard reads both the markdown
+files and the log. The contract, with every event and field:
 [state/schema.md](state/schema.md).
 
 ## Lifecycle of a chunk
 
 1. **Hand-out.** A free lane (`chunk-status` `none`, `DONE` or `DROPPED`) takes the lowest-numbered
    chunk not yet handed out whose `AFTER` chunks are all done. `lipok.py chunk` makes the chunk
-   key, its folders and the worker's `lane-state.md`, and sets `chunk-status` to `BRIEFED`. The Manager
-   marks the items `[~]` in the task's plan, writes the brief (items verbatim, the cut's `AREA:`,
-   `CONTRACTS:`, `KNOWN:` facts and decisions, `DONE WHEN:`) and sends `CHUNK`; its watcher,
-   armed once for the task, already covers the lane.
+   key, its folders and the worker's `lane-state.md`, and sets `chunk-status` to `BRIEFED`. The
+   Manager writes the brief (items verbatim, the cut's `AREA:`, `CONTRACTS:`, `KNOWN:` facts and
+   decisions, `DONE WHEN:`) and sends `CHUNK`; its watcher, armed once for the task, already
+   covers the lane.
 2. **Plan.** The worker reads the brief and its area's code and writes `plan.md`: a `## Progress`
    checklist, one line per item with the paths it touches, its dependencies, its contracts and,
    for an item run in planned batches, `· attempts: <n>`. It sends `PLAN`.
@@ -258,7 +271,9 @@ markdown files and the log. The contract, with every event and field:
 4. **Items**, one at a time, one open PR per lane.
 5. **End.** With every item `[x]`, the worker writes `done.md` — PRs with merge shas, decisions,
    contract changes, `P1:` findings outside the chunk, numbers — and sends `CHUNK_DONE`. The
-   Manager sets `chunk-status=DONE`, tells the user in a few lines, and hands out the next chunk or
+   Manager's `lipok.py line` records the chunk done and merges each brief item whose sub-items are
+   all merged or dropped (one that is not stays open, named in a `STATE` line). The Manager
+   sets `chunk-status=DONE`, tells the user in a few lines, and hands out the next chunk or
    ends the task.
 
 ## Lifecycle of an item
@@ -283,15 +298,16 @@ markdown files and the log. The contract, with every event and field:
 4. **CI**, read once with `gh pr checks`; pending CI is left to the worker's PR watch
    (`wait-pr.sh`), which is the worker's until READY.
 5. **Out of draft**: `gh pr ready`, report `STATUS: REVIEWED`.
-6. **Self-check**: the worker runs `verify-pr` as the Manager will, and sends `READY` on `VERIFY OK`.
+6. **Self-check**: the worker runs `verify-pr` as the Manager will; on `VERIFY OK` it sets its
+   lane state `status=REVIEWED`, then sends `READY`.
    From then on nothing of the worker's watches the PR: the Manager's watcher does.
-7. **Verification.** The Manager runs `verify-pr --lane`. `VERIFY OK` sets `pr-status=READY`, marks
-   the item `[>]`, queues the PR and notifies the user — only now is it "ready to merge".
+7. **Verification.** The Manager runs `verify-pr --lane`. `VERIFY OK` sets `pr-status=READY`, records
+   the item ready, queues the PR and notifies the user — only now is it "ready to merge".
    `VERIFY FAIL` sets `pr-status=REDIRECTED` and returns as a `REDIRECT` with every failing point.
 8. **Merge.** The user merges. The Manager's watcher reports `pr<N>:MERGED` (a merge before
    READY comes as the worker's own `MERGED` line, from its `wait-pr.sh`; the user's "merged" also
    counts). The Manager's `lipok.py book` confirms the merge on GitHub (`BOOKED <pr> <sha> <date>`,
-   `ALREADY BOOKED` or `NOT MERGED`), marks the task's plan, sends `MERGED <key>` to the worker
+   `ALREADY BOOKED` or `NOT MERGED`) and records the merge, sends `MERGED <key>` to the worker
    when the merge did not come as its own line, and sends `SYNC` to any other lane whose open PR
    touches the same files. The worker marks the item `[x]`, answers `MERGED <key> — <report>`,
    and goes on to its next item.
@@ -335,7 +351,7 @@ wakes the session that armed them; each prints one line.
 | Watch | Whose | Detects |
 |---|---|---|
 | `wait-pr.sh <pr> --repo R` | the worker's, for its open PR until READY | `MERGED <sha>`, `CLOSED`, `CI-GREEN <head>` (once every required check reported), `CI-FAIL <head> <runs> <checks>`, `CI-MISSING <head> <names>`, `OPEN after <H>h`, `ERROR` |
-| `lipok_watch.py watch --repo R --task T --session S` | the Manager's: one per Manager session and task, over every lane | `WATCH <seq> <subject>:<EVENT> <ref> · <subject>:<EVENT> <ref> …`, every part one poll found; or `WATCH END stopped`, `WATCH END hours <H>`, `WATCH END once`; or `ERROR <reason>` |
+| `lipok_watch.py watch --repo R --task T --session S` | the Manager's: one per Manager session and task, over every lane | `WATCH <seq> <subject>:<EVENT> <ref> [report=<path>] · <subject>:<EVENT> <ref> …`, every part one poll found; or `WATCH END stopped`, `WATCH END hours <H>` (only when no lane works and no PR waits to be booked), `WATCH END once`; or `ERROR <reason>` |
 
 The watcher polls every 30 seconds by default, in its own process; it reads the local files
 without starting a process on Windows or Linux, and GitHub through `gh`. Its subjects:
@@ -345,16 +361,25 @@ without starting a process on Windows or Linux, and GitHub through `gh`. Its sub
   progress line — `PLAN`, `READY`, `MERGED`, `CHUNK_DONE` — for `progress_window_h`;
   `STALL-LOOP <key>`: past the planned attempts plus `max_attempts - 1` retries); and a line the
   worker's files show that the Manager has not stamped 10 minutes after the change
-  (`UNSEEN-READY`, `UNSEEN-DECISION`, `UNSEEN-BLOCKED`, `UNSEEN-CHUNK_DONE`). A quiet or stalled
-  lane is not reported while a live process is the reason (an executor's transcript, a gate run,
-  a lane's lock or hub job alive by PID and start time), nor while the lane is idle (paused, no
-  chunk or a finished one, or waiting on a plan check, a decision, a block or a READY PR's merge).
+  (`UNSEEN-READY`, `UNSEEN-DECISION`, `UNSEEN-BLOCKED`, `UNSEEN-CHUNK_DONE`; a `DECISION` or
+  `BLOCKED` raised after READY on the first poll that sees it). A quiet or stalled lane is not
+  reported while a live reason holds (an executor's transcript written within the quiet window;
+  the worker's PR watch named in its lane state, for at most `wait-pr.sh`'s 12 hours; a gate run;
+  a lane's lock, lock-queue ticket or hub job alive by PID and start time), nor while the lane is
+  idle (paused, no chunk or a finished one, or waiting on a plan check, a decision, a block or a
+  READY PR's merge). No `SESSION-*` event comes for a lane whose chunk is `DONE` or `DROPPED`.
 - `pr<N>` — every PR a lane names that the Manager has not booked, all read in one
   `gh api graphql` call per read (every 60 seconds while a PR is READY, every 300 otherwise):
   `MERGED`, `CLOSED`, `NOT-FOUND`, and for a READY PR only `CI-FAIL`, `CI-GREEN`, `CI-MISSING`.
+  A merge reported as `MERGED -` (GitHub had no merge commit yet) is not reported again when the
+  sha appears.
 - `github:ERROR <reason>` (`no-gh`, `auth`, `repository-not-found`, `reads-failing`,
-  `profile-unreadable`) — GitHub cannot be read. It stands until the next good read and does not
-  stop the watcher: the lanes are still read.
+  `profile-unreadable`) — GitHub cannot be read. It does not stop the watcher: the lanes are
+  still read. `profile-unreadable` ends with the next read of the profile; the others only after
+  three good reads in a row over at least 10 minutes, so an error that flaps is notified once.
+
+A part of `STALL-LOOP`, `UNSEEN-*` or `pr<N>` may end in `report=<path>`, the item report it
+concerns; the token rides with its part and is not compared, so a changed report is not news.
 
 A part is notified once while it stands; one that clears and comes back is notified again. Each
 batch is appended to the task log as `watch.notified` before it is printed, so a watcher killed
@@ -413,14 +438,15 @@ change, or a plan rule the measurements contradict. The Manager alone may `GO` a
 1. The executor writes the question in its report (`STATUS: DECISION`; options, recommended first,
    and what each changes) and returns `ITEM DECISION`. At the plan stage the worker writes a note.
 2. The worker sends `DECISION <key> — <report>`. The Manager's `lipok.py line` opens the decision
-   wait; `chunk-status=DECISION`.
+   wait and records the item's `decision` in the task log; `chunk-status=DECISION`.
 3. The Manager notifies and asks the user, then **writes the record before answering**:
    `decisions/DR-NNN.md` with the question, the options, the user's words verbatim, and what it
    changes in the plan.
 4. Inside the chunk's scope the answer goes down as `DECISION <key> — <DR>`, and a new executor
    gets it in `KNOWN:`. An answer that changes scope or the cut becomes a new brief or a `REDIRECT`
    naming the DR, plus a `NOTE` to each lane it touches.
-5. `lipok.py line … ANSWERED` closes the wait and adds its minutes to `decision-wait-min`.
+5. `lipok.py line … ANSWERED` closes the wait, adds its minutes to `decision-wait-min`, and
+   records the item working again (handed out again when nobody had started it).
 
 `BLOCKED` takes the same path for things needing an outside action: a closed PR, a review thread a
 person opened, a required check that never started, a repeated infrastructure failure. The answer
