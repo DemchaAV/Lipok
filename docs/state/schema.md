@@ -380,15 +380,20 @@ which a later `N.1` then uses as its parent.
 the import's `item.added` lines record each id with its title and `source`, and `parse_checklist`
 gives every line of an unchanged checklist the id it gave it at import, so a renderer re-parses
 the file, matches each line to its item by id, and sets the line's mark from the item's
-`status` in `plan.json`. Items added later (`item.added` without a `source`) and made-up parents
-are not lines of the checklist. `lipok.py` is that renderer (its usage, "marks rules"): after a
-command records a status change, and on `plan render`, it writes `[ ]` for `pending`, `[~]` for
+`status` in `plan.json`. Made-up parents are not lines of the checklist; an item added later
+(`item.added` without a `source`) is one once `plan add` has written its line (below).
+`lipok.py` is that renderer (its usage, "marks rules"): after a command records a status change,
+and on `plan render`, it writes `[ ]` for `pending`, `[~]` for
 `handed_out`, `working`, `blocked` and `decision`, `[>]` for `ready` and `[x]` for `merged` (an
 `[X]` is kept), and leaves the mark of a `dropped` item as it is. It renders only the checklist
 the absolute path `task.json` names, when its base name is the import's `source`; a line whose
-title is no longer its item's (edited by hand, or added since the import) keeps its mark and is
-named in a `STATE marks:` line. Only mark characters change; the file is replaced atomically, only
-when a mark changes, and never created. The engine itself never writes the checklist.
+title is no longer its item's (edited by hand, or added by hand since the import) keeps its mark
+and is named in a `STATE marks:` line. Only mark characters change; the file is replaced
+atomically, only when a mark changes, and never created. The one other write is `plan add`'s
+(its usage, "checklist line"): the new item's line, under its parent in its siblings' form, mark
+`[ ]`, written only when the checklist parsed again reads it as the item and every other line as
+before; else one `STATE marks: <file>: no line written for <id>: <reason>` line. The engine
+itself never writes the checklist.
 
 **An unfinished import** is the `item.added` lines carrying a `source` after the log's last
 `plan.imported` (or in a log without one); a log with no `plan.imported` at all — missing, or

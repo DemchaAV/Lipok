@@ -231,9 +231,9 @@ a writer reads only what came after it.
   change. A task started under 1.1.0 is migrated into the log on its first touch, or by
   `lipok.py plan import`.
 - `lipok.py plan show|next` read the live plan without writing (`show` the items and their
-  statuses, `next` the items free to start); `plan add` adds an item (run again, it adds nothing:
-  `ALREADY ADDED <id>`), `plan set` sets `working`, `blocked`, `decision` or `dropped` by
-  hand (the other statuses are refused, naming their command).
+  statuses, `next` the items free to start); `plan add` adds an item and writes its line into
+  the checklist under its parent (run again, it adds nothing: `ALREADY ADDED <id>`), `plan set`
+  sets `working`, `blocked`, `decision` or `dropped` by hand (the other statuses are refused, naming their command).
 - A lane item is a sub-item of the brief item it works in, so its PR merges that piece only; the
   brief item is merged when its chunk's `CHUNK_DONE` is recorded and all its sub-items are
   merged or dropped.
