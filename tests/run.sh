@@ -2061,7 +2061,8 @@ t pc-add-retry-version 0 "2" -- pv "$PT"
 t pc-add-dup-deps 0 "ALREADY ADDED 2.3" -- PA plan add --repo o/r --parent 2 "Tables" --deps 2.1,2.1
 t pc-add-other-deps 0 "ADDED 2.4 version=3" -- PA plan add --repo o/r --parent 2 "Tables" --deps 2.2
 t pc-add-key 0 "ADDED 2.5 version=4" -- PA plan add --repo o/r --parent 2 "Shapes" --key shapes-1
-t pc-add-key-retry 0 "ALREADY ADDED 2.5" -- PA plan add --repo o/r --parent 2 "Shapes renamed" --key shapes-1
+t pc-add-key-retry 0 "ALREADY ADDED 2.5" -- PA plan add --repo o/r --parent 2 "Shapes" --key shapes-1
+t pc-add-key-other 4 "REFUSED key taken: plan-add:key:shapes-1 added 2.5 'Shapes'" -- PA plan add --repo o/r --parent 2 "Shapes renamed" --key shapes-1
 t pc-add-key-same-title 0 "ADDED 2.6 version=5" -- PA plan add --repo o/r --parent 2 "Shapes" --key shapes-2
 # the key is the parent, the title and the deps: another of them is another item
 t pc-add-other-title 0 "ADDED 2.7 version=6" -- PA plan add --repo o/r --parent 2 "Borders" --deps 2.1
@@ -2186,7 +2187,7 @@ OT="$PC/home/projects/o-q/tasks/t2"
 PA chunk "$OT/lanes/1/state.md" --chunk K1 >/dev/null 2>&1
 rm -f "$OT/events.jsonl" "$OT/plan.json"
 FP4=$(fp "$OT")
-t pc-old-show 3 "NO PLAN t2: it has no plan.json yet; run \`plan import\`" -- PA plan show --repo o/q
+t pc-old-show 3 "NO PLAN t2: no plan imported yet; run \`plan import\`" -- PA plan show --repo o/q
 t pc-old-next 3 "NO PLAN t2" -- PA plan next --repo o/q
 t pc-old-add 3 "NO PLAN t2" -- PA plan add --repo o/q --parent - "X"
 t pc-old-set 3 "NO PLAN t2" -- PA plan set --repo o/q 3 dropped
@@ -2214,6 +2215,19 @@ t pc-seg-late 0 "2.2 working Images" -- PA plan show --repo o/q --item 2.2
 # a made-up parent whose derived status is the one asked for is still refused, not ALREADY
 PA plan set --repo o/q 6.1 working >/dev/null 2>&1
 t pc-set-synth-derived 4 "REFUSED synthesized: 6" -- PA plan set --repo o/q 6 working
+# a chunk its items name that was never handed out: its line still comes first
+PS set o/q t2 3 handed_out chunk=K9 lane=2 >/dev/null 2>&1
+t pc-show-chunk-unknown 0 "CHUNK K9 lane - -" -- PA plan show --repo o/q --chunk K9
+# a migration that found no plan imported none: --plan FILE imports one, once
+PA task-close --repo o/q >/dev/null 2>&1
+PA task-new --repo o/q --title Bare >/dev/null 2>&1
+MT="$PC/home/projects/o-q/tasks/t3"
+PA chunk "$MT/lanes/1/state.md" --chunk K1 >/dev/null 2>&1
+rm -f "$MT/events.jsonl" "$MT/plan.json"
+t pc-bare-migrate 0 "MIGRATED t3 " -- PA plan import --repo o/q
+t pc-bare-already 0 "ALREADY IMPORTED t3 (migrated)" -- PA plan import --repo o/q
+t pc-bare-import 0 "IMPORTED t3 2 items from DONE.md" -- PA plan import --repo o/q --plan "$PC/plans/DONE.md"
+t pc-bare-import-again 0 "ALREADY IMPORTED t3 DONE.md" -- PA plan import --repo o/q --plan "$PC/plans/DONE.md"
 
 # the reset list names every path this script creates in the test dir, so a rerun starts clean
 # (paths are always written "$T/<literal name>", never "$T/$var")

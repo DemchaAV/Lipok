@@ -3731,7 +3731,7 @@ def read_plan(repo, tdir):
             raise Broken(f"ERROR cannot load lipok_state.py: {type(e).__name__}: {e}")
         plan = st.current_plan(repo, tdir.name, tdir.parent.parent.parent.parent)[0]
     if plan.get("imported_at") is None and not plan.get("items"):
-        raise NotFound(f"NO PLAN {tdir.name}: it has no plan.json yet; run `plan import`")
+        raise NotFound(f"NO PLAN {tdir.name}: no plan imported yet; run `plan import`")
     return plan
 
 
@@ -3804,8 +3804,8 @@ def plan_show(args):
     if as_json:
         print(plan_json(out))
         return 0
-    if chunk is not None and out["chunk"].get("status") is not None:
-        print(f"CHUNK {chunk} lane {out['chunk'].get('lane')} {out['chunk']['status']}")
+    if chunk is not None:   # "lane - -": a chunk its items name that was never handed out
+        print(f"CHUNK {chunk} lane {out['chunk'].get('lane') or '-'} {out['chunk'].get('status') or '-'}")
     base = item_id.count(".") - len(chain) if item_id is not None else 0
     for it in chain + items:
         print(plan_text(it, max(0, it["id"].count(".") - base)))
@@ -3873,11 +3873,11 @@ def plan_add_key(parent, title, deps, key):
 
 
 def added_by_key(st, tdir, key):
-    """The id of the item.added whose key is `key` (the whole log, every segment), or None."""
+    """The item.added record whose key is `key` (the whole log, every segment), or None."""
     recs, _stats = st.read_events(tdir / "events.jsonl")
     for r in recs:
         if r.get("event") == "item.added" and r.get("key") == key and r.get("task") == tdir.name:
-            return r.get("id")
+            return r
     return None
 
 
@@ -3905,9 +3905,13 @@ def plan_add(args):
     except st.Refused as e:
         raise plan_refused(e)
     if new == st.DUPLICATE:
-        old = added_by_key(st, tdir, k)
-        if old is None:
+        rec = added_by_key(st, tdir, k)
+        if rec is None:
             raise Refused(f"REFUSED key taken: {k} is not an item.added's key")
+        old = rec.get("id")
+        if (rec.get("title"), rec.get("parent"), sorted(rec.get("deps") or (), key=id_sort)) \
+                != (title, parent, sorted(deps, key=id_sort)):   # a --key used for another item
+            raise Refused(f"REFUSED key taken: {k} added {old} {rec.get('title')!r}")
         item = next((i for i in read_plan(repo, tdir)["items"] if i.get("id") == old), {})
         final = item.get("status") in ("merged", "dropped")
         print(f"ALREADY ADDED {old}" + (f" ({item['status']}: give --key to add it again)" if final else ""))
@@ -3961,7 +3965,8 @@ def plan_import(args):
         w = plan.get("writer") or {}
         keys = set(plan.get("keys") or ())
         src = w.get("imported_source")
-        if src is not None or f"migrate:plan.imported:{task}" in keys:
+        # a migration that found no plan imported none: --plan FILE still imports one
+        if src is not None or (f"migrate:plan.imported:{task}" in keys and checklist is None):
             if (checklist is not None and src is not None
                     and os.path.normcase(pathlib.Path(checklist).name) != os.path.normcase(src)):
                 raise Refused(f"REFUSED already imported: {task} imported {src}")
