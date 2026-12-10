@@ -9,7 +9,8 @@ Lipok runs a big task as **chunks** on **lanes**. A lane is one worker session i
 worktree, kept for the whole task. The Manager hands it a chunk — a closed sub-task of several
 items — and sees outcomes, not steps; the worker plans the chunk, gives each item to a fresh
 **executor** subagent, and takes each item to a PR that is ready to merge.
-**Only the human merges.** Nobody merges, enables auto-merge or force-pushes.
+**Only the human merges**, unless the project's rules (the profile's `rules_file`) let the Manager
+merge — then only through `lipok.py merge`. Nobody else merges, and nobody enables auto-merge or force-pushes.
 
 Design rationale: docs/architecture.md in the Lipok repository (github.com/DemchaAV/Lipok); not
 needed to run.
@@ -60,8 +61,11 @@ absolute path. Always pass absolute paths: a worktree has none of the main check
   - `line` — the Manager stamps every line from a worker: `LATE …` (exit 4) for a late one.
   - `book` — the Manager books a merge: `BOOKED`, `ALREADY BOOKED`, or `NOT MERGED` / `REFUSED`
     (exit 4).
-  - `verify-pr` — checks a PR against GitHub and its report: `VERIFY OK <pr> <sha>` or
+  - `verify-pr` — checks a PR against GitHub and its report: `VERIFY OK <pr> <full head sha>` or
     `VERIFY FAIL <pr>: <every failing point>`. `LIPOK_GH` replaces `gh` for tests.
+  - `merge` — the Manager's merge of a READY PR (`references/lane.md`, "When the Manager merges"):
+    it checks again, merges pinned to the head and books: `MERGE OK` then `BOOKED`, or `MERGE
+    REFUSED <pr>: <reasons>` (exit 4).
   - `plan show|next|add|set|import|render` — the task's live plan (plan.json). `show`, `next`
     only read; `add` run again prints `ALREADY ADDED <id>` (a title added again on purpose takes
     its own `--key`); `set` takes only `working|blocked|decision|dropped`; `render`: "Plan marks".
@@ -74,14 +78,16 @@ absolute path. Always pass absolute paths: a worktree has none of the main check
   - `hub …` — forwards to the resource hub (`lipok_hub.py`), off unless a repo's `hub.json`
     turns it on; when it does, long builds go through `hub run` (`references/item.md`, "Long
     builds through the hub").
-- `lipok_watch.py` — the Manager's watcher (`$W`): ONE per Manager session and task, over every
-  lane and every PR the lanes name that is not booked. `watch --repo <owner/repo> --task <tid>
-  --session <the Manager's id> [--lanes 1,2] [--resume [--ack <seq>]] [--adopt]` ends on the first
-  poll with something to act on: `WATCH <seq> <subject>:<EVENT> <ref> [report=<path>] · …`
-  (exit 0); or `WATCH END stopped | hours <H> | once` (exit 0; `hours` only when no lane works and
-  no PR waits to be booked); or `ERROR <reason>` (exit 2).
+- `lipok_watch.py` — the Manager's watcher (`$W`): ONE per task, over every
+  lane and every PR the lanes name that is not booked. `arm --repo <owner/repo> --task <tid>
+  --session <the Manager's id> [--lanes 1,2] [--resume [--ack <seq>]] [--adopt]` starts nothing
+  while a live watcher of the task runs (`WATCH RUNNING <id> pid=<pid> session=<s>`, exit 0);
+  otherwise it ends on the first poll with something to act on: `WATCH <seq> <subject>:<EVENT>
+  <ref> [report=<path>] · …` (exit 0); or `WATCH END stopped | hours <H> | once | closed` (exit 0;
+  `hours` only when no lane works and no PR waits to be booked); or `ERROR <reason>` (exit 2).
   `list` — `WATCHERS <n> live=<a> dead=<d>`; `stop --repo R --task T` — `STOPPED <n>
-  reclaimed=<m>` (exit 4 when one could not be stopped). lipok.py does not wire it yet.
+  reclaimed=<m>` (exit 4 when one could not be stopped). `lipok.py task-close` stops the task's
+  watchers, and a watcher ends by itself once its task is closed.
 - `wait-pr.sh` — the worker's PR watch, until READY: `MERGED`, `CLOSED`, `CI-GREEN`, `CI-FAIL`,
   `CI-MISSING`, `OPEN after <H>h`, `ERROR …` (exit 1).
 - `watch-session.sh` — a watch on one worker's transcript: `SESSION …`, `ERROR …` (exit 2). The

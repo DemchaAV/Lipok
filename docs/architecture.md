@@ -13,8 +13,10 @@ read-only dashboard. State is plain files under `~/.lipok`; sessions coordinate 
 messages and background watches.
 
 The human keeps three things: approving the cut, answering decisions, and merging. **Nothing
-auto-merges.** No role merges, enables auto-merge or force-pushes, and a PR is called "ready to
-merge" only after a script has checked it against GitHub.
+auto-merges.** No role merges (but the one exception below), enables auto-merge or force-pushes,
+and a PR is called "ready to merge" only after a script has checked it against GitHub. The
+exception: a project's rules (the profile's `rules_file`) may let the Manager merge; it then merges
+only through `lipok.py merge`, which checks the PR again first ("Verification").
 
 ## The overall flow
 
@@ -38,7 +40,7 @@ User ── /lipok-task <plan> ──▶ Manager session (the only one the user 
                 ┌──────── Worker, lane 2 ... (same shape) ───────┐
                 └────────────────────────────────────────────────┘
 
-Manager's watcher: one lipok_watch.py per Manager session and task, over every lane
+Manager's watcher: one lipok_watch.py per task, over every lane
                    (transcripts, stalls, unstamped lines) and every PR not yet booked
 User: approves the cut and answers decisions in the Manager session, merges PRs on GitHub
 ```
@@ -48,7 +50,7 @@ User: approves the cut and answers decisions in the Manager session, merges PRs 
 | Role | What it is | Owns | Never does |
 |---|---|---|---|
 | **User** | a human | the task, approval of the cut, decisions outside a chunk's scope, every merge | — |
-| **Manager** | the session where the user typed `/lipok-task` | the cut; handing chunks to lanes; checking chunk plans against the whole picture; course corrections; carrying facts between lanes; decisions with the user; verifying what workers call ready; the merge queue; supervision; phone notifications | item work; reading diffs, CI logs, whole reports or worker transcripts; merging |
+| **Manager** | the session where the user typed `/lipok-task` | the cut; handing chunks to lanes; checking chunk plans against the whole picture; course corrections; carrying facts between lanes; decisions with the user; verifying what workers call ready; the merge queue; supervision; phone notifications | item work; reading diffs, CI logs, whole reports or worker transcripts; merging, unless the project's rules let it |
 | **Worker** | a session the Manager starts, one per lane, in its own worktree, kept for the whole task | one chunk at a time: its plan, its items, the gate, the PR watch, CI triage, `SYNC`, taking PRs out of draft | leaving its chunk's area; deciding for the user; changing a contract outside a contract chunk; talking to other workers |
 | **Executor** | a subagent of the worker, one per item attempt, fresh context | one item from its brief to a reviewed draft PR, and the item report | the next item; waiting for CI; `gh pr ready`; messaging any session; asking the user |
 | **Scout** | a read-only `Explore` subagent of the Manager | mapping the code for the cut | deciding the cut |
@@ -304,7 +306,8 @@ files and the log. The contract, with every event and field:
 7. **Verification.** The Manager runs `verify-pr --lane`. `VERIFY OK` sets `pr-status=READY`, records
    the item ready, queues the PR and notifies the user — only now is it "ready to merge".
    `VERIFY FAIL` sets `pr-status=REDIRECTED` and returns as a `REDIRECT` with every failing point.
-8. **Merge.** The user merges. The Manager's watcher reports `pr<N>:MERGED` (a merge before
+8. **Merge.** The user merges (or the Manager, where the project's rules let it, with
+   `lipok.py merge`, which books the merge itself). The Manager's watcher reports `pr<N>:MERGED` (a merge before
    READY comes as the worker's own `MERGED` line, from its `wait-pr.sh`; the user's "merged" also
    counts). The Manager's `lipok.py book` confirms the merge on GitHub (`BOOKED <pr> <sha> <date>`,
    `ALREADY BOOKED` or `NOT MERGED`) and records the merge, sends `MERGED <key>` to the worker
@@ -321,7 +324,8 @@ merges `origin/<base>` with a merge commit, never a rebase.
 ## Verification
 
 `lipok.py verify-pr <pr> --repo R --report F --area "<globs>"` checks GitHub and files, not the
-report's words, and prints `VERIFY OK <pr> <sha>` or `VERIFY FAIL <pr>: <every failing point>`:
+report's words, and prints `VERIFY OK <pr> <full head sha>` or `VERIFY FAIL <pr>: <every failing
+point>`:
 
 - the PR is open, not a draft, on `base_branch`, with no auto-merge, no conflict with the base and
   no review requesting changes (`mergeability unknown`: run it again in a minute);
@@ -337,10 +341,22 @@ report's words, and prints `VERIFY OK <pr> <sha>` or `VERIFY FAIL <pr>: <every f
   PR head, verdict `PASS`, both trees clean, the current gate's config hash, the output's hash.
   Without a record the older rule (a file ending `GATE PASS`, newer than the PR's last commit)
   holds only while the profile's `gate_record` is `optional`, the default;
-- every file of the PR is inside the area (under 100 files, so the list is complete).
+- every file of the PR is inside the area (under 100 files, so the list is complete);
+- with `--lane` (the Manager's run), read after GitHub's answers: the lane's `chunk-status` is not
+  `BLOCKED` or `DECISION`, and the worker's lane state is `REVIEWED` under the report's `KEY:`.
 
 A report can be wrong in good faith; the script checks what it claims. The worker runs the same
 check before `READY`, so a `VERIFY FAIL` at the Manager is rare and meaningful.
+
+`lipok.py merge <pr> --repo R --report F --lane L --sha <full sha> [--area "<globs>"]` is the
+Manager's merge, where the project's rules allow one. It refuses a short sha and a lane that does
+not hold the PR `READY`, runs every check above again (the lane's too; the area only when `--area` is given again), checks the head is still
+the sha `VERIFY OK` printed, then runs `gh pr merge --squash --match-head-commit <sha>`, so GitHub
+refuses a head that moved after the check, and books the merge: `MERGE OK <pr> <sha>`, then
+`book`'s `BOOKED` line. A PR merged already is only booked, so a re-run is safe. A refusal is one
+line, `MERGE REFUSED <pr>: <reasons>` (exit 4), and nothing is merged; a failed re-check sets
+`pr-status=REDIRECTED`, as `verify-pr` does, unless only `--sha` differs from the head the report
+names (a stale or mistyped sha), and a failed `gh pr merge` leaves the lane as it was.
 
 ## Supervision
 
@@ -351,7 +367,7 @@ wakes the session that armed them; each prints one line.
 | Watch | Whose | Detects |
 |---|---|---|
 | `wait-pr.sh <pr> --repo R` | the worker's, for its open PR until READY | `MERGED <sha>`, `CLOSED`, `CI-GREEN <head>` (once every required check reported), `CI-FAIL <head> <runs> <checks>`, `CI-MISSING <head> <names>`, `OPEN after <H>h`, `ERROR` |
-| `lipok_watch.py watch --repo R --task T --session S` | the Manager's: one per Manager session and task, over every lane | `WATCH <seq> <subject>:<EVENT> <ref> [report=<path>] · <subject>:<EVENT> <ref> …`, every part one poll found; or `WATCH END stopped`, `WATCH END hours <H>` (only when no lane works and no PR waits to be booked), `WATCH END once`; or `ERROR <reason>` |
+| `lipok_watch.py arm --repo R --task T --session S` | the Manager's: one per task, over every lane | `WATCH <seq> <subject>:<EVENT> <ref> [report=<path>] · <subject>:<EVENT> <ref> …`, every part one poll found; or `WATCH END stopped`, `WATCH END hours <H>` (only when no lane works and no PR waits to be booked), `WATCH END once`, `WATCH END closed` (the task was closed); or `WATCH RUNNING <id> pid=<pid> session=<s>` at once, starting nothing, while a watcher of the task runs; or `ERROR <reason>` |
 
 The watcher polls every 30 seconds by default, in its own process; it reads the local files
 without starting a process on Windows or Linux, and GitHub through `gh`. Its subjects:
@@ -387,11 +403,16 @@ at any step leaves it for the next start. The Manager acts on every part, then r
 `--resume --ack <seq>`, which records `watch.acked`; a batch not acknowledged is printed again,
 with the same seq, by the next arm. A cursor per Manager session and task under
 `~/.lipok/watchers/` carries this across processes. Each watcher registers there with its PID and
-process start time: a second one for the same session and task is refused (`ERROR duplicate …`;
-`--adopt` takes over the Manager's own), and `lipok_watch.py list` and
-`stop --repo R --task T` find and stop watchers by that identity, never by name. Stopping the
-watcher at the task's end is by hand for now; automatic stopping comes later. `lipok.py` does not
-wire the watcher yet: the protocol calls the script itself.
+process start time. `arm`, the one command that arms it, starts nothing while a live watcher of
+the task runs, of any Manager session, and names it (`WATCH RUNNING`); the check and the new
+record are made under the registry's lock, so of two arms at once one starts. The Manager runs it
+on every (re)start; a Manager under a new session id adds `--adopt`, which stops the running
+watcher by identity and starts in its place. (`watch` refuses only a second watcher of the same
+session: `ERROR duplicate …`.) `lipok.py task-close` stops the task's watchers by identity
+(`STOPPED` / `RECLAIMED <id> pid=<pid>` before `CLOSED`, each recorded once as `watch.stopped`),
+and a watcher whose task is closed ends on its next poll with `WATCH END closed`, so nothing is
+stopped by hand at the task's end. `lipok_watch.py list` and `stop --repo R --task T` find and
+stop watchers by that identity, never by name; the Manager stops them itself only to pause.
 
 The worker's `wait-pr.sh` before READY and the Manager's watcher after it are the only CI
 pollers; nobody else reads CI repeatedly or turns on the app's CI monitor.
@@ -454,7 +475,9 @@ returns as `RESUME <key> — <note>` or `DECISION`, or as a drop: a `REDIRECT` d
 `STOP` and `chunk-status=DROPPED` for the chunk. A `BLOCKED` after READY is written to disk
 before it is sent — `status=BLOCKED` in the worker's lane state and `STATUS: BLOCKED` in the
 report, with the same key — so a line that never arrives still reaches the Manager as the
-watcher's `UNSEEN-BLOCKED`.
+watcher's `UNSEEN-BLOCKED`. An answer that keeps the PR sets `pr-status=REDIRECTED`, even when it stays as it
+was: the worker sets `REVIEWED` and sends `READY` again, and the Manager verifies it anew only
+then (`verify-pr --lane` fails while the lane state is still `BLOCKED`).
 
 ## Parallel lanes and collisions
 
@@ -519,8 +542,8 @@ merges and decisions.
 
 ## Limits and assumptions
 
-- **Only the human merges**, and each lane has one open PR at a time: the task moves at the
-  user's merge pace.
+- **Only the human merges** (unless the project's rules let the Manager), and each lane has one
+  open PR at a time: the task moves at the merge pace.
 - **One level of coordination**: lanes are flat under one Manager, with no tier in between.
 - **The Claude Code desktop app is required** for its session tools (`start_session`,
   `get_session`, `list_sessions`, `SendMessage`, `PushNotification`). It starts sessions only on a
