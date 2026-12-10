@@ -129,6 +129,9 @@ Commands (each prints its result; the last line is the one to read):
                                                plan task.json names (IMPORTED <task> <n> items
                                                from <file>); again: ALREADY IMPORTED <task>
                                                <file>
+  plan render --repo R [--task t<n>]           set the marks of the task's checklist from its
+                                               plan ("marks rules"): MARKS <task> <file> set=<n>
+                                               kept=<n> left=<n>; NO PLAN, NO CHECKLIST (exit 3)
   lock acquire <resource> --holder H --repo R  take a machine-wide lock (exit 4 if another holds it,
                                                or a live lock run does; the same holder, any
                                                attempt, gets its own lock again; a lock run's lock
@@ -206,6 +209,27 @@ plan-add:key:<K> with --key, so a retry prints the id the first run added (a tit
 again on purpose, say after its first item was dropped, takes its own --key). Events of add,
 set and import carry --role (default manager) and --session (default none; add's item records
 it as added_by).
+
+marks rules. The checklist a task imported (the absolute path task.json names, whose base name
+is the import's source) shows each of its items' status in plan.json as the line's mark: `[ ]`
+pending, `[~]` handed_out, working, blocked or decision, `[>]` ready, `[x]` merged (`[X]` is
+kept as written); a dropped item's line keeps the mark it has. chunk, item, bump, verify-pr
+--lane, book, line DECISION|BLOCKED|ANSWERED|CHUNK_DONE, plan add, plan set and a migration by
+plan import set them after they record (an import reads the marks: none to set), and `plan
+render` on demand. The file is parsed as the import parsed it
+(lipok_state.parse_checklist), so an unchanged line has the id it had then; a line whose title
+is no longer its item's (edited by hand, or a line added since) keeps its mark, and one
+`STATE marks: <file> lines left as they are: <n>, ...` line on stderr names them, with every
+later line whose id is not its own number (an id by position may have moved); a made-up
+parent has no line. Each changed line is one crlf-replace.py edit (the line, with the lines
+above it when the line alone is not one place in the file), so only mark characters change:
+line ends, a BOM and every other byte stay. The file is written only when a mark changes,
+atomically, keeping its permission bits, after reading it again and finding it as it was read
+(an edit seen then: read and rendered again; one landing in the instant after that check is
+not seen); renders of one task are serialised on <task>/marks.lock; a read-only file is left.
+After a command, no checklist imported (or none named by task.json) is nothing to say, and a missing
+plan.json or checklist, an unreadable or unparsable one, is one STATE line: the command's
+result and exit code stand.
 
 lock run rules. The holder file is the one lock acquire writes; lock run adds
 locks/<res>/meta.json {holder, pid, pid_start, pid_space, since, child_pid, child_start}: the lock
@@ -1157,6 +1181,7 @@ def cmd_item(args):
         write_fields(path, f)
     record(log, "item.dropped", record_dropped, dropped)
     record(log, "item.started", record_item, f)
+    render_after(log)
     print(f"REPORT {f['report']}")
     print(f"KEY {f['key']}")
 
@@ -1249,6 +1274,7 @@ def cmd_bump(args):
         f["key"] = lane_key(f)
         write_fields(args[0], f)
     record(log, "item.started", record_item_started, f)   # attempt N: the lane state's
+    render_after(log)
     print(f"KEY {f['key']}")
 
 
@@ -1420,6 +1446,7 @@ def cmd_chunk(args):
                   "death-turn": "none"})
         write_fields(path, f)
     record(log, "chunk.handed_out", record_chunk, chunk, f, ckey)
+    render_after(log)
     print(f"BRIEF {show_path(cdir / 'brief.md')}")
     print(f"PLAN {show_path(cdir / 'plan.md')}")
     print(f"LANE-STATE {show_path(ls)}")
@@ -1511,6 +1538,7 @@ def cmd_line(args):
         record(log, "session.seen", record_manager_seen, mgr)
         if has_chunk:
             record(log, "item.answered", record_answered, f)
+            render_after(log)
         print(said)
         return
     w, d = lane_session(f)   # a worker with neither a folder nor a session file: nothing to record
@@ -1529,6 +1557,8 @@ def cmd_line(args):
             record(log, "chunk.done", record_chunk_done, parts[2], f.get("lane", "none"), ck)
         else:
             state_warn("chunk.done", f"no chunk key ({ck!r})")
+    if kind == "CHUNK_DONE" or (kind in ("DECISION", "BLOCKED") and has_chunk):
+        render_after(log)
     print(f"LINE {kind} {t}")
 
 
@@ -1710,6 +1740,7 @@ def cmd_book(args):
         f["pr"], f["pr-status"] = "none", "none"
         write_fields(path, f)
     record(log, "pr.merged", record_booked, int(pr), sha or None, item)
+    render_after(log)
     print(f"BOOKED {pr} {sha} {merged:%Y-%m-%d}{wait}")
 
 
@@ -1854,6 +1885,7 @@ def cmd_verify_pr(args):
                 f["wait-since"], f["wait-kind"] = now(), "merge"
             write_fields(lane, f)
         record(log, "pr.verified", record_verified, int(pr), head, report, f)
+        render_after(log)
     print(f"VERIFY OK {pr} {head[:7]}")
 
 
@@ -3048,16 +3080,16 @@ GATE_PROBE_SECONDS = 30           # each gate_probes command; one that runs over
 GATE_RECORD_MODES = ("optional", "required")   # the profile's gate_record; absent = optional
 
 
-def load_beside(name):
-    """The module <name>.py beside this file, loaded by absolute path: `python -I` leaves the
-    script folder off sys.path, so a plain import would not find it. sys.dont_write_bytecode is
+def load_beside(name, file=None):
+    """The module <name>.py (or `file`) beside this file, loaded by absolute path: `python -I`
+    leaves the script folder off sys.path, so a plain import would not find it. sys.dont_write_bytecode is
     set first, so no __pycache__ is written beside the script (an installed skill folder stays
     as installed); it stays set for the rest of the process, which covers the modules a loaded
     one loads in turn."""
     import importlib.util
     if name in sys.modules:
         return sys.modules[name]
-    path = pathlib.Path(__file__).resolve().parent / f"{name}.py"
+    path = pathlib.Path(__file__).resolve().parent / (file or f"{name}.py")
     spec = importlib.util.spec_from_file_location(name, path)
     mod = importlib.util.module_from_spec(spec)
     sys.dont_write_bytecode = True
@@ -3916,6 +3948,7 @@ def plan_add(args):
         final = item.get("status") in ("merged", "dropped")
         print(f"ALREADY ADDED {old}" + (f" ({item['status']}: give --key to add it again)" if final else ""))
         return 0
+    render_task(repo, tdir, st)
     print(f"ADDED {new} version={plan_version(tdir) or '-'}")
     return 0
 
@@ -3944,6 +3977,7 @@ def plan_set(args):
                       key=f"plan-set:{item_id}:{status}:{plan.get('events')}")
     except st.Refused as e:
         raise plan_refused(e)
+    render_task(repo, tdir, st)
     print(f"ALREADY {status.upper()} {item_id}" if rec == st.DUPLICATE else f"SET {item_id} {status}")
     return 0
 
@@ -3976,6 +4010,7 @@ def plan_import(args):
                                                 or any(k.startswith("migrate:") for k in keys)):
             n = st.migrate(repo, task, session=session, role=role, home=home, checklist=checklist)[1]
             plan = st.current_plan(repo, task, home)[0]
+            render_task(repo, tdir, st)
             print(f"MIGRATED {task} {n} records, {len(plan.get('items') or ())} items")
             return 0
         if checklist is None:
@@ -3994,8 +4029,199 @@ def plan_import(args):
     return 0
 
 
+# ---------------------------------------------------------------- marks ("marks rules")
+
+MARK_OF = {"pending": " ", "handed_out": "~", "working": "~", "blocked": "~", "decision": "~",
+           "ready": ">", "merged": "x"}   # dropped, or a status not listed: the mark is kept
+MARK_CONTEXT = 50   # lines above an item line its edit may take to be one place in the file
+
+
+class MarksSkip(Exception):
+    """No marks rendered. kind: "noplan" (no plan.json), "none" (no checklist was imported),
+    "missing" (the checklist is not where task.json says), "unreadable", "refused"."""
+
+    def __init__(self, kind, text):
+        super().__init__(text)
+        self.kind, self.text = kind, text
+
+
+def read_bytes(path):
+    """The file's bytes; a read Windows refuses for an instant (a replace under way) is retried."""
+    for i in range(100):
+        try:
+            return pathlib.Path(path).read_bytes()
+        except PermissionError:
+            if i == 99:
+                raise
+            time.sleep(0.05)
+
+
+def marks_checklist(tdir, plan):
+    """The checklist of the task in `tdir`: the absolute path task.json names, when its base name
+    is the source the task's import read (plan.json writer.imported_source)."""
+    source = (plan.get("writer") or {}).get("imported_source")
+    if not isinstance(source, str) or source.startswith("briefs ("):   # a migration without one
+        raise MarksSkip("none", f"{tdir.name} imported no checklist")
+    try:
+        named = read_json(tdir / "task.json").get("plan")
+    except (OSError, Broken, AttributeError) as e:
+        raise MarksSkip("unreadable", f"{show_path(tdir / 'task.json')}: {e}")
+    if named in (None, ""):   # imported by plan import --plan FILE: no path kept to render to
+        raise MarksSkip("none", f"{tdir.name} names no plan file")
+    if not isinstance(named, str) or not os.path.isabs(named) \
+            or os.path.normcase(pathlib.Path(named).name) != os.path.normcase(source):
+        raise MarksSkip("missing", f"task.json names {named!r}, not the absolute path of the "
+                                   f"imported {source}")
+    return pathlib.Path(named)
+
+
+def load_crlf():
+    """crlf-replace.py beside this file, loaded only when a mark is to change."""
+    return load_beside("crlf_replace", "crlf-replace.py")
+
+
+def marks_edits(st, text, plan):
+    """(edits, the text they give, set, kept, left) for checklist `text`: one crlf-replace edit
+    per line whose mark is not its item's (MARK_OF), `left` the line numbers whose title is not
+    their item's, or whose edit could not be made one place in the file. An id read from the
+    line's own number is the line's; any other id is a position (the next free one under its
+    parent, or the whole checklist read in file order), so once a line does not match its item
+    (one added, removed or edited above it), every later line without its own number is left
+    too: its title may repeat ("Tests" under each item) under an id that has moved."""
+    try:
+        entries = st.parse_checklist(text[1:] if text.startswith("\ufeff") else text)
+    except st.Refused as e:
+        raise MarksSkip("refused", f"{e.reason}: {e.detail}" if e.detail else e.reason)
+    items = {i.get("id"): i for i in plan.get("items") or () if isinstance(i, dict)}
+    lines = text.split("\n")   # as parse_checklist splits it: its "line" numbers count these
+    starts, pos = [], 0
+    for line in lines:
+        starts.append(pos)
+        pos += len(line) + 1
+    bare = lambda s: s[:-1] if s.endswith("\r") else s
+    cur, edits, done, kept, left, shifted = text, [], 0, 0, [], False
+    for e in entries:
+        if e.get("line") is None:   # a made-up parent: no line of the checklist
+            continue
+        n, it = e["line"] - 1, items.get(e["id"])
+        num = st.NUMBER_RE.fullmatch(st.ITEM_LINE_RE.fullmatch(bare(lines[n])).group(3))
+        own = num is not None and num.group(1) == e["id"] and bool(num.group(2) or "." in num.group(1))
+        if it is None or it.get("title") != e["title"] or (shifted and not own):
+            shifted = True
+            left.append(e["line"])
+            continue
+        want = MARK_OF.get(it.get("status"))
+        if want is None or e["mark"] == want or (want == "x" and e["mark"] == "X"):
+            kept += 1
+            continue
+        at = st.ITEM_LINE_RE.fullmatch(bare(lines[n])).start(2)
+        crlf, edit = load_crlf(), None
+        for k in range(min(n, MARK_CONTEXT) + 1):
+            old = "\n".join(bare(x) for x in lines[n - k:n + 1])
+            i, _form, total = crlf.find_once(cur, old)
+            if total == 1 and i == starts[n - k]:
+                cut = len(old) - len(bare(lines[n])) + at
+                edit = {"old": old, "new": old[:cut] + want + old[cut + 1:]}
+                break
+            if total <= 1:   # found nowhere else, or not here (line ends differ in the context)
+                break
+        if edit is None:
+            left.append(e["line"])
+            continue
+        edits.append(edit)
+        lines[n] = lines[n][:at] + want + lines[n][at + 1:]
+        cur = cur[:starts[n] + at] + want + cur[starts[n] + at + 1:]
+        done += 1
+    return edits, cur, done, kept, left
+
+
+def render_marks(repo, tdir, st):
+    """Set the marks of the checklist of the task in `tdir` from its plan ("marks rules"):
+    (file name, set, kept, the STATE text naming the lines left, or None). The plan is
+    plan.json when current (snapshot_plan), else lipok_state.current_plan (no lock, no write).
+    MarksSkip when nothing can be rendered."""
+    if not (tdir / "plan.json").is_file():
+        raise MarksSkip("noplan", f"{tdir.name} has no plan.json")
+    with file_lock(tdir / "marks"):
+        for _ in range(3):
+            plan = snapshot_plan(tdir)
+            if plan is None:
+                plan = st.current_plan(repo, tdir.name, tdir.parent.parent.parent.parent)[0]
+            path = marks_checklist(tdir, plan)
+            try:
+                raw = read_bytes(path)
+                text = raw.decode("utf-8")
+            except FileNotFoundError:
+                raise MarksSkip("missing", f"no checklist {show_path(path)}")
+            except (OSError, UnicodeDecodeError) as e:
+                raise MarksSkip("unreadable", f"{show_path(path)}: {type(e).__name__}: {e}")
+            edits, want, done, kept, left = marks_edits(st, text, plan)
+            said = (f"{path.name} lines left as they are: {', '.join(map(str, left))}"
+                    if left else None)
+            if not edits:
+                return path.name, 0, kept, len(left), said
+            crlf = load_crlf()
+            new, err = crlf.apply_edits(text, edits)
+            if err is not None or new != want:   # never: only the marks may change
+                raise MarksSkip("refused", f"{path.name}: the edits do not give the marks ({err})")
+            if not os.access(path, os.W_OK):   # the user's read-only file stays as it is
+                raise MarksSkip("refused", f"{path.name} is read-only")
+            if read_bytes(path) != raw:   # edited while it was read: read and render again
+                continue
+            crlf.write_atomic(os.path.realpath(path), new.encode("utf-8"), keep_mode=True, retries=100)
+            return path.name, done, kept, len(left), said
+    raise MarksSkip("refused", f"{path.name} kept changing while its marks were rendered")
+
+
+def render_after(log):
+    """The marks, after a command recorded through `log` (None: nothing; render_task)."""
+    if log is not None:
+        render_task(log.repo, log.tdir, log.st)
+
+
+def render_task(repo, tdir, st):
+    """The marks of the task in `tdir` after a command that changed its plan. Never the
+    command's failure: what stops them is one STATE line, and no checklist imported is none."""
+    try:
+        name, _done, _kept, _left, said = render_marks(repo, tdir, st)
+    except MarksSkip as e:
+        if e.kind != "none":
+            state_warn("marks", e.text)
+        return
+    except Exception as e:
+        state_warn("marks", e)
+        return
+    if said:
+        state_warn("marks", said)
+
+
+def plan_render(args):
+    repo, tdir = plan_task(args)
+    no_rest(args)
+    try:
+        st = load_state()
+    except Exception as e:
+        raise Broken(f"ERROR cannot load lipok_state.py: {type(e).__name__}: {e}")
+    try:
+        name, done, kept, left, said = render_marks(repo, tdir, st)
+    except MarksSkip as e:
+        if e.kind == "noplan":
+            raise NotFound(f"NO PLAN {tdir.name}: no plan.json; run `plan import`")
+        if e.kind in ("none", "missing"):
+            raise NotFound(f"NO CHECKLIST {tdir.name}: {e.text}")
+        if e.kind == "unreadable":
+            raise Broken(f"ERROR {e.text}")
+        raise Refused(f"REFUSED {e.text}")
+    except st.Refused as e:
+        raise plan_refused(e)
+    if said:
+        state_warn("marks", said)
+    print(f"MARKS {tdir.name} {name} set={done} kept={kept} left={left}")
+    return 0
+
+
 PLAN_COMMANDS = {"show": plan_show, "next": plan_next, "add": plan_add, "set": plan_set,
-                 "import": plan_import}
+                 "import": plan_import, "render": plan_render}
 
 
 def cmd_plan(args):
