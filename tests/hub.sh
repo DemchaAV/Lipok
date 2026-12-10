@@ -2213,6 +2213,35 @@ elif check == "survivors":
         assert runner.process_start(foreign.pid) == fstart, "a process outside the job was touched"
     finally:
         foreign.kill(); foreign.wait()
+elif check == "queue-output":
+    # <dir>: a job that does not fit writes its queue entry with output, the path the ledger entry
+    # gets once admitted (posix form); a reservation's entry has none
+    import json, pathlib
+    home = pathlib.Path(os.path.abspath(expected[0]))
+    os.environ["LIPOK_HOME"] = str(home)
+    (home / "hub").mkdir(parents=True, exist_ok=True)
+    job = {"repo": "o/r", "job": "build", "class": "office",
+           "vector": {"cpu": 2, "ws_gb": 1, "commit_gb": 1, "pool": None, "resources": []}}
+    ident = {"pid": os.getpid(), "pid_start": m._runner().process_start(os.getpid()),
+             "pid_space": m.pid_space(), "stopped": lambda: False}
+    mach = {"cpu": 1, "ws_gb": 8, "commit_gb": 8}
+    out = os.path.join(str(home), "work", "x", "hub", "build.txt")
+    said = []
+    entry, reason = m.admit(job, "h-20260101-000000-00000a", ident, mach, {}, (set(), set()),
+                            "2026-01-01T00:00:00.000Z", out, said.append)
+    assert entry is None and reason == "cpu 0/1 reserved, needs 2", (entry, reason)
+    q = json.loads((home / "hub" / "queue" / "h-20260101-000000-00000a.json").read_text(encoding="utf-8"))
+    assert q["output"] == pathlib.Path(out).as_posix() and "\\" not in q["output"], q
+    assert not (home / "hub" / "ledger" / "h-20260101-000000-00000a.json").exists()
+    entry, reason = m.admit(job, "r-20260101-000000-00000b", ident, mach, {}, (set(), set()),
+                            "2026-01-01T00:00:00.000Z", None, said.append, holder="me")
+    assert entry is None and reason, (entry, reason)
+    q = json.loads((home / "hub" / "queue" / "r-20260101-000000-00000b.json").read_text(encoding="utf-8"))
+    assert q.get("reservation") is True and "output" not in q, q
+    # the readers take the field: hub status lists the waiters, hub why explains one
+    view = m.ledger_view(home, m.time.time())
+    assert [w["job"] for w in view["queue"]] == ["h-20260101-000000-00000a", "r-20260101-000000-00000b"], view
+    assert m.why_job(home, "h-20260101-000000-00000a")["state"] == "queued"
 else:
     raise SystemExit("unknown check " + check)
 print("OK " + check)
@@ -2693,6 +2722,7 @@ t sample-schema-1 0 "" -- python -I -c "import json, sys; assert json.loads(open
 t sched-record-only-untouched 0 "" -- test ! -e "$LIPOK_HOME/hub/admit.lock" -a ! -e "$LIPOK_HOME/hub/queue"
 t sched-pieces 0 "OK admit-fixture" -- "${P[@]}" admit-fixture "$T/admit"
 t queue-pieces 0 "OK queue-fixture" -- "${P[@]}" queue-fixture "$T/queuefix"
+t queue-output 0 "OK queue-output" -- "${P[@]}" queue-output "$T/queueout"
 AJ="$T/adm"; mkdir -p "$AJ"
 # adm.py <name> <seconds> <dir>: <dir>/<name>-<pid>.s and .e hold the job's start and end time
 cat > "$J/adm.py" <<'PYEOF'

@@ -979,6 +979,25 @@ scene hub-dead; lane 1 progress-line=ago:11000; lstate; lx ledger "$H" h-1 "$DPI
 t local-hub-dead 0 "WATCH 0 lane1:STALL-QUIET 20*Z" -- lw -- --once
 scene hub-other; lane 1 progress-line=ago:11000; lstate; lx ledger "$H" h-1 "$LPID" "$LSTART" "$TD/chunks/K2/work/x/hub/build.txt"
 t local-hub-other-chunk 0 "WATCH 0 lane1:STALL-QUIET 20*Z" -- lw -- --once
+# a hub run still waiting for admission: its queue entry's output ties it to the lane while the
+# hub keeps the entry (owner alive, or not provably dead with a heartbeat within 300 s)
+scene queue-live; lane 1 progress-line=ago:11000; lstate; lx queued "$H" h-1 "$LPID" "$LSTART" "$TD/chunks/K1/work/x/hub/build.txt"
+t local-hub-queued-live 0 "WATCH END once" -- lw -- --once
+scene queue-dead; lane 1 progress-line=ago:11000; lstate; lx queued "$H" h-1 "$DPID" "$DSTART" "$TD/chunks/K1/work/x/hub/build.txt"
+t local-hub-queued-dead 0 "WATCH 0 lane1:STALL-QUIET 20*Z" -- lw -- --once
+scene queue-other; lane 1 progress-line=ago:11000; lstate; lx queued "$H" h-1 "$LPID" "$LSTART" "$TD/chunks/K2/work/x/hub/build.txt"
+t local-hub-queued-other-chunk 0 "WATCH 0 lane1:STALL-QUIET 20*Z" -- lw -- --once
+# an entry written before the field (no output) is read without error and ties nothing
+scene queue-old; lane 1 progress-line=ago:11000; lstate; lx queued "$H" h-1 "$LPID" "$LSTART" -
+t local-hub-queued-no-output 0 "WATCH 0 lane1:STALL-QUIET 20*Z" -- lw -- --once
+scene queue-broken; lane 1 progress-line=ago:11000; lstate; mkdir -p "$H/hub/queue"; echo '{"output": ' > "$H/hub/queue/h-1.json"
+t local-hub-queued-broken 0 "WATCH 0 lane1:STALL-QUIET 20*Z" -- lw -- --once
+# an owner that cannot be proven alive or dead (another pid space): the hub's own rule, kept while
+# its heartbeat is fresh, dropped once quiet for 300 s
+scene queue-unknown; lane 1 progress-line=ago:11000; lstate; lx queued "$H" h-1 "$LPID" "$LSTART" "$TD/chunks/K1/work/x/hub/build.txt" "nt elsewhere"
+t local-hub-queued-unknown-fresh 0 "WATCH END once" -- lw -- --once
+scene queue-stale; lane 1 progress-line=ago:11000; lstate; lx queued "$H" h-1 "$LPID" "$LSTART" "$TD/chunks/K1/work/x/hub/build.txt" "nt elsewhere" 400
+t local-hub-queued-unknown-stale 0 "WATCH 0 lane1:STALL-QUIET 20*Z" -- lw -- --once
 scene exec-live; lane 1 worker-dir=wk1 progress-line=ago:11000; lstate; lx transcript "$PJ/wk1" normal s1 >/dev/null; lx transcript "$PJ/wk1/s1/subagents" normal agent-a >/dev/null
 t local-executor-live 0 "WATCH END once" -- lw -- --once
 scene exec-old; lane 1 worker-dir=wk1 progress-line=ago:11000; lstate; lx transcript "$PJ/wk1" normal s1 >/dev/null; lx transcript "$PJ/wk1/s1/subagents" normal agent-a 3000 >/dev/null

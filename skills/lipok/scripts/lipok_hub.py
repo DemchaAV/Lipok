@@ -270,7 +270,9 @@ WARNING on stderr.
            priority (--priority, or null), enqueued; then, if admit.lock was taken over meanwhile, the entry and the
            locks are removed again and the attempt fails.
            A job that does not fit writes queue/<job id>.json (schema 1, job, repo, job_name,
-           class, priority, enqueued, vector, reason, pid, pid_start, pid_space, heartbeat),
+           class, priority, enqueued, vector, reason, pid, pid_start, pid_space, heartbeat,
+           and output: the path the job's output will be written to, as the ledger entry has it
+           once admitted - a reservation's entry has none; readers take an entry without it),
            says `HUB RUN queued job <id>: <reason>` on stderr when the reason changes, and tries
            again after ADMIT_POLL_S..2*ADMIT_POLL_S seconds (15..30; LIPOK_HUB_ADMIT_POLL_S
            sets the low end). A waiter that is provably dead, or not provably alive and quiet
@@ -4637,14 +4639,19 @@ def survey(home, now, runner, space, stale_s):
             reapable.add(text)
     for p in sorted((hub / "queue").glob("*.json")):
         text, q = _record(p)
-        if q is None:
-            continue
-        state = liveness({"pid": q.get("pid"), "pid_start": q.get("pid_start"),
-                          "pid_space": q.get("pid_space")}, runner, space)
-        quiet = not isinstance(q.get("heartbeat"), str) or _stale(q["heartbeat"], now, QUEUE_QUIET_S)
-        if state == "dead" or (state != "alive" and quiet):
+        if q is not None and not waiter_kept(q, runner, space, now):
             droppable.add(text)
     return reapable, droppable
+
+
+def waiter_kept(q, runner, space, now):
+    """False when admission drops queue entry `q`: its owner (pid, pid_start, pid_space) is
+    provably dead, or not provably alive and its heartbeat is missing or older than QUEUE_QUIET_S.
+    True while the entry waits. Report only; lipok_watch reads a lane's queued job by this rule."""
+    state = liveness({"pid": q.get("pid"), "pid_start": q.get("pid_start"),
+                      "pid_space": q.get("pid_space")}, runner, space)
+    quiet = not isinstance(q.get("heartbeat"), str) or _stale(q["heartbeat"], now, QUEUE_QUIET_S)
+    return not (state == "dead" or (state != "alive" and quiet))
 
 
 def is_reservation(m):
@@ -5095,7 +5102,8 @@ def admit(job, job_id, ident, machine, counters, surveyed, enqueued, output, say
             "job_name": holder if res else job["job"], **({"reservation": True} if res else {}),
             "class": job["class"], "priority": priority, "enqueued": enqueued, "vector": job["vector"],
             "reason": reason, "pid": ident["pid"], "pid_start": ident["pid_start"],
-            "pid_space": ident["pid_space"], "heartbeat": _iso(time.time()), **(extra or {})},
+            "pid_space": ident["pid_space"], "heartbeat": _iso(time.time()),
+            **({} if res else {"output": pathlib.Path(output).as_posix()}), **(extra or {})},
             indent=2) + "\n")
         return None, reason
 

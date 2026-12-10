@@ -131,8 +131,8 @@ watch(..., sources=None) polls nothing). One source over the task's lanes (--lan
 poll stats the files below and reads one only when its size or time changed, a transcript only from
 where the last read ended (its path, size and offset go to the cursor with each batch, each
 change of what is notified and each clean end); a lane that is quiet
-also has its lock holders and the hub ledger read (below). It starts no process on Windows or Linux
-(elsewhere lipok_runner's process_start asks `ps` for a lock's or a job's pid).
+also has its lock holders, the hub ledger and the hub queue read (below). It starts no process on
+Windows or Linux (elsewhere lipok_runner's process_start asks `ps` for a lock's or a job's pid).
 Per lane, subject `lane<N>`, ref in brackets:
 
 - The worker's transcript, watch-session.sh's events and thresholds: the newest *.jsonl in the
@@ -181,7 +181,11 @@ Per lane, subject `lane<N>`, ref in brackets:
   that cannot be proven alive does not count; nothing removed) - a wait
   in a queue is live as long as its owner is, with no other bound; a hub
   ledger job whose pid is alive (lipok_hub.ledger_view) and whose output lies in the lane's chunk
-  folder (a job still queued has no output in its record, so it is not tied to a lane).
+  folder; a hub queue entry (a `hub run` waiting for admission) whose `output` lies in the lane's
+  chunk folder and that the hub still keeps (lipok_hub.waiter_kept, admission's own drop rule:
+  its owner alive by pid and start time, or not provably dead with a heartbeat within
+  QUEUE_QUIET_S, 300 s; a waiter rewrites it every 15-30 s) - an entry without `output` (written
+  before the field, or a reservation's) is not tied to a lane.
 - Lines the Manager has not stamped (each with the lane-state's report=): UNSEEN-READY,
   UNSEEN-DECISION, UNSEEN-BLOCKED [<item key>]
   (the item report's STATUS DECISION or BLOCKED with the lane-state's key - it wins over a
@@ -1734,7 +1738,7 @@ class LocalSource:
         """The first live reason other than an executor the lane is working though nothing it
         writes moved, or "": its PR watch armed, its gate run writing output or holding (or
         waiting for) its locks, a lock of the lane held or waited for by a live process, a hub
-        job of the lane running."""
+        job of the lane running or waiting in the hub queue."""
         chunk = f.get("chunk", "none")
         if g is not None and not _none(g.get("watch")):
             # the worker waits on its own wait-pr.sh, which writes nothing until it exits; that
@@ -1831,28 +1835,48 @@ class LocalSource:
 
     def _hub_live(self, chunk):
         """A running job in the hub ledger (lipok_hub.ledger_view) with a pid proven alive whose
-        output lies in this lane's chunk folder (an executor's `hub run --out <work>/...`)."""
-        ledger = self.home / "hub" / "ledger"
-        try:
-            if not any(p.suffix == ".json" for p in ledger.iterdir()):
-                return False
-        except (FileNotFoundError, NotADirectoryError):
+        output lies in this lane's chunk folder (an executor's `hub run --out <work>/...`), or a
+        job waiting in the hub queue whose entry's output lies there and that the hub still keeps
+        (lipok_hub.waiter_kept)."""
+        ledger, queue = self.home / "hub" / "ledger", self.home / "hub" / "queue"
+
+        def jsons(d):
+            try:
+                return sorted(p for p in d.iterdir() if p.suffix == ".json")
+            except (FileNotFoundError, NotADirectoryError):
+                return []
+        # the queue is listed first: admission writes the ledger entry before it removes the
+        # queue entry, so a job admitted between the two listings is in one of them
+        waiters, entries = jsons(queue), jsons(ledger)
+        if not entries and not waiters:
             return False
         hub = _load("lipok_hub")
-        view = hub.ledger_view(self.home, time.time(), self.runner or _runner(), hub.pid_space())
+        runner, space = self.runner or _runner(), hub.pid_space()
         fold = (lambda t: t.lower()) if os.name == "nt" else (lambda t: t)
         root = fold((self.tdir / "chunks" / chunk).resolve().as_posix().rstrip("/") + "/")
+
+        def here(out):
+            try:
+                return isinstance(out, str) and fold(pathlib.Path(out).resolve().as_posix()).startswith(root)
+            except (OSError, ValueError):
+                return False
+        for p in waiters:
+            q = _read(p)
+            if q is not None and here(q.get("output")):
+                try:
+                    if hub.waiter_kept(q, runner, space, time.time()):
+                        return True
+                except Exception:
+                    continue   # a broken entry is not a reason
+        # the ledger is read again here, not from `entries`: a waiter admitted since the listing
+        # has left the queue and is in the ledger now
+        view = hub.ledger_view(self.home, time.time(), runner, space)
         for e in view.get("running", []):
             if not e.get("alive_pids") or not isinstance(e.get("job"), str):
                 continue
             rec = _read(ledger / f"{e['job']}.json") or {}
-            out = rec.get("output")
-            if isinstance(out, str):
-                try:
-                    if fold(pathlib.Path(out).resolve().as_posix()).startswith(root):
-                        return True
-                except OSError:
-                    continue
+            if here(rec.get("output")):
+                return True
         return False
 
     # lines the Manager has not stamped
