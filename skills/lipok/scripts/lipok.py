@@ -253,12 +253,15 @@ result and exit code stand.
 
 checklist line. plan add writes the new item's line into that checklist before it renders: under
 its parent, after the parent's sub-items with lower ids and the notes below them (lines with no
-checkbox, not blank, indented deeper than the new line); for a top-level item after the
-section's last item. The line copies the nearest sibling's indent, bullet and numbering (`3.3
-title`, `4. title`, or the title alone where the ids are positions; read back decides), mark
-`[ ]`; it takes the line end of the line it follows, and every other byte stays. It is written only when the checklist, parsed again, reads it as the item
-(id and title) and every other line as before; else one `STATE marks: <file>: no line written for
-<id>: <reason>` line (a parent with no line, a title that cannot read back). Written like the
+checkbox, not blank, indented deeper than the new line; deeper than the parent's line when the
+line follows it); for a top-level item after the section's last item. The line copies the
+nearest sibling's indent, bullet and numbering (`3.3 title`, `4. title`, or the title alone
+where the ids are positions; read back decides), mark `[ ]`; it takes the line end of the line
+it follows, and every other byte stays. It is written only when the parent's line and the lines
+under it are their items' (titles as in plan.json) and the checklist, parsed again, reads it as
+the item (id and title) and every other line as before; else one `STATE marks: <file>: no line
+written for <id>: <reason>` line (a parent with no line, a line that is not its item's, a title
+with leading or trailing spaces, which cannot read back). Written like the
 marks: on <task>/marks.lock, read again before the atomic replace, a read-only file left. The same
 add again writes nothing when the line is there, and writes it when it is not (a run that stopped
 before it, a line deleted by hand; not for an item already merged or dropped), saying the same
@@ -4367,7 +4370,7 @@ def render_marks(repo, tdir, st):
     raise MarksSkip("refused", f"{path.name} kept changing while its marks were rendered")
 
 
-def line_with(st, text, item_id, parent, title):
+def line_with(st, text, item_id, parent, title, plan):
     """(checklist `text` with the line of item `item_id`, None) - the line `plan add` writes
     ("checklist line" in the usage); (None, None) when an item line of that id and title is
     there already; (None, the reason) when no line can be added that reads back as the item.
@@ -4381,9 +4384,10 @@ def line_with(st, text, item_id, parent, title):
     ("<id><its . ) : or nothing> title"), else the title alone; with no sibling, "3.3 title"
     under a parent and "4. title" at the top. The text is kept whole: the line takes the line
     end of the line it follows (after a last line without one, that line gets the line end of
-    the line above it, and the new line has none), a BOM and every other byte stay. Read back
-    through
-    parse_checklist, every other line must keep its id, title and mark and the new line must
+    the line above it, and the new line has none), a BOM and every other byte stay. Nothing is
+    written when the parent's line or a line under it is not its item's in `plan` (its title
+    edited, or ids moved by a line added by hand): the line would land under another item.
+    Read back through parse_checklist, every other line must keep its id, title and mark and the new line must
     be the item, title as given: else the other form (numbered or not) is tried, then none
     (lipok_state.Refused propagates: a checklist that does not parse)."""
     body = text[1:] if text.startswith("﻿") else text
@@ -4402,6 +4406,11 @@ def line_with(st, text, item_id, parent, title):
              and e["id"] != parent]
     before = [e for e in under if id_sort(child(e["id"])) < id_sort(item_id)]
     own = next((e for e in entries if e["id"] == parent), None) if parent else None
+    titles = {i.get("id"): i.get("title") for i in plan.get("items") or () if isinstance(i, dict)}
+    moved = [e for e in ([own] if own is not None and own.get("line") is not None else []) + under
+             if titles.get(e["id"]) != e["title"]]
+    if moved:
+        return None, f"line {moved[0]['line']} is not item {moved[0]['id']}'s"
     sibs = [e for e in under if "." not in e["id"][len(prefix):]]
     sib = ([e for e in sibs if e in before] or sibs or [None])[-1]
     if before:
@@ -4425,10 +4434,12 @@ def line_with(st, text, item_id, parent, title):
     start = (model[:mm.end(1)] + lead + model[mm.end(1):mm.start(2)] + " "
              + model[mm.start(2) + 1:mm.start(3)])
     width = lambda s: len(s.expandtabs(4)) - len(s.expandtabs(4).lstrip(" \t"))
-    if st.ITEM_LINE_RE.fullmatch(bare(lines[at])):   # the notes below: deeper than the new line
+    # the notes below: deeper than the new line, or than the parent's line when it is the one
+    deeper = width(start) if before else width(bare(lines[at]))
+    if st.ITEM_LINE_RE.fullmatch(bare(lines[at])):
         while at + 1 < len(lines):
             nxt = bare(lines[at + 1])
-            if not nxt.strip() or st.ITEM_LINE_RE.fullmatch(nxt) or width(nxt) <= width(start):
+            if not nxt.strip() or st.ITEM_LINE_RE.fullmatch(nxt) or width(nxt) <= deeper:
                 break
             at += 1
     num = st.NUMBER_RE.fullmatch(mm.group(3)) if sib is not None else None
@@ -4471,9 +4482,9 @@ def add_line(repo, tdir, st, item_id, parent, title):
         raise MarksSkip("noplan", f"{tdir.name} has no plan.json")
     with file_lock(tdir / "marks"):
         for _ in range(3):
-            _plan, path, raw, text = checklist_read(repo, tdir, st)
+            plan, path, raw, text = checklist_read(repo, tdir, st)
             try:
-                new, why = line_with(st, text, item_id, parent, title)
+                new, why = line_with(st, text, item_id, parent, title, plan)
             except st.Refused as e:
                 raise MarksSkip("refused", f"{e.reason}: {e.detail}" if e.detail else e.reason)
             if why is not None:

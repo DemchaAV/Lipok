@@ -2713,6 +2713,19 @@ plnew "$PD"
 MA plan add --repo o/r --parent 3 "M" >/dev/null 2>&1; MA plan add --repo o/r --parent - "N" >/dev/null 2>&1
 printf '## Progress\r\n- [ ] 3. F\n  - [ ] 3.1 L\n    - [ ] 3.1.1 D\n    note of 3.1\n  - [ ] 3.2 M\n- [ ] 4. G\n  note of 4\n- [ ] 5. N' > "$MK/pld-want.md"
 t pl-notes-bytes 0 "" -- cmp "$PD" "$MK/pld-want.md"
+# a parent's own note (at its sub-items' indent) stays with the parent, above its first sub-item
+PO="$MK/plans/PLO.md"; printf '## Progress\n- [ ] 3. P\n  (#12, abc1234)\n- [ ] 4. Q\n' > "$PO"
+plnew "$PO"
+MA plan add --repo o/r --parent 3 "C" >/dev/null 2>&1
+t pl-parent-note 0 "b'## Progress\\n- [ ] 3. P\\n  (#12, abc1234)\\n  - [ ] 3.1 C\\n- [ ] 4. Q\\n'" -- python -I -c "import sys; print(open(sys.argv[1],'rb').read())" "$PO"
+# ids moved by a line added by hand above (a position is an id): the line would land under
+# another item - nothing written, one STATE line names the line that is not its item's
+PH="$MK/plans/PLH.md"; printf '## Progress\n- [ ] One\n- [ ] Two\n  - [ ] Two a\n' > "$PH"
+plnew "$PH"
+mkp sub "$PH" "- [ ] One" "- [ ] Hand added|- [ ] One"; mkp sub "$PH" "|- [ ] One" $'\n- [ ] One'
+PHFP=$(mkp fp "$PH")
+t pl-moved 0 "STATE marks: PLH.md: no line written for 2.2: line 3 is not item 2's" -- mklines plan add --repo o/r --parent 2 "New"
+t pl-moved-kept 0 "$PHFP" -- mkp fp "$PH"
 # lines without numbers: the line has none either, its id is its place; a checklist read in file
 # order (its numbers repeat) gets a line without a number, never one that would read as a title
 PU="$MK/plans/PLU.md"; printf '## Progress\n* [ ] A\n  * [ ] a1\n* [ ] B\n' > "$PU"
