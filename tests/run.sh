@@ -1210,7 +1210,7 @@ watch_rules() {
   hasnt 'or a lock it waits for (`$A lock show`)' "$RF/lane.md"
 }
 ok phrase-watch-rules watch_rules
-# the worker records REVIEWED before it sends READY (the Manager's verify-pr --lane reads that state),
+# the worker records REVIEWED before it sends READY (the Manager's watcher reads that state),
 # and sets its state back before any line after an answered BLOCKED after READY
 reviewed_first() {
   has 'the Manager'"'"'s watcher reads that state, so a lost `READY` still reaches it' "$RF/worker.md" &&

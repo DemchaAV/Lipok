@@ -124,7 +124,7 @@ Plan marks — the task's checklist: `[ ]` pending, `[~]` handed out or in work 
 decision too), `[>]` READY, `[x]` merged. Nobody sets them: every command that changes an item's
 status renders them from plan.json, `$A plan render --repo <repo>` on demand, and a mark set by
 hand is put back. A brief's item turns `[x]` at `CHUNK_DONE`, once its sub-items are merged or
-dropped. Never add or edit an item's line by hand: such a line is no longer rendered. A new item
+dropped, one at least merged with a PR. Never add or edit an item's line by hand: such a line is no longer rendered. A new item
 goes through `plan add`, a status no command sets through `plan set`. A note on an item (its PR, sha, date, a decision; a drop, since a dropped
 item keeps its mark) is a line of its own under it, with no checkbox. A chunk's `plan.md` is the
 worker's, marked by hand.

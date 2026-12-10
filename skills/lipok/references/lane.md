@@ -156,7 +156,7 @@ a `PLAN`, `READY`, `MERGED` or `CHUNK_DONE`), clears `death-turn`, opens the dec
 - **`DECISION <key> — <report>`** — read the report's `DECISION:` block (a chunk-level
   `DECISION <ck> — <note>` from the plan stage: the note holds it); `$A set $L
   chunk-status=DECISION`; `manager.md`, "Decisions".
-- **`BLOCKED <key> — <report>`** — read the report's user block (or the chunk note); `$A set $L chunk-status=BLOCKED`; post it; `PushNotification` "Blocked: <item>"; ask the user. **The answer** goes back the way a decision does (`manager.md`, "Decisions", steps 3–4; a DR only when it decides something), as `RESUME <key> — <note with the answer>` (or `DECISION <key> — <DR>`). The answer is to drop it: for an item, `REDIRECT <key> — <note: drop this item, mark it dropped in plan.md, go on with the next>`; for the chunk, `STOP <ck>` and `$A set $L chunk-status=DROPPED`, and each of its items no later chunk will take, open sub-items first, deepest first: `$A plan set --repo <repo> <id> dropped` (`$A plan show --repo <repo> --chunk K<n>` lists the chunk's items and sub-items).
+- **`BLOCKED <key> — <report>`** — read the report's user block (or the chunk note); `$A set $L chunk-status=BLOCKED`; post it; `PushNotification` "Blocked: <item>"; ask the user. **The answer** goes back the way a decision does (`manager.md`, "Decisions", steps 3–4; a DR only when it decides something), as `RESUME <key> — <note with the answer>` (or `DECISION <key> — <DR>`). The answer is to drop it: for an item, `REDIRECT <key> — <note: drop this item, mark it dropped in plan.md, go on with the next>`; for the chunk, `STOP <ck>` and `$A set $L chunk-status=DROPPED`, and each of its items no later chunk will take, open sub-items first, deepest first: `$A plan set --repo <repo> <id> dropped` (an item another live item depends on is refused: re-plan that one first) (`$A plan show --repo <repo> --chunk K<n>` lists the chunk's items and sub-items).
   A `BLOCKED` after READY (`pr-status: READY`): before the line, the worker wrote
   `status=BLOCKED` into its lane-state and `STATUS: BLOCKED` into the report, with the same key —
   so a line that never arrives still reaches you as the watcher's `UNSEEN-BLOCKED`. The PR stays
@@ -234,7 +234,7 @@ is printed again, the same seq, by the next arm (`--resume` alone re-arms withou
 
 Check the worker (`get_session`) and its `lane-state.md` before saying anything.
 
-**Waiting is not idling.** The watcher reports no stall while the lane waits on you or the user
+**Waiting is not idling.** The watcher reports no stall or quiet while the lane waits on you or the user
 (`chunk-status` `PLAN`, `DECISION`, `BLOCKED`, or `pr-status: READY`), and no quiet
 (`SESSION-QUIET`, `STALL-QUIET`) while a live reason holds: an executor writing; the lane-state's
 `watch` (the worker's PR watch, CI before READY; counted while the lane-state is younger than
