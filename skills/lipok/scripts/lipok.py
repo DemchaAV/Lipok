@@ -1025,7 +1025,19 @@ def cmd_task_set(args):
         for k, v in pairs.items():
             data[k] = int(v) if k in TASK_INT_KEYS else v
         write_atomic(tj, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
+    if pairs.get("manager", "none") not in ("", "none"):   # the only key that loads the engine
+        record(state_log(t, "manager", "task-set"), "session.registered", record_manager,
+               pairs["manager"])
     print(f"SET {','.join(pairs)} in {show_path(tj)}")
+
+
+def record_manager(log, sid):
+    """session_register for the Manager session `sid` of the task: role manager, the task's
+    project and id, and this process's working folder (the Manager runs task-set in its own
+    session's folder). Registered again (a session that runs and is the same task's) it is a sign
+    of life; the engine's refusal (an ended session, one of another task) is the STATE line."""
+    log.st.session_register(sid, "manager", log.repo, show_path(os.getcwd()), task=log.task,
+                            home=log.home)
 
 
 def cmd_task_close(args):
@@ -1040,7 +1052,22 @@ def cmd_task_close(args):
         write_atomic(tj, json.dumps(data, ensure_ascii=False, indent=2) + "\n")
     write_atomic(project_dir(repo) / "active", "")
     record(log, "task.closed", lambda lg: lg.emit("task.closed", f"task-close:{lg.task}"))
+    record(log, "session.ended", record_sessions_ended)
     print(f"CLOSED {data['id']}")
+
+
+def record_sessions_ended(log):
+    """session_ended for every session registered to the task (its file names this project and
+    task) that has not ended: the Manager and the workers of every lane. Each one the engine
+    cannot end is its own STATE line, and the others are still ended; a task closed again finds
+    them ended and writes nothing."""
+    recs, _skipped = log.st.list_sessions(log.home)
+    for rec in recs:
+        if rec["project"] == log.repo and rec["task"] == log.task and rec["ended"] is None:
+            try:
+                log.st.session_ended(rec["id"], home=log.home)
+            except Exception as e:
+                state_warn("session.ended", e)
 
 
 def cmd_item(args):
@@ -1217,7 +1244,61 @@ def cmd_set(args):
                 raise Refused(f"REFUSED expected {k}={v}, found {k}={f.get(k)}")
         f.update(pairs)
         write_fields(path, f)
+    # only a set of the lane's worker (or its folder) loads the engine: every other set stays as cheap
+    if not is_item_state(path) and ("worker" in pairs or "worker-dir" in pairs) \
+            and all(lane_session(f)):
+        record(state_log(task_dir_of(path), "manager", "set"), "session.registered",
+               record_worker, f)
     print(f"SET {' '.join(f'{k}={v}' for k, v in pairs.items())}")
+
+
+def lane_session(f):
+    """(worker, worker-dir) of a Manager's lane state `f`, each None when unset."""
+    return tuple(f.get(k) if f.get(k) not in (None, "", "none") else None
+                 for k in ("worker", "worker-dir"))
+
+
+def record_worker(log, f):
+    """session_register for the worker of lane state `f`: role worker, the task's project and id,
+    the lane, and the folder its LANE line named (worker-dir, the folder of its transcripts). A
+    worker is registered once its lane state names both, by the set that completes the pair or by
+    its next line (record_seen); registered again, it is a sign of life."""
+    w, d = lane_session(f)
+    log.st.session_register(w, "worker", log.repo, d, task=log.task, lane=f.get("lane"),
+                            home=log.home)
+
+
+def manager_session(tdir):
+    """The Manager session task.json names, when its session file is there (it was registered by
+    task-set manager=) and has not ended; None otherwise, read without loading the engine."""
+    try:
+        m = read_json(pathlib.Path(tdir) / "task.json").get("manager")
+        if not isinstance(m, str) or m in ("", "none"):
+            return None
+        rec = read_json(HOME / "sessions" / f"{m}.json")
+    except Exception:   # no file (never registered), or one that is not JSON: nothing to mark
+        return None
+    return m if isinstance(rec, dict) and rec.get("ended") is None else None
+
+
+def record_manager_seen(log, sid):
+    """session_seen for the Manager `sid` (manager_session) that ran this line."""
+    if sid is not None:
+        log.st.session_seen(sid, home=log.home)
+
+
+def record_seen(log, f):
+    """A line from the lane's worker (lane state `f`) was stamped: session_seen for that worker,
+    whose engine logs session.seen only after an hour of silence; a worker not registered yet is
+    registered here (record_worker) when its lane state names its folder, and passed over in
+    silence when it does not."""
+    w, d = lane_session(f)
+    if w is None:
+        return
+    if log.st.session_path(w, log.home).is_file():
+        log.st.session_seen(w, home=log.home)
+    elif d is not None:
+        record_worker(log, f)
 
 
 def cmd_show(args):
@@ -1354,41 +1435,130 @@ def cmd_line(args):
                 add_minutes(f, "decision-wait-min", n)
                 f["wait-since"], f["wait-kind"] = "none", "none"
                 write_fields(path, f)
-                print(f"ANSWERED after {n}m")
+                said = f"ANSWERED after {n}m"
             else:
-                print("ANSWERED (no decision wait open)")
-            return
-        f["last-line"], f["death-turn"] = t, "none"
-        late = ""
-        if key and kind not in ("LANE",):
-            ck = "/".join(key.split("/")[:3])
-            if f.get("chunk-key", "none") not in ("", "none") and ck != f["chunk-key"]:
-                late = f"chunk {ck} is not the lane's {f['chunk-key']}"
-            elif kind in ITEM_LINES and key.count("/") >= 3:
-                ls = f.get("lane-state", "none")
-                cur = read_fields(ls, must_exist=False).get("key", "none") if ls not in ("", "none") else "none"
-                if cur not in ("", "none") and key != cur:
-                    late = f"item {key} is not the lane-state's {cur}"
-        if late:
+                said = "ANSWERED (no decision wait open)"
+        else:
+            f["last-line"], f["death-turn"] = t, "none"
+            late = ""
+            if key and kind not in ("LANE",):
+                ck = "/".join(key.split("/")[:3])
+                if f.get("chunk-key", "none") not in ("", "none") and ck != f["chunk-key"]:
+                    late = f"chunk {ck} is not the lane's {f['chunk-key']}"
+                elif kind in ITEM_LINES and key.count("/") >= 3:
+                    ls = f.get("lane-state", "none")
+                    cur = read_fields(ls, must_exist=False).get("key", "none") if ls not in ("", "none") else "none"
+                    if cur not in ("", "none") and key != cur:
+                        late = f"item {key} is not the lane-state's {cur}"
+            if late:   # recorded nowhere else: a late line is no sign of the worker's life either
+                write_fields(path, f)
+                log = pathlib.Path(path).parent / "events.log"
+                with open(log, "a", encoding="utf-8", newline="\n") as fh:
+                    fh.write(f"{t}  LATE  {kind} {key} ({late})\n")
+                raise Refused(f"LATE {kind} {key}: {late}; logged to {show_path(log)}")
+            if kind in PROGRESS_LINES:
+                f["progress-line"] = t
+            if kind in ("DECISION", "BLOCKED") and f.get("wait-kind", "none") in ("", "none"):
+                f["wait-since"], f["wait-kind"] = t, "decision"
             write_fields(path, f)
-            log = pathlib.Path(path).parent / "events.log"
-            with open(log, "a", encoding="utf-8", newline="\n") as fh:
-                fh.write(f"{t}  LATE  {kind} {key} ({late})\n")
-            raise Refused(f"LATE {kind} {key}: {late}; logged to {show_path(log)}")
-        if kind in PROGRESS_LINES:
-            f["progress-line"] = t
-        if kind in ("DECISION", "BLOCKED") and f.get("wait-kind", "none") in ("", "none"):
-            f["wait-since"], f["wait-kind"] = t, "decision"
-        write_fields(path, f)
-    if kind == "CHUNK_DONE":   # the only line that loads the engine; a late one returned above
+    # The engine is loaded only when there is something to record: the lane's worker (each line
+    # stamped is a sign of its life), a decision opened or answered, a chunk done.
+    has_chunk = f.get("chunk", "none") not in ("", "none")
+    # the Manager runs every line it stamps, ANSWERED included: a sign of its own life
+    mgr = manager_session(task_dir_of(path))
+    if kind == "ANSWERED":   # the Manager's own mark: no line stamped, no sign of the worker's life
+        log = state_log(task_dir_of(path), "manager", "line") if has_chunk or mgr else None
+        record(log, "session.seen", record_manager_seen, mgr)
+        if has_chunk:
+            record(log, "item.answered", record_answered, f)
+        print(said)
+        return
+    w, d = lane_session(f)   # a worker with neither a folder nor a session file: nothing to record
+    want = ((w is not None and (d is not None or (HOME / "sessions" / f"{w}.json").is_file()))
+            or mgr is not None or kind == "CHUNK_DONE"
+            or (kind in ("DECISION", "BLOCKED") and has_chunk))
+    log = state_log(task_dir_of(path), "manager", "line") if want else None
+    record(log, "session.seen", record_manager_seen, mgr)
+    record(log, "session.seen", record_seen, f)
+    if kind in ("DECISION", "BLOCKED") and has_chunk:
+        record(log, f"item.{kind.lower()}", record_wait, kind, key, f)
+    if kind == "CHUNK_DONE":   # a late one returned above
         ck = "/".join(key.split("/")[:3]) if key else f.get("chunk-key", "none")
         parts = ck.split("/")
         if len(parts) == 3 and re.fullmatch(r"K[0-9]+", parts[2]):
-            record(state_log(task_dir_of(path), "manager", "line"), "chunk.done", record_chunk_done,
-                   parts[2], f.get("lane", "none"), ck)
+            record(log, "chunk.done", record_chunk_done, parts[2], f.get("lane", "none"), ck)
         else:
             state_warn("chunk.done", f"no chunk key ({ck!r})")
     print(f"LINE {kind} {t}")
+
+
+def record_wait(log, kind, key, f):
+    """item.decision (a DECISION line) or item.blocked (BLOCKED) for what the line is about: with
+    an item key, the lane's item (lane_item_id; its lane-state.md must hold that key); with a
+    chunk key or none (a decision from the plan stage), each item the chunk's brief names that is
+    out and not finished (handed_out, working, ready, blocked or decision). An item already in that
+    status is passed over, so a line sent again records nothing; the key is
+    <decision|blocked>:<line key>:<id>#<n>, n counting the times that line put it there (a second
+    question after an answer is the next n). A line that names no item of the plan is one STATE
+    line."""
+    event, status = ("item.decision", "decision") if kind == "DECISION" else ("item.blocked", "blocked")
+    if key.count("/") >= 3:
+        ls = lane_item(f)
+        iid = lane_item_id(log, ls) if ls.get("key") == key and ls.get("chunk") else None
+        ids = [iid] if iid is not None else []
+    else:
+        ids = brief_ids(log, f["chunk"])
+        key = key or f.get("chunk-key", "none")
+        if ids and f.get("chunk-key", "none") not in ("", "none"):
+            # a brief written after `chunk` has its items handed out by the first `item`; a
+            # decision from the plan stage comes before that, so the hand-out is recorded here,
+            # with the keys `item` would give it (nothing twice)
+            record_handout(log, f["chunk"], f["lane"], lane_worker(log.tdir, f["lane"]),
+                           f["chunk-key"])
+            log._plan = None
+    plan = log.plan()
+    if plan is None:
+        return
+    entries = {e["id"]: e for e in plan_entries(plan)}
+    if key.count("/") < 3:   # the brief's items that are out: a pending one waits on nothing yet
+        ids = [i for i in ids if entries.get(i) and not entries[i]["synthesized"]
+               and entries[i]["status"] not in ("pending", "merged", "dropped")]
+    if not ids:
+        if plan_items(log):
+            state_warn(event, f"{key} names no item of the plan that is out")
+        return
+    keys = plan.get("keys") or ()
+    for i in ids:
+        if entries.get(i, {}).get("status") == status:
+            continue
+        pre = f"{kind.lower()}:{key}:{i}#"
+        log.emit(event, pre + str(1 + sum(1 for k in keys if k.startswith(pre))), id=i)
+
+
+def record_answered(log, f):
+    """The Manager answered (line ANSWERED): each item of the lane's chunk out to this lane that
+    waits on a decision or is blocked is working again — item.answered when it was started since
+    its hand-out, else item.handed_out to the same chunk and lane (the engine's answer for an item
+    nobody started), key answered:<id>#<n>. An item that waits on nothing is passed over, so an
+    answer sent again records nothing. An item blocked after its PR was READY is working after
+    the answer, whatever it was: the protocol runs verify-pr again when the PR stays READY
+    (record_verified then records item.ready anew), and sends the worker back otherwise."""
+    plan = log.plan()
+    if plan is None:
+        return
+    started = set((plan.get("writer") or {}).get("started") or ())
+    keys, chunk, lane = plan.get("keys") or (), f["chunk"], str(f.get("lane"))
+    for e in plan_entries(plan):
+        if (e["chunk"] != chunk or e["lane"] != lane or e["synthesized"]
+                or e["status"] not in ("decision", "blocked")):
+            continue
+        pre = f"answered:{e['id']}#"
+        k = pre + str(1 + sum(1 for x in keys if x.startswith(pre)))
+        if e["id"] in started:
+            log.emit("item.answered", k, id=e["id"])
+        else:
+            log.emit("item.handed_out", k, id=e["id"], chunk=chunk, lane=lane,
+                     owner=lane_worker(log.tdir, lane))
 
 
 def record_chunk_done(log, chunk, lane, ck):
@@ -1656,7 +1826,9 @@ def lane_item(f):
 def record_verified(log, pr, head, report, f):
     """pr.verified and item.ready (keys verify:<pr>:<sha>, ready:<pr>:<sha>) for the item whose
     report verify-pr read (chunks/<K>/reports/<slug>.md): the lane's item when that is its slug;
-    without such an item of the plan, pr.verified alone and a STATE line."""
+    without such an item of the plan, pr.verified alone and a STATE line. An item no longer ready
+    though its ready key is taken (answered after a BLOCKED after READY) is ready again under
+    ready:<pr>:<sha>#<n>."""
     ls, rp = lane_item(f), pathlib.Path(report)
     if ls.get("slug") == rp.stem and ls.get("chunk"):
         iid = lane_item_id(log, ls)
@@ -1667,7 +1839,17 @@ def record_verified(log, pr, head, report, f):
         if plan_items(log):
             state_warn("item.ready", f"PR #{pr} ({rp.name}) is no item of the plan")
         return
-    log.emit("item.ready", f"ready:{pr}:{head}", id=iid, pr=pr, sha=head)
+    key, plan = f"ready:{pr}:{head}", log.plan()
+    keys = (plan or {}).get("keys") or ()
+    item = next((e for e in plan_entries(plan or {}) if e["id"] == iid), None)
+    if key in keys and item is not None and item["status"] != "ready":
+        # verified again on the same head after the item left ready (a BLOCKED after READY,
+        # answered): ready again, under the next free key; while it is ready, nothing twice
+        n = 2
+        while f"{key}#{n}" in keys:
+            n += 1
+        key = f"{key}#{n}"
+    log.emit("item.ready", key, id=iid, pr=pr, sha=head)
 
 
 def required_checks(prof):
