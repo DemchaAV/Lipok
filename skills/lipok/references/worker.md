@@ -59,7 +59,7 @@ By `SendMessage` to the Manager's `local_…` id. Send nothing else upward: not 
 | `REDIRECT <key or ck> — <note>` | the Manager sees a wrong course from the whole picture. Read the note; change the plan or the item as it says; a changed plan goes up again as `PLAN`. If the note changes scope or a contract, answer `DECISION` instead of acting — with an item key and its report, or, at the plan stage, `DECISION <ck> — <task>/chunks/<K>/notes/decision-<n>.md` (the question, options, recommended first, what each changes) |
 | `NOTE <key or ck> — <file>` | a fact from another lane or the user: read it; it changes your plan only as the file says |
 | `DECISION <key> — <DR>` | the user's answer: a new executor (step 3) with the DR in its brief's `KNOWN:` |
-| `SYNC <key>` | the base moved under your open PR: a new attempt (`$A bump`), an executor with a `SYNC` brief (merge `origin/<base>` with a merge commit, never rebase or force-push; re-run what the change touches; push), then step 4 again |
+| `SYNC <key>` | the base moved under your open PR: a new attempt (`$A bump`), an executor with a `SYNC` brief (merge the base in: SKILL.md, "Rules"; re-run what the change touches; push), then step 4 again |
 | `MERGED <key>` | your READY PR is merged and booked: step 5, "After READY" |
 | `PING <key>` | answer `ALIVE` in one line, change nothing |
 | `PAUSE <ck>` / `STOP <ck>` | step 6 |
@@ -163,8 +163,9 @@ that these phrases go to the Manager session (name it), and stop.
       area (case-sensitive; under 100 files). Pending CI is the only failure you may leave to the watch: arm it, and send `READY` when it reports `CI-GREEN` and `verify-pr` is `OK`. `mergeability unknown` → run `verify-pr` again in a minute; a conflict with the base → `SYNC` it yourself (the `SYNC` row above). An unresolved review thread a
       person opened → `BLOCKED` upward (it waits on them). Any other `VERIFY FAIL` → fix it first
       (a new executor where code must change).
-   6. `VERIFY OK` → `READY <key> — <report>`; `$A set $LS status=REVIEWED pr=<n> watch=none`
-      (`TaskStop` a PR watch still running). Arm nothing: from READY on the Manager's watcher
+   6. `VERIFY OK` → first `$A set $LS status=REVIEWED pr=<n> watch=none` (`TaskStop` a PR watch
+      still running), then `READY <key> — <report>`: the Manager's watcher reads that state, so a
+      lost `READY` still reaches it. Arm nothing: from READY on the Manager's watcher
       watches the PR, and its merge comes as the Manager's `MERGED <key>` (step 5, "After READY").
 5. **The PR watch** — yours until READY: `bash $SK/wait-pr.sh <n> --repo <repo>`, with
    `--skip "<head> CI-GREEN"` when CI is green already and `--delay 120` if the PR is minutes old;
@@ -199,11 +200,11 @@ that these phrases go to the Manager session (name it), and stop.
      nothing.
    - A `CLOSED` PR, a failed CI or a `SYNC` after READY comes as a Manager line (`REDIRECT`,
      `RESUME`, `SYNC`). One that puts you back on the PR → first `$A set $LS status=WORKING`, so
-     that `REVIEWED` means again that `READY` was sent (step 4.6 sets it).
+     that `REVIEWED` means again that the PR is verified for `READY` (step 4.6 sets it).
    - **`BLOCKED` after READY** (any cause): first `$A set $LS status=BLOCKED`, then `STATUS:
      BLOCKED` in the report with its `KEY` unchanged, then `BLOCKED <key> — <report>` — the
      Manager's watcher reads the files, so a lost line still reaches it. With the answer, set
-     both back: `REVIEWED` while the PR stands READY as it was; an answer that puts you back on
+     both back before any line upward: `REVIEWED` while the PR stands READY as it was; an answer that puts you back on
      the PR → `WORKING`, as the bullet above says (`$A bump` changes only `attempt` and `key`).
 6. **Pause and stop.** `TaskStop` every background task (executor, gate, watch) and kill your own
    survivors (SKILL.md, "Watches and background runs"); if a sabotage was
