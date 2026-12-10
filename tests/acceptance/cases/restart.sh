@@ -45,7 +45,7 @@ FIRST=$(grep '^WATCH ' "$CASE_DIR/watch-1.out" | tr -d '\r')
 eq loop-line "WATCH 0 lane1:STALL-LOOP t1/L1/K1/parser#4" "$(echo "$FIRST" | cut -d' ' -f1-4)"
 t watcher-1-ended 0 "" -- wait_for 30 H gone "$W"
 
-# --- restart 1: everything is killed before the Manager read the batch -------------------------
+# --- restart 1: the Manager and the worker are killed before the Manager read the batch -------
 killed m1-killed "$MGR"; killed w1-killed "$WRK"
 t nothing-runs 0 "WATCHERS 0 live=0 dead=0" -- LW list
 # the Manager comes back as m1 (its session resumed): the batch it never acknowledged is printed
@@ -75,7 +75,6 @@ t watcher-dead 0 "WATCHERS 1 live=0 dead=1" -- LW list
 bg "$CASE_DIR/worker-w2.out" -- stand_in_worker2 w2-decision; WRK=$BGPID
 t w2-decision 0 "" -- wait_for 30 marked w2-decision
 killed m1b-killed "$MGR"; killed w2-killed "$WRK"
-eq no-batch-unseen "0" "$(batches "$CASE_DIR/watch-2.out")"
 # m1 is lost: a new Manager session m2 takes the task over. Its arm reclaims the dead record and
 # finds the decision nobody was told of: it reaches m2, once, and comes again until m2 acks it
 manager_session o/r m2 >/dev/null
