@@ -8,7 +8,8 @@
 # baseline from REF's scripts (git archive, e.g. v1.1.0); --configs runs one configuration alone.
 # About 20 minutes with the defaults; --smoke (the watch configuration alone, 1 project) about a minute; --self-test
 # (the bench's own tests: classification, the re-arm, targets, the fake gh, the process groups,
-# the preflight, the lanes, the executors, the configurations, the baseline's source) seconds.
+# the preflight, the lanes, the executors, the configurations, the baseline's source; it needs
+# git and this checkout, for the archive of HEAD) seconds.
 # --out takes a drive-letter path on Windows (C:/...).
 # It passes this bash to the bench: on Windows the Git Bash that runs this file, never another.
 set -u

@@ -6,14 +6,14 @@ Run with `python -I` through tests/bench/run.sh (it passes the Git Bash to use o
                           [--smoke | --self-test]
 
 It builds, in a temporary folder, P projects (default 10) with one task of N lanes each (default
-5) - a worker per lane, so 50 workers - with generated lane states, item reports, worker transcripts
+5) - a worker per lane, so P x N workers (50 by default) - with generated lane states, item reports, worker transcripts
 and a fake GitHub (fakegh.py beside this file, on PATH as `gh` and in LIPOK_GH; it counts every
 call). Beside each worker's transcript is one executor's (`<worker stem>/subagents/agent-<id>.jsonl`,
 where both watchers look for a worker's subagents), written whenever its worker writes, so the
 machine holds 2 x P x N agents. Lanes 1-5 carry the scripted events below; lanes 6..N are working
 lanes with no event, so anything notified on them is false. The baseline runs the tree's own
 scripts, or with --baseline-ref REF those of REF (`git archive REF skills/lipok/scripts` into the
-bench's temporary folder; never an installed copy); `watch` always runs the tree's.
+bench's run folder; never an installed copy); `watch` always runs the tree's.
 --configs runs one configuration alone (both by default).
 LIPOK_HOME, HOME and the transcripts' root (LIPOK_PROJECTS_DIR) point into that folder;
 nothing reads ~/.lipok, the real gh or GitHub. Every process it starts is its own: on Windows each
@@ -76,7 +76,9 @@ The report goes to stdout; with --out it is kept there with results.json. The la
 `watch bench: PASS=<n> FAIL=<m>`; exit 0 when FAIL is 0.
 """
 import argparse
+import contextlib
 import datetime
+import io
 import json
 import os
 import pathlib
@@ -407,7 +409,6 @@ def baseline_scripts(ref, dest):
                          f"{err[-1] if err else p.returncode}: stopped")
     dest = pathlib.Path(dest)
     dest.mkdir(parents=True, exist_ok=True)
-    import io
     with tarfile.open(fileobj=io.BytesIO(p.stdout)) as tf:
         if hasattr(tarfile, "data_filter"):
             tf.extractall(dest, filter="data")
@@ -1309,8 +1310,6 @@ def _t_lanes(ch, root, a):
     ch.check("lanes: a notice on lanes past 5 is false", c["false_parts"] == 2 and c["news_wakes"] == 1, c)
     ch.check("lanes: misses only on the scripted lanes", sorted(m.split(":")[1] for m in c["missed"]) ==
              sorted(k for k in KINDS if k != "error"), c["missed"])
-    import contextlib
-    import io
     try:
         with contextlib.redirect_stderr(io.StringIO()):
             parse(["--lanes", "4", "--bash", a.bash])
@@ -1331,8 +1330,8 @@ def _t_executors(ch, root, a):
     ch.check("executors: one per worker, agent-*.jsonl under <stem>/subagents",
              all(len(x) == 1 and x[0].startswith("agent-") for x in subs) and
              len({x[0] for x in subs}) == 12, subs)
-    ch.check("executors: each the one its worker's stem names",
-             w.executor(2, 6).parent.parent == w.transcript(2, 6).with_suffix(""), w.executor(2, 6))
+    want = w.tr / "bench-p02-lane6" / "02600000-0000-4000-8000-000000000000" / "subagents" / "agent-a02006.jsonl"
+    ch.check("executors: under the worker's own stem", w.executor(2, 6) == want and want.is_file(), w.executor(2, 6))
     ch.check("executors: agents are workers and executors", w.agents() == 24, w.agents())
     ex, tr = w.executor(1, 6), w.transcript(1, 6)
     n_ex, n_tr = len(ex.read_text(encoding="utf-8").splitlines()), len(tr.read_text(encoding="utf-8").splitlines())
@@ -1357,8 +1356,6 @@ def _t_configs(ch, a):
         ("steady", "baseline"), ("steady", "watch"), ("timeline", "baseline"), ("timeline", "watch")])
     ch.check("configs: watch alone", phases(CONFIGS["watch"]) == [("steady", "watch"), ("timeline", "watch")])
     ch.check("configs: smoke", phases(CONFIGS["baseline,watch"], smoke=True) == [("timeline", "watch")])
-    import contextlib
-    import io
     try:
         with contextlib.redirect_stderr(io.StringIO()):
             parse(["--configs", "watch", "--baseline-ref", "HEAD", "--bash", a.bash])
@@ -1449,7 +1446,7 @@ def parse(argv=None):
     ap.add_argument("--projects", type=int, default=10)
     ap.add_argument("--lanes", type=int, default=LANES,
                     help="lanes per project (>= 5): lanes 1-5 carry the scripted events, the rest work")
-    ap.add_argument("--configs", default="baseline,watch", choices=CONFIGS,
+    ap.add_argument("--configs", default="baseline,watch", choices=CONFIGS, metavar="|".join(CONFIGS),
                     help="the configurations to run (both by default)")
     ap.add_argument("--baseline-ref", help="run the baseline from the scripts of this git ref "
                     "(git archive into the bench's folder; default: the tree's own)")
@@ -1467,6 +1464,8 @@ def parse(argv=None):
     configs = CONFIGS[a.configs]
     if a.smoke:
         configs = ("watch",)
+    if a.smoke and (a.configs != "baseline,watch" or a.baseline_ref):
+        ap.error("--smoke is the watch timeline alone: no --configs, no --baseline-ref")
     if a.baseline_ref and "baseline" not in configs:
         ap.error("--baseline-ref names the baseline's scripts: run the baseline too (--configs)")
     a.baseline_dir = None
@@ -1492,14 +1491,19 @@ def main(argv=None):
     if a.baseline_ref:
         try:
             a.baseline_dir = baseline_scripts(a.baseline_ref, root / "baseline-src")
-        except SystemExit:
+        except BaseException:   # a stop or a broken archive leaves no partial copy behind
+            shutil.rmtree(root / "baseline-src", ignore_errors=True)
             if not a.out:
                 shutil.rmtree(root, ignore_errors=True)
             raise
     results, ch = [], Checks()
     workers = a.projects * a.lanes
     print(f"watch bench: {a.projects} projects x {a.lanes} lanes = {workers} workers + {workers} executors "
-          f"= {2 * workers} agents; watch runs one watcher per Manager and task: {a.projects} watchers")
+          f"= {2 * workers} agents" + (f"; watch runs one watcher per Manager and task: {a.projects} watchers"
+                                        if "watch" in configs else ""))
+    if configs == ("watch",) and not a.smoke:
+        print("  watch alone: its timeline is its own length (no baseline run to match), so its /h eq "
+              "figures compare with another run's only roughly")
     if "baseline" in configs:
         print(f"  baseline: the scripts of {a.baseline_ref} (git archive)" if a.baseline_ref
               else "  baseline: the tree's own scripts")
