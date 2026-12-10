@@ -131,6 +131,10 @@ on its first touch. Design: [docs/architecture.md](docs/architecture.md); the lo
   `STATUS` before the line is sent, so the watcher reports it as `UNSEEN-BLOCKED` if the line is
   lost.
 - `watch-session.sh` and `stall-check --watch` still ship; the protocol no longer arms them.
+- `verify-pr --lane` refuses a lane whose chunk is BLOCKED or DECISION, or whose lane-state is not
+  REVIEWED under the report's `KEY:`, and `VERIFY OK` prints the full head sha; the new `merge`
+  command re-checks all of it, merges with `gh pr merge --squash --match-head-commit <sha>`, then
+  books.
 - Nobody marks the task's plan by hand: the commands render the marks, items are added with
   `plan add` and statuses no command sets go through `plan set`, and a note on an item is a line
   of its own under it. A chunk's own `plan.md` stays the worker's, marked by hand.
