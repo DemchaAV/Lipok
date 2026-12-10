@@ -138,6 +138,7 @@ cp "$T/profile.bak" "$P"
 t rc-none 0 "lines=0" -- bash -c "echo lines=\$($A required-checks --repo o/r | wc -l)"
 # verify-pr --lane: OK opens the merge wait, FAIL marks REDIRECTED
 $A set "$L" chunk-status=WORKING pr=none pr-status=none >/dev/null
+$A set "$LS2" status=REVIEWED >/dev/null; sed -i "s|^KEY: .*|KEY: $($A get "$LS2" key | tr -d '\r')|" "$R"   # the lane guard
 t vp-lane-fail 4 "VERIFY FAIL" -- env FAKE_GH_CASE=draft $A verify-pr 7 --repo o/r --report "$R" --lane "$L"
 t vp-lane-fail-state 0 "REDIRECTED" -- $A get "$L" pr-status
 t vp-lane-ok 0 "VERIFY OK 7" -- env FAKE_GH_CASE=good $A verify-pr 7 --repo o/r --report "$R" --lane "$L"
@@ -1253,8 +1254,9 @@ t se-bump 0 "KEY t1/L1/K1/parser#2" -- SA bump "$SLS"
 t se-bumped 0 "1" -- Q "$EV" item.started id=1.1 attempt=2 key=item:t1/L1/K1/parser#2
 # verify-pr --lane: pr.verified and item.ready on VERIFY OK, once per PR head; nothing on a FAIL
 mkdir -p "$ST/chunks/K1/reports"; SR="$ST/chunks/K1/reports/parser.md"
-printf 'STATUS: REVIEWED\nHEAD: abc1234\nTESTS: run 3, failed 0\nSABOTAGES: caught 1 of 1\nREVIEW: rounds 1, open majors 0\nBOTS: answered 0 of 0\nGATE: %s\n---\nu\n---\nPLAN-NOTE: n\n' "$G" > "$SR"
+printf 'STATUS: REVIEWED\nKEY: t1/L1/K1/parser#2\nHEAD: abc1234\nTESTS: run 3, failed 0\nSABOTAGES: caught 1 of 1\nREVIEW: rounds 1, open majors 0\nBOTS: answered 0 of 0\nGATE: %s\n---\nu\n---\nPLAN-NOTE: n\n' "$G" > "$SR"
 SA set "$SL" chunk-status=WORKING >/dev/null
+SA set "$SLS" status=REVIEWED >/dev/null   # the lane guard
 t se-vp-fail 4 "VERIFY FAIL" -- env FAKE_GH_CASE=draft LIPOK_HOME="$SE/home" $A verify-pr 7 --repo o/r --report "$SR" --lane "$SL"
 t se-vp-fail-verified 0 "0" -- Q "$EV" pr.verified
 t se-vp-fail-ready 0 "0" -- Q "$EV" item.ready
@@ -1362,6 +1364,7 @@ t se-sub-item 0 "1" -- Q "$ST5/events.jsonl" item.added id=1.1 parent=1 key=item
 t se-sub-item-out 0 "1" -- Q "$ST5/events.jsonl" item.handed_out id=1.1 chunk=K1 key=chunk:t5/L1/K1:1.1
 mkdir -p "$ST5/chunks/K1/reports"
 printf 'STATUS: REVIEWED
+KEY: t5/L1/K1/a#1
 HEAD: abc1234
 TESTS: run 3, failed 0
 SABOTAGES: caught 1 of 1
@@ -1373,6 +1376,7 @@ u
 ---
 PLAN-NOTE: n
 ' "$G" > "$ST5/chunks/K1/reports/a.md"
+SA set "$SLS5" status=REVIEWED >/dev/null   # the lane guard
 FAKE_GH_CASE=good LIPOK_HOME="$SE/home" $A verify-pr 12 --repo o/r --report "$ST5/chunks/K1/reports/a.md" --lane "$ST5/lanes/1/state.md" >/dev/null 2>&1
 FAKE_GH_CASE=merged LIPOK_HOME="$SE/home" $A book "$ST5/lanes/1/state.md" 12 --repo o/r >/dev/null 2>&1
 SA set "$SLS5" status=MERGED >/dev/null
@@ -1455,7 +1459,8 @@ t se-sub-add-fails 0 "STATE item.added: RuntimeError: add broken" -- bash -c "SE
 t se-sub-add-fails-started 0 "0" -- Q "$ST6/events.jsonl" item.started id=1
 # verify-pr on a lane item with no sub-item: pr.verified (history), no item.ready on the brief's item
 mkdir -p "$ST6/chunks/K3/reports"
-printf 'STATUS: REVIEWED\nHEAD: abc1234\nTESTS: run 3, failed 0\nSABOTAGES: caught 1 of 1\nREVIEW: rounds 1, open majors 0\nBOTS: answered 0 of 0\nGATE: %s\n---\nu\n---\nPLAN-NOTE: n\n' "$G" > "$ST6/chunks/K3/reports/y.md"
+printf 'STATUS: REVIEWED\nKEY: t6/L1/K3/y#1\nHEAD: abc1234\nTESTS: run 3, failed 0\nSABOTAGES: caught 1 of 1\nREVIEW: rounds 1, open majors 0\nBOTS: answered 0 of 0\nGATE: %s\n---\nu\n---\nPLAN-NOTE: n\n' "$G" > "$ST6/chunks/K3/reports/y.md"
+SA set "$ST6/chunks/K3/lane-state.md" status=REVIEWED >/dev/null   # the lane guard
 t se-sub-none-verify 0 "VERIFY OK 21" -- env FAKE_GH_CASE=good LIPOK_HOME="$SE/home" $A verify-pr 21 --repo o/r --report "$ST6/chunks/K3/reports/y.md" --lane "$ST6/lanes/1/state.md"
 t se-sub-none-verified 0 "1" -- Q "$ST6/events.jsonl" pr.verified pr=21 id=None
 t se-sub-none-ready 0 "0" -- Q "$ST6/events.jsonl" item.ready
@@ -1553,9 +1558,12 @@ SA set "$SLS12" slug=grid "item=layout grid" status=WORKING attempt=2 >/dev/null
 t se-mig-kept 0 "0:" -- lines bump "$SLS12"
 t se-mig-kept-id 0 "1" -- Q "$ST12/events.jsonl" item.started id=1.1 key=item:$K12/grid#3
 # --- DR-006: a brief item is merged when its chunk is done, never by its first lane item's PR ---
+okkey() { # okkey <lane-state> <report>: the lane guard - lane-state REVIEWED, its key in the report
+  SA set "$1" status=REVIEWED >/dev/null 2>&1; sed -i "1a KEY: $(SA get "$1" key | tr -d '\r')" "$2"; }
 okrep() { printf 'STATUS: REVIEWED\nHEAD: abc1234\nTESTS: run 3, failed 0\nSABOTAGES: caught 1 of 1\nREVIEW: rounds 1, open majors 0\nBOTS: answered 0 of 0\nGATE: %s\n---\nu\n---\nPLAN-NOTE: n\n' "$G" > "$1"; }
 vpbook() { # vpbook <task dir> <slug> <pr>: verify-pr --lane, then book, both quiet
   local d="$1"; mkdir -p "$d/chunks/K1/reports"; okrep "$d/chunks/K1/reports/$2.md"
+  okkey "$d/chunks/K1/lane-state.md" "$d/chunks/K1/reports/$2.md"
   FAKE_GH_CASE=good LIPOK_HOME="$SE/home" $A verify-pr "$3" --repo o/r --report "$d/chunks/K1/reports/$2.md" --lane "$d/lanes/1/state.md" >/dev/null 2>&1
   FAKE_GH_CASE=merged LIPOK_HOME="$SE/home" $A book "$d/lanes/1/state.md" "$3" --repo o/r >/dev/null 2>&1; }
 pst() { python -I -c "import json,sys; p=json.load(open(sys.argv[1])); st={i['id']: i['status'] for i in p['items']}; print(' '.join('%s:%s' % (k, st.get(k)) for k in sys.argv[2:]))" "$@"; }
@@ -1698,7 +1706,7 @@ DF=$(newtask "$SE/plans/D6F.md" "1. Lexer" "2. Printer"); KF="$(basename "$DF")/
 SA item "$SLF" --chunk K1 --slug tok --item "tok — 1. Lexer: tokens" >/dev/null 2>&1
 printf '# P\n## Progress\n- [ ] 1. Lexer\n- [ ] 2. Printer\n' > "$SE/plans/D6F.md"
 rm -f "$DF/events.jsonl" "$DF/plan.json"
-mkdir -p "$DF/chunks/K1/reports"; okrep "$DF/chunks/K1/reports/tok.md"
+mkdir -p "$DF/chunks/K1/reports"; okrep "$DF/chunks/K1/reports/tok.md"; okkey "$SLF" "$DF/chunks/K1/reports/tok.md"
 FAKE_GH_CASE=good LIPOK_HOME="$SE/home" $A verify-pr 81 --repo o/r --report "$DF/chunks/K1/reports/tok.md" --lane "$DF/lanes/1/state.md" >/dev/null 2>&1
 t d6-flight-sub 0 "1" -- Q "$DF/events.jsonl" item.added id=1.1 parent=1 key=item-added:$KF/tok
 t d6-flight-started 0 "1" -- Q "$DF/events.jsonl" item.started id=1.1 attempt=1 key=item:$KF/tok#1
@@ -1916,7 +1924,8 @@ t ss-plan-working 0 "1.1:working" -- python -I -c "import json,sys; st={i['id']:
 # verify-pr while it is ready records nothing twice
 ssst() { python -I -c "import json,sys; st={i['id']: i['status'] for i in json.load(open(sys.argv[1]))['items']}; print('1.1:%s' % st.get('1.1'))" "$SST/plan.json" | tr -d '\r'; }
 mkdir -p "$SST/chunks/K1/reports"; SSR="$SST/chunks/K1/reports/parser.md"
-printf 'STATUS: REVIEWED\nHEAD: abc1234\nTESTS: run 3, failed 0\nSABOTAGES: caught 1 of 1\nREVIEW: rounds 1, open majors 0\nBOTS: answered 0 of 0\nGATE: %s\n---\nu\n---\nPLAN-NOTE: n\n' "$G" > "$SSR"
+printf 'STATUS: REVIEWED\nKEY: t1/L1/K1/parser#1\nHEAD: abc1234\nTESTS: run 3, failed 0\nSABOTAGES: caught 1 of 1\nREVIEW: rounds 1, open majors 0\nBOTS: answered 0 of 0\nGATE: %s\n---\nu\n---\nPLAN-NOTE: n\n' "$G" > "$SSR"
+SB set "$SST/chunks/K1/lane-state.md" status=REVIEWED >/dev/null 2>&1   # the lane guard
 ssvp() { env FAKE_GH_CASE=good LIPOK_HOME="$SS/home" $A verify-pr 7 --repo o/r --report "$SSR" --lane "$SL1"; }
 t ss-ready-vp 0 "VERIFY OK 7 abc1234" -- ssvp
 t ss-ready-vp-ev 0 "1" -- Q "$SEV" item.ready id=1.1 pr=7 key=ready:7:abc1234def5678
@@ -2479,7 +2488,8 @@ t mk-cmd-answered 0 "~:1.1 p — the parser core" -- bash -c "LIPOK_HOME='$MK/ho
 mkp set "$MC" "1.1 p" " "
 t mk-cmd-alive 0 " :1.1 p — the parser core" -- bash -c "LIPOK_HOME='$MK/home' python -I '$PY' line '$MCL' ALIVE >/dev/null 2>&1; python -I '$MK/mk.py' marks '$MC'"
 mkdir -p "$MCT/chunks/K1/reports"; MCR="$MCT/chunks/K1/reports/p.md"
-printf 'STATUS: REVIEWED\nHEAD: abc1234\nTESTS: run 3, failed 0\nSABOTAGES: caught 1 of 1\nREVIEW: rounds 1, open majors 0\nBOTS: answered 0 of 0\nGATE: %s\n---\nu\n---\nPLAN-NOTE: n\n' "$G" > "$MCR"
+printf 'STATUS: REVIEWED\nKEY: t6/L1/K1/p#2\nHEAD: abc1234\nTESTS: run 3, failed 0\nSABOTAGES: caught 1 of 1\nREVIEW: rounds 1, open majors 0\nBOTS: answered 0 of 0\nGATE: %s\n---\nu\n---\nPLAN-NOTE: n\n' "$G" > "$MCR"
+MA set "$MCS" status=REVIEWED >/dev/null 2>&1   # the lane guard
 t mk-cmd-verify 0 ">:1.1 p — the parser core" -- bash -c "FAKE_GH_CASE=good LIPOK_HOME='$MK/home' python -I '$PY' verify-pr 7 --repo o/r --report '$MCR' --lane '$MCL' >/dev/null 2>&1; python -I '$MK/mk.py' marks '$MC'"
 t mk-cmd-book 0 "x:1.1 p — the parser core" -- bash -c "FAKE_GH_CASE=merged LIPOK_HOME='$MK/home' python -I '$PY' book '$MCL' 7 --repo o/r >/dev/null 2>&1; python -I '$MK/mk.py' marks '$MC'"
 MA set "$MCS" status=MERGED >/dev/null 2>&1
@@ -2539,6 +2549,157 @@ printf '# N\n## Progress\n- [ ] 1. One\n' > "$MK/plans/NN.md"
 MA plan import --repo o/r --plan "$MK/plans/NN.md" >/dev/null 2>&1
 t mk-unnamed 3 "NO CHECKLIST" -- MA plan render --repo o/r
 t mk-unnamed-cmd 0 "0:" -- mklines plan set --repo o/r 1 working
+# --- the lane guard of verify-pr --lane, and merge: the pinned merge a READY PR gets ---
+# A fake gh whose PR head, merge state and calls live in files, so a test can move the head,
+# merge it, or write a state file while the command waits on GitHub (MG_RACE: file|key|value,
+# written when `gh pr checks` runs).
+MG="$T/home/mg"; rm -rf "$MG"; mkdir -p "$MG/home/projects/o-r" "$MG/gh"
+cp "$LIPOK_HOME/projects/o-r/project.json" "$MG/home/projects/o-r/"
+cat > "$MG/gh.py" <<'P'
+import json, os, pathlib, sys
+d = pathlib.Path(os.environ["MG_DIR"]); a = sys.argv[1:]
+with open(d / "calls.log", "a", encoding="utf-8") as f:
+    f.write(" ".join(a) + "\n")
+head = (d / "head").read_text().strip()
+if a[:2] == ["pr", "view"] and "state,mergedAt,mergeCommit" in a:
+    print(json.dumps({"state": "MERGED", "mergedAt": "2026-01-01T02:30:00Z", "mergeCommit": {"oid": "fedcba9876543210"}}
+                     if (d / "merged").exists() else {"state": "OPEN", "mergedAt": None, "mergeCommit": None}))
+elif a[:2] == ["pr", "view"]:
+    print(json.dumps({"state": "OPEN", "isDraft": False, "headRefOid": head, "baseRefName": "main",
+                      "autoMergeRequest": None, "mergeable": "MERGEABLE", "reviewDecision": "",
+                      "files": [{"path": "src/app.js"}], "commits": [{"committedDate": "2026-01-01T00:00:00Z"}]}))
+elif a[:2] == ["pr", "checks"]:
+    race = os.environ.get("MG_RACE")
+    if race:
+        path, key, value = race.split("|")
+        p = pathlib.Path(path)
+        lines = [f"{key}: {value}" if l.split(":", 1)[0] == key else l for l in p.read_text(encoding="utf-8").splitlines()]
+        p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print(json.dumps([{"name": "build", "bucket": "pass"}]))
+elif a[:2] == ["api", "graphql"]:
+    print(json.dumps({"data": {"repository": {"pullRequest": {"reviewThreads": {"nodes": []}}}}}))
+elif a[:2] == ["pr", "merge"]:
+    sha = a[a.index("--match-head-commit") + 1]
+    if (d / "move").exists() or sha != head:
+        print("GraphQL: Head branch was modified. Review and try the merge again.", file=sys.stderr); sys.exit(1)
+    (d / "merged").write_text("1")
+else:
+    print("unknown", file=sys.stderr); sys.exit(1)
+P
+MGH=$(cd "$MG" && (pwd -W 2>/dev/null || pwd)); MGSW="$MGH/home/projects/o-r/tasks/t1/chunks/K1/lane-state.md"
+H40=abcdef0123456789abcdef0123456789abcdef01; H40B=1234567890abcdef1234567890abcdef12345678
+printf '%s\n' "$H40" > "$MG/gh/head"
+MGA() { LIPOK_HOME="$MG/home" LIPOK_GH="python -I $MGH/gh.py" MG_DIR="$MGH/gh" $A "$@"; }
+mgmerges() { grep -c '^pr merge' "$MG/gh/calls.log" 2>/dev/null; true; }   # gh pr merge calls so far
+MGA task-new --repo o/r --title Mg >/dev/null 2>&1
+MGT="$MG/home/projects/o-r/tasks/t1"; MGL="$MGT/lanes/1/state.md"; MGS="$MGT/chunks/K1/lane-state.md"
+MGA chunk "$MGL" --chunk K1 >/dev/null 2>&1; MGA set "$MGL" chunk-status=WORKING >/dev/null 2>&1
+MGA item "$MGS" --chunk K1 --slug m --item "m — merge guard" >/dev/null 2>&1
+MGK=$(MGA get "$MGS" key | tr -d '\r'); MGA set "$MGS" status=REVIEWED >/dev/null 2>&1
+mkdir -p "$MGT/chunks/K1/reports"; MGR="$MGT/chunks/K1/reports/m.md"
+mgrep() { printf 'STATUS: REVIEWED\n%sHEAD: abcdef0\nTESTS: run 3, failed 0\nSABOTAGES: caught 1 of 1\nREVIEW: rounds 1, open majors 0\nBOTS: answered 0 of 0\nGATE: %s\n---\nu\n---\nPLAN-NOTE: n\n' "$1" "$G" > "$MGR"; }
+mgrep "KEY: $MGK
+"
+mgvp() { MGA verify-pr 7 --repo o/r --report "$MGR" --lane "$MGL"; }
+mgmerge() { MGA merge 7 --repo o/r --report "$MGR" --lane "$MGL" --sha "${1:-$H40}"; }
+mgfirst() { mgmerge "$@" | tr -d '\r' | head -n 1; }
+# verify-pr --lane: OK prints the full head sha (still the fourth word of the line, where the short one was)
+t mg-vp-ok 0 "VERIFY OK 7 $H40" -- mgvp
+t mg-vp-word4 0 "[$H40]" -- bash -c "printf '[%s]' \"\$(LIPOK_HOME='$MG/home' LIPOK_GH='python -I $MGH/gh.py' MG_DIR='$MGH/gh' python -I '$PY' verify-pr 7 --repo o/r --report '$MGR' --lane '$MGL' | tr -d '\r' | cut -d' ' -f4)\""
+# the guard: the worker's lane-state REVIEWED under the report's KEY, the chunk not BLOCKED/DECISION
+for st in WORKING BLOCKED DECISION; do
+  MGA set "$MGS" status=$st >/dev/null 2>&1
+  t "mg-vp-item-$st" 4 "VERIFY FAIL 7: lane-state status is $st, not REVIEWED" -- mgvp
+done
+MGA set "$MGS" status=REVIEWED >/dev/null 2>&1
+t mg-vp-redirected 0 "REDIRECTED" -- MGA get "$MGL" pr-status
+mgrep "KEY: ${MGK%#*}#9
+"
+t mg-vp-key 4 "lane-state key $MGK is not the report's KEY ${MGK%#*}#9" -- mgvp
+mgrep ""
+t mg-vp-no-key 4 "report has no 'KEY: <item key>'" -- mgvp
+mgrep "KEY: $MGK
+"
+for cs in BLOCKED DECISION; do
+  MGA set "$MGL" chunk-status=$cs >/dev/null 2>&1
+  t "mg-vp-chunk-$cs" 4 "VERIFY FAIL 7: lane chunk-status is $cs" -- mgvp
+done
+# every failing point in the one line, the GitHub ones first
+MGA set "$MGS" status=WORKING >/dev/null 2>&1
+t mg-vp-all 4 "lane chunk-status is DECISION; lane-state status is WORKING, not REVIEWED" -- mgvp
+MGA set "$MGS" status=REVIEWED >/dev/null 2>&1; MGA set "$MGL" chunk-status=WORKING >/dev/null 2>&1
+# a lane naming no lane-state
+MGA set "$MGL" lane-state=none >/dev/null 2>&1
+t mg-vp-no-ls 4 "the lane names no readable lane-state" -- mgvp
+MGA set "$MGL" "lane-state=$MGS" >/dev/null 2>&1
+# the guard is read after GitHub's answers: a BLOCKED written while verify-pr waits on them counts
+t mg-vp-race 4 "lane-state status is BLOCKED, not REVIEWED" -- env "MG_RACE=$MGSW|status|BLOCKED" bash -c "LIPOK_HOME='$MG/home' LIPOK_GH='python -I $MGH/gh.py' MG_DIR='$MGH/gh' python -I '$PY' verify-pr 7 --repo o/r --report '$MGR' --lane '$MGL'"
+MGA set "$MGS" status=REVIEWED >/dev/null 2>&1
+# without --lane there is no lane guard (the PR alone is checked)
+MGA set "$MGS" status=WORKING >/dev/null 2>&1
+t mg-vp-no-lane 0 "VERIFY OK 7 $H40" -- MGA verify-pr 7 --repo o/r --report "$MGR"
+MGA set "$MGS" status=REVIEWED >/dev/null 2>&1
+t mg-vp-ready 0 "VERIFY OK 7 $H40" -- mgvp
+# merge: refused before gh pr merge on every failing guard, one line, exit 4
+t mg-merge-usage 2 "merge <pr> --repo R --report F --lane" -- MGA merge 7 --repo o/r --report "$MGR" --lane "$MGL"
+t mg-merge-on-item 2 "Manager's lanes" -- MGA merge 7 --repo o/r --report "$MGR" --lane "$MGS" --sha "$H40"
+t mg-merge-short 4 "MERGE REFUSED 7: --sha abcdef0 is not a full commit sha" -- mgmerge abcdef0
+t mg-merge-short-upper 4 "is not a full commit sha" -- mgmerge "$(printf '%s' "$H40" | tr a-f A-F)"
+t mg-merge-other-pr 4 "MERGE REFUSED 8: the lane holds PR #7 READY, not #8 READY" -- MGA merge 8 --repo o/r --report "$MGR" --lane "$MGL" --sha "$H40"
+t mg-merge-none-yet 0 "0" -- mgmerges
+# a BLOCKED written by the worker between verify-pr and merge
+MGA set "$MGS" status=BLOCKED >/dev/null 2>&1
+t mg-merge-blocked 4 "MERGE REFUSED 7: lane-state status is BLOCKED, not REVIEWED" -- mgmerge
+t mg-merge-blocked-lines 0 "1" -- bash -c "LIPOK_HOME='$MG/home' LIPOK_GH='python -I $MGH/gh.py' MG_DIR='$MGH/gh' python -I '$PY' merge 7 --repo o/r --report '$MGR' --lane '$MGL' --sha $H40 2>&1 | grep -c ."
+t mg-merge-blocked-redirected 0 "REDIRECTED" -- MGA get "$MGL" pr-status
+t mg-merge-not-ready 4 "the lane holds PR #7 REDIRECTED, not #7 READY: run verify-pr --lane first" -- mgmerge
+MGA set "$MGS" status=REVIEWED >/dev/null 2>&1; mgvp >/dev/null 2>&1
+# a BLOCKED or DECISION line the Manager took between verify-pr and merge
+for cs in BLOCKED DECISION; do
+  MGA set "$MGL" chunk-status=$cs >/dev/null 2>&1
+  t "mg-merge-chunk-$cs" 4 "MERGE REFUSED 7: lane chunk-status is $cs" -- mgmerge
+  MGA set "$MGL" chunk-status=WORKING >/dev/null 2>&1; mgvp >/dev/null 2>&1
+done
+# another attempt started after verify-pr: the key no longer the report's
+MGA bump "$MGS" >/dev/null 2>&1; MGA set "$MGS" status=REVIEWED >/dev/null 2>&1
+t mg-merge-key 4 "MERGE REFUSED 7: lane-state key ${MGK%#*}#2 is not the report's KEY $MGK" -- mgmerge
+mgrep "KEY: ${MGK%#*}#2
+"; MGK="${MGK%#*}#2"; mgvp >/dev/null 2>&1
+# a BLOCKED written while merge waits on GitHub: the guard runs again after GitHub's answers
+t mg-merge-race 4 "MERGE REFUSED 7: lane-state status is BLOCKED, not REVIEWED" -- env "MG_RACE=$MGSW|status|BLOCKED" bash -c "LIPOK_HOME='$MG/home' LIPOK_GH='python -I $MGH/gh.py' MG_DIR='$MGH/gh' python -I '$PY' merge 7 --repo o/r --report '$MGR' --lane '$MGL' --sha $H40"
+MGA set "$MGS" status=REVIEWED >/dev/null 2>&1; mgvp >/dev/null 2>&1
+# a head that moved since verify-pr: refused before gh pr merge
+printf '%s\n' "$H40B" > "$MG/gh/head"
+t mg-merge-moved 4 "the head moved since verify: abcdef0 was verified, the PR head is 1234567" -- mgmerge
+printf '%s\n' "$H40" > "$MG/gh/head"; mgvp >/dev/null 2>&1
+t mg-merge-still-none 0 "0" -- mgmerges
+# a head that moves between the last check and the merge: gh refuses it (--match-head-commit)
+: > "$MG/gh/move"
+t mg-merge-moved-gh 4 "MERGE REFUSED 7: gh pr merge --match-head-commit abcdef0 failed (exit 1; a head that moved is refused here): GraphQL: Head branch was modified" -- mgmerge
+t mg-merge-moved-gh-ready 0 "READY" -- MGA get "$MGL" pr-status
+rm -f "$MG/gh/move"
+# the merge: pinned to the full sha, then booked
+t mg-merge-ok 0 "MERGE OK 7 $H40" -- mgfirst
+t mg-merge-pinned 0 "pr merge 7 --repo o/r --squash --match-head-commit $H40" -- grep '^pr merge' "$MG/gh/calls.log"
+t mg-merge-only-full 0 "" -- bash -c "! tr -d '\r' < '$MG/gh/calls.log' | grep '^pr merge' | grep -vE -- '--match-head-commit [0-9a-f]{40}\$'"
+t mg-merge-booked 0 "booked: 7" -- grep '^booked:' "$MGL"
+t mg-merge-pr-none 0 "none" -- MGA get "$MGL" pr-status
+# run again: booked once, no second merge
+t mg-merge-again 0 "ALREADY BOOKED 7" -- mgmerge
+t mg-merge-once 0 "2" -- mgmerges
+# merged on GitHub but not booked (book failed after the merge): booked, not merged again
+MGA set "$MGL" booked=none pr=7 pr-status=READY >/dev/null 2>&1
+t mg-merge-book-only 0 "BOOKED 7 fedcba9" -- mgmerge
+t mg-merge-book-only-once 0 "2" -- mgmerges
+# merged, while the lane holds another PR: refused, nothing booked
+MGA set "$MGL" pr=9 pr-status=READY >/dev/null 2>&1
+t mg-merge-merged-other 4 "MERGE REFUSED 7: PR #7 is merged, but the lane holds PR #9 READY: book it by hand" -- mgmerge
+t mg-merge-merged-other-kept 0 "9" -- MGA get "$MGL" pr
+MGA set "$MGL" pr=7 >/dev/null 2>&1
+# the last line is book's
+rm -f "$MG/gh/merged"; MGA set "$MGL" booked=none >/dev/null 2>&1; mgvp >/dev/null 2>&1
+t mg-merge-last-line 0 "BOOKED 7 fedcba9 2026-01-01" -- bash -c "LIPOK_HOME='$MG/home' LIPOK_GH='python -I $MGH/gh.py' MG_DIR='$MGH/gh' python -I '$PY' merge 7 --repo o/r --report '$MGR' --lane '$MGL' --sha $H40 2>&1 | tr -d '\r' | tail -n 1"
+
 # the reset list names every path this script creates in the test dir, so a rerun starts clean
 # (paths are always written "$T/<literal name>", never "$T/$var")
 USED=$(grep -oE '\$\{?T\}?"?/[A-Za-z0-9_.-]*' "$0" | sed -E 's|^\$\{?T\}?"?/||; /^$/d; /^\.lipok-tests$/d' | LC_ALL=C sort -u | tr '\n' ' ')

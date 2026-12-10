@@ -56,13 +56,26 @@ Commands (each prints its result; the last line is the one to read):
                                                ALREADY BOOKED <pr> | NOT MERGED <pr> <state> (4)
   verify-pr <pr> --repo R --report F [--area "glob,glob"] [--lane <lanes/N/state.md>]
                                                check a PR the worker calls ready against GitHub
-                                               and the report: VERIFY OK <pr> <sha> (exit 0) or
-                                               VERIFY FAIL <pr> <reasons> (exit 4); the profile's
-                                               required_checks must all be registered; the
-                                               report's GATE: evidence is checked by "verify-pr
-                                               gate rules"; with --lane
+                                               and the report: VERIFY OK <pr> <full head sha>
+                                               (exit 0) or VERIFY FAIL <pr>: <reasons> (exit 4);
+                                               the profile's required_checks must all be
+                                               registered; the report's GATE: evidence is checked
+                                               by "verify-pr gate rules"; with --lane the lane
+                                               guard too (the lane-state it names is REVIEWED
+                                               under the report's KEY, the chunk-status is not
+                                               BLOCKED or DECISION), read after GitHub's answers;
                                                OK sets pr, pr-status=READY and opens the merge
                                                wait, FAIL sets pr-status=REDIRECTED
+  merge <pr> --repo R --report F --lane <lanes/N/state.md> --sha <full sha> [--area "glob,glob"]
+                                               the Manager's merge of a READY PR: the lane holds
+                                               <pr> READY, verify-pr's checks and lane guard run
+                                               again, the PR head is still <sha>, then
+                                               gh pr merge --squash --match-head-commit <sha> and
+                                               book: MERGE OK <pr> <sha>, then book's line
+                                               (BOOKED ...). An already merged PR is only booked
+                                               (BOOKED | ALREADY BOOKED). Any failing guard: one
+                                               line MERGE REFUSED <pr>: <reasons> (exit 4), and
+                                               gh pr merge is never run
   required-checks --repo R                     the profile's required_checks, one per line
   stall-check <state.md> [--repo R] [--window-h H] [--max-attempts M]
               [--watch [--every S] [--hours H]]
@@ -1863,12 +1876,14 @@ def cmd_verify_pr(args):
     if len(args) != 1 or not args[0].isdigit() or not report:
         raise Usage('verify-pr <pr> --repo R --report F [--area "glob,glob"] [--lane <lanes/N/state.md>]')
     pr = args[0]
+    guard = None
     if lane is not None:
         if is_item_state(lane):
             raise Usage("--lane is the Manager's lanes/<N>/state.md")
         read_fields(lane)   # it must exist before GitHub is asked anything
+        guard = lambda head: lane_guard(lane, report)
     try:
-        head = verify_pr(pr, repo, report, area)
+        head = verify_pr(pr, repo, report, area, guard)
     except Refused:
         if lane is not None:
             with file_lock(lane):
@@ -1886,7 +1901,93 @@ def cmd_verify_pr(args):
             write_fields(lane, f)
         record(log, "pr.verified", record_verified, int(pr), head, report, f)
         render_after(log)
-    print(f"VERIFY OK {pr} {head[:7]}")
+    # the full sha: `gh pr merge --match-head-commit` refuses a short one; a reader that splits
+    # the line on spaces still finds it where the short one was, the fourth word
+    print(f"VERIFY OK {pr} {head}")
+
+
+def lane_guard(lane, report):
+    """What keeps a lane's PR from READY and from the merge, read from the state files: the
+    lane's chunk-status is not BLOCKED or DECISION, and the worker's lane-state it names has
+    status REVIEWED under the report's KEY (a BLOCKED, or another attempt, written after the
+    worker called it ready). Returns failure strings, one per failing point."""
+    f = read_fields(lane)
+    fails = []
+    cs = f.get("chunk-status", "none")
+    if cs in ("BLOCKED", "DECISION"):
+        fails.append(f"lane chunk-status is {cs}")
+    m = re.search(r"^KEY:[ \t]*(\S+)", read_text(report).split("\n---", 1)[0], re.M)
+    rkey = m.group(1) if m else None
+    if rkey is None:
+        fails.append("report has no 'KEY: <item key>'")
+    ls = f.get("lane-state", "none")
+    g = read_fields(ls, must_exist=False) if ls not in ("", "none") else {}
+    if not g:
+        fails.append("the lane names no readable lane-state" if ls in ("", "none")
+                     else f"lane-state {show_path(ls)} is missing or empty")
+        return fails
+    st = g.get("status", "none")
+    if st != "REVIEWED":
+        fails.append(f"lane-state status is {st}, not REVIEWED")
+    if rkey is not None and g.get("key") != rkey:
+        fails.append(f"lane-state key {g.get('key', 'none')} is not the report's KEY {rkey}")
+    return fails
+
+
+FULL_SHA = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
+
+
+def cmd_merge(args):
+    repo, report = opt(args, "--repo"), opt(args, "--report")
+    lane, sha, area = opt(args, "--lane"), opt(args, "--sha"), opt(args, "--area", "")
+    if len(args) != 1 or not args[0].isdigit() or not report or not lane or sha is None:
+        raise Usage('merge <pr> --repo R --report F --lane <lanes/N/state.md> --sha <full sha> '
+                    '[--area "glob,glob"]')
+    pr = args[0]
+    if is_item_state(lane):
+        raise Usage("--lane is the Manager's lanes/<N>/state.md")
+    project_dir(repo)
+    refuse = lambda why: Refused(f"MERGE REFUSED {pr}: {why}")
+    # never a short sha to gh: the merge is pinned to the exact commit verify-pr printed
+    if not FULL_SHA.fullmatch(sha):
+        raise refuse(f"--sha {sha} is not a full commit sha (40 hex digits, as VERIFY OK prints it)")
+    f = read_fields(lane)
+    v = gh_json(["pr", "view", pr, "--repo", repo, "--json", "state,mergedAt,mergeCommit"])
+    if v.get("state") == "MERGED":
+        if f.get("pr", "none") not in ("", "none", pr):
+            raise refuse(f"PR #{pr} is merged, but the lane holds PR #{f['pr']} "
+                         f"{f.get('pr-status', 'none')}: book it by hand")
+        # a re-run after the merge: book says ALREADY BOOKED, or books it once if it was not
+        return cmd_book([lane, pr, "--repo", repo])
+    if f.get("pr") != pr or f.get("pr-status") != "READY":
+        raise refuse(f"the lane holds PR #{f.get('pr', 'none')} {f.get('pr-status', 'none')}, "
+                     f"not #{pr} READY: run verify-pr --lane first")
+    def guard(head):
+        moved = [] if head == sha else [f"the head moved since verify: {sha[:7]} was verified, "
+                                        f"the PR head is {head[:7]}"]
+        return moved + lane_guard(lane, report)
+    try:
+        verify_pr(pr, repo, report, area, guard)
+    except Refused as e:
+        with file_lock(lane):
+            g = read_fields(lane)
+            if g.get("pr") == pr:
+                g["pr-status"] = "REDIRECTED"
+                write_fields(lane, g)
+        raise refuse(str(e).split(": ", 1)[-1])
+    cmd = shlex.split(os.environ.get("LIPOK_GH", "gh")) + [
+        "pr", "merge", pr, "--repo", repo, "--squash", "--match-head-commit", sha]
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           stdin=subprocess.DEVNULL)   # never a prompt
+    except OSError as e:
+        raise Broken(f"ERROR cannot run {cmd[0]}: {e}")
+    if p.returncode != 0:
+        msg = (p.stderr or p.stdout).strip().replace("\n", " ")[:300]
+        raise refuse(f"gh pr merge --match-head-commit {sha[:7]} failed (exit {p.returncode}; "
+                     f"a head that moved is refused here): {msg}")
+    print(f"MERGE OK {pr} {sha}")
+    return cmd_book([lane, pr, "--repo", repo])
 
 
 def lane_item(f):
@@ -1935,7 +2036,10 @@ def cmd_required_checks(args):
         print(name)
 
 
-def verify_pr(pr, repo, report, area):
+def verify_pr(pr, repo, report, area, guard=None):
+    """The PR's checks against GitHub and the report; `guard(head)` (the lane guard, for --lane
+    and merge) is read last, after GitHub's answers, so a state written meanwhile still counts.
+    Returns the PR's full head sha; raises Refused with every failing point."""
     _, prof = load_profile(repo)
     base = prof.get("base_branch")
     v = gh_json(["pr", "view", pr, "--repo", repo, "--json",
@@ -2010,6 +2114,8 @@ def verify_pr(pr, repo, report, area):
             more = f" (+{len(outside) - 3})" if len(outside) > 3 else ""
             fails.append("outside the chunk's area: " + ", ".join(outside[:3]) + more)
 
+    if guard is not None:
+        fails += guard(head)
     if fails:
         raise Refused(f"VERIFY FAIL {pr}: " + "; ".join(fails))
     return head   # the caller prints VERIFY OK, after it recorded the verdict
@@ -4238,7 +4344,7 @@ COMMANDS = {
     "item": cmd_item, "bump": cmd_bump, "get": cmd_get, "set": cmd_set, "show": cmd_show,
     "lane-env": cmd_lane_env, "lock": cmd_lock, "chunk": cmd_chunk,
     "verify-pr": cmd_verify_pr, "stall-check": cmd_stall_check, "line": cmd_line,
-    "book": cmd_book, "required-checks": cmd_required_checks, "gate-run": cmd_gate_run,
+    "book": cmd_book, "merge": cmd_merge, "required-checks": cmd_required_checks, "gate-run": cmd_gate_run,
 }
 
 
