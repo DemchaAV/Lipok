@@ -2987,8 +2987,27 @@ def wait(cond, secs):
         time.sleep(0.1)
     return cond()
 def recs():
+    # {stem: record} of watchers/*.json while watchers rewrite and remove them. One removed since
+    # the listing is left out. One not read whole as an object (Windows refuses the open while
+    # os.replace swaps it, or it is half written) is read again, 50 ms apart for up to 1 s, and
+    # then kept as {}: still there, so `in` and `== {}` see it, and no half record is returned.
+    def read(p):
+        for i in range(20):
+            time.sleep(0.05 if i else 0)
+            try:
+                r = json.loads(p.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                if not p.exists():
+                    return None
+                continue
+            except (OSError, ValueError):
+                continue
+            if isinstance(r, dict):
+                return r
+        return {} if p.exists() else None
     d = home / "watchers"
-    return {p.stem: json.loads(p.read_text(encoding="utf-8")) for p in d.glob("*.json")} if d.is_dir() else {}
+    got = {p.stem: read(p) for p in d.glob("*.json")} if d.is_dir() else {}
+    return {k: r for k, r in got.items() if r is not None}
 def rec_of(pid):
     wait(lambda: any(r.get("pid") == pid for r in recs().values()), 20)
     return next(i for i, r in recs().items() if r.get("pid") == pid)
