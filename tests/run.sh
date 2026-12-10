@@ -1979,6 +1979,242 @@ t ss-migrate-order 0 "1" -- python -I -c "import json,sys; n=[json.loads(l)['eve
 t ss-migrate-not-again 0 "0:" -- sblines line "$SLO" PLAN t2/L1/K1
 t ss-migrate-ev 0 "1" -- Q "$SSO/events.jsonl" plan.imported key=migrate:plan.imported:t2
 
+# --- plan: show and next read the live plan (an agent's slice, or the whole tree) and write
+# nothing; add, set and import write through lipok_state.py, whose refusal is their result.
+PC="$T/home/pc"; rm -rf "$PC"; mkdir -p "$PC/home/projects/o-r" "$PC/home/projects/o-q" "$PC/plans"
+cp "$LIPOK_HOME/projects/o-r/project.json" "$PC/home/projects/o-r/"
+cp "$LIPOK_HOME/projects/o-r/project.json" "$PC/home/projects/o-q/"
+PA() { LIPOK_HOME="$PC/home" $A "$@"; }
+pout() { LIPOK_HOME="$PC/home" $A "$@" 2>/dev/null | tr -d '\r'; }
+cat > "$PC/j.py" <<'P'
+import json, sys
+# j.py: a summary of the one JSON line `plan show|next --json` printed on stdin
+lines = [l for l in sys.stdin.read().split("\n") if l.strip()]
+d = json.loads(lines[-1])
+K = {"id", "title", "parent", "status", "deps", "chunk", "lane", "owner", "pr", "sha", "added_by", "added_at"}
+ids = lambda xs: ",".join(i["id"] for i in xs)
+if "next" in d:
+    print(f"lines={len(lines)} task={d['task']} next={ids(d['next'])} keys={'ok' if all(set(i) == K for i in d['next']) else 'bad'}")
+else:
+    p = d["progress"]
+    print(f"lines={len(lines)} task={d['task']} scope={d['scope']} items={ids(d['items'])} chain={ids(d.get('chain', []))} "
+          f"total={p['items']} merged={p['merged']} pending={p['pending']} working={p['working']} "
+          f"chunk={json.dumps(d.get('chunk'), sort_keys=True)} synth={','.join(d['synthesized'])} "
+          f"version={d['plan_version']} keys={'ok' if all(set(i) == K for i in d['items'] + d.get('chain', [])) else 'bad'}")
+P
+pj() { pout "$@" | python -I "$PC/j.py" | tr -d '\r'; }
+# fp <folder>: every file under it with its size, mtime and hash (a read-only command changes none)
+cat > "$PC/fp.py" <<'P'
+import hashlib, os, sys
+out = []
+for root, dirs, files in os.walk(sys.argv[1]):
+    dirs.sort()
+    for f in sorted(files):
+        p = os.path.join(root, f); s = os.stat(p)
+        out.append(f"{os.path.relpath(p, sys.argv[1])} {s.st_size} {s.st_mtime_ns} {hashlib.sha256(open(p, 'rb').read()).hexdigest()}")
+print(hashlib.sha256("\n".join(out).encode()).hexdigest(), len(out))
+P
+fp() { python -I "$PC/fp.py" "$1" | tr -d '\r'; }
+# pv <task folder>: task.json's plan_version
+pv() { python -I -c "import json,sys; print(json.load(open(sys.argv[1]))['plan_version'])" "$1/task.json" | tr -d '\r'; }
+PST="$(dirname "$PY")/lipok_state.py"
+PS() { LIPOK_HOME="$PC/home" python -I "$PST" "$@"; }
+printf '# P\n## Progress\n- [x] 1. Parser\n- [ ] 2. Renderer\n- [ ] 2.1 Fonts\n- [ ] 2.2 Images\n- [ ] 3. Docs\n- [ ] 4. Release\n- [ ] 6.1 Bench\n- [ ] 6.2 Profile\n' > "$PC/plans/PLAN.md"
+PA task-new --repo o/r --title Pc --plan "$PC/plans/PLAN.md" >/dev/null 2>&1
+PT="$PC/home/projects/o-r/tasks/t1"; PEV="$PT/events.jsonl"
+# show: the whole tree for the Manager, one line per item indented by depth, then the progress line
+t pc-show 0 "PLAN t1 all items=9 merged=1 ready=0 working=0 handed_out=0 pending=8 blocked=0 decision=0 dropped=0 version=1" -- PA plan show --repo o/r
+t pc-show-tree 0 "  2.1 pending Fonts" -- PA plan show --repo o/r
+t pc-show-last 0 "PLAN t1 all items=9" -- bash -c "LIPOK_HOME='$PC/home' python -I '$PY' plan show --repo o/r | tail -n 1"
+t pc-show-task 0 "PLAN t1 all items=9" -- PA plan show --repo o/r --task t1
+t pc-show-json 0 "lines=1 task=t1 scope=all items=1,2,2.1,2.2,3,4,6,6.1,6.2 chain= total=9 merged=1 pending=8 working=0 chunk=null synth=6 version=1 keys=ok" -- pj plan show --repo o/r --json
+# --item: the item's parents, then it with its sub-items; the counts are its own and its sub-items'
+t pc-show-item 0 "PLAN t1 item=2.1 items=1 merged=0 ready=0 working=0 handed_out=0 pending=1" -- PA plan show --repo o/r --item 2.1
+t pc-show-item-chain 0 "2 pending Renderer" -- PA plan show --repo o/r --item 2.1
+t pc-show-item-json 0 "lines=1 task=t1 scope=item items=2.1 chain=2 total=1" -- pj plan show --repo o/r --item 2.1 --json
+t pc-show-item-sub 0 "scope=item items=2,2.1,2.2 chain= total=3" -- pj plan show --repo o/r --item 2 --json
+t pc-show-item-synth 0 "scope=item items=6.1 chain=6 total=1 merged=0 pending=1 working=0 chunk=null synth=6" -- pj plan show --repo o/r --item 6.1 --json
+t pc-show-item-missing 3 "NO ITEM 9 in t1" -- PA plan show --repo o/r --item 9
+t pc-show-both 2 "not both" -- PA plan show --repo o/r --item 2 --chunk K1
+t pc-show-bad-item 2 "--item must be an id" -- PA plan show --repo o/r --item 2.x
+t pc-show-bad-chunk 2 "--chunk must be K<n>" -- PA plan show --repo o/r --chunk 1
+t pc-show-extra 2 "unexpected arguments" -- PA plan show --repo o/r all
+t pc-show-chunk-missing 3 "NO CHUNK K1 in t1" -- PA plan show --repo o/r --chunk K1
+t pc-show-no-task 3 "NO TASK t9" -- PA plan show --repo o/r --task t9
+t pc-show-bad-task 2 "--task must be t<n>" -- PA plan show --repo o/r --task 1
+t pc-show-no-active 3 "NO ACTIVE TASK" -- PA plan show --repo o/q
+t pc-show-no-repo 2 "--repo must be owner/name" -- PA plan show
+t pc-no-sub 2 "USAGE plan show|next|add|set|import" -- PA plan
+t pc-bad-sub 2 "USAGE plan show|next|add|set|import" -- PA plan list --repo o/r
+# next: pending, its deps and its parents' deps merged, no unfinished sub-item (6 is made up for
+# 6.1 and 6.2; 2 has its sub-items)
+t pc-next 0 "NEXT t1 6: 2.1 2.2 3 4 6.1 6.2" -- PA plan next --repo o/r
+t pc-next-line 0 "2.1 pending Fonts" -- PA plan next --repo o/r
+t pc-next-json 0 "lines=1 task=t1 next=2.1,2.2,3,4,6.1,6.2 keys=ok" -- pj plan next --repo o/r --json
+t pc-next-extra 2 "unexpected arguments" -- PA plan next --repo o/r 2
+# add: the next id under the parent, plan_version raised by the engine; the same command again
+# adds nothing and prints the id the first one added
+t pc-add 0 "ADDED 2.3 version=2" -- PA plan add --repo o/r --parent 2 "Tables" --deps 2.1
+t pc-add-retry 0 "ALREADY ADDED 2.3" -- PA plan add --repo o/r --parent 2 "Tables" --deps 2.1
+t pc-add-retry-once 0 "1" -- Q "$PEV" item.added title=Tables
+t pc-add-retry-version 0 "2" -- pv "$PT"
+t pc-add-dup-deps 0 "ALREADY ADDED 2.3" -- PA plan add --repo o/r --parent 2 "Tables" --deps 2.1,2.1
+t pc-add-other-deps 0 "ADDED 2.4 version=3" -- PA plan add --repo o/r --parent 2 "Tables" --deps 2.2
+t pc-add-key 0 "ADDED 2.5 version=4" -- PA plan add --repo o/r --parent 2 "Shapes" --key shapes-1
+t pc-add-key-retry 0 "ALREADY ADDED 2.5" -- PA plan add --repo o/r --parent 2 "Shapes renamed" --key shapes-1
+t pc-add-key-same-title 0 "ADDED 2.6 version=5" -- PA plan add --repo o/r --parent 2 "Shapes" --key shapes-2
+# the key is the parent, the title and the deps: another of them is another item
+t pc-add-other-title 0 "ADDED 2.7 version=6" -- PA plan add --repo o/r --parent 2 "Borders" --deps 2.1
+t pc-add-other-parent 0 "ADDED 4.1 version=7" -- PA plan add --repo o/r --parent 4 "Tables" --deps 2.1
+PA plan set --repo o/r 2.7 dropped >/dev/null 2>&1; PA plan set --repo o/r 4.1 dropped >/dev/null 2>&1
+t pc-add-top 0 "ADDED 7 version=8" -- PA plan add --repo o/r --parent - "Ship" --deps 4 --role worker --session wk-7
+t pc-add-child 0 "ADDED 7.1 version=9" -- PA plan add --repo o/r --parent 7 "Tag"
+t pc-add-by 0 "wk-7 worker" -- python -I -c "import json,sys; r=[json.loads(l) for l in open(sys.argv[1])]; a=[x for x in r if x['event']=='item.added' and x.get('id')=='7'][0]; p=json.load(open(sys.argv[2])); i=[x for x in p['items'] if x['id']=='7'][0]; print(i['added_by'], a['role'])" "$PEV" "$PT/plan.json"
+t pc-add-role-default 0 "manager" -- python -I -c "import json,sys; r=[json.loads(l) for l in open(sys.argv[1])]; print([x for x in r if x['event']=='item.added' and x.get('id')=='7.1'][0]['role'])" "$PEV"
+t pc-add-no-parent 2 "plan add --parent" -- PA plan add --repo o/r "X"
+t pc-add-bad-parent 2 "--parent must be an id" -- PA plan add --repo o/r --parent x "X"
+t pc-add-bad-deps 2 "--deps must be ids" -- PA plan add --repo o/r --parent 2 "X" --deps 2.1,b
+t pc-add-bad-key 2 "--key must be" -- PA plan add --repo o/r --parent 2 "X" --key "a b"
+t pc-add-bad-role 2 "--role must be one of" -- PA plan add --repo o/r --parent 2 "X" --role boss
+t pc-add-no-title 2 "plan add --parent" -- PA plan add --repo o/r --parent 2
+t pc-add-two-titles 2 "plan add --parent" -- PA plan add --repo o/r --parent 2 "X" "Y"
+t pc-add-no-such-parent 4 "REFUSED no such item: parent 9" -- PA plan add --repo o/r --parent 9 "X"
+t pc-add-no-such-dep 4 "REFUSED no such item: dep 9" -- PA plan add --repo o/r --parent 2 "X" --deps 9
+t pc-add-final-parent 4 "REFUSED final parent: 1 is merged" -- PA plan add --repo o/r --parent 1 "X"
+t pc-add-bad-title 4 "REFUSED bad field" -- PA plan add --repo o/r --parent 2 "$(printf 'a\nb')"
+t pc-add-refused-version 0 "9" -- pv "$PT"
+t pc-add-no-dupkeys 0 "0" -- Q "$PEV" dupkeys
+# next: 2.3 waits on 2.1, 7.1 on 7's dep 4, 7 on its sub-item 7.1; merged 2.1 lets 2.3 go
+t pc-next-deps 0 "NEXT t1 8: 2.1 2.2 2.5 2.6 3 4 6.1 6.2" -- PA plan next --repo o/r
+PS set o/r t1 2.1 merged pr=5 >/dev/null 2>&1
+t pc-next-dep-merged 0 "NEXT t1 8: 2.2 2.3 2.5 2.6 3 4 6.1 6.2" -- PA plan next --repo o/r
+# set: working, blocked, decision, dropped (what no other command sets); in it already: nothing
+t pc-set-working 0 "SET 2.2 working" -- PA plan set --repo o/r 2.2 working
+t pc-set-working-again 0 "ALREADY WORKING 2.2" -- PA plan set --repo o/r 2.2 working
+t pc-set-started-once 0 "1" -- Q "$PEV" item.started id=2.2
+t pc-set-blocked 0 "SET 2.2 blocked" -- PA plan set --repo o/r 2.2 blocked --role worker --session wk-2
+t pc-set-blocked-by 0 "1" -- Q "$PEV" item.blocked id=2.2 role=worker session=wk-2
+t pc-set-answered 0 "SET 2.2 working" -- PA plan set --repo o/r 2.2 working
+t pc-set-answered-ev 0 "1" -- Q "$PEV" item.answered id=2.2
+t pc-set-decision 0 "SET 2.2 decision" -- PA plan set --repo o/r 2.2 decision
+t pc-set-dropped 0 "SET 2.4 dropped" -- PA plan set --repo o/r 2.4 dropped
+t pc-set-dropped-again 0 "ALREADY DROPPED 2.4" -- PA plan set --repo o/r 2.4 dropped
+t pc-set-dropped-once 0 "1" -- Q "$PEV" item.dropped id=2.4
+t pc-add-retry-final 0 "ALREADY ADDED 2.4 (dropped: give --key to add it again)" -- PA plan add --repo o/r --parent 2 "Tables" --deps 2.2
+t pc-set-from-dropped 4 "REFUSED transition: item.started is not allowed from dropped (2.4)" -- PA plan set --repo o/r 2.4 working
+t pc-set-dependents 4 "REFUSED has dependents: 4 is the parent or a dep of 7" -- PA plan set --repo o/r 4 dropped
+t pc-set-synth 4 "REFUSED synthesized: 6" -- PA plan set --repo o/r 6 working
+t pc-set-synth-pending 4 "REFUSED synthesized: 6" -- PA plan set --repo o/r 6 blocked
+t pc-set-ready 4 "REFUSED not plan set's: ready is set by verify-pr --lane" -- PA plan set --repo o/r 3 ready
+t pc-set-merged 4 "REFUSED not plan set's: merged is set by book" -- PA plan set --repo o/r 3 merged
+t pc-set-handed 4 "REFUSED not plan set's: handed_out is set by chunk" -- PA plan set --repo o/r 3 handed_out
+t pc-set-pending 4 "REFUSED not plan set's: there is no return to pending" -- PA plan set --repo o/r 3 pending
+t pc-set-bad-status 2 "status must be one of working, blocked, decision, dropped" -- PA plan set --repo o/r 3 done
+t pc-set-bad-id 2 "an id like 3 or 3.2" -- PA plan set --repo o/r x working
+t pc-set-no-item 3 "NO ITEM 9 in t1" -- PA plan set --repo o/r 9 working
+t pc-set-args 2 "plan set <id>" -- PA plan set --repo o/r 3
+t pc-set-no-dupkeys 0 "0" -- Q "$PEV" dupkeys
+# a chunk's slice: its line, then its items (the brief's item and the lane item's sub-item)
+PA chunk "$PT/lanes/1/state.md" --chunk K1 >/dev/null 2>&1
+printf 'CHUNK: t1/L1/K1\nITEMS:\n- [ ] 3. Docs\nAREA: x\n' > "$PT/chunks/K1/brief.md"
+PA item "$PT/chunks/K1/lane-state.md" --chunk K1 --slug docs --item "docs — 3. Docs" >/dev/null 2>&1
+t pc-show-chunk 0 "CHUNK K1 lane 1 handed_out" -- PA plan show --repo o/r --chunk K1
+t pc-show-chunk-line 0 "PLAN t1 chunk=K1 items=2 merged=0 ready=0 working=1 handed_out=1" -- PA plan show --repo o/r --chunk K1
+t pc-show-chunk-json 0 'scope=chunk items=3,3.1 chain= total=2 merged=0 pending=0 working=1 chunk={"id": "K1", "lane": "1", "status": "handed_out"}' -- pj plan show --repo o/r --chunk K1 --json
+t pc-next-handed 0 "NEXT t1 6: 2.3 2.5 2.6 4 6.1 6.2" -- PA plan next --repo o/r
+# show and next write nothing: every file of the task as it was (current snapshot, then a stale
+# one: a record appended by hand, applied in memory, plan.json left as it is)
+FP0=$(fp "$PT")
+for a in "show" "show --json" "show --item 2" "show --chunk K1" "next" "next --json"; do PA plan $a --repo o/r >/dev/null 2>&1; done
+t pc-ro-snapshot 0 "$FP0" -- fp "$PT"
+printf '{"schema":1,"ts":"2026-12-01T00:00:00Z","event":"item.started","task":"t1","session":null,"role":"user","id":"4","attempt":1}\n' >> "$PEV"
+FP1=$(fp "$PT")
+t pc-stale-show 0 "4 working Release" -- PA plan show --repo o/r
+t pc-stale-next 0 "NEXT t1 5: 2.3 2.5 2.6 6.1 6.2" -- PA plan next --repo o/r
+for a in "show --json" "show --item 4" "show --chunk K1" "next --json"; do PA plan $a --repo o/r >/dev/null 2>&1; done
+t pc-ro-stale 0 "$FP1" -- fp "$PT"
+# the current snapshot is read without lipok_state.py; a stale one needs it
+mkdir -p "$PC/stub"; cp "$PY" "$PC/stub/lipok.py"
+printf 'import os\nopen(os.environ["PC_MARK"], "a").write("loaded\\n")\nraise RuntimeError("engine broken")\n' > "$PC/stub/lipok_state.py"
+PCB() { PC_MARK="$PC/mark" LIPOK_HOME="$PC/home" python -I "$PC/stub/lipok.py" "$@"; }
+t pc-stale-needs-engine 1 "ERROR cannot load lipok_state.py: RuntimeError: engine broken" -- PCB plan show --repo o/r
+rm -f "$PC/mark"
+PA plan set --repo o/r 2.5 working >/dev/null 2>&1   # a write: plan.json current again
+t pc-fast-show 0 "PLAN t1 all items=18" -- PCB plan show --repo o/r
+t pc-fast-next 0 "NEXT t1" -- PCB plan next --repo o/r
+t pc-fast-lazy 1 "" -- test -e "$PC/mark"
+t pc-fast-same 0 "same" -- bash -c "a=\$(LIPOK_HOME='$PC/home' python -I '$PC/stub/lipok.py' plan show --repo o/r --json); printf '{\"schema\":1,\"ts\":\"2026-12-01T00:00:00Z\",\"event\":\"task.created\",\"task\":\"t9\",\"session\":null,\"role\":\"user\",\"title\":\"x\"}\n' >> '$PEV'; b=\$(LIPOK_HOME='$PC/home' python -I '$PY' plan show --repo o/r --json); [ \"\$a\" = \"\$b\" ] && echo same || echo differ"
+# import on a task whose plan task-new imported: nothing to do, nothing written
+FP2=$(fp "$PT")
+t pc-import-already 0 "ALREADY IMPORTED t1 PLAN.md" -- PA plan import --repo o/r
+t pc-import-already-same 0 "ALREADY IMPORTED t1 PLAN.md" -- PA plan import --repo o/r --plan "$PC/plans/PLAN.md"
+t pc-import-already-nothing 0 "$FP2" -- fp "$PT"
+# a plan.json edited by hand (its seal fails) or a log rewritten at its end (the bytes before the
+# offset hash to another tail) is not read as current: the log is replayed
+PA plan set --repo o/r 2.6 working >/dev/null 2>&1
+python -I -c "import sys; p=sys.argv[1]; b=open(p,'rb').read(); open(p,'wb').write(b.replace(b'\"Release\"', b'\"Relxase\"', 1))" "$PT/plan.json"
+t pc-sealed 0 "4 working Release" -- PA plan show --repo o/r
+PA plan set --repo o/r 2.6 blocked >/dev/null 2>&1
+python -I -c "import sys; p=sys.argv[1]; b=open(p,'rb').read(); i=b.rindex(b'\"id\":\"2.6\"'); open(p,'wb').write(b[:i] + b'\"id\":\"2.5\"' + b[i + 10:])" "$PEV"
+t pc-tail 0 "2.6 working Shapes" -- PA plan show --repo o/r --item 2.6
+printf '# Q\n## Progress\n- [x] 1. Done one\n- [x] 2. Done two\n' > "$PC/plans/DONE.md"
+t pc-import-other 4 "REFUSED already imported: t1 imported PLAN.md" -- PA plan import --repo o/r --plan "$PC/plans/DONE.md"
+t pc-import-no-file 3 "NO FILE" -- PA plan import --repo o/r --plan "$PC/plans/none.md"
+t pc-import-extra 2 "unexpected arguments" -- PA plan import --repo o/r x
+# a task created without a plan (its log imported none): import its checklist once
+PA task-new --repo o/q --title Q >/dev/null 2>&1
+QT="$PC/home/projects/o-q/tasks/t1"
+t pc-empty-show 0 "PLAN t1 all items=0" -- PA plan show --repo o/q
+t pc-import-no-plan 4 "REFUSED no plan: t1 names no plan file; give --plan FILE" -- PA plan import --repo o/q
+# a plan task.json names by a relative path is not read against the caller's folder
+cp "$PC/plans/DONE.md" "$PC/plans/REL.md"
+python -I -c "import json,sys; p=sys.argv[1]; d=json.load(open(p)); d['plan']='REL.md'; open(p,'w').write(json.dumps(d))" "$PC/home/projects/o-q/tasks/t1/task.json"
+t pc-import-relative 4 "REFUSED no plan: task.json names 'REL.md', not an absolute path" -- bash -c "cd '$PC/plans' && LIPOK_HOME='$PC/home' python -I '$PY' plan import --repo o/q"
+t pc-import-relative-nothing 0 "PLAN t1 all items=0" -- PA plan show --repo o/q
+t pc-import 0 "IMPORTED t1 2 items from DONE.md" -- bash -c "cd '$PC/plans' && LIPOK_HOME='$PC/home' python -I '$PY' plan import --repo o/q --plan DONE.md"
+FP3=$(fp "$QT")
+t pc-import-again 0 "ALREADY IMPORTED t1 DONE.md" -- PA plan import --repo o/q --plan "$PC/plans/DONE.md"
+t pc-import-again-case 0 "ALREADY IMPORTED t1 DONE.md" -- env LIPOK_HOME="$PC/home" python -I -c "import os,subprocess,sys; f=os.path.join(sys.argv[1], 'done.md' if os.name == 'nt' else 'DONE.md'); sys.exit(subprocess.run([sys.executable, '-I', sys.argv[2], 'plan', 'import', '--repo', 'o/q', '--plan', f]).returncode)" "$PC/plans" "$PY"
+t pc-import-again-nothing 0 "$FP3" -- fp "$QT"
+t pc-import-once 0 "1" -- Q "$QT/events.jsonl" plan.imported source=DONE.md
+t pc-next-none 0 "NEXT t1 0" -- PA plan next --repo o/q
+# a task of Lipok 1.1.0 (no events.jsonl, no plan.json): show, next, add and set say NO PLAN and
+# create nothing; import migrates it once
+PA task-close --repo o/q >/dev/null 2>&1
+PA task-new --repo o/q --title Old --plan "$PC/plans/PLAN.md" >/dev/null 2>&1
+OT="$PC/home/projects/o-q/tasks/t2"
+PA chunk "$OT/lanes/1/state.md" --chunk K1 >/dev/null 2>&1
+rm -f "$OT/events.jsonl" "$OT/plan.json"
+FP4=$(fp "$OT")
+t pc-old-show 3 "NO PLAN t2: it has no plan.json yet; run \`plan import\`" -- PA plan show --repo o/q
+t pc-old-next 3 "NO PLAN t2" -- PA plan next --repo o/q
+t pc-old-add 3 "NO PLAN t2" -- PA plan add --repo o/q --parent - "X"
+t pc-old-set 3 "NO PLAN t2" -- PA plan set --repo o/q 3 dropped
+t pc-old-nothing 0 "$FP4" -- fp "$OT"
+# task.json naming its plan by a relative path: the engine refuses; --plan gives the file
+python -I -c "import json,sys; p=sys.argv[1]; d=json.load(open(p)); d['plan']='PLAN.md'; open(p,'w').write(json.dumps(d))" "$OT/task.json"
+t pc-old-relative 4 "REFUSED no plan" -- PA plan import --repo o/q
+t pc-old-import 0 "MIGRATED t2 " -- PA plan import --repo o/q --plan "$PC/plans/PLAN.md"
+FP5=$(fp "$OT")
+t pc-old-import-again 0 "ALREADY IMPORTED t2 PLAN.md" -- PA plan import --repo o/q --plan "$PC/plans/PLAN.md"
+t pc-old-import-plain 0 "ALREADY IMPORTED t2 PLAN.md" -- PA plan import --repo o/q
+t pc-old-import-nothing 0 "$FP5" -- fp "$OT"
+t pc-old-migrated 0 "1" -- Q "$OT/events.jsonl" plan.imported key=migrate:plan.imported:t2
+t pc-old-chunk 0 "CHUNK K1 lane 1 handed_out" -- PA plan show --repo o/q --chunk K1
+t pc-old-progress 0 "PLAN t2 all items=9 merged=1" -- PA plan show --repo o/q
+t pc-old-dupkeys 0 "0" -- Q "$OT/events.jsonl" dupkeys
+# a log in segments: a write seals events.jsonl (a tiny limit); a record appended to the sealed
+# segment after (a late one) is not missed by a reader of the live file
+LIPOK_STATE_SEGMENT_BYTES=200 PA plan set --repo o/q 4 working >/dev/null 2>&1
+t pc-seg-sealed 0 "" -- test -f "$OT/events.0.jsonl"
+PA plan set --repo o/q 4 blocked >/dev/null 2>&1   # the live file holds a record again
+t pc-seg-show 0 "4 blocked Release" -- PA plan show --repo o/q
+printf '{"schema":1,"ts":"2026-12-01T00:00:00Z","event":"item.started","task":"t2","session":null,"role":"user","id":"2.2","attempt":1}\n' >> "$OT/events.0.jsonl"
+t pc-seg-late 0 "2.2 working Images" -- PA plan show --repo o/q --item 2.2
+# a made-up parent whose derived status is the one asked for is still refused, not ALREADY
+PA plan set --repo o/q 6.1 working >/dev/null 2>&1
+t pc-set-synth-derived 4 "REFUSED synthesized: 6" -- PA plan set --repo o/q 6 working
+
 # the reset list names every path this script creates in the test dir, so a rerun starts clean
 # (paths are always written "$T/<literal name>", never "$T/$var")
 USED=$(grep -oE '\$\{?T\}?"?/[A-Za-z0-9_.-]*' "$0" | sed -E 's|^\$\{?T\}?"?/||; /^$/d; /^\.lipok-tests$/d' | LC_ALL=C sort -u | tr '\n' ' ')

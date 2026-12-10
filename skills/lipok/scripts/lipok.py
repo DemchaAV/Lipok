@@ -100,6 +100,35 @@ Commands (each prints its result; the last line is the one to read):
                                                for any other; the last stdout line is the gate's
                                                own last line, so `gate-run ... > f 2>&1` still ends
                                                with it
+  plan show --repo R [--task t<n>] [--item ID | --chunk K<n>] [--json]
+                                               the task's live plan (the active task, or
+                                               --task): every item, one line each, indented by
+                                               depth; --item ID: its parents and it with its
+                                               sub-items; --chunk K<n>: the chunk's items; last
+                                               line PLAN <task> <all|item=ID|chunk=K> items=<n>
+                                               <status>=<n> ... version=<plan_version>; --json:
+                                               one JSON line instead; reads only, writes nothing
+  plan next --repo R [--task t<n>] [--json]    the items to start: pending, every dep (its own and
+                                               its parents') merged, no unfinished sub-item; last
+                                               line NEXT <task> <n>[: <ids>]; reads only
+  plan add --repo R [--task t<n>] --parent <ID|-> "title" [--deps a,b] [--key K]
+           [--role R] [--session S]           add an item under ID (-: the top level); ADDED
+                                               <id> version=<plan_version>; the same command
+                                               again (same parent, title and deps, or the same
+                                               --key) adds nothing: ALREADY ADDED <id>
+                                               [(<merged|dropped>: give --key to add it again)]
+  plan set --repo R [--task t<n>] <ID> working|blocked|decision|dropped [--role R] [--session S]
+                                               the statuses no other command sets: SET <id>
+                                               <status>, ALREADY <STATUS> <id> when it is in it
+                                               (nothing recorded); handed_out, ready, merged and
+                                               pending are refused, naming their command
+  plan import --repo R [--task t<n>] [--plan FILE] [--role R] [--session S]
+                                               give an existing task its log: a task of Lipok
+                                               1.1.0 is migrated (MIGRATED <task> <n> records,
+                                               <m> items), a log with no plan imports FILE or the
+                                               plan task.json names (IMPORTED <task> <n> items
+                                               from <file>); again: ALREADY IMPORTED <task>
+                                               <file>
   lock acquire <resource> --holder H --repo R  take a machine-wide lock (exit 4 if another holds it,
                                                or a live lock run does; the same holder, any
                                                attempt, gets its own lock again; a lock run's lock
@@ -166,6 +195,17 @@ result: its refusal or error is one `STATE <what>: <reason>` line on stderr (as 
 `STATE migrated: ...`), and the command's stdout and exit code stay what they were. task.json,
 which lipok_state.py writes too (plan_version), is locked and written with its file_lock and
 write_atomic.
+
+plan rules. show and next read plan.json alone when it is current (its seal holds and the log
+ends at its offset: docs/state/schema.md, "From the offset"); otherwise lipok_state.py replays
+the log after it in memory, without a lock or a write. A task without an imported plan is NO
+PLAN (exit 3): `plan import` gives it one. add, set and import write through lipok_state.py,
+whose refusal is their result: REFUSED <reason>: <detail> (exit 4); NO ITEM, NO CHUNK, NO TASK
+are exit 3. add's idempotency key is plan-add:<parent>:<hash of parent, title, sorted deps>, or
+plan-add:key:<K> with --key, so a retry prints the id the first run added (a title added
+again on purpose, say after its first item was dropped, takes its own --key). Events of add,
+set and import carry --role (default manager) and --session (default none; add's item records
+it as added_by).
 
 lock run rules. The holder file is the one lock acquire writes; lock run adds
 locks/<res>/meta.json {holder, pid, pid_start, pid_space, since, child_pid, child_start}: the lock
@@ -3607,7 +3647,360 @@ def record_gate(repo, verdict, sha, job):
             "gate.passed" if verdict == "PASS" else "gate.failed", f"gate:{job}", verdict=verdict, sha=sha))
 
 
+# ---------------------------------------------------------------- plan: the live plan's commands
+# show and next only read: plan.json when it is current (snapshot_plan, without loading the
+# engine), else lipok_state.current_plan, which takes no lock and writes nothing. add, set and
+# import write through lipok_state; for them an engine refusal is the result (REFUSED, exit 4).
+
+PLAN_TASK_RE = re.compile(r"t[1-9][0-9]*")
+PLAN_ID_RE = re.compile(r"[1-9][0-9]*(?:\.[1-9][0-9]*)*")
+PLAN_CHUNK_RE = re.compile(r"K[0-9]+")
+PLAN_ROLES = ("manager", "worker", "executor", "user")
+PLAN_SET_OWN = ("working", "blocked", "decision", "dropped")   # what no other command sets
+PLAN_SET_OTHERS = {"handed_out": "handed_out is set by chunk", "ready": "ready is set by verify-pr --lane",
+                   "merged": "merged is set by book", "pending": "there is no return to pending"}
+PLAN_STATUSES = ("merged", "ready", "working", "handed_out", "pending", "blocked", "decision", "dropped")
+PLAN_LOG_WINDOW = 64   # bytes before the offset whose hash plan.json's log.tail holds (schema.md)
+
+
+def id_sort(item_id):
+    return tuple(int(p) for p in item_id.split("."))
+
+
+def plan_task(args):
+    """(repo, task folder) for --repo R [--task t<n>]: that task, else the active one."""
+    repo, task = opt(args, "--repo"), opt(args, "--task")
+    pdir = project_dir(repo)
+    if task is None:
+        return repo, need_active(repo)
+    if not PLAN_TASK_RE.fullmatch(task):
+        raise Usage(f"--task must be t<n>, got {task!r}")
+    t = pdir / "tasks" / task
+    if not (t / "task.json").is_file():
+        raise NotFound(f"NO TASK {task} {show_path(t)}")
+    return repo, t
+
+
+def snapshot_plan(tdir):
+    """plan.json of the task in `tdir` when it is current, read without the engine; None when it
+    is not, or cannot be told (the caller then asks lipok_state.current_plan). Current, by the
+    rules of docs/state/schema.md ("From the offset"): the canonical text its seal (log.plan)
+    names, of this task, replayed by rules 1, at a position in segment 0 (a log not sealed yet:
+    a later segment is left to the engine), whose events.jsonl ends at log.offset and whose 64
+    bytes before it hash to log.tail."""
+    try:
+        raw = (tdir / "plan.json").read_bytes()
+        plan = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    log = plan.get("log") if isinstance(plan, dict) else None
+    if (not isinstance(log, dict) or plan.get("schema") != 1 or type(plan.get("schema")) is not int
+            or plan.get("task") != tdir.name or not isinstance(plan.get("items"), list)
+            or log.get("segment") != 0 or "base" in log or log.get("rules") != 1):
+        return None
+    seal, off = log.get("plan"), log.get("offset")
+    if not (isinstance(seal, str) and re.fullmatch(r"[0-9a-f]{64}", seal)) or type(off) is not int or off < 0:
+        return None
+    hole = b'"plan": "' + b"0" * 64 + b'"'
+    if hashlib.sha256(raw.replace(f'"plan": "{seal}"'.encode("ascii"), hole, 1)).hexdigest() != seal:
+        return None
+    try:
+        with open(tdir / "events.jsonl", "rb") as f:
+            if os.fstat(f.fileno()).st_size != off:
+                return None
+            f.seek(max(0, off - PLAN_LOG_WINDOW))
+            tail = f.read(min(off, PLAN_LOG_WINDOW))
+    except FileNotFoundError:
+        if off:
+            return None
+        tail = b""
+    except OSError:
+        return None
+    return plan if hashlib.sha256(tail).hexdigest() == log.get("tail") else None
+
+
+def read_plan(repo, tdir):
+    """The task's plan for a reader: snapshot_plan, else lipok_state.current_plan (no lock, no
+    write). NotFound (NO PLAN, exit 3) when the task has no imported plan: a task of Lipok 1.1.0
+    not migrated yet, or one whose log holds no plan.imported."""
+    plan = snapshot_plan(tdir)
+    if plan is None:
+        try:
+            st = load_state()
+        except Exception as e:
+            raise Broken(f"ERROR cannot load lipok_state.py: {type(e).__name__}: {e}")
+        plan = st.current_plan(repo, tdir.name, tdir.parent.parent.parent.parent)[0]
+    if plan.get("imported_at") is None and not plan.get("items"):
+        raise NotFound(f"NO PLAN {tdir.name}: it has no plan.json yet; run `plan import`")
+    return plan
+
+
+def plan_version(tdir):
+    try:
+        v = read_json(tdir / "task.json").get("plan_version")
+    except (OSError, Broken, AttributeError):
+        return None
+    return v if type(v) is int else None
+
+
+def plan_counts(items):
+    out = {s: 0 for s in PLAN_STATUSES}
+    for it in items:
+        out[it.get("status")] = out.get(it.get("status"), 0) + 1
+    return out
+
+
+def plan_text(it, depth):
+    extra = []
+    if it.get("chunk"):
+        extra.append(it["chunk"] + (f" L{it['lane']}" if it.get("lane") else ""))
+    if it.get("pr"):
+        extra.append(f"PR #{it['pr']}")
+    if it.get("deps"):
+        extra.append("deps " + ",".join(it["deps"]))
+    return f"{'  ' * depth}{it['id']} {it['status']} {it['title']}" + (f" ({'; '.join(extra)})" if extra else "")
+
+
+def plan_json(obj):
+    return json.dumps(obj, ensure_ascii=False, separators=(",", ":"))
+
+
+def plan_show(args):
+    repo, tdir = plan_task(args)
+    item_id, chunk, as_json = opt(args, "--item"), opt(args, "--chunk"), flag(args, "--json")
+    no_rest(args)
+    if item_id is not None and chunk is not None:
+        raise Usage("plan show takes --item or --chunk, not both")
+    if item_id is not None and not PLAN_ID_RE.fullmatch(item_id):
+        raise Usage(f"--item must be an id like 3 or 3.2, got {item_id!r}")
+    if chunk is not None and not PLAN_CHUNK_RE.fullmatch(chunk):
+        raise Usage(f"--chunk must be K<n>, got {chunk!r}")
+    plan = read_plan(repo, tdir)
+    items = sorted((i for i in plan["items"] if isinstance(i, dict)), key=lambda i: id_sort(i["id"]))
+    by_id = {i["id"]: i for i in items}
+    out = {"task": tdir.name, "plan_version": plan_version(tdir)}
+    chain = []
+    if item_id is not None:
+        if item_id not in by_id:
+            raise NotFound(f"NO ITEM {item_id} in {tdir.name}")
+        cur = by_id[item_id]["parent"]
+        while cur is not None and cur in by_id:
+            chain.insert(0, by_id[cur])
+            cur = by_id[cur]["parent"]
+        items = [i for i in items if i["id"] == item_id or i["id"].startswith(item_id + ".")]
+        out.update(scope="item", item=item_id, chain=chain)
+    elif chunk is not None:
+        entry = (plan.get("chunks") or {}).get(chunk)
+        items = [i for i in items if i.get("chunk") == chunk]
+        if entry is None and not items:
+            raise NotFound(f"NO CHUNK {chunk} in {tdir.name}")
+        out.update(scope="chunk", chunk=dict(entry or {}, id=chunk) if entry is not None else {"id": chunk})
+    else:
+        out.update(scope="all", chunks=plan.get("chunks") or {})
+    shown = {x["id"] for x in items + chain}
+    synth = [i for i in (plan.get("writer") or {}).get("synthesized") or () if i in shown]
+    counts = plan_counts(items)
+    out.update(items=items, progress=dict(counts, items=len(items)), synthesized=sorted(synth, key=id_sort))
+    if as_json:
+        print(plan_json(out))
+        return 0
+    if chunk is not None and out["chunk"].get("status") is not None:
+        print(f"CHUNK {chunk} lane {out['chunk'].get('lane')} {out['chunk']['status']}")
+    base = item_id.count(".") - len(chain) if item_id is not None else 0
+    for it in chain + items:
+        print(plan_text(it, max(0, it["id"].count(".") - base)))
+    scope = {"all": "all", "item": f"item={item_id}", "chunk": f"chunk={chunk}"}[out["scope"]]
+    print(f"PLAN {tdir.name} {scope} items={len(items)} "
+          + " ".join(f"{s}={counts[s]}" for s in PLAN_STATUSES)
+          + f" version={out['plan_version'] if out['plan_version'] is not None else '-'}")
+    return 0
+
+
+def plan_next(args):
+    """Items not started whose deps are all merged: pending, every dep of it and of each of its
+    parents merged, and no child that is not final (a parent's children are the work; they are
+    listed instead, when they qualify)."""
+    repo, tdir = plan_task(args)
+    as_json = flag(args, "--json")
+    no_rest(args)
+    plan = read_plan(repo, tdir)
+    items = sorted((i for i in plan["items"] if isinstance(i, dict)), key=lambda i: id_sort(i["id"]))
+    by_id = {i["id"]: i for i in items}
+    live_parents = {i["parent"] for i in items if i["status"] not in ("merged", "dropped")}
+
+    def deps_merged(it):
+        while it is not None:
+            if any(by_id.get(d, {}).get("status") != "merged" for d in it.get("deps") or ()):
+                return False
+            it = by_id.get(it["parent"]) if it["parent"] is not None else None
+        return True
+
+    nxt = [i for i in items if i["status"] == "pending" and i["id"] not in live_parents and deps_merged(i)]
+    if as_json:
+        print(plan_json({"task": tdir.name, "next": nxt}))
+        return 0
+    for it in nxt:
+        print(plan_text(it, 0))
+    print(f"NEXT {tdir.name} {len(nxt)}" + (": " + " ".join(i["id"] for i in nxt) if nxt else ""))
+    return 0
+
+
+def plan_writer(args):
+    """(repo, task folder, engine, home, role, session) for add, set and import."""
+    role, session = opt(args, "--role", "manager"), opt(args, "--session")
+    if role not in PLAN_ROLES:
+        raise Usage(f"--role must be one of {', '.join(PLAN_ROLES)}, got {role!r}")
+    repo, tdir = plan_task(args)
+    try:
+        st = load_state()
+    except Exception as e:
+        raise Broken(f"ERROR cannot load lipok_state.py: {type(e).__name__}: {e}")
+    return repo, tdir, st, tdir.parent.parent.parent.parent, role, session
+
+
+def plan_refused(e):
+    return Refused(" ".join(f"REFUSED {e.reason}: {e.detail}".split()) if e.detail else f"REFUSED {e.reason}")
+
+
+def plan_add_key(parent, title, deps, key):
+    """The idempotency key of `plan add`: plan-add:key:<K> for --key K; else built from what the
+    command names - the parent, the title and the deps (sorted) - so the same command retried
+    finds the item it added, whatever happened in between."""
+    if key is not None:
+        return f"plan-add:key:{key}"
+    text = "\n".join([parent or "-", title, ",".join(sorted(deps, key=id_sort))])
+    return f"plan-add:{parent or '-'}:{hashlib.sha256(text.encode('utf-8')).hexdigest()[:32]}"
+
+
+def added_by_key(st, tdir, key):
+    """The id of the item.added whose key is `key` (the whole log, every segment), or None."""
+    recs, _stats = st.read_events(tdir / "events.jsonl")
+    for r in recs:
+        if r.get("event") == "item.added" and r.get("key") == key and r.get("task") == tdir.name:
+            return r.get("id")
+    return None
+
+
+def plan_add(args):
+    parent, deps_s, key = opt(args, "--parent"), opt(args, "--deps", ""), opt(args, "--key")
+    if parent is None:
+        raise Usage('plan add --parent <id|-> "title" [--deps a,b] [--key K]')
+    if parent != "-" and not PLAN_ID_RE.fullmatch(parent):
+        raise Usage(f"--parent must be an id or - (the top level), got {parent!r}")
+    deps = list(dict.fromkeys(d for d in deps_s.split(",") if d)) if deps_s else []
+    bad = [d for d in deps if not PLAN_ID_RE.fullmatch(d)]
+    if bad:
+        raise Usage(f"--deps must be ids, comma-separated, got {bad[0]!r}")
+    if key is not None and not re.fullmatch(r"[\x21-\x7e]{1,180}", key):
+        raise Usage(f"--key must be 1-180 printable ASCII characters without spaces, got {key!r}")
+    repo, tdir, st, home, role, session = plan_writer(args)
+    if len(args) != 1:
+        raise Usage('plan add --parent <id|-> "title" [--deps a,b] [--key K]')
+    title = args[0]
+    parent = None if parent == "-" else parent
+    read_plan(repo, tdir)   # NO PLAN before anything is written
+    k = plan_add_key(parent, title, deps, key)
+    try:
+        new = st.add(repo, tdir.name, parent, title, deps, session=session, role=role, home=home, key=k)
+    except st.Refused as e:
+        raise plan_refused(e)
+    if new == st.DUPLICATE:
+        old = added_by_key(st, tdir, k)
+        if old is None:
+            raise Refused(f"REFUSED key taken: {k} is not an item.added's key")
+        item = next((i for i in read_plan(repo, tdir)["items"] if i.get("id") == old), {})
+        final = item.get("status") in ("merged", "dropped")
+        print(f"ALREADY ADDED {old}" + (f" ({item['status']}: give --key to add it again)" if final else ""))
+        return 0
+    print(f"ADDED {new} version={plan_version(tdir) or '-'}")
+    return 0
+
+
+def plan_set(args):
+    repo, tdir, st, home, role, session = plan_writer(args)
+    if len(args) != 2:
+        raise Usage(f"plan set <id> <{'|'.join(PLAN_SET_OWN)}>")
+    item_id, status = args
+    if not PLAN_ID_RE.fullmatch(item_id):
+        raise Usage(f"plan set: an id like 3 or 3.2, got {item_id!r}")
+    if status in PLAN_SET_OTHERS:
+        raise Refused(f"REFUSED not plan set's: {PLAN_SET_OTHERS[status]}")
+    if status not in PLAN_SET_OWN:
+        raise Usage(f"plan set: status must be one of {', '.join(PLAN_SET_OWN)}, got {status!r}")
+    plan = read_plan(repo, tdir)
+    item = next((i for i in plan["items"] if isinstance(i, dict) and i.get("id") == item_id), None)
+    if item is None:
+        raise NotFound(f"NO ITEM {item_id} in {tdir.name}")
+    synth = (plan.get("writer") or {}).get("synthesized") or ()
+    if item.get("status") == status and item_id not in synth:   # a retry: nothing recorded
+        print(f"ALREADY {status.upper()} {item_id}")
+        return 0
+    try:   # the key names the log as this command read it: two runs at once record it once
+        rec = st.set_status(repo, tdir.name, item_id, status, session=session, role=role, home=home,
+                      key=f"plan-set:{item_id}:{status}:{plan.get('events')}")
+    except st.Refused as e:
+        raise plan_refused(e)
+    print(f"ALREADY {status.upper()} {item_id}" if rec == st.DUPLICATE else f"SET {item_id} {status}")
+    return 0
+
+
+def plan_import(args):
+    """Import the task's checklist (--plan FILE, else the plan task.json names) into a log that
+    has none, or migrate a task of Lipok 1.1.0 (no plan.imported yet): a migration finishes one
+    that died. Run again it records nothing: ALREADY IMPORTED."""
+    checklist = opt(args, "--plan")
+    repo, tdir, st, home, role, session = plan_writer(args)
+    no_rest(args)
+    if checklist is not None:
+        checklist = show_path(os.path.abspath(os.path.expanduser(checklist)))
+        if not pathlib.Path(checklist).is_file():
+            raise NotFound(f"NO FILE {checklist}")
+    task = tdir.name
+    try:
+        plan = st.current_plan(repo, task, home)[0]
+        w = plan.get("writer") or {}
+        keys = set(plan.get("keys") or ())
+        src = w.get("imported_source")
+        if src is not None or f"migrate:plan.imported:{task}" in keys:
+            if (checklist is not None and src is not None
+                    and os.path.normcase(pathlib.Path(checklist).name) != os.path.normcase(src)):
+                raise Refused(f"REFUSED already imported: {task} imported {src}")
+            print(f"ALREADY IMPORTED {task} {src if src is not None else '(migrated)'}")
+            return 0
+        if plan.get("imported_at") is None and (not w.get("unfinished_import")
+                                                or any(k.startswith("migrate:") for k in keys)):
+            n = st.migrate(repo, task, session=session, role=role, home=home, checklist=checklist)[1]
+            plan = st.current_plan(repo, task, home)[0]
+            print(f"MIGRATED {task} {n} records, {len(plan.get('items') or ())} items")
+            return 0
+        if checklist is None:
+            data = read_json(tdir / "task.json")
+            named = data.get("plan") if isinstance(data, dict) else None
+            if not isinstance(named, str) or not named:
+                raise Refused(f"REFUSED no plan: {task} names no plan file; give --plan FILE")
+            if not pathlib.Path(named).is_absolute() or not pathlib.Path(named).is_file():
+                raise Refused(f"REFUSED no plan: task.json names {named!r}, not an absolute path to "
+                              f"a file; give --plan FILE")
+            checklist = named
+        plan = st.import_plan(repo, task, checklist, session=session, role=role, home=home)
+    except st.Refused as e:
+        raise plan_refused(e)
+    print(f"IMPORTED {task} {len(plan.get('items') or ())} items from {pathlib.Path(checklist).name}")
+    return 0
+
+
+PLAN_COMMANDS = {"show": plan_show, "next": plan_next, "add": plan_add, "set": plan_set,
+                 "import": plan_import}
+
+
+def cmd_plan(args):
+    if not args or args[0] not in PLAN_COMMANDS:
+        raise Usage("plan show|next|add|set|import --repo R [--task t<n>] ...")
+    return PLAN_COMMANDS[args[0]](args[1:])
+
+
 COMMANDS = {
+    "plan": cmd_plan,
     "usage": cmd_usage, "cut-check": cmd_cut_check, "profile-set": cmd_profile_set,
     "root": cmd_root, "profile": cmd_profile, "task-new": cmd_task_new,
     "task-active": cmd_task_active, "task-set": cmd_task_set, "task-close": cmd_task_close,
