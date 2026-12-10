@@ -1270,14 +1270,15 @@ def record_worker(log, f):
 
 def manager_session(tdir):
     """The Manager session task.json names, when its session file is there (it was registered by
-    task-set manager=); None otherwise, read without loading the engine."""
+    task-set manager=) and has not ended; None otherwise, read without loading the engine."""
     try:
         m = read_json(pathlib.Path(tdir) / "task.json").get("manager")
-    except Exception:
+        if not isinstance(m, str) or m in ("", "none"):
+            return None
+        rec = read_json(HOME / "sessions" / f"{m}.json")
+    except Exception:   # no file (never registered), or one that is not JSON: nothing to mark
         return None
-    if not isinstance(m, str) or m in ("", "none") or not (HOME / "sessions" / f"{m}.json").is_file():
-        return None
-    return m
+    return m if isinstance(rec, dict) and rec.get("ended") is None else None
 
 
 def record_manager_seen(log, sid):
@@ -1472,7 +1473,9 @@ def cmd_line(args):
             record(log, "item.answered", record_answered, f)
         print(said)
         return
-    want = (lane_session(f)[0] is not None or mgr is not None or kind == "CHUNK_DONE"
+    w, d = lane_session(f)   # a worker with neither a folder nor a session file: nothing to record
+    want = ((w is not None and (d is not None or (HOME / "sessions" / f"{w}.json").is_file()))
+            or mgr is not None or kind == "CHUNK_DONE"
             or (kind in ("DECISION", "BLOCKED") and has_chunk))
     log = state_log(task_dir_of(path), "manager", "line") if want else None
     record(log, "session.seen", record_manager_seen, mgr)
@@ -1537,9 +1540,9 @@ def record_answered(log, f):
     waits on a decision or is blocked is working again — item.answered when it was started since
     its hand-out, else item.handed_out to the same chunk and lane (the engine's answer for an item
     nobody started), key answered:<id>#<n>. An item that waits on nothing is passed over, so an
-    answer sent again records nothing. An item blocked after its PR was READY, whose PR the lane
-    still holds READY, is ready again after its answer (item.ready, key answered:<id>#<n>:ready):
-    verify-pr run again on the same head records nothing new (its key is taken)."""
+    answer sent again records nothing. An item blocked after its PR was READY is working after
+    the answer, whatever it was: the protocol runs verify-pr again when the PR stays READY
+    (record_verified then records item.ready anew), and sends the worker back otherwise."""
     plan = log.plan()
     if plan is None:
         return
@@ -1552,9 +1555,7 @@ def record_answered(log, f):
         pre = f"answered:{e['id']}#"
         k = pre + str(1 + sum(1 for x in keys if x.startswith(pre)))
         if e["id"] in started:
-            if (log.emit("item.answered", k, id=e["id"]) and e["pr"] is not None and e["sha"]
-                    and f.get("pr-status") == "READY" and f.get("pr") == str(e["pr"])):
-                log.emit("item.ready", k + ":ready", id=e["id"], pr=e["pr"], sha=e["sha"])
+            log.emit("item.answered", k, id=e["id"])
         else:
             log.emit("item.handed_out", k, id=e["id"], chunk=chunk, lane=lane,
                      owner=lane_worker(log.tdir, lane))
@@ -1825,7 +1826,9 @@ def lane_item(f):
 def record_verified(log, pr, head, report, f):
     """pr.verified and item.ready (keys verify:<pr>:<sha>, ready:<pr>:<sha>) for the item whose
     report verify-pr read (chunks/<K>/reports/<slug>.md): the lane's item when that is its slug;
-    without such an item of the plan, pr.verified alone and a STATE line."""
+    without such an item of the plan, pr.verified alone and a STATE line. An item no longer ready
+    though its ready key is taken (answered after a BLOCKED after READY) is ready again under
+    ready:<pr>:<sha>#<n>."""
     ls, rp = lane_item(f), pathlib.Path(report)
     if ls.get("slug") == rp.stem and ls.get("chunk"):
         iid = lane_item_id(log, ls)
@@ -1836,7 +1839,17 @@ def record_verified(log, pr, head, report, f):
         if plan_items(log):
             state_warn("item.ready", f"PR #{pr} ({rp.name}) is no item of the plan")
         return
-    log.emit("item.ready", f"ready:{pr}:{head}", id=iid, pr=pr, sha=head)
+    key, plan = f"ready:{pr}:{head}", log.plan()
+    keys = (plan or {}).get("keys") or ()
+    item = next((e for e in plan_entries(plan or {}) if e["id"] == iid), None)
+    if key in keys and item is not None and item["status"] != "ready":
+        # verified again on the same head after the item left ready (a BLOCKED after READY,
+        # answered): ready again, under the next free key; while it is ready, nothing twice
+        n = 2
+        while f"{key}#{n}" in keys:
+            n += 1
+        key = f"{key}#{n}"
+    log.emit("item.ready", key, id=iid, pr=pr, sha=head)
 
 
 def required_checks(prof):

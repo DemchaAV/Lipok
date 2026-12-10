@@ -1760,8 +1760,6 @@ sended() { python -I -c "import json,os,sys; print(*[('set' if json.load(open(os
 sold() { python -I -c "import json,sys; p=sys.argv[1]; r=json.load(open(p)); r['last_seen']='2020-01-01T00:00:00Z'; open(p,'w').write(json.dumps(r)+'\n')" "$SS/home/sessions/$1.json"; }
 # indir <folder> <cmd...>: the command run from that folder
 indir() { ( cd "$1" && shift && "$@" ); }
-# semit <event> k=v...: an event of task t1 written by the engine itself (lipok_state.py beside lipok.py)
-semit() { LIPOK_HOME="$SS/home" python -I -c "import importlib.util,os,sys; sys.dont_write_bytecode=True; sp=importlib.util.spec_from_file_location('lipok_state', os.path.join(os.path.dirname(os.path.abspath(sys.argv[1])), 'lipok_state.py')); m=importlib.util.module_from_spec(sp); sys.modules['lipok_state']=m; sp.loader.exec_module(m); m.emit('o/r', 't1', sys.argv[2], **{k: int(v) if v.isdigit() else v for k, v in (a.split('=', 1) for a in sys.argv[3:])})" "$PY" "$@"; }
 # SSB: lipok.py beside an engine that marks its load and raises (lazy loading)
 mkdir -p "$SS/stub"; cp "$PY" "$SS/stub/lipok.py"
 printf 'import os\nopen(os.environ["SS_MARK"], "a").write("loaded\\n")\nraise RuntimeError("engine broken")\n' > "$SS/stub/lipok_state.py"
@@ -1856,17 +1854,25 @@ t ss-decision-item-ev 0 "1" -- Q "$SEV" item.decision id=1.1 key=decision:t1/L1/
 SB line "$SL1" ANSWERED >/dev/null 2>&1
 t ss-answered-second 0 "1" -- Q "$SEV" item.answered id=1.1 key=answered:1.1#2
 t ss-plan-working 0 "1.1:working" -- python -I -c "import json,sys; st={i['id']: i['status'] for i in json.load(open(sys.argv[1]))['items']}; print('1.1:%s' % st.get('1.1'))" "$SST/plan.json"
-# a late DECISION records no wait
-# BLOCKED after READY: answered while the lane still holds its PR READY, the item is ready again
-# (verify-pr on the same head would record nothing new: its key is taken)
-semit item.ready id=1.1 pr=5 sha=abcdef1 key=ready:5:abcdef1 >/dev/null
-SB set "$SL1" pr=5 pr-status=READY >/dev/null
+# BLOCKED after READY: the answer leaves the item working, whatever happens to the PR next; when
+# the PR stays READY, verify-pr on the same head makes it ready again under the next key, and a
+# verify-pr while it is ready records nothing twice
+ssst() { python -I -c "import json,sys; st={i['id']: i['status'] for i in json.load(open(sys.argv[1]))['items']}; print('1.1:%s' % st.get('1.1'))" "$SST/plan.json" | tr -d '\r'; }
+mkdir -p "$SST/chunks/K1/reports"; SSR="$SST/chunks/K1/reports/parser.md"
+printf 'STATUS: REVIEWED\nHEAD: abc1234\nTESTS: run 3, failed 0\nSABOTAGES: caught 1 of 1\nREVIEW: rounds 1, open majors 0\nBOTS: answered 0 of 0\nGATE: %s\n---\nu\n---\nPLAN-NOTE: n\n' "$G" > "$SSR"
+ssvp() { env FAKE_GH_CASE=good LIPOK_HOME="$SS/home" $A verify-pr 7 --repo o/r --report "$SSR" --lane "$SL1"; }
+t ss-ready-vp 0 "VERIFY OK 7 abc1234" -- ssvp
+t ss-ready-vp-ev 0 "1" -- Q "$SEV" item.ready id=1.1 pr=7 key=ready:7:abc1234def5678
 t ss-ready-blocked 0 "0:" -- sblines line "$SL1" BLOCKED t1/L1/K1/parser#1
 t ss-ready-answered 0 "0:" -- sblines line "$SL1" ANSWERED
-t ss-ready-again-ev 0 "1" -- Q "$SEV" item.ready id=1.1 pr=5 sha=abcdef1 key=answered:1.1#3:ready
-t ss-ready-again 0 "1.1:ready" -- python -I -c "import json,sys; st={i['id']: i['status'] for i in json.load(open(sys.argv[1]))['items']}; print('1.1:%s' % st.get('1.1'))" "$SST/plan.json"
-t ss-ready-resent 0 "0:" -- sblines line "$SL1" ANSWERED
+t ss-ready-working 0 "1.1:working" -- ssst
+t ss-ready-answer-once 0 "1" -- Q "$SEV" item.ready id=1.1
+t ss-ready-vp-again 0 "VERIFY OK 7 abc1234" -- ssvp
+t ss-ready-again-ev 0 "1" -- Q "$SEV" item.ready id=1.1 pr=7 key=ready:7:abc1234def5678#2
+t ss-ready-again 0 "1.1:ready" -- ssst
+t ss-ready-vp-third 0 "VERIFY OK 7 abc1234" -- ssvp
 t ss-ready-once 0 "2" -- Q "$SEV" item.ready id=1.1
+# a late DECISION records no wait
 t ss-decision-late 4 "LATE DECISION" -- SB line "$SL1" DECISION t1/L1/K1/parser#7
 t ss-decision-late-ev 0 "1" -- Q "$SEV" item.decision id=1.1
 # engine refusals are one STATE line each; the command's result and exit code stand
@@ -1899,11 +1905,14 @@ SB task-new --repo o/r --title Old --plan "$SS/plans/PLAN.md" >/dev/null 2>&1
 SSO="$SS/home/projects/o-r/tasks/t2"; SLO="$SSO/lanes/1/state.md"
 SB chunk "$SLO" --chunk K1 >/dev/null 2>&1
 rm -f "$SSO/events.jsonl" "$SSO/plan.json"
-# lazy: a line on a lane with no worker, in a task whose Manager has no session file, and a set of
-# any other key, never load lipok_state.py; a line on a lane with a worker does
-python -I -c "import json,sys; p=sys.argv[1]; d=json.load(open(p)); d['manager']='ghost'; open(p,'w').write(json.dumps(d))" "$SSO/task.json"
+# lazy: a line on a lane whose worker has neither a folder nor a session file, in a task whose
+# Manager has no session file or one that ended, and a set of any other key, never load
+# lipok_state.py; a line on a lane with a worker does
+ssmgr() { python -I -c "import json,sys; p=sys.argv[1]; d=json.load(open(p)); d['manager']=sys.argv[2]; open(p,'w').write(json.dumps(d))" "$SSO/task.json" "$1"; }
 rm -f "$SS/mark"
-SSB line "$SLO" ALIVE >/dev/null 2>&1; SSB set "$SLO" pending=x >/dev/null 2>&1; SSB set "$SL1" pending=x >/dev/null 2>&1
+ssmgr ghost; SSB line "$SLO" ALIVE >/dev/null 2>&1; SSB set "$SLO" pending=x >/dev/null 2>&1; SSB set "$SL1" pending=x >/dev/null 2>&1
+ssmgr mgr-1; SSB line "$SLO" ALIVE >/dev/null 2>&1
+SSB set "$SLO" worker=wk-nodir >/dev/null 2>&1; SSB line "$SLO" ALIVE >/dev/null 2>&1; SSB set "$SLO" worker=none >/dev/null 2>&1
 t ss-lazy 1 "" -- test -e "$SS/mark"
 SSB line "$SL1" ALIVE >/dev/null 2>&1
 t ss-lazy-worker 0 "loaded" -- cat "$SS/mark"
