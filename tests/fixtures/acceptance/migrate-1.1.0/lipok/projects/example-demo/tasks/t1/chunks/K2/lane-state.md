@@ -1,0 +1,19 @@
+task: t1
+lane: 2
+repo: example/demo
+chunk: K2
+item: recovery — 2.2 Error recovery
+slug: recovery
+attempt: 1
+key: t1/L2/K2/recovery#1
+status: MERGED
+report: @ROOT@/lipok/projects/example-demo/tasks/t1/chunks/K2/reports/recovery.md
+pr: 14
+watch: none
+gate-run: none
+rerun: none
+last-turn: none
+turn: none
+booked: 13,14
+paused: no
+planned-attempts: 1

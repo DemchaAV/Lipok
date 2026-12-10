@@ -1,0 +1,14 @@
+{
+  "id": "t1",
+  "title": "Demo export pipeline",
+  "repo": "example/demo",
+  "plan": "@ROOT@/plans/PLAN.md",
+  "scheme": "flat",
+  "lanes": 2,
+  "item_profile": "",
+  "created": "2026-12-01T08:00:00Z",
+  "status": "active",
+  "plan_version": 1,
+  "arch": "v6",
+  "manager": "local_mgr"
+}

@@ -1,0 +1,1 @@
+`lipok.py` here is `skills/lipok/scripts/lipok.py` of tag `v1.1.0` (blob `5593df832d8ba7e7f09b885455aced258f3f38c8`, checked by `tests/acceptance/cases/migrate.sh`): a test fixture only, run by that case against a migrated copy, never as the tool.

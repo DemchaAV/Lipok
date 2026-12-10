@@ -1,0 +1,19 @@
+task: t1
+lane: 1
+repo: example/demo
+chunk: K1
+item: errors — error positions
+slug: errors
+attempt: 2
+key: t1/L1/K1/errors#2
+status: MERGED
+report: @ROOT@/lipok/projects/example-demo/tasks/t1/chunks/K1/reports/errors.md
+pr: 12
+watch: none
+gate-run: none
+rerun: none
+last-turn: none
+turn: none
+booked: 11,12
+paused: no
+planned-attempts: 1

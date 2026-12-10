@@ -1,0 +1,19 @@
+task: t1
+lane: 2
+repo: example/demo
+chunk: K4
+item: json — JSON writer
+slug: json
+attempt: 2
+key: t1/L2/K4/json#2
+status: WORKING
+report: @ROOT@/lipok/projects/example-demo/tasks/t1/chunks/K4/reports/json.md
+pr: none
+watch: none
+gate-run: none
+rerun: none
+last-turn: none
+turn: none
+booked: 15
+paused: no
+planned-attempts: 1
