@@ -44,7 +44,12 @@ export PATH="$BIN:$PATH"
 LP() { python -I "$SCRIPTS/lipok.py" "$@"; }
 LW() { python -I "$SCRIPTS/lipok_watch.py" "$@"; }
 LS() { python -I "$SCRIPTS/lipok_state.py" "$@"; }
-H() { python -I "$ACC/lib.py" "$@" | tr -d '\r'; }
+# H <cmd> ...: a lib.py helper. When it fails its output is a line no other call prints, so a
+# before/after comparison over a failed call (a mistyped folder, a broken plan.json) never passes.
+H() {
+  local o; o=$(python -I "$ACC/lib.py" "$@") || { echo "H-FAILED-$$-$RANDOM$RANDOM $*"; return 1; }
+  printf '%s\n' "$o" | tr -d '\r'
+}
 
 # --- checks -------------------------------------------------------------------------------------
 PASS=0; FAIL=0; BG=

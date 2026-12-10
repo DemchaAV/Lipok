@@ -94,7 +94,7 @@ eq lock-free "" "$(ls "$LIPOK_HOME/locks/db" 2>/dev/null)"
 manager_arm o/alpha t1 m-alpha "$CASE_DIR/watch-a.out"
 manager_arm o/beta t1 m-beta "$CASE_DIR/watch-b.out"
 twolive() { LW list | tr -d '\r' | tail -n 1 | grep -q 'WATCHERS 2 live=2'; }
-if wait_for 30 twolive; then ok; else no watch-two-live "$(LW list 2>&1)"; fi
+t watch-two-live 0 "" -- wait_for 30 twolive
 t watch-list-a 0 "project=o/alpha task=t1 session=m-alpha" -- LW list
 t watch-list-b 0 "project=o/beta task=t1 session=m-beta" -- LW list
 t watch-arm-again-a 0 "session=m-alpha" -- LW arm --repo o/alpha --task t1 --session m-other --once
