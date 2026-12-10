@@ -61,8 +61,8 @@ on its first touch. Design: [docs/architecture.md](docs/architecture.md); the lo
 - `plan add --parent <ID|-> "title" [--deps a,b] [--key K]` adds an item (`ADDED <id>
   version=<n>`); the same command again adds nothing (`ALREADY ADDED <id>`), and a title added
   again on purpose takes its own `--key`. `plan set <ID> working|blocked|decision|dropped` sets
-  the statuses no other command sets (`SET`, or `ALREADY <STATUS>`; the others are refused, naming
-  their command). `plan import [--plan FILE]` gives a task its log: a 1.1.0 task is migrated, a
+  one of those statuses by hand (`SET`, or `ALREADY <STATUS>`); `pending`, `handed_out`, `ready`
+  and `merged` are refused, naming the command that sets each. `plan import [--plan FILE]` gives a task its log: a 1.1.0 task is migrated, a
   log with no plan imports the checklist (`MIGRATED`, `IMPORTED`, `ALREADY IMPORTED`). `add`,
   `set` and `import` take `--role` and `--session`.
 - The marks of the checklist `task.json` names (the one the task imported) follow `plan.json`: `[ ]` pending, `[~]` handed out,

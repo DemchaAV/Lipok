@@ -400,7 +400,8 @@ writes `plan.imported` with `items: 0` and a null `source` when it names none (n
 or an empty `plan`) or the plan it names has no Progress section. A `plan` that is not an
 absolute path to a file (a relative one would depend on the folder the writer runs in, so two
 writers could disagree) is refused (`no plan`) and nothing is written: a person names the file
-(`lipok.py plan import --plan FILE`). Lines already in
+(`lipok.py plan import --plan FILE`; its marks render once `task.json` names its absolute path,
+`task-set plan=<path>`). Lines already in
 the log stay. When that source is gone or no longer holds the items already added (their ids and
 titles), the writer stops with an error (`unfinished import`, `source changed`) and changes
 nothing, for a person to decide. History events need no import and do not trigger one.
@@ -543,8 +544,8 @@ the same command, and means the same command whatever event carries it.
 ### What the commands record
 
 The commands of `lipok.py` that change a task append these records through `emit`, `add`,
-`set_status`, `import_plan`, `migrate` and the session writers (the write API), each with an idempotency key built from what makes it unique, so
-a command run again records nothing twice. A chunk key is `<task>/L<lane>/<chunk>`; an item key
+`set_status`, `import_plan`, `migrate` and the session writers (the write API), keyed as noted
+below with what makes each unique, so a command run again records nothing twice. A chunk key is `<task>/L<lane>/<chunk>`; an item key
 (a lane item's, as the lane state holds it) is `<chunk key>/<slug>#<attempt>`. Every record of a
 command has the role given here and a null `session`, except the `plan` commands', which carry
 `--role` (default `manager`) and `--session` (default none); `plan add`'s item records that
@@ -591,8 +592,7 @@ session as `added_by`; and the `session.*` records, which carry the session's ow
   marks (Rendering marks back); its failure is a `STATE marks:` line, never the command's.
 - **Not written by any command yet:** `item.moved`, `item.edited`, `pr.opened` and `lane.*`.
   Lines other than `DECISION`, `BLOCKED`, `ANSWERED` and `CHUNK_DONE` record only the sessions'
-  signs of life; `task-set` and `set` of
-  other keys record nothing.
+  signs of life; `task-set` and `set` of other keys record nothing.
 
 ## The plan (`plan.json`)
 

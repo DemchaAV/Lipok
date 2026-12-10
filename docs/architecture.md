@@ -229,8 +229,8 @@ a writer reads only what came after it.
   `lipok.py plan import`.
 - `lipok.py plan show|next` read the live plan without writing (`show` the items and their
   statuses, `next` the items free to start); `plan add` adds an item (run again, it adds nothing:
-  `ALREADY ADDED <id>`), `plan set` sets the statuses no other command sets (`working`,
-  `blocked`, `decision`, `dropped`).
+  `ALREADY ADDED <id>`), `plan set` sets `working`, `blocked`, `decision` or `dropped` by
+  hand (the other statuses are refused, naming their command).
 - A lane item is a sub-item of the brief item it works in, so its PR merges that piece only; the
   brief item is merged when its chunk's `CHUNK_DONE` is recorded and all its sub-items are
   merged or dropped.
@@ -240,15 +240,14 @@ a writer reads only what came after it.
   (`watch.acked`) in the same log.
 - Session files (`sessions/<id>.json`) have their own lock and `session.*` events.
   `task-set manager=` registers the Manager, the `set` that gives a lane both `worker` and
-  `worker-dir` registers its worker, every `line` the Manager stamps (not a `LATE` one) is a sign
-  of life of the lane's worker and the Manager (`ANSWERED` of the Manager only),
-  and `task-close` ends the task's sessions.
+  `worker-dir` registers its worker, every `line` the Manager runs (not a `LATE` one) is a sign
+  of life of the lane's worker and the Manager (`ANSWERED` of the Manager only), and
+  `task-close` ends the task's sessions.
 
 The marks in the task's plan file follow `plan.json`: every command that changes an item's
-status renders them (`[ ]` pending, `[~]` handed out or in work, `[>]` ready, `[x]` merged; a
-dropped item keeps its mark) in the checklist `task.json` names, and `plan render` does it on
-  demand. Only the mark characters of
-lines whose title is still their item's change; a line edited by hand keeps its mark and is
+status renders them (`[ ]` pending, `[~]` handed out, working, blocked or decision, `[>]` ready,
+`[x]` merged; a dropped item keeps its mark) in the checklist `task.json` names, and
+`plan render` does it on demand. Only the mark characters of lines whose title is still their item's change; a line edited by hand keeps its mark and is
 named in a `STATE marks:` line. A note on an item goes on a line of its own under it. A
 chunk's `plan.md` is the worker's and marked by hand. The dashboard reads both the markdown
 files and the log. The contract, with every event and field:

@@ -139,8 +139,8 @@ from it: every plan item's status, chunk, lane, PR and attempts. The `lipok.py` 
 what they change through `lipok_state.py`, register the Manager and worker sessions, and render
 the progress marks of your plan's checklist from it (only the mark characters change); a task
 started under 1.1.0 is migrated on first touch. `lipok.py plan show|next|add|set|import|render`
-reads the live plan, adds items, sets the statuses no other command sets, gives an older task
-its log, and renders the marks on demand.
+reads the live plan, adds items, sets an item `working`, `blocked`, `decision` or `dropped` by
+hand, gives an older task its log, and renders the marks on demand.
 
 `lipok.py hub dashboard --html --out FILE` writes one page of every project's tasks, plans,
 sessions and the machine, with what needs you first (decisions, blocks, stalled lanes, lost
