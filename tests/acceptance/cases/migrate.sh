@@ -14,7 +14,9 @@
 # the checklist is not written while its marks agree, and once the task goes on (a merge, a
 # CHUNK_DONE, an item started) only its marks change, its text and CRLF line ends as they were.
 # Then the 1.1.0 commands - the 1.1.0 lipok.py, kept in the fixtures as the tag holds it (CI's
-# shallow clone has no tags) - run on the migrated copy: each works as it did, none writes the log.
+# shallow clone has no tags) - run on the imported copy: each works as it did and leaves the log
+# alone (a guard: 1.1.0 does not know the log); a few also read the copy whose lane states the
+# current scripts have since rewritten.
 . "$(dirname "$0")/../lib.sh"
 FIX="$ACC/../fixtures/acceptance/migrate-1.1.0"
 V110="$ACC/../fixtures/acceptance/v1.1.0/lipok.py"
@@ -33,13 +35,13 @@ nomarks() { sed 's/^\( *- \)\[.\]/\1[]/' "$1"; }   # the file with every mark em
 eq v110-is-the-tag "$V110_BLOB" "$(git hash-object --no-filters "$V110")"
 t fixture-plan-crlf 0 "" -- crlf "$FIX/plans/PLAN.md"
 t fixture-chunk-plan-crlf 0 "" -- crlf "$FIX/lipok/projects/example-demo/tasks/t1/chunks/K4/plan.md"
-eq fixture-lf-files "0" "$(cat "$FIX"/lipok/projects/example-demo/tasks/t1/lanes/*/state.md "$FIX"/lipok/projects/example-demo/tasks/t1/chunks/K*/lane-state.md | tr -cd '\r' | wc -c | tr -d ' ')"
+eq fixture-lf-files "0" "$(find "$FIX" -type f ! -path '*/plans/PLAN.md' ! -path '*/chunks/K4/plan.md' -exec cat {} + | tr -cd '\r' | wc -c | tr -d ' ')"
 eq fixture-no-log "0" "$(find "$FIX" -name events.jsonl -o -name plan.json | wc -l | tr -d ' ')"
 
 # --- copy B: `plan import` migrates it ----------------------------------------------------------
 B="$CASE_DIR/b"; world "$B"; TB="$B/lipok/projects/example-demo/tasks/t1"
 LB() { LIPOK_HOME="$B/lipok" LP "$@"; }
-cp -R "$TB" "$CASE_DIR/b-before"; cp "$B/plans/PLAN.md" "$CASE_DIR/b-plan-before"
+cp -R "$B/lipok" "$CASE_DIR/b-before"; cp "$B/plans/PLAN.md" "$CASE_DIR/b-plan-before"
 t import 0 "MIGRATED t1 35 records, 13 items" -- LB plan import --repo example/demo
 SHOW=$(cat <<'EOF'
 1 merged Parser (#12, 4b7e1d2) - tokens, tree, error positions (K1 L1; PR #12)
@@ -61,7 +63,8 @@ EOF
 eq import-plan "$SHOW" "$(LB plan show --repo example/demo | tr -d '\r')"
 EB="$TB/events.jsonl"
 # the merge commits of the "(#n, sha)" annotations, on the items that carry them
-for x in 1:12:4b7e1d2 1.1:11:3f2a9c1 1.2:12:4b7e1d2 2.1:13:5c8f2e3 2.2:14:6d9a3f4 4.1:15:8f1c5b6; do
+MERGED="1:12:4b7e1d2 1.1:11:3f2a9c1 1.2:12:4b7e1d2 2.1:13:5c8f2e3 2.2:14:6d9a3f4 4.1:15:8f1c5b6"
+for x in $MERGED; do
   IFS=: read -r i p s <<< "$x"
   eq "import-merged-$i" "1" "$(H events "$EB" event=item.merged id="$i" pr="$p" sha="$s" migrated=True)"
 done
@@ -75,9 +78,9 @@ eq import-no-loose-pr "0" "$(H events "$EB" event=pr.merged)"   # every booked P
 eq import-all-migrated "35" "$(H events "$EB" migrated=True)"
 LS replay "$EB" > "$CASE_DIR/replay-b.json"
 t import-replay 0 "" -- cmp "$CASE_DIR/replay-b.json" "$TB/plan.json"
-# the 1.1.0 files are only read: the task folder holds the log and plan.json besides, nothing else
+# the 1.1.0 files are only read: its whole LIPOK_HOME holds the log and plan.json besides, nothing else
 eq import-reads-only "Only in $TB: events.jsonl|Only in $TB: plan.json" \
-  "$(diff -rq "$CASE_DIR/b-before" "$TB" | sed "s#$CASE_DIR/b-before#$TB#" | tr -d '\r' | paste -sd '|')"
+  "$(diff -rq "$CASE_DIR/b-before" "$B/lipok" | sed "s#$CASE_DIR/b-before#$B/lipok#" | tr -d '\r' | paste -sd '|')"
 t import-checklist-unwritten 0 "" -- cmp "$CASE_DIR/b-plan-before" "$B/plans/PLAN.md"
 t import-again 0 "ALREADY IMPORTED t1 PLAN.md" -- LB plan import --repo example/demo
 eq import-again-nothing "35" "$(wc -l < "$EB" | tr -d ' ')"
@@ -89,6 +92,11 @@ o=$(LP bump "$TA/chunks/K4/lane-state.md" 2>"$CASE_DIR/bump.err"); rc=$?
 eq touch-stdout "0 KEY t1/L2/K4/json#3" "$rc $(printf '%s' "$o" | tr -d '\r')"
 eq touch-stderr "STATE migrated: t1 from its Lipok 1.1.0 files, 35 records" "$(tr -d '\r' < "$CASE_DIR/bump.err")"
 eq touch-same-plan "$(H items "$TB/plan.json")" "$(H items "$TA/plan.json")"
+eq touch-show "$SHOW" "$(LP plan show --repo example/demo | tr -d '\r')"   # chunk, lane and PR too
+for x in $MERGED; do
+  IFS=: read -r i p s <<< "$x"
+  eq "touch-merged-$i" "1" "$(H events "$TA/events.jsonl" event=item.merged id="$i" pr="$p" sha="$s" migrated=True)"
+done
 eq touch-attempt "1" "$(H events "$TA/events.jsonl" event=item.started id=4.2 attempt=3 key=item:t1/L2/K4/json#3)"
 t touch-checklist-unwritten 0 "" -- cmp "$CASE_DIR/plan-before" "$CL"
 o=$(LP bump "$TA/chunks/K4/lane-state.md" 2>&1)
@@ -99,19 +107,19 @@ eq touch-once "KEY t1/L2/K4/json#4" "$(printf '%s' "$o" | tr -d '\r')"
 # the migration gives both 3 and its chunk's line 3.1 PR 16 (as schema.md says); `book` merges
 # only the one unfinished item that carries the PR, finds two, merges neither and says
 # "PR #16 is no item of the plan" - so 3.1 stays ready, and CHUNK_DONE leaves 3 ready.
-XFAIL_CHECKS="on-book-merges-3.1 on-chunk-done-merges-3 on-mark-3"
+XFAIL_CHECKS="shared-pr-book-merges-3.1 shared-pr-chunk-done-merges-3 shared-pr-mark-3"
 R16="$TA/chunks/K3/reports/layout.md"
 sed -i "s#^GATE: none#GATE: $GATE#" "$R16"
 t verify-16 0 "VERIFY OK 16 abc1234" -- manager_verify example/demo "$TA" 1 16 "$R16"
 t book-16 0 "BOOKED 16 fedcba9" -- manager_book example/demo "$TA" 1 16
-eq on-book-merges-3.1 "merged" "$(H item "$TA/plan.json" 3.1)"
+eq shared-pr-book-merges-3.1 "merged" "$(H item "$TA/plan.json" 3.1)"
 worker_set "$TA" K3 status=MERGED >/dev/null
 t chunk-done-3 0 "LINE CHUNK_DONE" -- manager_line "$TA" 1 CHUNK_DONE t1/L1/K3
 eq on-chunk-done "1" "$(H events "$TA/events.jsonl" event=chunk.done chunk=K3 key=chunk-done:t1/L1/K3)"
-eq on-chunk-done-merges-3 "merged" "$(H item "$TA/plan.json" 3)"
+eq shared-pr-chunk-done-merges-3 "merged" "$(H item "$TA/plan.json" 3)"
 t on-set-5 0 "SET 5 working" -- LP plan set --repo example/demo 5 working
 marks() { tr -d '\r' < "$1" | grep -E '^ *- \[' | grep -v 'Renderer\|Release notes'; }   # the marks of the other lines
-eq on-mark-3 "- [x] 3. Renderer (#16) - waiting to merge" "$(tr -d '\r' < "$CL" | grep '3\. Renderer')"
+eq shared-pr-mark-3 "- [x] 3. Renderer (#16) - waiting to merge" "$(tr -d '\r' < "$CL" | grep '3\. Renderer')"
 eq on-mark-5 "- [~] 5. Release notes" "$(tr -d '\r' < "$CL" | grep '5\. Release notes')"
 eq on-marks-others "$(marks "$CASE_DIR/plan-before")" "$(marks "$CL")"
 eq on-text-bytes "$TEXT0" "$(nomarks "$CL" | od -An -c)"
@@ -143,5 +151,14 @@ t v-task-set 0 "SET manager" -- V task-set --repo example/demo manager=local_mgr
 eq v-log-unwritten "$LOG0" "$(cksum < "$EB") $(cksum < "$TB/plan.json")"
 t v-current-reads 0 "PLAN t1 all items=13 merged=7 ready=2 " -- LB plan show --repo example/demo
 t v-task-close 0 "CLOSED t1" -- V task-close --repo example/demo
+# ... and on copy A, whose lane states the current scripts rewrote (bump, book, CHUNK_DONE)
+VA() { python -I "$V110" "$@"; }
+LOGA="$(cksum < "$TA/events.jsonl") $(cksum < "$TA/plan.json")"
+t va-get 0 "t1/L2/K4/json#4" -- VA get "$TA/chunks/K4/lane-state.md" key
+t va-show 0 "booked: 11,12,16" -- VA show "$TA/lanes/1/state.md"
+# the two bumps above made attempt 4: 1.1.0 says what the current stall-check says
+t va-stall 0 "STALL LOOP t1/L2/K4/json#4 attempt=4" -- VA stall-check "$TA/lanes/2/state.md" --repo example/demo
+eq va-log-unwritten "$LOGA" "$(cksum < "$TA/events.jsonl") $(cksum < "$TA/plan.json")"
+eq va-stall-same "$(VA stall-check "$TA/lanes/2/state.md" --repo example/demo)" "$(LP stall-check "$TA/lanes/2/state.md" --repo example/demo)"
 t no-real-gh 1 "" -- test -s "$CASE_DIR/gh-called"
 done_case
