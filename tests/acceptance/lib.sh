@@ -98,6 +98,24 @@ wait_for() {
   return 1
 }
 
+# --- stand-ins killed for real (cases kill-recover, restart) ------------------------------------
+M="$CASE_DIR/marks"; mkdir -p "$M"
+# park <name>: a stand-in reached its kill point - it says so with a marker and waits there (at
+# most a minute, so a case that went wrong does not hang); it is killed while it waits
+park() { : > "$M/$1"; local n=600; while [ "$n" -gt 0 ]; do sleep 0.1; n=$((n-1)); done; }
+marked() { test -e "$M/$1"; }
+# killed <check> <pid>: kill a stand-in the case started with bg (its $BGPID) at once, and check
+# that the kill is what ended it - its exit status 137 (SIGKILL), on Windows Git Bash too. A
+# Git Bash $! is not a Windows pid: H gone is only for pids a process wrote itself.
+killed() { local rc; kill -9 "$2" 2>/dev/null; wait "$2" 2>/dev/null; rc=$?; eq "$1" 137 "$rc"; }
+# the task's watchers, from `lipok_watch.py list`: the live one's pid of a session, the count line
+wpid() { LW list | tr -d '\r' | grep " live pid=" | grep "session=$1 " | sed 's/.* pid=\([0-9]*\) .*/\1/'; }
+watchers() { LW list | tr -d '\r' | tail -n 1; }
+onelive() { watchers | grep -q "WATCHERS 1 live=1 dead=0"; }
+# polled <pid> <n>: that watcher's record counts n polls or more (written with --record-every 1)
+polled() { local f; f=$(grep -l "\"pid\": $1," "$LIPOK_HOME"/watchers/*.json 2>/dev/null | head -n 1)
+  [ -n "$f" ] && [ "$(H json "$f" counters.polls)" -ge "$2" ]; }
+
 # --- the world ----------------------------------------------------------------------------------
 project() { # project <owner/repo>: its profile under LIPOK_HOME
   local d="$LIPOK_HOME/projects/${1%%/*}-${1#*/}"

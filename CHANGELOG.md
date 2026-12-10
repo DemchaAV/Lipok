@@ -213,6 +213,8 @@ on its first touch. Design: [docs/architecture.md](docs/architecture.md); the lo
   instruction-phrase checks pin the protocol's new sentences to the scripts' own text.
 - `tests/acceptance/run.sh`, a CI step on Ubuntu and Windows: whole flows of the roles through the
   public commands, starting with two repositories at once and `plan add` while lanes hold items.
+- Acceptance cases `kill-recover` and `restart`: the roles and the watcher killed by pid mid-item,
+  then recovered and resumed after a restart only through the protocol's own commands.
 
 ## 1.1.0 — 2026-12-07
 
