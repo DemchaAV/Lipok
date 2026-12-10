@@ -2842,10 +2842,13 @@ try:
         said = (base / case / "a.out").read_text(encoding="utf-8").splitlines()[-1:]
         check(said in (["WATCH END stopped"], ["WATCH END closed"]), said)
         check(aid not in recs() and bid in recs() and alive(bpid, bstart), recs())
-        # closed again: nothing left to stop, nothing printed but CLOSED
+        stops = [(r["watcher"], r["verdict"], r["key"]) for r in events("t1", "watch.stopped")]
+        check(stops == [(W.watcher_id("t1", "m1"), "stopped", f"watch-stopped:{aid}")], stops)
+        # closed again: nothing left to stop, nothing printed but CLOSED, nothing recorded twice
         (home / "projects" / "o-r" / "active").write_text("t1\n", encoding="utf-8")
         rc, out, err = lp("task-close", "--repo", "o/r")
         check(rc == 0 and out == ["CLOSED t1"] and err == [], "again", rc, out, err)
+        check(len(events("t1", "watch.stopped")) == 1, "again", events("t1", "watch.stopped"))
         W.stop_task_watchers("o/r", "t9", home=home)
     elif case == "reused":
         # a record whose pid now runs with another start time, and one whose process is gone:
@@ -2862,6 +2865,25 @@ try:
         check(rc == 0 and out == [f"RECLAIMED w-dead pid={dpid}", f"RECLAIMED w-reused pid={spid}", "CLOSED t1"]
               and err == [], rc, out, err)
         check(alive(spid, sstart) and recs() == {}, "reused pid signalled or record left", recs())
+        stops = sorted((r["watcher"], r["verdict"], r["key"]) for r in events("t1", "watch.stopped"))
+        want = [(W.watcher_id("t1", "m1"), "reclaimed", "watch-stopped:w-dead"),
+                (W.watcher_id("t1", "m1"), "reclaimed", "watch-stopped:w-reused")]
+        check(stops == want, stops)
+        # the same records met again (closed again): reclaimed again, recorded once; a record
+        # without an id or a session is reclaimed and is one STATE line, recorded nothing
+        (d / "w-reused.json").write_text(json.dumps(dict(base_rec, id="w-reused", pid=spid, pid_start=sstart + 1)))
+        (d / "w-dead.json").write_text(json.dumps(dict(base_rec, id="w-dead", pid=dpid, pid_start=dstart)))
+        (d / "w-nosess.json").write_text(json.dumps(dict(base_rec, id="w-nosess", pid=dpid, pid_start=dstart,
+                                                          session=None)))
+        (d / "w-noid.json").write_text(json.dumps(dict(base_rec, pid=dpid, pid_start=dstart)))
+        (home / "projects" / "o-r" / "active").write_text("t1\n", encoding="utf-8")
+        rc, out, err = lp("task-close", "--repo", "o/r")
+        check(rc == 0 and out == [f"RECLAIMED w-dead pid={dpid}", f"RECLAIMED None pid={dpid}",
+                                  f"RECLAIMED w-nosess pid={dpid}", f"RECLAIMED w-reused pid={spid}", "CLOSED t1"]
+              and err == [f"STATE watch.stopped: a watcher record of pid {dpid} has no id",
+                          "STATE watch.stopped: watcher w-nosess has no session"], "again", rc, out, err)
+        stops = sorted((r["watcher"], r["verdict"], r["key"]) for r in events("t1", "watch.stopped"))
+        check(stops == want and alive(spid, sstart) and recs() == {}, "again", stops, recs())
     elif case in ("fail", "raise", "lazy"):
         # lipok.py beside a lipok_watch.py that cannot stop a watcher, or raises: one STATE line,
         # task-close's result stands; with no watcher record, the module is never loaded

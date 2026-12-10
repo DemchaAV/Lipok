@@ -112,8 +112,9 @@ on its first touch. Design: [docs/architecture.md](docs/architecture.md); the lo
 - The watcher's life follows the task's: `lipok_watch.py arm` (the options of `watch`) starts one
   unless a live watcher of the task runs, and then only names it (`WATCH RUNNING <id> pid=<pid>
   session=<s>`, exit 0); `lipok.py task-close` stops the task's watchers by identity (`STOPPED` /
-  `RECLAIMED <id> pid=<pid>` before `CLOSED`, a failure one `STATE watch:` line); a watcher whose
-  task is closed ends on its next poll with `WATCH END closed`.
+  `RECLAIMED <id> pid=<pid>` before `CLOSED`, each recorded once in the task log as the history
+  event `watch.stopped`; a failure one `STATE watch:` line); a watcher whose task is closed ends
+  on its next poll with `WATCH END closed`.
 - `tests/bench/`: the watcher against the 1.1.0 watches on 10 projects × 5 lanes with a fake `gh`.
   Over 5 steady minutes the watcher with the workers' `wait-pr.sh` up to READY peaked at 948 MB
   RSS against 3286 MB, used 36 s of CPU against 219 s, and woke the Manager 0 times against 20
