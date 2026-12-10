@@ -49,7 +49,8 @@ absolute path. Always pass absolute paths: a worktree has none of the main check
 - `lipok.py` — task folders, both lane states, keys, locks, checks. `$A` alone prints every
   command with its flags. Exit codes: 0 done, 1 a file unreadable, 2 usage, 3 not found, 4
   refused. Paths it prints use forward slashes (`C:/…` on Windows, which Git Bash accepts) — quote
-  them. Writers of one file are serialised; values are one line.
+  them. Writers of one file are serialised; values are one line. A `STATE <what>: <reason>` line
+  on stderr is the task log's complaint; the command's result and exit code stand.
   - `chunk` — the Manager starts a chunk on a lane: `BRIEF`, `PLAN`, `LANE-STATE`, `CHUNK-KEY`;
     refuses a lane whose chunk is not finished.
   - `item` / `bump` — the worker starts an item / its next attempt: `REPORT`, `KEY`. Never compose
@@ -61,6 +62,9 @@ absolute path. Always pass absolute paths: a worktree has none of the main check
     (exit 4).
   - `verify-pr` — checks a PR against GitHub and its report: `VERIFY OK <pr> <sha>` or
     `VERIFY FAIL <pr>: <every failing point>`. `LIPOK_GH` replaces `gh` for tests.
+  - `plan show|next|add|set|import|render` — the task's live plan (plan.json). `show`, `next`
+    only read; `add` run again prints `ALREADY ADDED <id>` (a title added again on purpose takes
+    its own `--key`); `set` takes only `working|blocked|decision|dropped`; `render`: "Plan marks".
   - `stall-check` — `STALL OK | QUIET | LOOP | IDLE`; one check by hand (the watcher applies the
     same rule to every lane).
   - `lock acquire|release|run|show|break` — machine-wide locks; a holder is `<repo>:<key>` without
@@ -73,8 +77,9 @@ absolute path. Always pass absolute paths: a worktree has none of the main check
 - `lipok_watch.py` — the Manager's watcher (`$W`): ONE per Manager session and task, over every
   lane and every PR the lanes name that is not booked. `watch --repo <owner/repo> --task <tid>
   --session <the Manager's id> [--lanes 1,2] [--resume [--ack <seq>]] [--adopt]` ends on the first
-  poll with something to act on: `WATCH <seq> <subject>:<EVENT> <ref> · <subject>:<EVENT> <ref> …`
-  (exit 0); or `WATCH END stopped | hours <H> | once` (exit 0); or `ERROR <reason>` (exit 2).
+  poll with something to act on: `WATCH <seq> <subject>:<EVENT> <ref> [report=<path>] · …`
+  (exit 0); or `WATCH END stopped | hours <H> | once` (exit 0; `hours` only when no lane works and
+  no PR waits to be booked); or `ERROR <reason>` (exit 2).
   `list` — `WATCHERS <n> live=<a> dead=<d>`; `stop --repo R --task T` — `STOPPED <n>
   reclaimed=<m>` (exit 4 when one could not be stopped). lipok.py does not wire it yet.
 - `wait-pr.sh` — the worker's PR watch, until READY: `MERGED`, `CLOSED`, `CI-GREEN`, `CI-FAIL`,
@@ -115,7 +120,14 @@ Item (the worker's `lane-state.md` `status`, the report's `STATUS`): `WORKING`, 
 Chunk (the Manager's `chunk-status`): `none`, `BRIEFED`, `PLAN`, `WORKING`, `DECISION`, `BLOCKED`,
 `PAUSED`, `DONE`, `DROPPED`.
 
-Plan marks: `[ ]` not started, `[~]` handed out, `[>]` READY (waits on the human), `[x]` merged.
+Plan marks — the task's checklist: `[ ]` pending, `[~]` handed out or in work (blocked and
+decision too), `[>]` READY, `[x]` merged. Nobody sets them: every command that changes an item's
+status renders them from plan.json, `$A plan render --repo <repo>` on demand, and a mark set by
+hand is put back. A brief's item turns `[x]` at `CHUNK_DONE`, once its sub-items are merged or
+dropped, one at least merged with a PR. Never add or edit an item's line by hand: such a line is no longer rendered. A new item
+goes through `plan add`, a status no command sets through `plan set`. A note on an item (its PR, sha, date, a decision; a drop, since a dropped
+item keeps its mark) is a line of its own under it, with no checkbox. A chunk's `plan.md` is the
+worker's, marked by hand.
 
 ### The report header
 
@@ -133,6 +145,8 @@ reads it. Format: `references/item.md`, "The report".
   `AREA:`, the shape of a public API, a contract change, a plan rule the measurements contradict.
   The executor returns `ITEM DECISION`, the worker sends `DECISION` upward, the Manager asks the
   user (`manager.md`, "Decisions").
+- **A PR branch behind its base** (a `SYNC`, a conflict, a resume): merge `origin/<base>` into
+  it with a merge commit; never rebase it.
 - **Commits** are the user's identity only (the profile's `author`). No `Co-Authored-By` and no
   Claude lines in commits or PRs.
 - **Staging.** Stage explicit paths; never `git add .` or `-A`. Read
