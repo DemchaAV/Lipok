@@ -1,12 +1,21 @@
 """The watcher bench: the 1.1.0 watchers against `lipok_watch.py watch`, on a synthetic machine.
 Run with `python -I` through tests/bench/run.sh (it passes the Git Bash to use on Windows).
 
-  bash tests/bench/run.sh [--out DIR] [--projects P] [--minutes M] [--factor F] [--smoke | --self-test]
+  bash tests/bench/run.sh [--out DIR] [--projects P] [--lanes N] [--minutes M] [--factor F]
+                          [--configs baseline,watch | watch | baseline] [--baseline-ref REF]
+                          [--smoke | --self-test]
 
-It builds, in a temporary folder, P projects (default 10) with one task of 5 lanes each - a
-worker per lane, so 50 workers - with generated lane states, item reports, worker transcripts
+It builds, in a temporary folder, P projects (default 10) with one task of N lanes each (default
+5) - a worker per lane, so 50 workers - with generated lane states, item reports, worker transcripts
 and a fake GitHub (fakegh.py beside this file, on PATH as `gh` and in LIPOK_GH; it counts every
-call). LIPOK_HOME, HOME and the transcripts' root (LIPOK_PROJECTS_DIR) point into that folder;
+call). Beside each worker's transcript is one executor's (`<worker stem>/subagents/agent-<id>.jsonl`,
+where both watchers look for a worker's subagents), written whenever its worker writes, so the
+machine holds 2 x P x N agents. Lanes 1-5 carry the scripted events below; lanes 6..N are working
+lanes with no event, so anything notified on them is false. The baseline runs the tree's own
+scripts, or with --baseline-ref REF those of REF (`git archive REF skills/lipok/scripts` into the
+bench's temporary folder; never an installed copy); `watch` always runs the tree's.
+--configs runs one configuration alone (both by default).
+LIPOK_HOME, HOME and the transcripts' root (LIPOK_PROJECTS_DIR) point into that folder;
 nothing reads ~/.lipok, the real gh or GitHub. Every process it starts is its own: on Windows each
 configuration's processes run in a job object of the bench (killed with the job), elsewhere each
 in a new session the bench ends by the process group of a child it has not reaped.
@@ -61,7 +70,8 @@ and, as a check of the harness, that the baseline sees its own events (merge, ci
 --self-test: the bench's own tests (seconds; the CI step too): the classification of wakes and the
 latencies, the Manager's re-arm, the GO checks at and past their limits, the fake gh read by wait-pr.sh --once
 and as graphql, the process groups' CPU, memory, counts and their end, and the stop, in either
-configuration, when `gh` is not the fake.
+configuration, when `gh` is not the fake; the lanes past 5, the executors' transcripts, and the
+baseline's source (the tree's, a ref's archive, a ref that does not exist).
 The report goes to stdout; with --out it is kept there with results.json. The last line is
 `watch bench: PASS=<n> FAIL=<m>`; exit 0 when FAIL is 0.
 """
@@ -77,13 +87,15 @@ import signal
 import statistics
 import subprocess
 import sys
+import tarfile
 import tempfile
 import time
 
 HERE = pathlib.Path(__file__).resolve().parent
 SCRIPTS = HERE.parent.parent / "skills" / "lipok" / "scripts"
 TASK = "t1"
-LANES = 5
+LANES = 5                # the scripted lanes; --lanes adds working lanes past them
+CONFIGS = {"baseline,watch": ("baseline", "watch"), "watch": ("watch",), "baseline": ("baseline",)}
 # the defaults of the scripts measured (seconds unless named)
 QUIET_MIN, ERROR_STILL, UNSEEN, SLACK, COALESCE, EVERY = 20, 120, 600, 120, 5, 30
 GH_FAST, GH_SLOW, GH_SETTLE, GH_MISSING, GH_BACKOFF = 60, 300, 60, 1200, 900
@@ -374,17 +386,53 @@ def new_group():
     return WinGroup() if os.name == "nt" else PosixGroup()
 
 
+# --- the baseline's scripts ----------------------------------------------------------------------
+
+BASELINE_NEEDS = ("lipok.py", "wait-pr.sh", "watch-session.sh")
+
+
+def baseline_scripts(ref, dest):
+    """skills/lipok/scripts as they are at `ref` of this repository (`git archive`, read with
+    tarfile) under `dest`; the folder holding them. A ref git does not know, or an archive without
+    the baseline's three scripts, stops the bench (SystemExit) before anything starts."""
+    repo = HERE.parent.parent
+    git = shutil.which("git")
+    if not git:
+        raise SystemExit("bench: --baseline-ref needs git on PATH: stopped")
+    p = subprocess.run([git, "-C", str(repo), "archive", "--format=tar", f"{ref}^{{commit}}",
+                        "skills/lipok/scripts"], capture_output=True, stdin=subprocess.DEVNULL)
+    if p.returncode != 0:
+        err = p.stderr.decode("utf-8", "replace").strip().splitlines()
+        raise SystemExit(f"bench: --baseline-ref {ref}: git archive failed: "
+                         f"{err[-1] if err else p.returncode}: stopped")
+    dest = pathlib.Path(dest)
+    dest.mkdir(parents=True, exist_ok=True)
+    import io
+    with tarfile.open(fileobj=io.BytesIO(p.stdout)) as tf:
+        if hasattr(tarfile, "data_filter"):
+            tf.extractall(dest, filter="data")
+        else:
+            tf.extractall(dest)
+    out = dest / "skills" / "lipok" / "scripts"
+    missing = [n for n in BASELINE_NEEDS if not (out / n).is_file()]
+    if missing:
+        raise SystemExit(f"bench: --baseline-ref {ref} has no {', '.join(missing)}: stopped")
+    return out
+
+
 # --- the world -----------------------------------------------------------------------------------
 
 class World:
-    """P projects, task t1, 5 lanes each, in <root>: home/ (LIPOK_HOME), projects/ (the
-    transcripts), userhome/ (HOME), bin/gh (the fake on PATH), gh-world.json, gh-calls/."""
+    """P projects, task t1, N lanes each (5 by default), in <root>: home/ (LIPOK_HOME), projects/
+    (the transcripts: each worker's, and its executor's under <stem>/subagents/), userhome/ (HOME),
+    bin/gh (the fake on PATH), gh-world.json, gh-calls/. Lanes past 5 are working lanes with no PR
+    and no scripted event."""
 
-    def __init__(self, root, projects, timeline):
+    def __init__(self, root, projects, timeline, lanes=LANES):
         self.root = pathlib.Path(root)
         self.home, self.tr = self.root / "home", self.root / "projects"
         self.calls, self.gh_world = self.root / "gh-calls", self.root / "gh-world.json"
-        self.projects, self.timeline = projects, timeline
+        self.projects, self.timeline, self.lanes = projects, timeline, lanes
         self.gh = {}
         self.last_write = {}   # (i, n) -> monotonic time of the transcript's last write
 
@@ -419,6 +467,14 @@ class World:
     def transcript(self, i, n):
         return self.tr / self.folder(i, n) / f"{i:02d}{n}00000-0000-4000-8000-000000000000.jsonl"
 
+    def executor(self, i, n):
+        """The executor's transcript beside the worker's: <worker stem>/subagents/agent-<id>.jsonl."""
+        return self.transcript(i, n).with_suffix("") / "subagents" / f"agent-a{i:02d}{n:03d}.jsonl"
+
+    def agents(self):
+        """Workers and executors: one of each per lane."""
+        return 2 * self.projects * self.lanes
+
     def ready(self, n):
         return n in (1, 2)
 
@@ -440,7 +496,7 @@ class World:
                 "quiet_window_min": QUIET_MIN, "progress_window_h": PROGRESS_H, "max_attempts": 3},
                 indent=2))
             self.gh[repo] = {}
-            for n in range(1, LANES + 1):
+            for n in range(1, self.lanes + 1):
                 pr = self.pr(i, n) if self.has_pr(n) else None
                 key = f"{TASK}/L{n}/K{n}/x#1"
                 report = self.tdir(i) / "chunks" / f"K{n}" / "reports" / "x.md"
@@ -477,6 +533,11 @@ class World:
                              json.dumps({"type": "user", "message": {"role": "user",
                                                                      "content": "Start the item."}}) + "\n",
                              encoding="utf-8", newline="\n")
+                x = self.executor(i, n)
+                x.parent.mkdir(parents=True, exist_ok=True)
+                x.write_text(json.dumps({"type": "user", "isSidechain": True, "message": {
+                    "role": "user", "content": "Use the item brief."}}) + "\n",
+                    encoding="utf-8", newline="\n")
                 self.append(i, n)
         self.write_gh()
 
@@ -484,11 +545,18 @@ class World:
         write_text(self.gh_world, json.dumps(self.gh))
 
     def append(self, i, n, records=None):
+        """The worker writes; a working write (no records given) is its executor's too - a
+        scripted record (an event) is the worker's alone."""
+        working = not records
         records = records or [{"type": "assistant", "message": {"role": "assistant", "content": [
             {"type": "text", "text": "working on the item"}]}}]
         with open(self.transcript(i, n), "a", encoding="utf-8", newline="\n") as f:
             for r in records:
                 f.write(json.dumps(r) + "\n")
+        if working:
+            with open(self.executor(i, n), "a", encoding="utf-8", newline="\n") as f:
+                f.write(json.dumps({"type": "assistant", "isSidechain": True, "message": {
+                    "role": "assistant", "content": [{"type": "text", "text": "running the tests"}]}}) + "\n")
         self.last_write[(i, n)] = time.monotonic()
 
     # the scripted events
@@ -534,7 +602,9 @@ class Run:
         self.a, self.phase, self.config = a, phase, config
         self.timeline = phase == "timeline"
         self.f = a.factor if self.timeline else 1.0
-        self.world = World(root, a.projects, self.timeline)
+        self.world = World(root, a.projects, self.timeline, a.lanes)
+        # the baseline's scripts: the tree's, or those of --baseline-ref; watch always the tree's
+        self.scripts = (a.baseline_dir or SCRIPTS) if config == "baseline" else SCRIPTS
         self.py = sys.executable
         self.bash = a.bash
         # watch-session.sh's quiet window is whole minutes; watch gets the same real window
@@ -598,15 +668,15 @@ class Run:
                 out.append(Watcher("watch", i, None, argv, env))
                 # watch reports CI for READY PRs only: the worker's own wait-pr.sh still watches
                 # its PR until then (lipok_watch.py, "The GitHub source"), so it stays here
-                for n in range(1, LANES + 1):
+                for n in range(1, w.lanes + 1):
                     if w.has_pr(n) and not w.ready(n):
                         out.append(self.wait_pr(i, n, env))
                 continue
-            for n in range(1, LANES + 1):
-                argv = [self.bash, (SCRIPTS / "watch-session.sh").as_posix(), w.folder(i, n),
+            for n in range(1, w.lanes + 1):
+                argv = [self.bash, (self.scripts / "watch-session.sh").as_posix(), w.folder(i, n),
                         "--quiet-min", str(self.ws_quiet_min)]
                 out.append(Watcher("watch-session", i, n, argv, env))
-                argv = [self.py, "-I", str(SCRIPTS / "lipok.py"), "stall-check", str(w.state(i, n)),
+                argv = [self.py, "-I", str(self.scripts / "lipok.py"), "stall-check", str(w.state(i, n)),
                         "--repo", repo, "--watch"]
                 if self.timeline:
                     argv += ["--every", str(max(1, round(STALL_EVERY / f))),
@@ -619,7 +689,7 @@ class Run:
     def wait_pr(self, i, n, env):
         """The worker's wait-pr.sh on lane n's PR (re-armed with --skip after a green it acted on)."""
         w = self.world
-        argv = [self.bash, (SCRIPTS / "wait-pr.sh").as_posix(), str(w.pr(i, n)), "--repo", w.repo(i)]
+        argv = [self.bash, (self.scripts / "wait-pr.sh").as_posix(), str(w.pr(i, n)), "--repo", w.repo(i)]
         if self.timeline:
             argv += ["--every", str(max(1, round(WAITPR_EVERY / self.f)))]
         if w.ready(n) and w.green(i, n):
@@ -771,14 +841,15 @@ class Run:
         return self.result()
 
     def active(self, i, el):
-        """The lanes whose worker writes now: lanes 1-2 wait on the merge, lane 4 goes quiet in
-        the timeline, lane 3 dies at its error."""
+        """The lanes whose worker (and its executor) writes now: lanes 1-2 wait on the merge, lane
+        4 goes quiet in the timeline, lane 3 dies at its error; lanes past 5 always work."""
+        more = list(range(LANES + 1, self.world.lanes + 1))
         out = [5]
         if not self.timeline:
-            return [3, 4, 5]
+            return [3, 4, 5] + more
         if (i, "error") not in self.ev_t:
             out.append(3)
-        return out
+        return out + more
 
     def watch_armed(self, i, n):
         """When watch first watched lane n's transcript (the cursor's `armed`, epoch seconds),
@@ -791,6 +862,10 @@ class Run:
         except (OSError, ValueError, KeyError, TypeError, AttributeError):
             return None
 
+    def source(self):
+        """Whose scripts the watchers of this run are: the ref's, or `tree`."""
+        return self.a.baseline_ref if self.scripts != SCRIPTS else "tree"
+
     # the numbers
     def result(self):
         w, dur = self.world, self.t_end - self.t0
@@ -802,7 +877,9 @@ class Run:
                 continue
             calls[kind] = calls.get(kind, 0) + 1
         res = {"phase": self.phase, "config": self.config, "factor": self.f, "seconds": round(dur, 1),
-               "projects": w.projects, "watchers": len(self.watchers), "gh_calls": calls,
+               "projects": w.projects, "lanes": w.lanes, "agents": w.agents(),
+               "scripts": self.source(),
+               "watchers": len(self.watchers), "gh_calls": calls,
                "ws_quiet_min": self.ws_quiet_min, "quiet_s": self.quiet_s,
                "groups": {}, "wakes": len(self.wakes)}
 
@@ -1195,6 +1272,146 @@ def _t_preflight(ch, root, a):
             ch.check(f"preflight: the fake gh passes ({config})", False, e)
 
 
+def _t_lanes(ch, root, a):
+    """--lanes: lanes past 5 are built, work in either phase, get every watcher of the baseline
+    and no PR, and anything notified on them is false - never news, never a miss."""
+    a7 = argparse.Namespace(**{**vars(a), "lanes": 7})
+    for config in ("baseline", "watch"):
+        r = Run(a7, "steady", config, root / f"lanes-{config}")
+        w = r.world
+        w.build()
+        ch.check(f"lanes: 7 built ({config})", all(w.state(1, n).is_file() and w.lane_state(1, n).is_file()
+                                                    and w.transcript(1, n).is_file() for n in range(1, 8))
+                 and not w.state(1, 8).exists())
+        ch.check(f"lanes: past 5 no PR ({config})", sorted(w.gh[w.repo(1)]) == [str(w.pr(1, n)) for n in (1, 2, 3, 4)],
+                 sorted(w.gh[w.repo(1)]))
+        kinds = sorted((x.kind, x.n) for x in r.plan({}))
+        if config == "baseline":
+            want = sorted([("watch-session", n) for n in range(1, 8)] + [("stall-check", n) for n in range(1, 8)]
+                          + [("wait-pr", n) for n in (1, 2, 3, 4)])
+        else:
+            want = sorted([("watch", None)] + [("wait-pr", n) for n in (3, 4)])
+        ch.check(f"lanes: the watchers of 7 lanes ({config})", kinds == want, kinds)
+    r = Run(a7, "timeline", "watch", root / "lanes-tl")
+    r.ev_t = {}
+    ch.check("lanes: past 5 work in the steady phase", Run(a7, "steady", "watch", root / "lanes-st").active(1, 0)
+             == [3, 4, 5, 6, 7])
+    ch.check("lanes: past 5 work in the timeline", r.active(1, 0) == [5, 3, 6, 7], r.active(1, 0))
+    r.ev_t = {(1, "error"): 1.0}
+    ch.check("lanes: past 5 work after lane 3's error", r.active(1, 9) == [5, 6, 7], r.active(1, 9))
+    wt = Watcher("watch", 1, None, [], {})
+    wt.first_start = 100.0
+    r.watchers, r.ev_t = [wt], {(1, k): 110.0 for k in AT_EQ}
+    r.world.last_write[(1, 4)] = 90.0
+    r.wakes = [_wake(120.0, "watch", 1, [(6, "quiet", "lane6:SESSION-QUIET"), (7, "error", "lane7:SESSION-ERROR")]),
+               _wake(125.0, "watch", 1, [(3, "error", "lane3:SESSION-ERROR")])]
+    c = r.classify()
+    ch.check("lanes: a notice on lanes past 5 is false", c["false_parts"] == 2 and c["news_wakes"] == 1, c)
+    ch.check("lanes: misses only on the scripted lanes", sorted(m.split(":")[1] for m in c["missed"]) ==
+             sorted(k for k in KINDS if k != "error"), c["missed"])
+    import contextlib
+    import io
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            parse(["--lanes", "4", "--bash", a.bash])
+        ch.check("lanes: fewer than 5 refused", False)
+    except SystemExit as e:
+        ch.check("lanes: fewer than 5 refused", e.code == 2, e.code)
+
+
+def _t_executors(ch, root, a):
+    """Each worker's transcript has one executor's beside it, under <stem>/subagents/ (where both
+    watchers look); a working write is both's, an event the worker's alone; agents = 2 x P x N."""
+    a2 = argparse.Namespace(**{**vars(a), "projects": 2, "lanes": 6})
+    r = Run(a2, "timeline", "watch", root / "exec")
+    w = r.world
+    w.build()
+    subs = [sorted(p.name for p in (w.transcript(i, n).with_suffix("") / "subagents").glob("*.jsonl"))
+            for i in (1, 2) for n in range(1, 7)]
+    ch.check("executors: one per worker, agent-*.jsonl under <stem>/subagents",
+             all(len(x) == 1 and x[0].startswith("agent-") for x in subs) and
+             len({x[0] for x in subs}) == 12, subs)
+    ch.check("executors: each the one its worker's stem names",
+             w.executor(2, 6).parent.parent == w.transcript(2, 6).with_suffix(""), w.executor(2, 6))
+    ch.check("executors: agents are workers and executors", w.agents() == 24, w.agents())
+    ex, tr = w.executor(1, 6), w.transcript(1, 6)
+    n_ex, n_tr = len(ex.read_text(encoding="utf-8").splitlines()), len(tr.read_text(encoding="utf-8").splitlines())
+    w.append(1, 6)
+    ch.check("executors: a working write is the worker's and its executor's",
+             len(ex.read_text(encoding="utf-8").splitlines()) == n_ex + 1 and
+             len(tr.read_text(encoding="utf-8").splitlines()) == n_tr + 1)
+    ex3 = w.executor(1, LANE_OF["error"])
+    before = ex3.read_bytes()
+    w.ev_error(1)
+    ch.check("executors: the error is the worker's alone (its executor stops with it)",
+             ex3.read_bytes() == before and "isApiErrorMessage" in
+             w.transcript(1, LANE_OF["error"]).read_text(encoding="utf-8").splitlines()[-1])
+    recs = [json.loads(x) for x in ex.read_text(encoding="utf-8").splitlines()]
+    ch.check("executors: whole JSON records, marked as a sidechain", all(x.get("isSidechain") for x in recs), recs)
+
+
+def _t_configs(ch, a):
+    """--configs: both by default, or one alone; --smoke the watch timeline; --baseline-ref only
+    with the baseline."""
+    ch.check("configs: both by default", phases(CONFIGS["baseline,watch"]) == [
+        ("steady", "baseline"), ("steady", "watch"), ("timeline", "baseline"), ("timeline", "watch")])
+    ch.check("configs: watch alone", phases(CONFIGS["watch"]) == [("steady", "watch"), ("timeline", "watch")])
+    ch.check("configs: smoke", phases(CONFIGS["baseline,watch"], smoke=True) == [("timeline", "watch")])
+    import contextlib
+    import io
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            parse(["--configs", "watch", "--baseline-ref", "HEAD", "--bash", a.bash])
+        ch.check("configs: --baseline-ref without the baseline refused", False)
+    except SystemExit as e:
+        ch.check("configs: --baseline-ref without the baseline refused", e.code == 2, e.code)
+    _ap, ok, cf = parse(["--configs", "baseline", "--baseline-ref", "HEAD", "--lanes", "6", "--bash", a.bash])
+    ch.check("configs: --baseline-ref with the baseline, --lanes past 5 taken",
+             cf == ("baseline",) and ok.baseline_ref == "HEAD" and ok.lanes == 6, (cf, vars(ok)))
+
+
+def _t_baseline_src(ch, root, a):
+    """The baseline runs the tree's scripts, or a ref's as git archives them; watch the tree's
+    always; a ref git does not know stops the bench before anything starts."""
+    r = Run(a, "steady", "baseline", root / "src-tree")
+    r.world.build()
+    argv = [x.argv for x in r.plan({})]
+    tree = SCRIPTS.as_posix()
+    ch.check("baseline source: the tree's by default",
+             all(any(tree in pathlib.Path(p).as_posix() for p in v if p.endswith((".sh", ".py"))) for v in argv), argv[:3])
+    dest = root / "src-ref"
+    got = baseline_scripts("HEAD", dest)
+    same = []
+    for name in BASELINE_NEEDS:
+        blob = subprocess.run(["git", "-C", str(HERE.parent.parent), "show", f"HEAD:skills/lipok/scripts/{name}"],
+                              capture_output=True).stdout
+        same.append(blob and (got / name).read_bytes() == blob)
+    ch.check("baseline source: a ref's scripts, byte for byte as git holds them", all(same), same)
+    ch.check("baseline source: shell scripts with LF line ends",
+             all(b"\r" not in (got / n).read_bytes() for n in ("wait-pr.sh", "watch-session.sh")))
+    ab = argparse.Namespace(**{**vars(a), "baseline_dir": got, "baseline_ref": "HEAD"})
+    rb = Run(ab, "steady", "baseline", root / "src-b")
+    rb.world.build()
+    scripts = [p for x in rb.plan({}) for p in x.argv if p.endswith((".sh", ".py"))]
+    ch.check("baseline source: the baseline runs the ref's scripts",
+             scripts and all(pathlib.Path(p).resolve().is_relative_to(dest.resolve()) for p in scripts), scripts[:3])
+    rw = Run(ab, "steady", "watch", root / "src-w")
+    rw.world.build()
+    scripts = [p for x in rw.plan({}) for p in x.argv if p.endswith((".sh", ".py"))]
+    ch.check("baseline source: watch runs the tree's scripts",
+             scripts and all(pathlib.Path(p).resolve().is_relative_to(SCRIPTS.resolve()) for p in scripts), scripts[:3])
+    ch.check("baseline source: results name the source", rb.source() == "HEAD" and rw.source() == "tree" and
+             r.source() == "tree", (rb.source(), rw.source(), r.source()))
+    bad = root / "src-bad"
+    try:
+        baseline_scripts("no-such-ref-for-the-bench", bad)
+        ch.check("baseline source: a bad ref stops the bench", False)
+    except SystemExit as e:
+        ch.check("baseline source: a bad ref stops the bench",
+                 str(e).startswith("bench: --baseline-ref no-such-ref-for-the-bench: ") and
+                 not (bad / "skills").exists(), str(e))
+
+
 def self_test(a):
     ch = Checks()
     root = pathlib.Path(tempfile.mkdtemp(prefix="lipok-bench-selftest-"))
@@ -1202,7 +1419,10 @@ def self_test(a):
         for name, test in (("classify", lambda: _t_classify(ch, root, a)), ("rearm", lambda: _t_rearm(ch, root, a)),
                            ("checks", lambda: _t_checks(ch)),
                            ("fakegh", lambda: _t_fakegh(ch, root, a)), ("group", lambda: _t_group(ch, root)),
-                           ("preflight", lambda: _t_preflight(ch, root, a))):
+                           ("preflight", lambda: _t_preflight(ch, root, a)),
+                           ("lanes", lambda: _t_lanes(ch, root, a)), ("configs", lambda: _t_configs(ch, a)),
+                           ("executors", lambda: _t_executors(ch, root, a)),
+                           ("baseline-src", lambda: _t_baseline_src(ch, root, a))):
             try:
                 test()
             except Exception as e:   # a block that breaks is a failure, and the others still run
@@ -1215,10 +1435,24 @@ def self_test(a):
     return 0 if not ch.failed else 1
 
 
-def main(argv=None):
+def phases(configs, smoke=False):
+    """The (phase, configuration) runs, in order: --smoke is the watch timeline alone."""
+    if smoke:
+        return [("timeline", "watch")]
+    return [(phase, config) for phase in ("steady", "timeline") for config in configs]
+
+
+def parse(argv=None):
+    """(parser, arguments, configurations), checked; a bad combination exits 2 (argparse)."""
     ap = argparse.ArgumentParser(prog="bench.py", description=__doc__.split("\n")[0])
     ap.add_argument("--out", help="keep the run here (an empty or new folder)")
     ap.add_argument("--projects", type=int, default=10)
+    ap.add_argument("--lanes", type=int, default=LANES,
+                    help="lanes per project (>= 5): lanes 1-5 carry the scripted events, the rest work")
+    ap.add_argument("--configs", default="baseline,watch", choices=CONFIGS,
+                    help="the configurations to run (both by default)")
+    ap.add_argument("--baseline-ref", help="run the baseline from the scripts of this git ref "
+                    "(git archive into the bench's folder; default: the tree's own)")
     ap.add_argument("--minutes", type=float, default=5.0, help="the steady phase, per configuration")
     ap.add_argument("--factor", type=float, default=10.0, help="the timeline's compression")
     ap.add_argument("--smoke", action="store_true",
@@ -1228,26 +1462,47 @@ def main(argv=None):
     a = ap.parse_args(argv)
     if a.smoke:
         a.projects, a.factor = 1, 30.0
-    if a.projects < 1 or a.minutes <= 0 or a.factor < 1:
-        ap.error("--projects >= 1, --minutes > 0, --factor >= 1")
+    if a.projects < 1 or a.minutes <= 0 or a.factor < 1 or a.lanes < LANES:
+        ap.error(f"--projects >= 1, --lanes >= {LANES}, --minutes > 0, --factor >= 1")
+    configs = CONFIGS[a.configs]
+    if a.smoke:
+        configs = ("watch",)
+    if a.baseline_ref and "baseline" not in configs:
+        ap.error("--baseline-ref names the baseline's scripts: run the baseline too (--configs)")
+    a.baseline_dir = None
     if not a.bash:
         if os.name == "nt":
             ap.error("run it through tests/bench/run.sh (it names the Git Bash; never WSL's bash)")
         a.bash = shutil.which("bash")
     a.timeline_s = None
+    return ap, a, configs
+
+
+def main(argv=None):
+    ap, a, configs = parse(argv)
     if a.self_test:
-        a.projects, a.factor, a.smoke = 1, 10.0, False
+        a.projects, a.factor, a.smoke, a.lanes, a.baseline_ref = 1, 10.0, False, LANES, None
         return self_test(a)
     root = pathlib.Path(a.out) if a.out else pathlib.Path(tempfile.mkdtemp(prefix="lipok-bench-"))
     if a.out:
         root.mkdir(parents=True, exist_ok=True)
         if any(root.iterdir()):
             ap.error(f"--out {a.out} is not empty")
-    plan = [("timeline", "watch")] if a.smoke else [
-        ("steady", "baseline"), ("steady", "watch"), ("timeline", "baseline"), ("timeline", "watch")]
+    plan = phases(configs, a.smoke)
+    if a.baseline_ref:
+        try:
+            a.baseline_dir = baseline_scripts(a.baseline_ref, root / "baseline-src")
+        except SystemExit:
+            if not a.out:
+                shutil.rmtree(root, ignore_errors=True)
+            raise
     results, ch = [], Checks()
-    print(f"watch bench: {a.projects} projects x {LANES} lanes = {a.projects * LANES} workers; "
-          f"watch runs one watcher per Manager and task: {a.projects} watchers")
+    workers = a.projects * a.lanes
+    print(f"watch bench: {a.projects} projects x {a.lanes} lanes = {workers} workers + {workers} executors "
+          f"= {2 * workers} agents; watch runs one watcher per Manager and task: {a.projects} watchers")
+    if "baseline" in configs:
+        print(f"  baseline: the scripts of {a.baseline_ref} (git archive)" if a.baseline_ref
+              else "  baseline: the tree's own scripts")
     try:
         for phase, config in plan:
             run = Run(a, phase, config, root / f"{phase}-{config}")

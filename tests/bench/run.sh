@@ -1,10 +1,14 @@
 #!/usr/bin/env bash
 # The watcher bench (tests/bench/bench.py): the 1.1.0 watchers against `lipok_watch.py watch` on a
 # synthetic machine of 10 projects x 5 lanes, in a temporary folder with a fake gh.
-#   bash tests/bench/run.sh [--out DIR] [--projects P] [--minutes M] [--factor F] [--smoke | --self-test]
+#   bash tests/bench/run.sh [--out DIR] [--projects P] [--lanes N] [--minutes M] [--factor F]
+#                           [--configs baseline,watch | watch | baseline] [--baseline-ref REF]
+#                           [--smoke | --self-test]
+# --lanes adds working lanes (and their executors) past the 5 scripted ones; --baseline-ref runs the
+# baseline from REF's scripts (git archive, e.g. v1.1.0); --configs runs one configuration alone.
 # About 20 minutes with the defaults; --smoke (the watch configuration alone, 1 project) about a minute; --self-test
 # (the bench's own tests: classification, the re-arm, targets, the fake gh, the process groups,
-# the preflight) seconds.
+# the preflight, the lanes, the executors, the configurations, the baseline's source) seconds.
 # --out takes a drive-letter path on Windows (C:/...).
 # It passes this bash to the bench: on Windows the Git Bash that runs this file, never another.
 set -u
