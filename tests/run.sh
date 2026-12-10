@@ -2671,8 +2671,12 @@ MGA set "$MGS" status=REVIEWED >/dev/null 2>&1; mgvp >/dev/null 2>&1
 # a head that moved since verify-pr: refused before gh pr merge
 printf '%s\n' "$H40B" > "$MG/gh/head"
 t mg-merge-moved 4 "the head moved since verify: abcdef0 was verified, the PR head is 1234567" -- mgmerge
+t mg-merge-moved-redirected 0 "REDIRECTED" -- MGA get "$MGL" pr-status
 printf '%s\n' "$H40" > "$MG/gh/head"; mgvp >/dev/null 2>&1
 t mg-merge-still-none 0 "0" -- mgmerges
+# a stale or mistyped --sha (the PR head is still the report's): refused, the lane stays READY
+t mg-merge-wrong-sha 4 "MERGE REFUSED 7: the head moved since verify: 1234567 was verified, the PR head is abcdef0" -- mgmerge "$H40B"
+t mg-merge-wrong-sha-ready 0 "READY" -- MGA get "$MGL" pr-status
 # a head that moves between the last check and the merge: gh refuses it (--match-head-commit)
 : > "$MG/gh/move"
 t mg-merge-moved-gh 4 "MERGE REFUSED 7: gh pr merge --match-head-commit abcdef0 failed (exit 1; a head that moved is refused here): GraphQL: Head branch was modified" -- mgmerge
@@ -2691,10 +2695,13 @@ t mg-merge-once 0 "2" -- mgmerges
 MGA set "$MGL" booked=none pr=7 pr-status=READY >/dev/null 2>&1
 t mg-merge-book-only 0 "BOOKED 7 fedcba9" -- mgmerge
 t mg-merge-book-only-once 0 "2" -- mgmerges
-# merged, while the lane holds another PR: refused, nothing booked
+# booked, and the lane moved on to another PR: a re-run still says ALREADY BOOKED
 MGA set "$MGL" pr=9 pr-status=READY >/dev/null 2>&1
-t mg-merge-merged-other 4 "MERGE REFUSED 7: PR #7 is merged, but the lane holds PR #9 READY: book it by hand" -- mgmerge
-t mg-merge-merged-other-kept 0 "9" -- MGA get "$MGL" pr
+t mg-merge-rerun-moved-on 0 "ALREADY BOOKED 7" -- mgmerge
+# merged but not booked, while the lane holds another PR: refused, nothing booked
+MGA set "$MGL" booked=none >/dev/null 2>&1
+t mg-merge-merged-other 4 "MERGE REFUSED 7: PR #7 is merged but not booked, and the lane holds PR #9 READY: book #7 once the lane no longer holds it" -- mgmerge
+t mg-merge-merged-other-kept 0 "none" -- MGA get "$MGL" booked
 MGA set "$MGL" pr=7 >/dev/null 2>&1
 # the last line is book's
 rm -f "$MG/gh/merged"; MGA set "$MGL" booked=none >/dev/null 2>&1; mgvp >/dev/null 2>&1

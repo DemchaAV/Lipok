@@ -75,7 +75,8 @@ Commands (each prints its result; the last line is the one to read):
                                                (BOOKED ...). An already merged PR is only booked
                                                (BOOKED | ALREADY BOOKED). Any failing guard: one
                                                line MERGE REFUSED <pr>: <reasons> (exit 4), and
-                                               gh pr merge is never run
+                                               gh pr merge is not run (a gh pr merge that fails
+                                               is the same line)
   required-checks --repo R                     the profile's required_checks, one per line
   stall-check <state.md> [--repo R] [--window-h H] [--max-attempts M]
               [--watch [--every S] [--hours H]]
@@ -1921,7 +1922,7 @@ def lane_guard(lane, report):
     if rkey is None:
         fails.append("report has no 'KEY: <item key>'")
     ls = f.get("lane-state", "none")
-    g = read_fields(ls, must_exist=False) if ls not in ("", "none") else {}
+    g = lane_item(f)
     if not g:
         fails.append("the lane names no readable lane-state" if ls in ("", "none")
                      else f"lane-state {show_path(ls)} is missing or empty")
@@ -1954,27 +1955,34 @@ def cmd_merge(args):
     f = read_fields(lane)
     v = gh_json(["pr", "view", pr, "--repo", repo, "--json", "state,mergedAt,mergeCommit"])
     if v.get("state") == "MERGED":
-        if f.get("pr", "none") not in ("", "none", pr):
-            raise refuse(f"PR #{pr} is merged, but the lane holds PR #{f['pr']} "
-                         f"{f.get('pr-status', 'none')}: book it by hand")
         # a re-run after the merge: book says ALREADY BOOKED, or books it once if it was not
+        booked = f.get("booked", "none").split(",")
+        if pr not in booked and f.get("pr", "none") not in ("", "none", pr):
+            raise refuse(f"PR #{pr} is merged but not booked, and the lane holds PR #{f['pr']} "
+                         f"{f.get('pr-status', 'none')}: book #{pr} once the lane no longer holds it")
         return cmd_book([lane, pr, "--repo", repo])
     if f.get("pr") != pr or f.get("pr-status") != "READY":
         raise refuse(f"the lane holds PR #{f.get('pr', 'none')} {f.get('pr-status', 'none')}, "
                      f"not #{pr} READY: run verify-pr --lane first")
+    moved = []
     def guard(head):
-        moved = [] if head == sha else [f"the head moved since verify: {sha[:7]} was verified, "
-                                        f"the PR head is {head[:7]}"]
+        if head != sha:
+            moved.append(f"the head moved since verify: {sha[:7]} was verified, the PR head is {head[:7]}")
         return moved + lane_guard(lane, report)
     try:
         verify_pr(pr, repo, report, area, guard)
     except Refused as e:
+        why = str(e).split(": ", 1)[-1]
+        if moved and why == moved[0]:
+            # only --sha differs (the report's HEAD is still the PR head): a stale or mistyped
+            # sha, not a PR that changed - the lane stays READY
+            raise refuse(why)
         with file_lock(lane):
             g = read_fields(lane)
             if g.get("pr") == pr:
                 g["pr-status"] = "REDIRECTED"
                 write_fields(lane, g)
-        raise refuse(str(e).split(": ", 1)[-1])
+        raise refuse(why)
     cmd = shlex.split(os.environ.get("LIPOK_GH", "gh")) + [
         "pr", "merge", pr, "--repo", repo, "--squash", "--match-head-commit", sha]
     try:
