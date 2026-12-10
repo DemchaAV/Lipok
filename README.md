@@ -23,7 +23,6 @@ talk to each other with one-line messages, and the state lives in plain files un
 - `git`, Python 3.10+ (`python`, or `python3` where there is no `python`), and bash (Git Bash on
   Windows).
 - Node.js 18+, for the installer only.
-- Optional: the `plan-status` skill, so that "status" shows the plan's position.
 
 ## Install
 
@@ -137,7 +136,11 @@ the protocol no longer arms them.
 
 Each task keeps an append-only event log beside its files, and a `plan.json` snapshot replayed
 from it: every plan item's status, chunk, lane, PR and attempts. The `lipok.py` commands record
-what they change through `lipok_state.py`; a task started under 1.1.0 is migrated on first touch.
+what they change through `lipok_state.py`, register the Manager and worker sessions, and render
+the progress marks of your plan's checklist from it (only the mark characters change); a task
+started under 1.1.0 is migrated on first touch. `lipok.py plan show|next|add|set|import|render`
+reads the live plan, adds items, sets an item `working`, `blocked`, `decision` or `dropped` by
+hand, gives an older task its log, and renders the marks on demand.
 
 `lipok.py hub dashboard --html --out FILE` writes one page of every project's tasks, plans,
 sessions and the machine, with what needs you first (decisions, blocks, stalled lanes, lost
@@ -205,7 +208,8 @@ skills/lipok/                    the core: SKILL.md, a reference per role, scrip
   references/item.md             the executor
   references/project-profile.md  the project profile's fields
   scripts/lipok.py               state, keys, verify-pr, stall-check, cut-check, usage, locks,
-                                 lock run, gate-run, and the `hub` entry
+                                 lock run, gate-run, the live plan (`plan`), and the `hub`
+                                 entry
   scripts/lipok_state.py         the task log, its plan.json snapshot, session files
   scripts/lipok_watch.py         the Manager's watcher: lanes, PRs, its registry
   scripts/lipok_dashboard.py     the dashboard page (`hub dashboard`)
