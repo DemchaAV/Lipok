@@ -762,6 +762,15 @@ now_ms() { python -I -c 'import time; print(int(time.time() * 1000))'; }
 # within <name> <max ms> <start ms>: the elapsed time since <start> is at most <max>
 within() { local d=$(( $(now_ms) - $3 )); if [ "$d" -le "$2" ]; then ok; else no "$1" "took ${d} ms, more than $2"; fi; }
 STILL=(LIPOK_WATCH_ERROR_STILL_S=0)
+# bw <out> [VAR=value ...] -- <watch args>: the CLI on the scene started in the background, its
+# output to <out>; prints "<pid> <start>". bstop asks the scene's watchers to stop; lastline <file>.
+bw() { local out="$1" kv; shift
+  ( export LIPOK_HOME="$H" LIPOK_PROJECTS_DIR="$PJ"
+    while [ "$1" != "--" ]; do kv="$1"; export "$kv"; shift; done; shift
+    pp start "$out" -- "${W[@]}" watch --repo o/r --task t1 --session m "$@" ); }
+bstop() { env LIPOK_HOME="$H" "${W[@]}" stop --repo o/r --task t1 | tr -d '\r' | tail -1; }
+lastline() { tail -1 "$1" | tr -d '\r'; }
+pause() { python -I -c 'import sys, time; time.sleep(float(sys.argv[1]))' "$1"; }
 
 # session events, watch-session.sh's rules
 scene limit; lane 1 worker-dir=wk1; lstate; lx transcript "$PJ/wk1" limit s1 300 >/dev/null
@@ -814,16 +823,45 @@ p = pathlib.Path(sys.argv[1]); end = time.time() + float(sys.argv[2])
 while time.time() < end:
     with open(p, "a") as f: f.write("{}\n")
     time.sleep(0.2)' "$PJ/wk1/s1/subagents/agent-a.jsonl" 4)
-t local-sub-active 0 "WATCH END hours 0.0008" -- lw LIPOK_WATCH_QUIET_S=1.5 -- --every 0.2 --hours 0.0008
+# (the lane works, so the watch goes on past --hours: quiet comes only after the writer stopped)
+t local-sub-quiet 0 "WATCH 0 lane1:SESSION-QUIET s1@*" -- lw LIPOK_WATCH_QUIET_S=1.5 -- --every 0.2 --hours 0.0008
+t local-sub-active 0 "no" -- pp alive "$WPID" "$WSTART"
 t local-sub-writer-gone 0 "yes" -- pp wait-gone "$WPID" "$WSTART" 10
-t local-sub-quiet 0 "WATCH 0 lane1:SESSION-QUIET s1@*" -- lw LIPOK_WATCH_QUIET_S=1.5 -- --every 0.2 --hours 0.01
 # a lane that waits on the user or the merge, or is done, is not quiet
 for st in PLAN DECISION BLOCKED DONE; do
   scene "idle-$st"; lane 1 worker-dir=wk1 "chunk-status=$st"; lstate; lx transcript "$PJ/wk1" normal s1 3000 >/dev/null
   t "local-quiet-idle-$st" 0 "WATCH END hours 0.0004" -- lw LIPOK_WATCH_QUIET_S=0.3 -- --every 0.2 --hours 0.0004
 done
+# (the READY PR is open work: that watch goes on until it is stopped)
 scene idle-ready; lane 1 worker-dir=wk1 pr=7 pr-status=READY; lstate; lx transcript "$PJ/wk1" normal s1 3000 >/dev/null
-t local-quiet-idle-ready 0 "WATCH END hours 0.0004" -- lw LIPOK_WATCH_QUIET_S=0.3 -- --every 0.2 --hours 0.0004
+read -r XP XS < <(bw "$SC/w.out" LIPOK_WATCH_QUIET_S=0.3 -- --every 0.2 --hours 0.0004); pause 2
+t local-quiet-idle-ready-stop 0 "STOPPED 1 reclaimed=0" -- bstop
+t local-quiet-idle-ready 0 "WATCH END stopped" -- lastline "$SC/w.out"
+# a chunk that is over (DONE, DROPPED) has no SESSION-* event at all: its session ended with it
+scene ended-limit; lane 1 worker-dir=wk1 chunk-status=DONE; lstate; lx transcript "$PJ/wk1" limit s1 300 >/dev/null
+t local-ended-done-limit 0 "WATCH END once" -- lw -- --once
+scene ended-error; lane 1 worker-dir=wk1 chunk-status=DROPPED; lstate; lx transcript "$PJ/wk1" error s1 300 >/dev/null
+t local-ended-dropped-error 0 "WATCH END once" -- lw -- --once
+scene ended-nodir; lane 1 worker-dir=never chunk-status=DROPPED; lstate
+t local-ended-dropped-nodir 0 "WATCH END once" -- lw LIPOK_WATCH_WAIT_DIR_S=0 -- --once
+scene ended-gone; lane 1 worker-dir=wk1; lstate; F=$(lx transcript "$PJ/wk1" normal s1)
+t local-ended-gone-1 0 "WATCH END once" -- lw -- --once
+lane 1 worker-dir=wk1 chunk-status=DONE; rm -f "$F"
+t local-ended-done-gone 0 "WATCH END once" -- lw -- --once
+# its transcript record is dropped: the lane's next chunk is watched afresh (its quiet clock too)
+scene ended-fresh; lane 1 worker-dir=wk1; lstate; lx transcript "$PJ/wk1" normal s1 3000 >/dev/null
+t local-ended-fresh-arm 0 "WATCH END once" -- lw LIPOK_WATCH_QUIET_S=60 -- --once
+pause 2.5; lane 1 worker-dir=wk1 chunk-status=DONE
+t local-ended-fresh-done 0 "WATCH END once" -- lw LIPOK_WATCH_QUIET_S=2 -- --once
+lane 1 worker-dir=wk1
+t local-ended-fresh-next 0 "WATCH END once" -- lw LIPOK_WATCH_QUIET_S=2 -- --once
+# --hours with open work: the clock starts again; the end comes once no lane works
+scene hours-open; lane 1; lstate
+read -r HP HS < <(bw "$SC/w.out" -- --every 0.2 --hours 0.0003); pause 2.5
+t local-hours-open-goes-on 0 "yes" -- pp alive "$HP" "$HS"
+lane 1 chunk-status=DONE
+t local-hours-nothing-open 0 "yes" -- pp wait-gone "$HP" "$HS" 10
+t local-hours-nothing-open-line 0 "WATCH END hours 0.0003" -- lastline "$SC/w.out"
 
 # gone: a transcript read before that vanished (nowhere else either); one moved is followed
 scene gone; lane 1 worker-dir=wk1; lstate; F=$(lx transcript "$PJ/wk1" normal s1)
@@ -955,6 +993,41 @@ scene gate-other; lane 1 progress-line=ago:11000; lstate gate-run=b1x2y3z4; mkdi
 t local-gate-other-chunk 0 "WATCH 0 lane1:STALL-QUIET 20*Z" -- lw -- --once
 lx age "$TD/chunks/K1/work/x/gate-7/gate.txt" 3000
 t local-gate-old 0 "WATCH 0 lane1:STALL-QUIET 20*Z" -- lw -- --once
+# a gate under gate_resources that prints nothing: its lock run (holder gate-run/<job>) or that
+# run's ticket in the lock's queue is the live reason, while the lane-state says gate-run
+gate_old() { mkdir -p "$TD/chunks/K1/work/x/gate-7"; echo run > "$TD/chunks/K1/work/x/gate-7/gate.txt"; lx age "$TD/chunks/K1/work/x/gate-7/gate.txt" 3000; }
+scene gate-lock; lane 1 progress-line=ago:11000; lstate gate-run=b1x2y3z4; gate_old; lx lock "$H" gate "o/r:gate-run/j-1" "$LPID" "$LSTART"
+t local-gate-silent-lock 0 "WATCH END once" -- lw -- --once
+scene gate-lock-dead; lane 1 progress-line=ago:11000; lstate gate-run=b1x2y3z4; gate_old; lx lock "$H" gate "o/r:gate-run/j-1" "$DPID" "$DSTART"
+t local-gate-silent-dead 0 "WATCH 0 lane1:STALL-QUIET 20*Z" -- lw -- --once
+scene gate-ticket; lane 1 progress-line=ago:11000; lstate gate-run=b1x2y3z4; gate_old; lx ticket "$H" gate "o/r:gate-run/j-1" "$LPID" "$LSTART"
+t local-gate-silent-ticket 0 "WATCH END once" -- lw -- --once
+scene gate-ticket-dead; lane 1 progress-line=ago:11000; lstate gate-run=b1x2y3z4; gate_old; lx ticket "$H" gate "o/r:gate-run/j-1" "$DPID" "$DSTART"
+t local-gate-silent-ticket-dead 0 "WATCH 0 lane1:STALL-QUIET 20*Z" -- lw -- --once
+scene gate-lock-nogate; lane 1 progress-line=ago:11000; lstate; lx lock "$H" gate "o/r:gate-run/j-1" "$LPID" "$LSTART"
+t local-gate-lock-no-gate-run 0 "WATCH 0 lane1:STALL-QUIET 20*Z" -- lw -- --once
+scene gate-lock-other-repo; lane 1 progress-line=ago:11000; lstate gate-run=b1x2y3z4; gate_old; lx lock "$H" gate "o/q:gate-run/j-1" "$LPID" "$LSTART"
+t local-gate-lock-other-repo 0 "WATCH 0 lane1:STALL-QUIET 20*Z" -- lw -- --once
+# a lock run of the lane waiting its turn (its ticket in a lock queue) is live while its owner is
+scene ticket-live; lane 1 progress-line=ago:11000; lstate; lx ticket "$H" build "o/r:t1/L1/K1/x" "$LPID" "$LSTART"
+t local-ticket-live 0 "WATCH END once" -- lw -- --once
+scene ticket-dead; lane 1 progress-line=ago:11000; lstate; lx ticket "$H" build "o/r:t1/L1/K1/x" "$DPID" "$DSTART"
+t local-ticket-dead 0 "WATCH 0 lane1:STALL-QUIET 20*Z" -- lw -- --once
+scene ticket-other; lane 1 progress-line=ago:11000; lstate; lx ticket "$H" build "o/r:t1/L2/K3/x" "$LPID" "$LSTART"
+t local-ticket-other-lane 0 "WATCH 0 lane1:STALL-QUIET 20*Z" -- lw -- --once
+# a PR watch armed (the lane-state's watch: wait-pr.sh writes nothing until it exits) holds a
+# quiet lane back while the lane-state is younger than wait-pr.sh's 12 hours, not after
+scene pr-watch; lane 1 progress-line=ago:11000; lstate "watch=t1 7 -"
+lx age "$TD/chunks/K1/lane-state.md" 43000
+t local-pr-watch-live 0 "WATCH END once" -- lw -- --once
+lx age "$TD/chunks/K1/lane-state.md" 43400
+t local-pr-watch-ended 0 "WATCH 0 lane1:STALL-QUIET 20*Z" -- lw -- --once
+scene pr-watch-session; lane 1 worker-dir=wk1; lstate "watch=t1 7 -"; lx transcript "$PJ/wk1" normal s1 3000 >/dev/null
+t local-pr-watch-session-arm 0 "WATCH END once" -- lw LIPOK_WATCH_QUIET_S=60 -- --once
+pause 2.5
+t local-pr-watch-session 0 "WATCH END once" -- lw LIPOK_WATCH_QUIET_S=2 -- --once
+lstate
+t local-pr-watch-session-ended 0 "WATCH 0 lane1:SESSION-QUIET s1@*" -- lw LIPOK_WATCH_QUIET_S=2 -- --once
 
 # unseen lines: the worker's files show a line the Manager's state.md has not stamped
 U0=(LIPOK_WATCH_UNSEEN_S=0)
@@ -1067,12 +1140,17 @@ scene gh-none; lane 1; lstate
 t gh-cli-no-pr 0 "WATCH END once" -- gw -- --once
 t gh-cli-no-pr-no-call 0 "" -- gcalls
 # the cache: polls every 0.2 s for about 2 s make one call while the interval is long...
-scene gh-cache; lane 1 pr=7 pr-status=READY; lstate; gcase '{}'
-t gh-cli-cache 0 "WATCH END hours 0.0006" -- gw LIPOK_WATCH_GH_FAST_S=100 -- --every 0.2 --hours 0.0006
+# (a READY PR is open work: each watch goes on past --hours until it is stopped)
+scene gh-cache; lane 1 pr=7 pr-status=READY; lstate; gcase '{}'; GE=(FAKE_GH_CASE="$SC/case.json" FAKE_GH_LOG="$SC/calls.log")
+read -r XP XS < <(bw "$SC/w.out" "${GE[@]}" LIPOK_WATCH_GH_FAST_S=100 -- --every 0.2 --hours 0.0006); pause 2.2
+t gh-cli-cache-stop 0 "STOPPED 1 reclaimed=0" -- bstop
+t gh-cli-cache 0 "WATCH END stopped" -- lastline "$SC/w.out"
 t gh-cli-cache-calls 0 "1" -- sh -c 'tr -d "\r" < "$0" | wc -l | tr -d " "' "$SC/calls.log"
 # ...and one per interval when it is short (0.5 s: 3 to 6 calls in about 2 s, never one per poll)
-scene gh-fast; lane 1 pr=7 pr-status=READY; lstate; gcase '{}'
-t gh-cli-fast 0 "WATCH END hours 0.0006" -- gw LIPOK_WATCH_GH_FAST_S=0.5 -- --every 0.2 --hours 0.0006
+scene gh-fast; lane 1 pr=7 pr-status=READY; lstate; gcase '{}'; GE=(FAKE_GH_CASE="$SC/case.json" FAKE_GH_LOG="$SC/calls.log")
+read -r XP XS < <(bw "$SC/w.out" "${GE[@]}" LIPOK_WATCH_GH_FAST_S=0.5 -- --every 0.2 --hours 0.0006); pause 2.2
+t gh-cli-fast-stop 0 "STOPPED 1 reclaimed=0" -- bstop
+t gh-cli-fast 0 "WATCH END stopped" -- lastline "$SC/w.out"
 N=$(gcalls | wc -l | tr -d ' ')
 if [ "$N" -ge 3 ] && [ "$N" -le 6 ]; then ok; else no gh-cli-fast-calls "$N calls"; fi
 # a merge of a READY PR, seen within the fast interval + one poll (+ start-up)
@@ -1096,6 +1174,14 @@ t gh-cli-fatal-count 0 "10" -- sh -c 'tr -d "\r" < "$0" | wc -l | tr -d " "' "$S
 # GitHub failing does not stop the local sources
 scene gh-local; lane 1 worker-dir=wk1 pr=7; lstate; lx transcript "$PJ/wk1" error s1 300 >/dev/null; gcase '{"mode": "fail"}'
 t gh-cli-local-goes-on 0 "WATCH 0 lane1:SESSION-ERROR s1@*" -- gw -- --once
+# --hours while a lane names a PR not booked (open work, though the lane is idle): the watch goes
+# on; once the Manager books it, nothing is open and the watch ends
+scene gh-hours; lane 1 chunk-status=DECISION pr=7; lstate; gcase '{}'; GE=(FAKE_GH_CASE="$SC/case.json" FAKE_GH_LOG="$SC/calls.log")
+read -r HP HS < <(bw "$SC/w.out" "${GE[@]}" -- --every 0.2 --hours 0.0003); pause 2.5
+t gh-hours-pr-goes-on 0 "yes" -- pp alive "$HP" "$HS"
+lane 1 chunk-status=DECISION pr=7 booked=7
+t gh-hours-booked 0 "yes" -- pp wait-gone "$HP" "$HS" 10
+t gh-hours-booked-line 0 "WATCH END hours 0.0003" -- lastline "$SC/w.out"
 t gh-docs 0 "OK" -- python -I -c 'import sys
 s = open(sys.argv[1], encoding="utf-8").read().split("\"\"\"")[1]
 for w in ("MERGED", "CLOSED", "NOT-FOUND", "CI-FAIL", "CI-GREEN", "CI-MISSING", "LIPOK_WATCH_GH_FAST_S",

@@ -18,6 +18,8 @@ record shapes watch-session.sh reads (type, isApiErrorMessage, message.content).
                                                     records, generated (never committed)
   local.py ledger <home> <job> <pid> <start> <output>   a hub ledger entry of a running job
   local.py lock <home> <res> <holder> <pid> <start>     a lock taken by lock run (holder, meta.json)
+  local.py ticket <home> <res> <holder> <pid> <start>   a lock run's ticket in the lock's queue
+                                                    (locks/.queue/<res>/<ns-time>-<pid>), waiting
   local.py space                                     this machine's pid space (the module's)
 """
 import datetime
@@ -146,6 +148,13 @@ def main(a):
             "holder": holder, "pid": int(pid), "pid_start": int(start), "pid_space": space(),
             "since": stamp()}), encoding="utf-8")
         (d / "holder").write_text(f"{holder} since {stamp()}\n", encoding="utf-8")
+    elif cmd == "ticket":
+        home, res, holder, pid, start = a[1:6]
+        d = pathlib.Path(home, "locks", ".queue", res)
+        d.mkdir(parents=True, exist_ok=True)
+        (d / f"{time.time_ns():020d}-{pid}").write_text(json.dumps({
+            "holder": holder, "pid": int(pid), "pid_start": int(start), "pid_space": space(),
+            "since": stamp(), "poll": 2}) + "\n", encoding="utf-8")
     elif cmd == "space":
         print(space())
     else:
