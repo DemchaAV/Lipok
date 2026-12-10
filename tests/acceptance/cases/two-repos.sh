@@ -81,6 +81,7 @@ eq b-marks "- [x] 1. Parser|- [~] 2. Exporter|- [ ] 3. Docs" "$(grep '^- \[' "$C
 
 # --- locks: one key in two repositories is two holders ------------------------------------------
 t lock-a 0 "" -- LP lock acquire db --holder t1/L1/K1/parser#1 --repo o/alpha
+t lock-held-here 0 "" -- test -d "$LIPOK_HOME/locks/db"   # lock-free below is about this folder
 t lock-b-refused 4 "" -- LP lock acquire db --holder t1/L1/K1/parser#1 --repo o/beta
 t lock-b-release-refused 4 "" -- LP lock release db --holder t1/L1/K1/parser#1 --repo o/beta
 t lock-show-a 0 "o/alpha:t1/L1/K1/parser#1" -- LP lock show db
@@ -104,9 +105,9 @@ t watch-left-b-is-b 0 "project=o/beta" -- LW list
 t watch-a-ended 0 "WATCH END stopped" -- sh -c 'wait_a() { i=0; while [ $i -lt 50 ]; do grep -q "WATCH END" "$0" && break; sleep 0.2; i=$((i+1)); done; cat "$0"; }; wait_a' "$CASE_DIR/watch-a.out"
 t watch-stop-b 0 "STOPPED 1 reclaimed=0" -- LW stop --repo o/beta --task t1 --grace 5
 t watch-none 0 "WATCHERS 0 live=0" -- LW list
-# each task's log holds its own watcher's records only
-eq watch-a-log "0" "$(H events "$TA/events.jsonl" session=m-beta)"
-eq watch-b-log "0" "$(H events "$TB/events.jsonl" session=m-alpha)"
+# each task's log holds its own session records only (the watcher writes none there)
+eq a-log-sessions "0" "$(H events "$TA/events.jsonl" session=m-beta)"
+eq b-log-sessions "0" "$(H events "$TB/events.jsonl" session=m-alpha)"
 
 # --- one hub: its sessions and status show both repositories ------------------------------------
 t hub-sessions 0 "SESSIONS shown=4 active=4" -- LP hub sessions
