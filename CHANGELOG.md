@@ -59,6 +59,11 @@ on its first touch. Design: [docs/architecture.md](docs/architecture.md); the lo
   `gh api graphql` call per read (every 60 s while one is READY, 300 s otherwise, with backoff and
   rate-limit waits): `MERGED`, `CLOSED`, `NOT-FOUND`, and `CI-FAIL`, `CI-GREEN`, `CI-MISSING` for a
   READY PR; `github:ERROR <reason>` while GitHub cannot be read, the lanes still watched.
+- Quiet when nothing is wrong: no quiet or stall report while the worker waits on its PR watch (the
+  lane-state's `watch`, for at most `wait-pr.sh`'s 12 hours), on a lock run of the lane still in a
+  lock's queue, or on a gate run that prints nothing while its `gate-run/<job>` lock run lives; no
+  `SESSION-*` event for a lane whose chunk is `DONE` or `DROPPED`; and `WATCH END hours` only when
+  no lane works and no PR waits to be booked (otherwise the clock starts again).
 - A durable cursor per Manager session and task: each batch is appended to the task log as
   `watch.notified` before it is printed, `--resume --ack <seq>` appends `watch.acked` and re-arms,
   a batch not acknowledged is printed again with the same seq, and a state is notified once while

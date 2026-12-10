@@ -26,8 +26,13 @@ cursor's carry). It also exits, with nothing to act on, as
 
   WATCH END stopped | WATCH END hours <H> | WATCH END once              exit 0
 
-(a stop request or a signal; `--hours` passed, default 12; `--once` after one poll). A second token
-that is not a number marks an end line, never a batch. An error is
+(a stop request or a signal; `--hours` passed, default 12, with no open work; `--once` after one
+poll). At the `--hours` limit a watch whose task still has open work - a lane that is not idle by
+the stall rule's idle test (below), or a PR a lane names that the Manager has not booked - starts
+its clock again and goes on (its record and counters are written as before), and asks again when
+the next `--hours` have passed: `WATCH END hours` comes only when nothing is open, so it never
+wakes a Manager whose lanes still work. A second token that is not a number marks an end line,
+never a batch. An error is
 
   ERROR <named reason>                                                   exit 2
 
@@ -122,6 +127,10 @@ Per lane, subject `lane<N>`, ref in brackets:
     SESSION-GONE [<stem> | <folder>]  the transcript read before vanished, the folder holds no
         other and no file of its name is in any project folder (one there, or a newer one in the
         folder, is followed), or the folder has held no transcript for 30 minutes.
+  None of the four while the lane's chunk-status is DONE or DROPPED: the chunk is over, and its
+  transcript record is dropped from the cursor, so a later chunk on the lane is watched afresh
+  (a transcript that vanished meanwhile is then not SESSION-GONE: the folder's newest is read, and
+  a worker that wrote nothing is SESSION-QUIET after the quiet window).
 - The stall rule, `lipok.py stall-check`'s (the lane-state is the file state.md's `lane-state`
   names): STALL-LOOP [<item key>] (the lane-state's attempt past
   max_attempts above loop-ack, or past its planned attempts plus max_attempts - 1), STALL-QUIET
@@ -130,12 +139,26 @@ Per lane, subject `lane<N>`, ref in brackets:
   the lane is idle: paused, chunk-status none, DONE, DROPPED, PLAN, DECISION, BLOCKED or PAUSED, or
   pr-status READY (a PR waiting on the merge).
 - Not quiet, not stalled: SESSION-QUIET (also nothing while the lane is idle) and STALL-QUIET are
-  not reported while a live process is the reason - an executor's transcript (subagents/) written
-  within the quiet window; while the lane-state names a gate run (gate-run), a
-  <chunk>/work/*/gate-*/gate.txt written within it; a lock
-  under <LIPOK_HOME>/locks held for `<repo>:<task>/L<N>/...` whose lock run or command is alive by
-  pid and start time (lipok_hub.why_lock); a hub ledger job whose pid is alive (lipok_hub.
-  ledger_view) and whose output lies in the lane's chunk folder.
+  not reported while a live reason holds - read from disk, nothing written:
+  an executor's transcript (subagents/) written within the quiet window;
+  the lane-state's `watch` naming a PR watch (the worker waits on its own wait-pr.sh, which writes
+  nothing until it exits) while the lane-state file is younger than wait-pr.sh's --hours default
+  (12 h; the worker writes that file every turn, so an older one names a watch that has ended -
+  so a worker that dies with a PR watch armed is reported as quiet up to 12 h late, unless
+  SESSION-GONE, SESSION-LIMIT or SESSION-ERROR tells first);
+  while the lane-state names a gate run (gate-run), a <chunk>/work/*/gate-*/gate.txt written
+  within the quiet window, or a lock or lock-queue ticket (below) of a holder
+  `<repo>:gate-run/<job>` - gate-run under the profile's gate_resources runs as such a lock run;
+  the holder does not name the lane, so any gate run of the repository counts, and only while the
+  lane-state says gate-run (without gate_resources a gate takes no lock: gate.txt alone tells);
+  a lock under <LIPOK_HOME>/locks held for `<repo>:<task>/L<N>/...` whose lock run or command is
+  alive by pid and start time (lipok_hub.why_lock); a ticket of such a holder in a lock queue
+  (<LIPOK_HOME>/locks/.queue/<res>/: a lock run waiting its turn) whose owner is alive by pid and
+  start time (lipok_hub.queue_tickets: liveness as lipok.py's live_tickets judges it; an owner
+  that cannot be proven alive does not count; nothing removed) - a wait
+  in a queue is live as long as its owner is, with no other bound; a hub
+  ledger job whose pid is alive (lipok_hub.ledger_view) and whose output lies in the lane's chunk
+  folder (a job still queued has no output in its record, so it is not tied to a lane).
 - Lines the Manager has not stamped: UNSEEN-READY, UNSEEN-DECISION, UNSEEN-BLOCKED [<item key>]
   (the item report's STATUS DECISION or BLOCKED with the lane-state's key - it wins over a
   REVIEWED lane-state, since the worker raises BLOCKED after READY; else the lane-state's
@@ -227,7 +250,10 @@ reported as before is not notified again. A source that cannot read what it watc
 (the watch ends with ERROR) rather than report nothing: nothing reported forgets what was
 notified, and the same state is notified again once it is read. One with a `name` (letters, digits, `_`, `-`) and `restore(state)` /
 `save() -> state` keeps a JSON state in the cursor: restore gets the saved state (or None) before
-the first poll, and save's result is written with each batch and each clean end.
+the first poll, and save's result is written with each batch and each clean end. One with
+`open_work() -> bool` is asked at the `--hours` limit whether the task still has open work (the
+local source: a lane not idle; the GitHub source: a PR a lane names that is not booked, closed
+ones included until the lane clears its `pr`); a source without it has none.
 
 Importing this module is safe on every OS and under `python -I`: it imports only the standard
 library modules every platform has. lipok_state.py and lipok_runner.py are loaded by absolute path
@@ -247,7 +273,7 @@ import time
 
 SCHEMA = 1
 DEFAULT_EVERY_S = 30.0      # seconds between polls
-DEFAULT_HOURS = 12.0        # the longest one watch runs before `WATCH END hours`
+DEFAULT_HOURS = 12.0        # with no open work, a watch ends this long after its (re)start
 RECORD_EVERY_S = 60.0       # the record is rewritten at most this often (a tick is not a write)
 STOP_GRACE_S = 10.0         # how long stop waits for a watcher to end itself before ending it
 KILL_WAIT_S = 5.0           # how long it waits for an ended process to be gone
@@ -1040,6 +1066,12 @@ def _end(cur, sources, line, held=None):
     return 0, line
 
 
+def _open_work(sources):
+    """True when a source says the task still has open work (its `open_work()`): a watch that
+    reached --hours then goes on."""
+    return any(getattr(s, "open_work", None) is not None and s.open_work() for s in sources)
+
+
 def _loop(w, rec, cur, sources, every, hours, once, record_every, coalesce=None):
     t0 = time.monotonic()
     next_poll, next_write = t0, t0 + record_every
@@ -1050,7 +1082,9 @@ def _loop(w, rec, cur, sources, every, hours, once, record_every, coalesce=None)
         if w.stop_requested():
             return _end(cur, sources, "WATCH END stopped", held)
         if now - t0 >= hours * 3600:
-            return _end(cur, sources, f"WATCH END hours {hours:g}", held)
+            if not _open_work(sources):
+                return _end(cur, sources, f"WATCH END hours {hours:g}", held)
+            t0 = now   # work is still open: the clock starts again, the watch goes on
         if now >= next_poll:
             rec["counters"]["polls"] += 1
             events, occurrences = [], [tuple(c) for c in cur.data["carry"]]
@@ -1110,6 +1144,8 @@ SEEN_SLACK_S = 120            # a stamp this much before the status change still
 COALESCE_S = 5.0              # events found within this long of the first go out as one batch
 TAIL_BYTES = 4 * 1024 * 1024  # watch-session.sh reads the last 4 MB of a transcript it has not read
 IDLE_STATUS = {"none", "DONE", "DROPPED", "PLAN", "DECISION", "BLOCKED", "PAUSED"}
+ENDED_STATUS = {"DONE", "DROPPED"}   # a chunk over: its worker's session is no longer watched
+PR_WATCH_S = 12 * 3600        # wait-pr.sh's --hours default: a `watch` older than this has ended
 UNSEEN_OF = {"REVIEWED": "READY", "DECISION": "DECISION", "BLOCKED": "BLOCKED"}
 USAGE_RE = re.compile(r"usage limit|hit your [\w-]+ limit|(session|weekly|daily|monthly|5-hour|opus|"
                       r"sonnet) limit|limit reached|limit will reset|resets? at")
@@ -1371,7 +1407,13 @@ class LocalSource:
         idle = stall[0] == "IDLE"
         if stall[0] == "LOOP":
             events.append((subject, "STALL-LOOP", stall[1]))
-        session = self._session(n, f, now, quiet_s)
+        if f.get("chunk-status", "none") in ENDED_STATUS:
+            # the chunk is over: no SESSION-* for it, and a later chunk on the lane starts afresh
+            self.state["transcripts"].pop(str(n), None)
+            self.state["missing"].pop(str(n), None)
+            session = None
+        else:
+            session = self._session(n, f, now, quiet_s)
         if session and session[0] != "SESSION-QUIET":
             events.append((subject,) + session)
         # A quiet session counted its executors' writes already; a quiet stall counts them here.
@@ -1380,7 +1422,7 @@ class LocalSource:
 
         def live():
             if not busy:
-                busy.append(self._busy(n, f, g, now, quiet_s))
+                busy.append(self._busy(n, f, g, ls_path, now, quiet_s))
             return busy[0]
         if quiet and not idle and not live():
             events.append((subject,) + session)
@@ -1389,13 +1431,26 @@ class LocalSource:
         events += [(subject,) + u for u in self._unseen(n, f, g, ls_path, now)]
         return events
 
+    @staticmethod
+    def _idle(f):
+        """The stall rule's idle lane: paused, a chunk-status in IDLE_STATUS, or a READY PR
+        waiting on the merge."""
+        return f.get("paused") == "yes" or f.get("chunk-status", "none") in IDLE_STATUS \
+            or f.get("pr-status") == "READY"
+
+    def open_work(self):
+        """True while a lane of the task is not idle (the stall rule's idle test): its worker
+        still has work, so the watch goes on past --hours."""
+        for n in self.lane_numbers():
+            f = self.fields.read(self.tdir / "lanes" / str(n) / "state.md")
+            if f is not None and not self._idle(f):
+                return True
+        return False
+
     # the stall rule: lipok.py stall_line(), the same order and words
     def _stall(self, f, g, ls_path, now, progress_s, maxa):
-        status = f.get("chunk-status", "none")
-        if f.get("paused") == "yes" or status in IDLE_STATUS:
-            return ("IDLE", None)
-        if f.get("pr-status") == "READY":
-            return ("IDLE", None)   # a READY PR waits on the merge
+        if self._idle(f):
+            return ("IDLE", None)   # waits on the user, the Manager or the merge, or is done
         if g is not None:
             a, key = g.get("attempt", "0"), g.get("key", "none")
             ack = 0
@@ -1563,12 +1618,21 @@ class LocalSource:
             return sub_t is not None and now - sub_t < quiet_s
         return False
 
-    def _busy(self, n, f, g, now, quiet_s):
+    def _busy(self, n, f, g, ls_path, now, quiet_s):
         """The first live reason other than an executor the lane is working though nothing it
-        writes moved, or "": its gate run writing output, a lock of the lane held by a live
-        process, a hub job of the lane running."""
+        writes moved, or "": its PR watch armed, its gate run writing output or holding (or
+        waiting for) its locks, a lock of the lane held or waited for by a live process, a hub
+        job of the lane running."""
         chunk = f.get("chunk", "none")
-        if not _none(chunk) and g is not None and not _none(g.get("gate-run")):
+        if g is not None and not _none(g.get("watch")):
+            # the worker waits on its own wait-pr.sh, which writes nothing until it exits; that
+            # watch ends within its --hours (12 by default), and the worker writes its lane-state
+            # every turn, so a lane-state older than that names a watch that has ended
+            t = self.fields.mtime(ls_path)
+            if t is not None and now - t < PR_WATCH_S:
+                return "watch"
+        gate = g is not None and not _none(g.get("gate-run"))
+        if not _none(chunk) and gate:
             # gate-run names the worker's background task; the run writes <work>/<slug>/gate-<pr>/
             # gate.txt under the chunk's folder (references/worker.md, "To READY")
             work = self.tdir / "chunks" / chunk / "work"
@@ -1589,21 +1653,31 @@ class LocalSource:
                             return "gate-run"
                     except OSError:
                         pass
-        if self._lock_live(n):
+        holders = [f"{self.repo}:{self.task}/L{n}/"]
+        if gate:
+            # gate-run under gate_resources runs as `lock run --holder gate-run/<job>`: a gate
+            # that prints nothing for a while is live while that lock run or its command is
+            # (any gate run of the repository: the holder does not name the lane)
+            holders.append(f"{self.repo}:gate-run/")
+        if self._lock_live(holders):
             return "lock"
         if not _none(chunk) and self._hub_live(chunk):
             return "hub"
         return ""
 
-    def _lock_live(self, n):
-        """A lock under <LIPOK_HOME>/locks whose holder is this lane's (`<repo>:<task>/L<n>/...`)
-        and whose lock run (or its command) is alive by pid and start time (lipok_hub.why_lock)."""
+    def _lock_live(self, holders):
+        """A lock under <LIPOK_HOME>/locks whose holder starts with one of `holders` and whose
+        lock run (or its command) is alive by pid and start time (lipok_hub.why_lock), or a
+        ticket of such a holder in a lock queue (locks/.queue/<res>/: a lock run waiting its
+        turn) whose owner is alive by pid and start time (lipok_hub.queue_tickets, liveness as
+        lipok.py's live_tickets judges it; nothing is removed)."""
         locks = self.home / "locks"
-        prefix = f"{self.repo}:{self.task}/L{n}/"
+        prefix = tuple(holders)
         try:
             names = [e.name for e in os.scandir(locks) if e.is_dir() and not e.name.startswith(".")]
         except (FileNotFoundError, NotADirectoryError):
             return False
+        hub = None
         for name in sorted(names):
             try:
                 holder = (locks / name / "holder").read_text(encoding="utf-8", errors="replace")
@@ -1611,7 +1685,7 @@ class LocalSource:
                 continue
             if not holder.strip().startswith(prefix):
                 continue
-            hub = _load("lipok_hub")
+            hub = hub or _load("lipok_hub")
             try:
                 rec, _queue = hub.why_lock(locks, name)
             except Exception:
@@ -1619,6 +1693,28 @@ class LocalSource:
             o = (rec or {}).get("owner") or {}
             if "alive" in (o.get("state"), o.get("child_state")):
                 return True
+        try:
+            queues = sorted(e.path for e in os.scandir(locks / ".queue") if e.is_dir())
+        except OSError:
+            queues = []
+        runner = space = None
+        for q in queues:
+            try:
+                if not os.listdir(q):   # lock run leaves an empty queue folder behind
+                    continue
+            except OSError:
+                continue
+            if hub is None:
+                hub = _load("lipok_hub")
+            if runner is None:
+                runner, space = self.runner or _runner(), hub.pid_space()
+            try:
+                tickets = hub.queue_tickets(pathlib.Path(q), lambda: runner, space, time.time())
+            except Exception:
+                continue   # gone or unreadable since the listing
+            for t in tickets:
+                if t.get("state") == "alive" and str(t.get("holder", "")).startswith(prefix):
+                    return True
         return False
 
     def _hub_live(self, chunk):
@@ -1819,6 +1915,10 @@ class GitHubSource:
         d["reads"] = {"wait_until": self.wait_until, "fails": self.fails, "hard": self.hard,
                       "first_fail": self.first_fail, "error": self.error}
         return d
+
+    def open_work(self):
+        """True while a lane names a PR the Manager has not booked (what the next read reads)."""
+        return bool(self.prs())
 
     # what to read
     def prs(self):
@@ -2099,7 +2199,8 @@ def _parser():
     w.add_argument("--lanes", type=_lanes, default=[], help="lane numbers, e.g. 1,2")
     w.add_argument("--adopt", action="store_true", help="take over a live watcher of this session and task")
     w.add_argument("--every", type=_at_least(MIN_EVERY_S), default=DEFAULT_EVERY_S, help="seconds between polls")
-    w.add_argument("--hours", type=_positive, default=DEFAULT_HOURS, help="the longest it runs")
+    w.add_argument("--hours", type=_positive, default=DEFAULT_HOURS, help="after this long a watch with no open work ends; with open work its clock "
+                   "starts again")
     w.add_argument("--record-every", type=_at_least(MIN_RECORD_EVERY_S), default=RECORD_EVERY_S,
                    help="seconds between record writes (at least this long apart)")
     w.add_argument("--once", action="store_true", help="poll once, then end")
