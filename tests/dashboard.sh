@@ -864,8 +864,8 @@ elif check == "agents":   # who works on each task: Manager -> workers -> execut
     put("t41", lanes={"1": {"worker": "local_w41"}},
         chunks={"K1": ({"key": "t41/L1/K1/r#1", "status": "WORKING", "attempt": "1", "turn": ts(900)}, {})})
     alive("local_w41", "t41", "1")
-    write(f"{home}/hub/queue/r-41.json", {"schema": 1, "job": "r-41", "repo": "b/oard", "job_name": "b/oard:t41/L1/K1/r#1",
-                                         "reservation": True, "class": "build-gate", "enqueued": ts(120), "reason": "waits"})
+    write(f"{home}/hub/queue/r-41.json", dict(ME, schema=1, job="r-41", repo="b/oard", job_name="b/oard:t41/L1/K1/r#1",
+                                              reservation=True, enqueued=ts(120), heartbeat=ts(10), reason="waits"))
     # an executor's open attempt: attempt 1 ran and blocked, attempt 2 started 2 h ago, blocked at
     # 1.5 h, answered 1 h ago (resumed, still open): 1.5 h of work; the chunk handed out 5 h ago
     k42 = "t42/L1/K1/build#2"
@@ -949,6 +949,29 @@ elif check == "agents":   # who works on each task: Manager -> workers -> execut
         chunks={"K1": ({"key": "t52/L1/K1/h#1", "status": "WORKING", "attempt": "1"},
                        {"h": report("t52/L1/K1/h#1", "REVIEWED")})})
     alive("local_w52", "t52", "1")
+    # a `hub run` waiting for admission whose output lies in the lane's chunk folder: resources, on
+    # the chip too; one whose owner is dead, one quiet past QUEUE_QUIET_S and not proven alive, one
+    # of a chunk the lane does not hold: none of them
+    def waiter(job, tid, chunk, **kv):
+        write(f"{home}/hub/queue/{job}.json", dict(dict(ME, schema=1, job=job, repo="b/oard", job_name="tests",
+                                                        enqueued=ts(120), heartbeat=ts(10), reason="waits for memory",
+                                                        output=f"{home}/projects/b-oard/tasks/{tid}/chunks/{chunk}/work/x/hub/tests.txt"), **kv))
+    for tid, kv in (("t53", {}), ("t54", {"pid_start": ME["pid_start"] + 1}),
+                    ("t55", {"pid_space": "elsewhere", "heartbeat": ts(400)}), ("t56", {"chunk": "K2"}),
+                    ("t59", {"heartbeat": ts(400)}), ("t60", {"pid_space": "elsewhere", "heartbeat": None}),
+                    ("t61", {"task": "t53"})):
+        put(tid, lanes={"1": {"worker": "local_w" + tid[1:]}},
+            chunks={"K1": ({"key": tid + "/L1/K1/u#1", "status": "WORKING", "attempt": "1", "turn": ts(900)}, {})})
+        alive("local_w" + tid[1:], tid, "1")
+        waiter("h-" + tid, kv.pop("task", tid), kv.pop("chunk", "K1"), **kv)
+    # a plan sent, no GO yet: waits for the Manager, since its PLAN line (its progress-line); a
+    # progress-line older than the chunk's hand-out is not the PLAN line
+    put("t57", events=[{"event": "chunk.handed_out", "chunk": "K1", "lane": "1", "ts": ts(2 * H)}],
+        lanes={"1": {"worker": "local_w57", "chunk-status": "PLAN", "progress-line": ts(H)}})
+    alive("local_w57", "t57", "1")
+    put("t58", events=[{"event": "chunk.handed_out", "chunk": "K1", "lane": "1", "ts": ts(2 * H)}],
+        lanes={"1": {"worker": "local_w58", "chunk-status": "PLAN", "progress-line": ts(3 * H)}})
+    alive("local_w58", "t58", "1")
     rec = m.build(home, NOW)
     tasks = {t["id"]: t for p in rec["projects"] for t in p["tasks"]}
     def nodes(t):
@@ -1036,6 +1059,26 @@ elif check == "agents":   # who works on each task: Manager -> workers -> execut
     assert (w("t49", "2")["state"], w("t49", "2")["waiting"], w("t49", "2")["executors"][0]["state"]) == (
         "working", "none", "working"), w("t49", "2")
     assert not [n for n in rec["notes"] if "agents cannot be told" in n], rec["notes"]
+    # the hub queue: its waiter of the lane's chunk makes the worker, its executor and the chip wait for resources
+    assert (w("t53")["state"], w("t53")["waiting"], w("t53")["why"]) == (
+        "waiting", "resources", "a hub queue entry h-t53 (tests) writes to chunk K1"), w("t53")
+    e = w("t53")["executors"][0]
+    assert (e["state"], e["waiting"]) == ("waiting", "resources"), e
+    c = tasks["t53"]["chips"][0]
+    assert (c["state"], c["stage"], c["why"]) == ("Waiting for resources", "item u, attempt 1, queued in the hub (tests)",
+                                                  "a hub queue entry h-t53 (tests) writes to chunk K1"), c
+    assert tasks["t53"]["state"] == "Waiting for resources", tasks["t53"]["state"]
+    assert tasks["t41"]["chips"][0]["state"] == "Waiting for resources", tasks["t41"]["chips"][0]
+    # an owner proven alive counts however old its heartbeat
+    assert (w("t59")["waiting"], tasks["t59"]["chips"][0]["state"]) == ("resources", "Waiting for resources"), w("t59")
+    # dead, quiet and not proven alive, another chunk, no heartbeat and not proven alive, another task's chunk
+    for tid in ("t54", "t55", "t56", "t60", "t61"):
+        assert (w(tid)["state"], w(tid)["waiting"], tasks[tid]["chips"][0]["state"]) == ("working", "none", "Running"), (tid, w(tid))
+    # the Manager's GO: waiting manager, since the PLAN line; the chip stays Running
+    assert (w("t57")["state"], w("t57")["waiting"], w("t57")["why"], w("t57")["since"], w("t57")["duration_s"]) == (
+        "waiting", "manager", "chunk-status PLAN: the plan waits for the Manager's GO", ts(H), H), w("t57")
+    assert (tasks["t57"]["chips"][0]["state"], tasks["t57"]["chips"][0]["stage"]) == ("Running", "plan sent, waits for GO")
+    assert (w("t58")["waiting"], w("t58")["since"], w("t58")["duration_s"]) == ("manager", None, None), w("t58")
     assert (w("t50", "x")["state"], w("t50", "x")["waiting"]) == ("no data", "none"), w("t50", "x")
     e = w("t51")["executors"][0]
     assert (e["state"], e["waiting"], e["why"]) == ("ended", "none", "its chunk's lane-state.md says MERGED"), e
@@ -1083,6 +1126,25 @@ elif check == "agents":   # who works on each task: Manager -> workers -> execut
     assert t9["t9"]["agents"]["workers"] == [] and t9["t9"]["agents"]["watchers_why"] == "cannot be told (KeyError)"
     assert t9["t42"]["agents"]["workers"] and "b-oard t9: its agents cannot be told: KeyError: 'x'" in r["notes"], r["notes"]
     assert "agent_src" not in t9["t9"]
+    # a waiter kept by its heartbeat alone (its owner not provable): the page wakes when the hub
+    # would stop keeping it, and then the lane no longer waits
+    one = os.path.join(ROOT, "agents-wake")
+    shutil.rmtree(one, ignore_errors=True)
+    home = one
+    put("t1", lanes={"1": {"worker": "local_w1"}})
+    alive("local_w1", "t1", "1", seen=10)
+    waiter("h-1", "t1", "K1", pid_space="elsewhere", heartbeat=ts(100))
+    r = m.build(one, NOW)
+    lane1 = r["projects"][0]["tasks"][0]["agents"]["workers"][0]
+    assert (lane1["waiting"], r["wake"]) == ("resources", NOW - 100 + m.QUEUE_QUIET_S + 1), (lane1, r["wake"])
+    lane1 = m.build(one, NOW + 200)["projects"][0]["tasks"][0]["agents"]["workers"][0]
+    assert lane1["waiting"] == "resources", lane1   # quiet only past QUEUE_QUIET_S
+    lane1 = m.build(one, NOW + 201)["projects"][0]["tasks"][0]["agents"]["workers"][0]
+    assert lane1["waiting"] == "none", lane1
+    # PLAN after a hub waiter: resources, as on the chip (lane_view's order)
+    put("t1", lanes={"1": {"worker": "local_w1", "chunk-status": "PLAN"}})
+    r = m.build(one, NOW)["projects"][0]["tasks"][0]
+    assert (r["agents"]["workers"][0]["waiting"], r["chips"][0]["state"]) == ("resources", "Waiting for resources"), r["chips"]
 
 elif check == "summary":
     # running: t5, t7, t8, t9, t18, t23, t25, t28 (t4's PR waits on the merge: waiting_review);

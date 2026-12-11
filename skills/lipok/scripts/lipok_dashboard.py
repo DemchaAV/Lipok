@@ -57,7 +57,10 @@ records count as not judged.)
             no lane holding a chunk is Ready to close (a closed task's lanes are never Stalled).
             Stale only from a session file (lipok_state.session_state); a live lock run or
             lock-queue ticket of the lane (<LIPOK_HOME>/locks, judged by its process identity)
-            makes it Running or Waiting for resources; what the files cannot tell is Unknown
+            makes it Running or Waiting for resources, and so does a hub queue entry of the lane
+            (hub_queue_model: a `hub run` waiting for admission whose output lies in the lane's
+            chunk folder, or an entry whose job_name is a key of the lane; only while the hub
+            still keeps it, lipok_hub.waiter_kept's rule); what the files cannot tell is Unknown
   plan      the items as a tree of <details> (an item with open sub-items opens by itself), each
             with its sub-items' progress (merged of the live ones below it), PR, sha, last gate
             run and pr.verified, and its own events (item.*, pr.*, gate.* naming it, newest
@@ -99,9 +102,10 @@ records count as not judged.)
                         it), the first that holds (lane_waiting, lane_view's order): decision or
                         blocked (chunk-status, its chunk's lane-state.md, the current report),
                         review (pr-status READY), stalled (stall), resources (a live lock-queue
-                        ticket of the lane, or a hub queue entry - ledger_view's, liveness not
-                        judged - whose job_name is a key of the lane, <tid>/L<n>/..., alone or after
-                        <owner/repo>:, queue_hits), none while a live lock run of the lane holds a
+                        ticket of the lane, or a hub queue entry of the lane, as on the chip:
+                        hub_queue_model, queue_hits), manager (chunk-status PLAN: the plan waits
+                        for the Manager's GO; the chip keeps its session's state there, stage
+                        "plan sent, waits for GO"), none while a live lock run of the lane holds a
                         lock (lane_view's Running), ci (its chunk's lane-state.md names a PR
                         watch), else none. An executor: DECISION or BLOCKED of its own status (as
                         for its state), its own lock-queue ticket, its lane's wait, review for a
@@ -115,7 +119,9 @@ records count as not judged.)
                         FUTURE_S ahead of the clock): the Manager since task.json created; a worker since its wait
                         for the merge, a decision or a block began (wait-since, by lipok.py's
                         wait-kind: merge, or decision for both; None without wait-since or while a
-                        wait of another kind is open, as a block after READY), else its chunk's last
+                        wait of another kind is open, as a block after READY), for the Manager's
+                        GO since its progress-line (the PLAN line's stamp; None when older than
+                        the chunk's last chunk.handed_out or not a time), else its chunk's last
                         chunk.handed_out; an executor since its attempt's start, its duration the
                         attempt's working seconds (durations_model: the attempt's row and its
                         resumed rows, open ones to now)
@@ -1226,7 +1232,7 @@ def pr_url(repo, pr):
     return f"https://github.com/{repo}/pull/{pr}" if repo and pr else None
 
 
-def lane_view(ln, c, report, session, locks, repo, stalled=None):
+def lane_view(ln, c, report, session, locks, repo, stalled=None, hits=()):
     """One lane's chip: {lane, chunk, key, pr, pr_url, held, stage, state, why}. The state, the
     first rule that holds:
       Idle                   it holds no chunk (chunk-status none, DONE, DROPPED), or is paused
@@ -1235,7 +1241,8 @@ def lane_view(ln, c, report, session, locks, repo, stalled=None):
       Waiting for review     pr-status READY: its PR waits on the merge
       Stalled                `stalled`, the reason stall gives for this lane (lipok.py
                              stall-check's rule), is not None
-      Waiting for resources  a live lock-queue ticket of this lane (locks_model)
+      Waiting for resources  a live lock-queue ticket of this lane (locks_model), or a hub
+                             queue entry of it that the hub still keeps (`hits`, queue_hits)
       Stale                  its worker's session file says ended, or stale past the threshold
                              (lipok_state.session_state), and no live lock run of this lane
       Running                a live lock run of this lane holds a lock
@@ -1290,6 +1297,9 @@ def lane_view(ln, c, report, session, locks, repo, stalled=None):
     if wait:
         return done("Waiting for resources", f"{stage}, waits for the lock {wait['res']}",
                     f"a live lock-queue ticket of {wait['key']}")
+    if hits:
+        return done("Waiting for resources", f"{stage}, queued in the hub ({hits[0]['job_name'] or hits[0]['job']})",
+                    queue_why(hits[0]))
     w = ln.get("worker")
     if session is not None and session["state"] in ("ended", "stale") and hold is None:
         return done("Stale", stage, f"worker {w}'s session file says {session['state']}")
@@ -1386,7 +1396,7 @@ def session_views(t, every):
             for s in every}
 
 
-def board_task(st, t, every, locks, watchers, watchers_why, now):
+def board_task(st, t, every, locks, watchers, watchers_why, now, queue=()):
     """The task's board fields: chips (lane_view per lane, each given its stall reason), state
     (Ready to close instead of Idle when every live leaf is merged), state_group (STATE_GROUP)
     and why, now (the "Now:" text),
@@ -1406,7 +1416,8 @@ def board_task(st, t, every, locks, watchers, watchers_why, now):
         chips.append(lane_view(ln, c, reports.get(key) if key else None,
                                by_id.get(w) if w not in NONE else None,
                                [x for x in mine if x["lane"] == ln["lane"]], repo,
-                               None if t["status"] == "closed" else stall(st, ln, c, now, t["rule"])))
+                               None if t["status"] == "closed" else stall(st, ln, c, now, t["rule"]),
+                               queue_hits(queue, t, ln)))
     items = [i for i in (t["plan"] or {}).get("items", []) if isinstance(i, dict)]
     nodes = tree_model(t, items, repo)
     progress = progress_model(t, nodes)
@@ -1496,7 +1507,7 @@ def board_task(st, t, every, locks, watchers, watchers_why, now):
 
 # An agent's state (agents_model), and what it waits for.
 AGENT_STATES = ("working", "waiting", "idle", "paused", "lost", "ended", "no data")
-WAIT_KINDS = ("ci", "resources", "review", "blocked", "decision", "stalled", "none")
+WAIT_KINDS = ("ci", "resources", "review", "manager", "blocked", "decision", "stalled", "none")
 # An executor's state from its report's STATUS (else its chunk's lane-state.md status)
 REPORT_STATE = {"WORKING": "working", "DECISION": "waiting", "BLOCKED": "waiting", "REVIEWED": "waiting",
                 "PAUSED": "paused", "MERGED": "ended", "CLOSED": "ended", "DROPPED": "ended"}
@@ -1528,24 +1539,94 @@ def by_session(s, sid):
     return "no data", f"its session file says {s['state']}"
 
 
-def queue_hits(queue, t, lane):
-    """The hub queue entries (ledger_view's) whose job_name (a reservation's holder) is a key of
-    lane `lane` of task t: <tid>/L<n>/..., alone (the entry's repo the task's) or after
-    <owner/repo>:. Their liveness is not judged (ledger_view does not)."""
+QUEUE_QUIET_S = 300     # lipok_hub.QUEUE_QUIET_S, used when lipok_hub.py cannot be loaded
+
+
+def hub_queue_model(st, home, hub, alive, now, notes):
+    """The hub queue's waiters that name a lane, read from <home>/hub/queue/*.json (the files
+    ledger_view reads; read only, nothing dropped): an entry whose `output` lies in a chunk folder
+    <home>/projects/<folder>/tasks/<tid>/chunks/<K>/ (an executor's `hub run --out <work>/...`,
+    tied as lipok_watch ties it, both paths resolved, case folded on Windows), or whose job_name is
+    a key of a lane, <tid>/L<n>/... after <owner/repo>: or alone with the entry's repo (a
+    reservation's holder). Only the entries the hub still keeps, by lipok_hub.waiter_kept's rule:
+    its owner (pid, pid_start, pid_space) not proven dead (alive, prober's; without it, unknown),
+    and proven alive or its heartbeat within QUEUE_QUIET_S. Each {job, job_name, folder, task,
+    chunk (None for a job_name tie), lane (None for an output tie), until (its heartbeat plus
+    QUEUE_QUIET_S, epoch seconds: when the page judges it again, a waiter not proven alive then
+    dropped; None without a heartbeat that is a time)}."""
     out = []
-    for q in queue:
-        m = QUEUE_KEY_RE.fullmatch(q.get("job_name").strip()) if isinstance(q.get("job_name"), str) else None
-        repo = (m and m[1]) or (q.get("repo") if isinstance(q.get("repo"), str) else "")
-        if m and repo.replace("/", "-") == t["folder"] and m[2] == t["id"] and str(int(m[3])) == lane:
-            out.append(q)
+    folder = home / "hub" / "queue"
+    if not folder.is_dir():
+        return out
+    quiet_s = getattr(hub, "QUEUE_QUIET_S", QUEUE_QUIET_S)
+    if type(quiet_s) not in (int, float) or quiet_s <= 0:
+        quiet_s = QUEUE_QUIET_S
+    try:
+        root = fold((home / "projects").resolve().as_posix().rstrip("/") + "/")
+    except (OSError, ValueError, RuntimeError):
+        return out
+    for n in listdir(folder, notes)[:ROWS]:
+        if not n.endswith(".json"):
+            continue
+        q, _ = read_json(folder / n)
+        if q is None:
+            continue
+        tie = None
+        if isinstance(q.get("output"), str) and q["output"]:
+            try:
+                o = fold(pathlib.Path(q["output"]).resolve().as_posix())
+            except (OSError, ValueError, RuntimeError):
+                o = ""
+            parts = o[len(root):].split("/") if o.startswith(root) else []
+            if len(parts) >= 6 and parts[1] == "tasks" and parts[3] == "chunks" and all(parts[:6]):
+                tie = {"folder": parts[0], "task": parts[2], "chunk": parts[4], "lane": None}
+        if tie is None and isinstance(q.get("job_name"), str):
+            m = QUEUE_KEY_RE.fullmatch(q["job_name"].strip())
+            repo = (m and m[1]) or (q.get("repo") if isinstance(q.get("repo"), str) else "")
+            if m and REPO_RE.fullmatch(repo or ""):
+                tie = {"folder": fold(repo.replace("/", "-")), "task": m[2], "chunk": None, "lane": str(int(m[3]))}
+        if tie is None:
+            continue
+        state = "unknown" if alive is None else alive({"pid": q.get("pid"), "pid_start": q.get("pid_start"),
+                                                         "pid_space": q.get("pid_space")})
+        beat = parse_ts(st, q["heartbeat"]) if isinstance(q.get("heartbeat"), str) else None
+        quiet = not isinstance(q.get("heartbeat"), str) or (beat is not None and now - beat > quiet_s)
+        if state == "dead" or (state != "alive" and quiet):
+            continue
+        until = None if beat is None else beat + quiet_s
+        out.append(dict(tie, job=text(q.get("job")) or n[:-5], job_name=text(q.get("job_name")), until=until))
     return out
+
+
+def fold(v):
+    """A path or a folder name as the file system compares it: case folded on Windows."""
+    return v.lower() if os.name == "nt" else v
+
+
+def queue_hits(queue, t, ln):
+    """The hub queue's waiters (hub_queue_model) of lane `ln` of task t: tied to its key, or to
+    the chunk it holds (names compared as the file system does: fold; a chunk tie carries the
+    chunk as the lane names it)."""
+    chunk = ln.get("chunk") if ln.get("chunk") not in NONE else None
+    return [dict(q, chunk=chunk) if q["chunk"] is not None else q for q in queue
+            if q["folder"] == fold(t["folder"]) and q["task"] == fold(t["id"])
+            and (q["lane"] == ln["lane"] or (q["chunk"] is not None and chunk is not None and q["chunk"] == fold(chunk)))]
+
+
+def queue_why(q):
+    """Why a lane waits on hub queue entry q, in words."""
+    if q["chunk"] is not None:
+        return f"a hub queue entry {q['job']} ({q['job_name'] or q['job']}) writes to chunk {q['chunk']}"
+    return f"a hub queue entry {q['job']} names {q['job_name']}"
 
 
 def lane_waiting(ln, c, report, locks, hits, stalled):
     """(kind, why) of what a lane that holds a chunk waits for (WAIT_KINDS), the first that holds,
     in lane_view's order: decision or blocked (its chunk-status, its chunk's lane-state.md, the
     current report); review (pr-status READY); stalled (stall's reason); resources (a live
-    lock-queue ticket of the lane, or a hub queue entry naming its key: queue_hits); none while a
+    lock-queue ticket of the lane, or a hub queue entry of the lane: queue_hits); manager
+    (chunk-status PLAN: its plan waits for the Manager's GO, where the chip keeps its
+    session's state with stage "plan sent, waits for GO"); none while a
     live lock run of the lane holds a lock (lane_view's Running); ci (its chunk's lane-state.md
     names a PR watch); else none. Read from the files apart from the worker's session, so a lost
     worker still shows what its lane waits for."""
@@ -1561,7 +1642,9 @@ def lane_waiting(ln, c, report, locks, hits, stalled):
     if wait:
         return "resources", f"a live lock-queue ticket of {wait['key']} for {wait['res']}"
     if hits:
-        return "resources", f"a hub queue entry {text(hits[0].get('job'))} names {text(hits[0].get('job_name'))}"
+        return "resources", queue_why(hits[0])
+    if ln.get("chunk-status") == "PLAN":   # lane_view: Running or by its session, stage "plan sent, waits for GO"
+        return "manager", "chunk-status PLAN: the plan waits for the Manager's GO"
     if any(x["kind"] == "holds" for x in locks):   # lane_view: a live lock run is Running, before a PR watch
         return "none", None
     if c and c.get("watch") not in NONE:
@@ -1676,7 +1759,7 @@ def agents_model(st, t, every, locks, queue, watchers, watchers_why, now):
         report = reports.get(key) if key else None
         locks_ = [x for x in mine if x["lane"] == ln["lane"]]
         stalled = None if closed else stall(st, ln, c, now, t["rule"])
-        wait = lane_waiting(ln, c, report, locks_, queue_hits(queue, t, ln["lane"]), stalled) if held else ("none", None)
+        wait = lane_waiting(ln, c, report, locks_, queue_hits(queue, t, ln), stalled) if held else ("none", None)
         waits[ln["lane"]] = wait
         w = ln.get("worker") if ln.get("worker") not in NONE else None
         s = views.get(w) if w else None
@@ -1700,11 +1783,16 @@ def agents_model(st, t, every, locks, queue, watchers, watchers_why, now):
             elif state == "no data":
                 why += ("; nothing on the lane records activity" if act[0] is None else
                         f"; the lane's last stamp is {act[0]}, which does not say it works")
-        # since: its wait for the merge or a decision (wait-since), else its chunk's hand-out
+        # since: its wait for the merge or a decision (wait-since), for the Manager's GO (its
+        # progress-line: the PLAN line's stamp), else its chunk's hand-out
         ws = ln.get("wait-since") if ln.get("wait-since") not in NONE else None
         kind = {"review": "merge", "decision": "decision", "blocked": "decision"}.get(wait[0])   # lipok.py's wait-kind
         if not held:
             begun = None
+        elif wait[0] == "manager":   # a progress-line older than the chunk's hand-out is not its PLAN line
+            pl, ho = ln.get("progress-line"), src["handed"].get(ln.get("chunk"))
+            x, h = parse_ts(st, pl), parse_ts(st, ho)
+            begun = pl if x is not None and (h is None or x >= h) else None
         elif kind:   # no wait-since, or one of another kind open (a block after READY keeps merge): not told
             begun = ws if ws and ln.get("wait-kind") in (kind, None) else None
         else:
@@ -1915,8 +2003,8 @@ def build(home, now, repo=None, task=None, hub=None, cache=None):
     summary, build_s, machine, watchers_model, projects [{folder, tasks}]}, each task with its
     board fields (board_task) and its agents (agents_model). Reads only; with `cache` (the server's Cache) the task logs, plans, replays and
     session files come from it. Deterministic: the same files and `now` give the same record
-    (build_s, the time the build took, and the liveness of the processes the lock and watcher
-    records name aside)."""
+    (build_s, the time the build took, and the liveness of the processes the lock, watcher and
+    hub queue records name aside)."""
     began = time.perf_counter()
     home = pathlib.Path(home)
     notes = []
@@ -1933,11 +2021,17 @@ def build(home, now, repo=None, task=None, hub=None, cache=None):
         stale_min = STALE_MIN
     sessions, skipped = sessions_model(st, home, now, stale_min, notes)
     every = list(sessions)
+    alive = prober(hub)
     try:
-        locks = locks_model(home, prober(hub), notes)
+        locks = locks_model(home, alive, notes)
     except Exception as e:   # a record of a shape no check foresaw: no lock is counted
         notes.append(f"the lock records cannot be read: {type(e).__name__}: {e}")
         locks = []
+    try:   # the hub queue's waiters that name a lane: the chips and the agents read them
+        queue = hub_queue_model(st, home, hub, alive, now, notes)
+    except Exception as e:   # a record of a shape no check foresaw: no waiter is counted
+        notes.append(f"the hub queue cannot be read: {type(e).__name__}: {e}")
+        queue = []
     watchers, watchers_why = watchers_model(home, notes)
     if repo is not None:
         sessions = [s for s in sessions if s["project"] == repo]
@@ -1960,7 +2054,7 @@ def build(home, now, repo=None, task=None, hub=None, cache=None):
     for p in projects:
         for t in p["tasks"]:
             try:
-                board_task(st, t, every, locks, watchers, watchers_why, now)
+                board_task(st, t, every, locks, watchers, watchers_why, now, queue)
             except Exception as e:   # a file of a shape no check foresaw: this task's board only
                 notes.append(f"{p['folder']} {t['id']}: its state cannot be told: {type(e).__name__}: {e}")
                 t.update(chips=[], state="Unknown", state_group=STATE_GROUP["Unknown"],
@@ -1999,6 +2093,7 @@ def build(home, now, repo=None, task=None, hub=None, cache=None):
     # stalled, a task with entries turning quiet for longer than NEEDS_STALE_H (a second past it)
     turns = [now + stale_min * 60 - s["age"] for s in sessions if s["view"] == "active" and s["age"] is not None]
     turns += [now + NEEDS_STALE_H * 3600 - age + 1 for _, age in quiet.values() if age is not None]
+    turns += [q["until"] + 1 for q in queue if q["until"] is not None]   # a waiter judged again
     for p in projects:
         for t in p["tasks"]:
             for ln in t["lanes"]:
@@ -2018,9 +2113,7 @@ def build(home, now, repo=None, task=None, hub=None, cache=None):
     except Exception as e:   # a record of a shape no check foresaw: this panel only
         notes.append(f"the watcher records cannot be shown: {type(e).__name__}: {e}")
         machine["watchers"] = {"rows": None, "why": f"cannot be read ({type(e).__name__})"}
-    # who works on each task (agents_model): after the board (its chips) and the machine (the hub
-    # queue a lane may wait in)
-    queue = [q for q in ((machine.get("view") or {}).get("queue") or []) if isinstance(q, dict)]
+    # who works on each task (agents_model): after the board (its chips)
     for t in tasks:
         try:
             agents_model(st, t, every, locks, queue, watchers, watchers_why, now)
