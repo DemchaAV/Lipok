@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.2.0 — in progress
+## 1.2.0 — 2026-12-11
 
 An execution state for every task, a dashboard that reads it, and one watcher per task in place of
 the Manager's per-lane watches. The commands that change a task now also record it in an
