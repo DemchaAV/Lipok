@@ -772,6 +772,18 @@ elif check == "series":   # <home>: read_series over 7 days x 288 samples
     s = m.read_series(home / "order", d1, ["cpu.percent"], 100000, now=times[-1])
     assert s["samples"] == 3001 and s["skipped"] == 4, (s["samples"], s["skipped"])
     assert m._line_t(b"[" * 200000) is None and m._line_t(b"{}") is None   # a probe never raises either
+    # a number past a float's range is not a value; a repeated field is read once
+    big = '{"schema": 1, "t": "2026-12-11T00:00:10Z", "cpu": {"percent": 1' + "0" * 400 + '}}'
+    day_file("big", "2026-12-11.jsonl", [m._epoch("2026-12-11T00:00:00Z")], [big])
+    s = m.read_series(home / "big", "2026-12-11T00:00:00Z", ["cpu.percent", "cpu.percent"], 10, now=m._epoch("2026-12-11T00:00:20Z"))
+    assert s["values"] == {"cpu.percent": [1, None]} and len(s["t"]) == 2 and s["samples"] == 2, s
+    for since_bad, now_bad in ((10 ** 400, None), (float("-inf"), None), (float("inf"), None), (0, 10 ** 400), (0, float("-inf"))):
+        try:
+            m.read_series(home / "big", since_bad, ["cpu.percent"], 10, now=now_bad)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("accepted %r %r" % (since_bad, now_bad))
 elif check == "append-writer":   # <file> <tag> <n>: one of the concurrent writers below
     import json
     for i in range(int(expected[2])):

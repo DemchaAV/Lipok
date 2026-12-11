@@ -578,7 +578,9 @@ JSON-serialisable dict:
   `SERIES_PROBE` (4 KiB) at a time on an unbuffered file, until the start is within
   `SERIES_BLOCK` (16 KiB). So the bytes read are the window's own lines plus the slack's, at most
   one block, one line and two probes per halving, however long the history is. Lines are parsed
-  one by one and only the asked fields are kept, so memory grows with samples × fields. A line whose `t` cannot be read counts as
+  one by one and only the asked fields are kept, so memory grows with samples × fields. A clock
+  stepped back by more than the slack inside the oldest file can hide lines stamped before the
+  step. `skipped` counts damaged lines among those read, the slack and the last block included. A line whose `t` cannot be read counts as
   inside the window, so damage costs bytes read but never drops a sample. `tests/hub.sh` checks
   this on 7 days × 288 samples, counting every byte through a wrapped `open`.
 - **Thinning.** With more samples than `points`, the span from the first to the last sample is

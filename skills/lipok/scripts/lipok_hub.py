@@ -1609,7 +1609,10 @@ def _series_value(rec, path):
         v = v[part]
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
-    return v if math.isfinite(v) else None
+    try:
+        return v if math.isfinite(v) else None
+    except OverflowError:   # an int past a float's range: not a measurement
+        return None
 
 
 def read_series(home, since, fields, points, agg="max", now=None):
@@ -1631,7 +1634,10 @@ def read_series(home, since, fields, points, agg="max", now=None):
     slack's lines and a few probe reads, whatever the length of history. Lines are read one by
     one and only the asked fields are kept, so memory grows with samples x fields, not bytes. A
     line that is not a JSON object, has another schema or no readable t is skipped and counted;
-    a file that cannot be read is a note. Points are in time order (sorted by t).
+    a file that cannot be read is a note; `skipped` counts the lines read, so a damaged line in
+    the slack or the bisection's last block counts too. Points are in time order (sorted by t).
+    A clock stepped back by more than the slack inside the oldest file can hide the lines stamped
+    before the step from the bisection.
 
     Thinning: with more samples than `points`, the span from the first to the last sample is cut
     into `points` equal buckets; each non-empty bucket is one point at its last sample's t, each
@@ -1650,7 +1656,7 @@ def read_series(home, since, fields, points, agg="max", now=None):
     if isinstance(since, bool):
         raise ValueError(f"since must be epoch seconds or an ISO UTC time, not {since!r}")
     if isinstance(since, (int, float)):
-        since_s = float(since)
+        since_s = float(since) if -1e15 < since < 1e15 else None   # inf and past a float: refused
     elif isinstance(since, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z?", since):
         since_s = _epoch(since)
     else:
@@ -1662,9 +1668,9 @@ def read_series(home, since, fields, points, agg="max", now=None):
         first = datetime.fromtimestamp(aim, timezone.utc).date() if aim > 0 else None
     except (TypeError, OverflowError, OSError, ValueError):   # None, NaN, out of range
         raise ValueError(f"since must be epoch seconds or an ISO UTC time, not {since!r}") from None
-    try:
-        fields = [] if isinstance(fields, str) else list(fields)
-    except TypeError:
+    try:   # read once, a repeated path once: every values list stays aligned with t
+        fields = [] if isinstance(fields, str) else list(dict.fromkeys(fields))
+    except TypeError:   # not iterable, or a path that is not hashable
         fields = []
     if not fields or not all(isinstance(x, str) and x for x in fields):
         raise ValueError("fields must be a non-empty list of dotted paths")
@@ -1673,7 +1679,7 @@ def read_series(home, since, fields, points, agg="max", now=None):
     if agg not in SERIES_AGG:
         raise ValueError(f"agg must be one of {', '.join(SERIES_AGG)}, not {agg!r}")
     now = time.time() if now is None else now
-    if isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(now):
+    if isinstance(now, bool) or not isinstance(now, (int, float)) or not -1e15 < now < 1e15:
         raise ValueError(f"now must be epoch seconds, not {now!r}")
     folder = pathlib.Path(home) / "hub" / "samples"
     notes, skipped, rows = [], 0, []   # rows: (t, [the fields' values])
