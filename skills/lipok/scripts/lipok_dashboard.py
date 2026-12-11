@@ -2950,8 +2950,7 @@ CSS = """
 @media (prefers-color-scheme: light){.app{--bg:#f7f7f8;--panel:#ffffff;--side:#fbfbfc;--ink:#18181b;
 --muted:#6b6b75;--line:#e4e4e7;--run:#1a7f37;--run-bg:#dcf5e3;--warn:#9a6700;--warn-bg:#fff1cc;
 --stop:#cf222e;--stop-bg:#ffebe9;--idle:#57606a;--idle-bg:#eceef1;--bar:#e4e4e7;--accent:#3b6fd8;
---hot:#bf8700;--link:#1f5fbf;--head:#f4f4f5;--hl:#fff4c2;--hover:#f0f0f2;--sel:#e9e9ee;color-scheme:light}
-body{background:#f7f7f8}}
+--hot:#bf8700;--link:#1f5fbf;--head:#f4f4f5;--hl:#fff4c2;--hover:#f0f0f2;--sel:#e9e9ee;color-scheme:light}}
 #th-dark:checked~.app{--bg:#0a0a0b;--panel:#111114;--side:#0c0c0e;--ink:#ededef;--muted:#8f8f99;
 --line:#232329;--run:#3fb950;--run-bg:#0f2a17;--warn:#e3b341;--warn-bg:#3b2a0d;--stop:#f85149;
 --stop-bg:#3d1716;--idle:#a1a1aa;--idle-bg:#1c1c21;--bar:#232329;--accent:#5b8def;--hot:#d29922;
@@ -2963,6 +2962,7 @@ body{background:#f7f7f8}}
 *{box-sizing:border-box}
 body{margin:0;background:#0a0a0b;font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,
 "Helvetica Neue",Arial,sans-serif}
+@media (prefers-color-scheme: light){body{background:#f7f7f8}}
 body:has(#th-dark:checked){background:#0a0a0b}body:has(#th-light:checked){background:#f7f7f8}
 .app{display:flex;min-height:100vh;background:var(--bg);color:var(--ink)}
 a{color:var(--link);text-decoration:none}a:hover{text-decoration:underline}
@@ -3119,13 +3119,15 @@ overflow-x:auto;gap:2px;padding:6px 8px;border-right:0;border-bottom:1px solid v
 # an id, every checked radio of class f (view, theme, filters; by id, which names a view, a
 # theme, a project or a state, never a place) and the scroll position. A change that comes while
 # a fetch runs makes one more fetch after it; a failed fetch leaves the page as it is. The theme
-# chosen is kept in localStorage (lipok-theme) for every later visit; without one the page
+# chosen is kept in localStorage (lipok-theme) for later visits to the same server (each --serve
+# run listens on a new port, a new origin, which starts again at System); without one the page
 # follows the system's. The same state goes to sessionStorage on pagehide and comes back when
 # the page loads (a reload by hand, or going back to it); with nothing kept, it opens the view
 # and the <details> around the address's #target, as it does on every hashchange and on every
 # click on an in-page link (the same link twice changes no hash). Also kept across a swap: the
-# focused element (by id) and the sidebar's sideways scroll (the phone's bar). Not kept: a
-# <details> without an id (plan rows, session groups) - as across the old reload. It opens the
+# focused element when it has an id (the radios) and the sidebar's sideways scroll (the phone's
+# bar). Not kept: a <details> without an id (plan rows fold, session groups open again), the focus
+# on an element without an id, a table's sideways scroll - as across the old reload. It opens the
 # event stream at the page's own address (the token taken from it, so the script's text, and its
 # hash in the policy, never change) with the watcher's generation the page was built at (the
 # <html> element's data-g); the stream is never reopened, so a reconnect sends that first
