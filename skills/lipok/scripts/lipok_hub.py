@@ -379,7 +379,12 @@ WARNING on stderr.
 sample: reads the machine's counters over SAMPLE_INTERVAL seconds, appends the result as one
 JSON line to <LIPOK_HOME>/hub/samples/YYYY-MM-DD.jsonl (UTC date; LIPOK_HOME is the environment
 variable, else ~/.lipok) and prints it: a short summary ending in `SAMPLE <file>`, or with --json
-the appended line itself. It starts no process and writes nothing else. Every section of the
+the appended line itself. It starts no process and writes nothing else but that line and the
+retention: after the write, day files older than LIPOK_HUB_SAMPLE_DAYS UTC days (1 to 3650; 14
+when unset; today's counts) are deleted (prune_samples: only regular files named exactly
+YYYY-MM-DD.jsonl in that folder); an invalid value keeps 14, and it or a file that cannot be
+removed is a `NOTE ...` line on stderr, the exit code unchanged. read_series reads the
+samples back as thinned time series (architecture section 6). Every section of the
 record carries "available"; a section that cannot be read on this OS is
 {"available": false, "reason": ...} and the command still exits 0. Sizes are bytes.
   schema (1), t, os, interval_s
@@ -1458,12 +1463,282 @@ def cmd_sample(args):
         append_line(path, line)
     except OSError as e:
         raise Broken(f"ERROR cannot write {path}: {e}")
+    # Retention, after the write: a failed prune never loses the sample. Said on stderr, before
+    # stdout, so the last line stays the record or SAMPLE.
+    days, problem = sample_days()
+    pruned = prune_samples(lipok_home(), days, now=_epoch(rec["t"]))
+    for note in ([problem] if problem else []) + pruned["errors"]:
+        print(f"NOTE {note}", file=sys.stderr, flush=True)
     if flags["--json"]:
         print(line)
     else:
         print("\n".join(_summary(rec)))
         print(f"SAMPLE {path}")
     return 0
+
+
+# --- sample history: retention (pruned on write) and read_series --------------------------------
+
+SAMPLE_DAYS = 14          # UTC day files kept by default, today's included (LIPOK_HUB_SAMPLE_DAYS)
+SAMPLE_DAYS_MAX = 3650
+SAMPLES_NAME = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2})\.jsonl")
+SERIES_GAP_S = 900        # a hole is a gap past this when no neighbouring spacing is known
+SERIES_GAP_MIN_S = 60     # ... else past max(this, 3 x the longer neighbouring spacing)
+SERIES_SLACK_S = 120      # the bisection aims this much before since: lines may be a little out of order
+SERIES_BLOCK = 16384      # the bisection of the oldest day file stops this close to the window
+SERIES_PROBE = 4096       # bytes per read of a bisection probe (the file is opened unbuffered)
+SERIES_AGG = ("max", "min", "last")
+
+
+def sample_days(env=None):
+    """(days, problem): the samples' retention in whole UTC days, LIPOK_HUB_SAMPLE_DAYS (1 to
+    SAMPLE_DAYS_MAX) when set, else SAMPLE_DAYS. A value that is not such a number gives
+    SAMPLE_DAYS and says so in `problem` (None otherwise): a typo never shortens the window."""
+    v = (os.environ if env is None else env).get("LIPOK_HUB_SAMPLE_DAYS", "").strip()
+    if v == "":
+        return SAMPLE_DAYS, None
+    if re.fullmatch(r"[0-9]{1,9}", v) and 1 <= int(v) <= SAMPLE_DAYS_MAX:
+        return int(v), None
+    return SAMPLE_DAYS, (f"LIPOK_HUB_SAMPLE_DAYS must be a whole number of days, 1 to "
+                         f"{SAMPLE_DAYS_MAX}, not {v!r}: kept {SAMPLE_DAYS}")
+
+
+def _sample_day(name):
+    """The date of a samples file named exactly YYYY-MM-DD.jsonl (a real date), else None."""
+    from datetime import date
+    m = SAMPLES_NAME.fullmatch(name)
+    try:
+        return date(int(m[1]), int(m[2]), int(m[3])) if m else None
+    except ValueError:
+        return None
+
+
+def prune_samples(home, days, now=None):
+    """Delete <home>/hub/samples's day files older than `days` UTC days: the files of the last
+    `days` dates up to the UTC date of `now` (epoch seconds, time.time() when None) are kept,
+    that date's included. Only a regular file named exactly YYYY-MM-DD.jsonl with a real date is
+    ever removed: another name, a folder or a link (not followed) is left alone, and nothing
+    outside that folder is touched. {"removed": [names], "errors": [text]}; a file or folder that
+    cannot be read or removed is an error line, never an exception."""
+    from datetime import timedelta
+    if isinstance(days, bool) or not isinstance(days, int) or not 1 <= days <= SAMPLE_DAYS_MAX:
+        raise ValueError(f"days must be a whole number, 1 to {SAMPLE_DAYS_MAX}, not {days!r}")
+    folder = pathlib.Path(home) / "hub" / "samples"
+    today = datetime.fromtimestamp(time.time() if now is None else now, timezone.utc).date()
+    first_kept = today - timedelta(days=days - 1)
+    out = {"removed": [], "errors": []}
+    try:
+        entries = sorted(os.scandir(folder), key=lambda e: e.name)
+    except FileNotFoundError:
+        return out
+    except OSError as e:
+        out["errors"].append(f"hub/samples/ cannot be listed ({type(e).__name__}: {e})")
+        return out
+    for e in entries:
+        day = _sample_day(e.name)
+        if day is None or day >= first_kept:
+            continue
+        try:
+            if not e.is_file(follow_symlinks=False):
+                continue
+            os.unlink(e.path)
+            out["removed"].append(e.name)
+        except FileNotFoundError:   # another writer pruned it first
+            pass
+        except OSError as err:      # Windows: open in a reader; the next write tries again
+            out["errors"].append(f"hub/samples/{e.name} cannot be removed ({type(err).__name__}: {err})")
+    return out
+
+
+def _line_t(line):
+    """The t of one samples line (bytes) in epoch seconds, or None when it cannot be read."""
+    try:
+        r = json.loads(line)
+    except (ValueError, RecursionError):   # RecursionError: a line nested too deep
+        return None
+    return _epoch(r.get("t")) if isinstance(r, dict) and isinstance(r.get("t"), str) else None
+
+
+def _line_at(f, pos):
+    """The bytes of the unbuffered file `f` from `pos` through the next newline (or the end), read
+    SERIES_PROBE bytes at a time: a probe costs its line and less than SERIES_PROBE more."""
+    f.seek(pos)
+    out = b""
+    while True:
+        chunk = f.read(SERIES_PROBE)
+        if not chunk:
+            return out
+        i = chunk.find(b"\n")
+        if i >= 0:
+            return out + chunk[:i + 1]
+        out += chunk
+
+
+def _series_start(f, since):
+    """A line start in the open day file `f` (unbuffered, binary) at most SERIES_BLOCK bytes and
+    one line before its first line whose t is at or after `since`, every line before it earlier
+    than `since`: a bisection on the line times, since lines are appended in time order (the
+    caller aims SERIES_SLACK_S early, for a sample stamped at its start and appended after a
+    later one). A line whose t cannot be read counts as in the window, so damage costs bytes
+    read, never samples."""
+    hi = f.seek(0, os.SEEK_END)
+    lo = 0
+    while hi - lo > SERIES_BLOCK:
+        mid = (lo + hi) // 2
+        start = mid - 1 + len(_line_at(f, mid - 1))   # past the line that holds mid - 1
+        if start >= hi:                # no line starts in [mid, hi)
+            hi = mid
+            continue
+        line = _line_at(f, start)
+        t = _line_t(line)
+        if t is None or t >= since:
+            hi = mid
+        else:                          # this line and every one before it are earlier
+            lo = start + len(line)
+    return lo
+
+
+def _series_value(rec, path):
+    """The number at dotted `path` in `rec`, or None: a missing key, a section that is not an
+    object, or a value that is not a finite number (a bool included) is None, never 0."""
+    import math
+    v = rec
+    for part in path.split("."):
+        if not isinstance(v, dict) or part not in v:
+            return None
+        v = v[part]
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return None
+    return v if math.isfinite(v) else None
+
+
+def read_series(home, since, fields, points, agg="max", now=None):
+    """Time series of sample fields since `since`, from <home>/hub/samples, for a caller that
+    loads this module by path (the watcher, the dashboard). Never raises for the files; a wrong
+    argument is a ValueError.
+
+    since   epoch seconds, or an ISO UTC time (YYYY-MM-DDTHH:MM:SS[Z])
+    fields  dotted paths into a record: "memory.physical_available", "categories.docker.ws"
+    points  the most points returned (a whole number above 0)
+    agg     how a bucket's value is chosen when thinning: "max" (default: a peak of memory or CPU
+            stays visible), "min" (the dip of a field such as memory.physical_available), "last"
+    now     the end of the window for the trailing gap (time.time() when None)
+
+    Reading: only the day files dated from since's UTC date on; in that oldest file, the start of
+    the window is found by bisection (_series_start) aimed SERIES_SLACK_S before `since` (samples
+    are appended in time order to within a few seconds: one is stamped when it starts and written
+    when it ends), so the bytes read are the window's lines plus at most SERIES_BLOCK bytes, the
+    slack's lines and a few probe reads, whatever the length of history. Lines are read one by
+    one and only the asked fields are kept, so memory grows with samples x fields, not bytes. A
+    line that is not a JSON object, has another schema or no readable t is skipped and counted;
+    a file that cannot be read is a note. Points are in time order (sorted by t).
+
+    Thinning: with more samples than `points`, the span from the first to the last sample is cut
+    into `points` equal buckets; each non-empty bucket is one point at its last sample's t, each
+    field's value the bucket's `agg` over its non-None values (None when it has none).
+
+    Gaps: computed on the samples before thinning, never interpolated. A stretch with no sample
+    is a gap [start, end] (epoch seconds) when longer than max(SERIES_GAP_MIN_S, 3 x the longer
+    of the spacings beside it), SERIES_GAP_S when there is none (a lone sample): a 10-minute hole
+    at the dashboard's 15 s is a gap, the switch from 15 s to the watcher's 5 minutes is not. The
+    stretches from `since` to the first sample and from the last sample to `now` count too. A
+    bucket may straddle a gap; the gaps list is what marks it.
+
+    Returns {"since", "until", "t": [epoch s], "values": {field: [number or None]}, "gaps":
+    [[start, end]], "agg", "samples" (lines in the window), "skipped", "notes"}."""
+    import io, math
+    if isinstance(since, bool):
+        raise ValueError(f"since must be epoch seconds or an ISO UTC time, not {since!r}")
+    if isinstance(since, (int, float)):
+        since_s = float(since)
+    elif isinstance(since, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z?", since):
+        since_s = _epoch(since)
+    else:
+        since_s = None
+    try:   # the oldest day file read: since's UTC date (every file for a since before 1970)
+        if since_s != since_s:
+            raise ValueError("NaN")
+        aim = since_s - SERIES_SLACK_S
+        first = datetime.fromtimestamp(aim, timezone.utc).date() if aim > 0 else None
+    except (TypeError, OverflowError, OSError, ValueError):   # None, NaN, out of range
+        raise ValueError(f"since must be epoch seconds or an ISO UTC time, not {since!r}") from None
+    try:
+        fields = [] if isinstance(fields, str) else list(fields)
+    except TypeError:
+        fields = []
+    if not fields or not all(isinstance(x, str) and x for x in fields):
+        raise ValueError("fields must be a non-empty list of dotted paths")
+    if isinstance(points, bool) or not isinstance(points, int) or points < 1:
+        raise ValueError(f"points must be a whole number above 0, not {points!r}")
+    if agg not in SERIES_AGG:
+        raise ValueError(f"agg must be one of {', '.join(SERIES_AGG)}, not {agg!r}")
+    now = time.time() if now is None else now
+    if isinstance(now, bool) or not isinstance(now, (int, float)) or not math.isfinite(now):
+        raise ValueError(f"now must be epoch seconds, not {now!r}")
+    folder = pathlib.Path(home) / "hub" / "samples"
+    notes, skipped, rows = [], 0, []   # rows: (t, [the fields' values])
+    try:
+        names = sorted(n for n in os.listdir(folder) if _sample_day(n))
+    except FileNotFoundError:
+        names = []
+    except OSError as e:
+        names = []
+        notes.append(f"hub/samples/ cannot be listed ({type(e).__name__})")
+    for n in names:
+        day = _sample_day(n)
+        if first is not None and day < first:
+            continue
+        try:
+            with open(folder / n, "rb", buffering=0) as f:   # probes read only what they ask
+                f.seek(_series_start(f, aim) if day == first else 0)
+                for raw in io.BufferedReader(f):   # the rest, line by line
+                    if not raw.strip():
+                        continue
+                    try:
+                        r = json.loads(raw)
+                    except (ValueError, RecursionError):
+                        skipped += 1
+                        continue
+                    t = _epoch(r.get("t")) if isinstance(r, dict) and isinstance(r.get("t"), str) else None
+                    schema = r.get("schema", 1) if isinstance(r, dict) else None
+                    if t is None or type(schema) is not int or schema != 1:
+                        skipped += 1
+                        continue
+                    if t >= since_s:
+                        rows.append((t, [_series_value(r, x) for x in fields]))
+        except OSError as e:
+            notes.append(f"hub/samples/{n} cannot be read ({type(e).__name__})")
+            continue
+    rows.sort(key=lambda x: x[0])
+    ts = [t for t, _ in rows]
+    edges = [since_s] + ts + ([now] if now > (ts[-1] if ts else since_s) else [])
+    steps = [b - a for a, b in zip(ts, ts[1:])]   # steps[k]: ts[k] to ts[k+1]
+    gaps = []
+    for i, (a, b) in enumerate(zip(edges, edges[1:])):
+        k = i - 1                      # the step a -> b is steps[k] when both are samples
+        near = [steps[j] for j in (k - 1, k + 1) if 0 <= j < len(steps)]
+        if not (0 <= k < len(steps)):  # an edge: the spacing inside it
+            near = steps[:1] if i == 0 else steps[-1:]
+        limit = max(SERIES_GAP_MIN_S, 3 * max(near)) if near else SERIES_GAP_S
+        if b - a > limit:
+            gaps.append([a, b])
+    if len(rows) <= points:
+        buckets = [[r] for r in rows]
+    else:
+        width = (ts[-1] - ts[0]) / points
+        buckets = [[] for _ in range(points)]
+        for t, r in rows:
+            buckets[min(points - 1, int((t - ts[0]) / width)) if width > 0 else 0].append((t, r))
+        buckets = [b for b in buckets if b]
+    out_t, values = [], {f: [] for f in fields}
+    for b in buckets:
+        out_t.append(b[-1][0])
+        for x, f in enumerate(fields):
+            vs = [v[x] for _, v in b if v[x] is not None]
+            values[f].append(None if not vs else max(vs) if agg == "max" else
+                             min(vs) if agg == "min" else vs[-1])
+    return {"since": since_s, "until": now, "t": out_t, "values": values, "gaps": gaps,
+            "agg": agg, "samples": len(rows), "skipped": skipped, "notes": notes}
 
 
 # --- command lines: MCP server launches, daemons, emulators -------------------------------------

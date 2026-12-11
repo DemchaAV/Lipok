@@ -528,6 +528,250 @@ elif check == "categories-live":
     c = m.take_sample(categories=True, processes=True, interval=0, home=home)
     assert c["categories"] == {"available": False, "reason": "OSError: no table"}, c["categories"]
     assert c["processes"] == {"available": False, "reason": "OSError: no table"}, c["processes"]
+elif check == "sample-days":   # LIPOK_HUB_SAMPLE_DAYS: 1..3650, else 14 and a problem said
+    assert m.sample_days({}) == (14, None) and m.sample_days({"LIPOK_HUB_SAMPLE_DAYS": ""}) == (14, None)
+    for v, want in (("30", 30), (" 7 ", 7), ("1", 1), ("3650", 3650)):
+        assert m.sample_days({"LIPOK_HUB_SAMPLE_DAYS": v}) == (want, None), v
+    for v in ("0", "abc", "3651", "-1", "1.5", "1e3", "١٤"):
+        d, problem = m.sample_days({"LIPOK_HUB_SAMPLE_DAYS": v})
+        assert d == 14 and problem.startswith("LIPOK_HUB_SAMPLE_DAYS must be a whole number of days, 1 to 3650, not ") and problem.endswith(": kept 14"), (v, d, problem)
+elif check == "prune":   # <home>: prune_samples removes only old YYYY-MM-DD.jsonl regular files
+    import pathlib
+    from datetime import date, timedelta
+    home = pathlib.Path(expected[0]); folder = home / "hub" / "samples"; folder.mkdir(parents=True)
+    days = [date(2026, 11, 20) + timedelta(days=i) for i in range(18)]   # 11-20 .. 12-07
+    for d in days:
+        (folder / (d.isoformat() + ".jsonl")).write_text('{"t": "x"}\n', encoding="utf-8")
+    others = ["notes.txt", "2026-11-01.jsonl.bak", "2026-02-30.jsonl", "2026-11-01.JSONL", "x2026-11-01.jsonl", "2026-11-1.jsonl"]
+    for n in others:
+        (folder / n).write_text("keep\n", encoding="utf-8")
+    (folder / "2026-11-02.jsonl").mkdir()                       # a folder with a day file's name
+    (folder / "2026-11-02.jsonl" / "2026-11-02.jsonl").write_text("keep\n", encoding="utf-8")
+    (home / "hub" / "2026-11-04.jsonl").write_text("keep\n", encoding="utf-8")   # outside the folder
+    outside = home / "target.jsonl"; outside.write_text("keep\n", encoding="utf-8")
+    try:
+        os.symlink(outside, folder / "2026-11-03.jsonl")
+        linked = True
+    except (OSError, NotImplementedError):   # Windows without the symlink privilege
+        linked = False
+    now = m._epoch("2026-12-07T12:00:00Z")
+    before = sorted(os.listdir(folder))
+    r = m.prune_samples(home, 14, now=now)
+    assert r == {"removed": ["2026-11-20.jsonl", "2026-11-21.jsonl", "2026-11-22.jsonl", "2026-11-23.jsonl"], "errors": []}, r
+    left = sorted(os.listdir(folder))
+    assert left == sorted(set(before) - set(r["removed"])), (before, left)
+    assert [d.isoformat() for d in days[4:]] == sorted(n[:10] for n in left if m._sample_day(n) and n >= "2026-11-24"), left
+    assert outside.read_text(encoding="utf-8") == "keep\n" and (home / "hub" / "2026-11-04.jsonl").exists()
+    assert (folder / "2026-11-02.jsonl" / "2026-11-02.jsonl").exists()
+    if linked:
+        assert os.path.islink(folder / "2026-11-03.jsonl"), "a link was removed"
+    assert m.prune_samples(home, 14, now=now) == {"removed": [], "errors": []}   # nothing more
+    # the boundary: days=1 keeps only now's UTC date; 23:59:59 is still that date
+    r = m.prune_samples(home, 1, now=m._epoch("2026-12-07T23:59:59Z"))
+    assert r["removed"] == [d.isoformat() + ".jsonl" for d in days[4:-1]] and r["errors"] == [], r
+    assert (folder / "2026-12-07.jsonl").exists()
+    for bad in (0, -1, True, "14", 1.5, None, 3651, 10 ** 6):
+        try:
+            m.prune_samples(home, bad, now=now)
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("days %r accepted" % (bad,))
+    assert m.prune_samples(home / "nowhere", 14) == {"removed": [], "errors": []}   # no folder: nothing
+    # a file that cannot be removed is an error line, never an exception; the others still go
+    (folder / "2026-01-01.jsonl").write_text("x\n", encoding="utf-8")
+    (folder / "2026-01-02.jsonl").write_text("x\n", encoding="utf-8")
+    real = os.unlink
+    def locked(p, *a, **k):
+        if os.path.basename(p) == "2026-01-01.jsonl":
+            raise PermissionError(13, "in use", p)
+        return real(p, *a, **k)
+    m.os.unlink = locked
+    try:
+        r = m.prune_samples(home, 14, now=now)
+    finally:
+        m.os.unlink = real
+    assert r["removed"] == ["2026-01-02.jsonl"] and len(r["errors"]) == 1, r
+    assert r["errors"][0].startswith("hub/samples/2026-01-01.jsonl cannot be removed (PermissionError"), r
+    assert (folder / "2026-01-01.jsonl").exists()
+elif check == "series":   # <home>: read_series over 7 days x 288 samples
+    import io, json, pathlib
+    from datetime import date, timedelta
+    home = pathlib.Path(expected[0]); folder = home / "hub" / "samples"; folder.mkdir(parents=True)
+    t0 = m._epoch("2026-12-01T00:00:00Z")
+    hole = (m._epoch("2026-12-04T10:00:00Z"), m._epoch("2026-12-04T13:00:00Z"))   # no samples in [a, b)
+    raw = []   # (t, record) of every sample written
+    for d in range(7):
+        lines = []
+        for i in range(288):
+            t = t0 + d * 86400 + i * 300
+            if hole[0] <= t < hole[1]:
+                continue
+            k = d * 288 + i
+            rec = {"schema": 1, "t": m._iso(t), "memory": {"available": True, "physical_available": (k * 7919) % 100003},
+                   "cpu": {"available": True, "percent": (k * 31) % 101},
+                   "categories": {"available": True, "docker": {"count": 1}, "pad": "x" * 700}}
+            if k % 5:   # every fifth sample has no docker ws: None, never 0
+                rec["categories"]["docker"]["ws"] = k
+            if k % 97 == 0:
+                rec["memory"] = {"available": False, "reason": "unread"}
+            raw.append((t, rec))
+            lines.append(json.dumps(rec))
+        if d == 5:   # damage, in the window of the reads below: skipped and counted, never raised
+            lines[100:100] = ["not json", "[1, 2]", json.dumps({"t": "yesterday"}), json.dumps({"schema": 2, "t": m._iso(t0 + 5 * 86400 + 30001)}), '{"t": "2026-12-06T09:00:00Z", "memory": ']
+        (folder / (date(2026, 12, 1 + d).isoformat() + ".jsonl")).write_bytes(("\n".join(lines) + "\n").encode())
+    (folder / "2026-12-06.jsonl.bak").write_text("not read\n")
+    (folder / "notes.txt").write_text("not read\n")
+    sizes = {n: (folder / n).stat().st_size for n in os.listdir(folder)}
+    opened, count = [], [0]
+    class Counting(io.FileIO):   # every byte the OS hands over, whatever the buffering above
+        def readinto(self, b):
+            n = super().readinto(b)
+            count[0] += n or 0
+            return n
+        def read(self, size=-1):   # FileIO.read and readall do not go through readinto
+            data = super().read(size)
+            count[0] += len(data or b"")
+            return data
+        def readall(self):
+            data = super().readall()
+            count[0] += len(data)
+            return data
+    def counting_open(p, mode="r", buffering=-1):
+        assert mode == "rb" and buffering == 0, (mode, buffering)   # unbuffered: every read counted as asked
+        opened.append(os.path.basename(p))
+        return Counting(p, "r")
+    m.open = counting_open
+    def series(*a, **k):
+        opened.clear(); count[0] = 0
+        return m.read_series(home, *a, **k)
+    def window_bytes(since):
+        n = 0
+        for name in sorted(sizes):
+            if m._sample_day(name):
+                for line in (folder / name).read_bytes().splitlines(keepends=True):
+                    t = m._line_t(line)
+                    n += len(line) if t is not None and t >= since else 0
+        return n
+    def bound(since, oldest):   # the window, the bisection's last block and its probes, no more
+        import math
+        line = max(len(l) for l in (folder / oldest).read_bytes().splitlines(keepends=True))
+        probes = math.ceil(math.log2(max(sizes[oldest] / m.SERIES_BLOCK, 1))) + 1
+        return window_bytes(since - m.SERIES_SLACK_S) + m.SERIES_BLOCK + line + probes * 2 * (m.SERIES_PROBE + line)
+    def brute(since, until=None):
+        return [(t, r) for t, r in raw if t >= since and (until is None or t <= until)]
+    F = ["memory.physical_available", "cpu.percent", "categories.docker.ws", "categories.nothing.ws", "memory"]
+    end = t0 + 7 * 86400 - 300                    # the last sample
+    # 1. the last half day: one file opened, bisected; bytes read bounded by the window
+    since = m._epoch("2026-12-07T12:00:00Z")
+    s = series(since, F, 10000, now=end + 60)
+    want = brute(since)
+    assert s["samples"] == len(want) == 144 and s["t"] == [t for t, _ in want], (s["samples"], len(want))
+    assert opened == ["2026-12-07.jsonl"], opened
+    wb = window_bytes(since)
+    assert wb <= count[0] <= bound(since, "2026-12-07.jsonl"), (count[0], wb, bound(since, "2026-12-07.jsonl"))
+    assert count[0] < sizes["2026-12-07.jsonl"] * 0.7, (count[0], sizes["2026-12-07.jsonl"])
+    # 2. from the middle of day 5 on: days 5, 6, 7 only; the oldest bisected, the bytes bounded
+    since = m._epoch("2026-12-05T18:00:00Z")
+    s = series(since, F, 100000, now=end)
+    assert opened == ["2026-12-05.jsonl", "2026-12-06.jsonl", "2026-12-07.jsonl"], opened
+    wb = window_bytes(since)
+    assert wb <= count[0] <= bound(since, "2026-12-05.jsonl"), (count[0], wb, bound(since, "2026-12-05.jsonl"))
+    assert s["samples"] == len(brute(since)) and s["skipped"] == 5 and s["notes"] == [], s["skipped"]
+    assert s["gaps"] == [], s["gaps"]
+    # every value is the record's own number; a missing key or a section without it is None, never 0
+    by_t = dict(brute(since))
+    for i, t in enumerate(s["t"]):
+        r = by_t[t]
+        assert s["values"]["categories.docker.ws"][i] == r["categories"]["docker"].get("ws"), (t, r)
+        assert s["values"]["memory.physical_available"][i] == r["memory"].get("physical_available"), t
+        assert s["values"]["categories.nothing.ws"][i] is None and s["values"]["memory"][i] is None
+    assert None in s["values"]["categories.docker.ws"] and None in s["values"]["memory.physical_available"]
+    # 3. ISO since reads the same as epoch seconds
+    assert series("2026-12-05T18:00:00Z", F, 100000, now=end) == s and series("2026-12-05T18:00:00", F, 100000, now=end) == s
+    # 4. everything (since before 1970: every file), thinned: <= points, each point the agg of the
+    #    raw samples since the previous point's t; no point inside the hole (no interpolation)
+    for agg in ("max", "min", "last"):
+        s = series(-1, F, 168, agg=agg, now=end)
+        assert sorted(opened) == sorted(n for n in sizes if m._sample_day(n)), opened
+        assert s["samples"] == len(raw) and s["skipped"] == 5 and s["agg"] == agg, s["samples"]
+        assert 0 < len(s["t"]) <= 168 and s["t"] == sorted(set(s["t"])), len(s["t"])
+        assert not any(hole[0] <= t < hole[1] for t in s["t"])
+        prev = float("-inf")
+        for i, t in enumerate(s["t"]):
+            members = [r for tt, r in raw if prev < tt <= t]
+            assert members, t
+            for f in F:
+                vs = [v for v in (m._series_value(r, f) for r in members) if v is not None]
+                want = None if not vs else {"max": max, "min": min, "last": lambda x: x[-1]}[agg](vs)
+                assert s["values"][f][i] == want, (agg, f, t, s["values"][f][i], want)
+            prev = t
+        assert s["t"][-1] == end
+    assert len(series(-1, F, 1, now=end)["t"]) == 1
+    # 5. gaps: the hole, the stretch before the first sample and after the last, nothing else
+    s = series(t0 - 86400, ["cpu.percent"], 50, now=end + 7200)
+    assert s["gaps"] == [[t0 - 86400, t0], [hole[0] - 300, hole[1]], [end, end + 7200]], s["gaps"]
+    s = series(t0, ["cpu.percent"], 50, now=end + 600)   # spacing 300: 600 s and the edge are no gap
+    assert s["gaps"] == [[hole[0] - 300, hole[1]]], s["gaps"]
+    # 6. a since past every sample: nothing read but today's file; one gap to now
+    s = series(end + 1, ["cpu.percent"], 10, now=end + 3600)
+    assert s["samples"] == 0 and s["t"] == [] and s["values"] == {"cpu.percent": []} and s["gaps"] == [[end + 1, end + 3600]], s
+    # 7. wrong arguments are a ValueError; nothing is read for them
+    for bad in ({"since": "yesterday"}, {"since": True}, {"since": float("nan")}, {"since": None},
+                {"since": float("inf")}, {"since": "2026-12-05"}, {"points": 0}, {"points": 1.5}, {"points": True},
+                {"fields": "cpu.percent"}, {"fields": [""]}, {"fields": [1]}, {"fields": []}, {"fields": None},
+                {"agg": "avg"}, {"now": float("nan")}, {"now": "x"}, {"now": True}):
+        a = {"since": t0, "fields": F, "points": 10}; a.update(bad)
+        try:
+            series(a["since"], a["fields"], a["points"], **{k: bad[k] for k in ("agg", "now") if k in bad})
+        except ValueError:
+            assert opened == [], (bad, opened)
+        else:
+            raise AssertionError("accepted %r" % (bad,))
+    json.dumps(series(t0, F, 10, now=end), allow_nan=False)   # a plain JSON-serialisable dict
+    assert series(t0, iter(F), 10, now=end) == series(t0, F, 10, now=end)   # any iterable of fields, read once
+    # 8. no samples folder; a day file that cannot be read is a note, never an exception
+    s = m.read_series(home / "empty", t0, F, 10, now=t0 + 600)
+    assert s["samples"] == 0 and s["gaps"] == [] and s["notes"] == [], s
+    bad = home / "bad" / "hub" / "samples"; bad.mkdir(parents=True)
+    (bad / "2026-12-02.jsonl").mkdir()
+    (bad / "2026-12-03.jsonl").write_text(json.dumps({"schema": 1, "t": "2026-12-03T00:00:00Z", "cpu": {"percent": 5}}) + "\n")
+    m.open = open
+    s = m.read_series(home / "bad", t0, ["cpu.percent"], 10, now=m._epoch("2026-12-03T00:00:00Z"))
+    assert s["t"] == [m._epoch("2026-12-03T00:00:00Z")] and s["values"] == {"cpu.percent": [5]}, s
+    assert len(s["notes"]) == 1 and s["notes"][0].startswith("hub/samples/2026-12-02.jsonl cannot be read ("), s["notes"]
+    # 9. gaps follow the cadence: a 10-minute hole at 15 s is a gap, 15 s turning into 5 minutes is not
+    def day_file(h, name, times, extra=None):
+        d = home / h / "hub" / "samples"; d.mkdir(parents=True, exist_ok=True)
+        lines = [json.dumps({"schema": 1, "t": m._iso(t), "cpu": {"percent": 1}}) for t in times] + (extra or [])
+        (d / name).write_text("\n".join(lines) + "\n")
+    d0 = m._epoch("2026-12-09T00:00:00Z")
+    dense = [d0 + 15 * i for i in range(240) if not 1200 <= 15 * i < 1800]   # one hour at 15 s, a hole of 10 minutes
+    sparse = [d0 + 3600 + 300 * i for i in range(1, 13)]                       # then an hour at 5 minutes
+    day_file("cadence", "2026-12-09.jsonl", dense + sparse)
+    s = m.read_series(home / "cadence", d0, ["cpu.percent"], 10000, now=sparse[-1])
+    assert s["gaps"] == [[d0 + 1185, d0 + 1800]] and s["samples"] == len(dense) + len(sparse), s["gaps"]
+    # 10. a sample stamped before since but appended after later ones is still found; damage and
+    #     another schema in the oldest file never raise and never count as a sample
+    d1 = m._epoch("2026-12-10T00:00:00Z")
+    times = [d1 + 15 * i for i in range(3000)]
+    since = d1 + 15 * 2000
+    late = json.dumps({"schema": 1, "t": m._iso(since + 5), "cpu": {"percent": 77}})
+    times_lines = [json.dumps({"schema": 1, "t": m._iso(t), "cpu": {"percent": 1}}) for t in times]
+    times_lines.insert(1996, late)   # written before the lines of since - 60 .. since
+    times_lines[100:100] = ["[" * 200000, json.dumps({"schema": True, "t": m._iso(since + 1)}), json.dumps({"schema": 1.0, "t": m._iso(since + 1)})]
+    times_lines.append("[" * 200000)
+    (home / "order" / "hub" / "samples").mkdir(parents=True)
+    (home / "order" / "hub" / "samples" / "2026-12-10.jsonl").write_text("\n".join(times_lines) + "\n")
+    block, m.SERIES_BLOCK = m.SERIES_BLOCK, 64   # bisect down to the line: the slack, not the block, finds it
+    try:
+        s = m.read_series(home / "order", since, ["cpu.percent"], 100000, now=times[-1])
+    finally:
+        m.SERIES_BLOCK = block
+    assert s["samples"] == 1001 and 77 in s["values"]["cpu.percent"] and s["skipped"] == 1, (s["samples"], s["skipped"])
+    s = m.read_series(home / "order", d1, ["cpu.percent"], 100000, now=times[-1])
+    assert s["samples"] == 3001 and s["skipped"] == 4, (s["samples"], s["skipped"])
+    assert m._line_t(b"[" * 200000) is None and m._line_t(b"{}") is None   # a probe never raises either
 elif check == "append-writer":   # <file> <tag> <n>: one of the concurrent writers below
     import json
     for i in range(int(expected[2])):
@@ -2489,6 +2733,30 @@ s sample-categories-plain 0 "${H[@]}" sample --categories
 t sample-categories-plain-out 0 "" -- sh -c "grep -q '^categories of [0-9]* processes:\$' '$T/sample-categories-plain.out' && grep -q '^  lipok  ' '$T/sample-categories-plain.out' && tail -1 '$T/sample-categories-plain.out' | grep -q '^SAMPLE '"
 t categories-fixture 0 "OK categories-fixture" -- "${P[@]}" categories-fixture
 t categories-live 0 "OK categories-live" -- "${P[@]}" categories-live "$T/cat-home"
+# retention and read_series (architecture section 6): in process, on fixture folders
+t sample-days 0 "OK sample-days" -- "${P[@]}" sample-days
+t prune 0 "OK prune" -- "${P[@]}" prune "$T/prune-home"
+t series 0 "OK series" -- "${P[@]}" series "$T/series-home"
+# hub sample prunes on write: an old day file goes, a day file inside the window and any other
+# name stay; an invalid LIPOK_HUB_SAMPLE_DAYS keeps 14 days and says so on stderr, exit 0
+PW="$T/prune-write"; mkdir -p "$PW/hub/samples"
+d_old=$(python -I -c "import datetime as d; print((d.datetime.now(d.timezone.utc) - d.timedelta(days=20)).date())")
+d_in=$(python -I -c "import datetime as d; print((d.datetime.now(d.timezone.utc) - d.timedelta(days=10)).date())")
+d_two=$(python -I -c "import datetime as d; print((d.datetime.now(d.timezone.utc) - d.timedelta(days=2)).date())")
+d_one=$(python -I -c "import datetime as d; print((d.datetime.now(d.timezone.utc) - d.timedelta(days=1)).date())")
+for n in "$d_old.jsonl" "$d_in.jsonl" "$d_two.jsonl" "$d_one.jsonl" "$d_old.jsonl.bak" keep.txt; do printf 'x\n' > "$PW/hub/samples/$n"; done
+s sample-prune 0 env LIPOK_HOME="$PW" "${H[@]}" sample --json
+t sample-prune-last 0 "OK" -- sh -c "tail -1 '$T/sample-prune.out' | python -I -c \"import json,sys; json.loads(sys.stdin.read()); print('OK')\""
+t sample-prune-quiet 1 "" -- grep -q '^NOTE' "$T/sample-prune.out"
+t sample-prune-old 1 "" -- test -e "$PW/hub/samples/$d_old.jsonl"
+t sample-prune-kept 0 "" -- test -e "$PW/hub/samples/$d_in.jsonl" -a -e "$PW/hub/samples/$d_old.jsonl.bak" -a -e "$PW/hub/samples/keep.txt"
+s sample-prune-bad 0 env LIPOK_HOME="$PW" LIPOK_HUB_SAMPLE_DAYS=abc "${H[@]}" sample
+t sample-prune-bad-note 0 "" -- grep -qx "NOTE LIPOK_HUB_SAMPLE_DAYS must be a whole number of days, 1 to 3650, not 'abc': kept 14" "$T/sample-prune-bad.out"
+t sample-prune-bad-last 0 "" -- sh -c "tail -1 '$T/sample-prune-bad.out' | grep -q '^SAMPLE '"
+t sample-prune-bad-kept 0 "" -- test -e "$PW/hub/samples/$d_in.jsonl" -a -e "$PW/hub/samples/$d_two.jsonl"
+s sample-prune-two 0 env LIPOK_HOME="$PW" LIPOK_HUB_SAMPLE_DAYS=2 "${H[@]}" sample
+t sample-prune-two-gone 1 "" -- test -e "$PW/hub/samples/$d_in.jsonl" -o -e "$PW/hub/samples/$d_two.jsonl"
+t sample-prune-two-kept 0 "" -- test -e "$PW/hub/samples/$d_one.jsonl" -a -e "$PW/hub/samples/$d_old.jsonl.bak" -a -e "$PW/hub/samples/keep.txt"
 U="USAGE hub sample [--processes] [--gpu] [--categories] [--json]: unknown argument"
 t sample-bad-flag 2 "$U --frob" -- "${H[@]}" sample --frob
 t sample-positional 2 "$U now" -- "${H[@]}" sample now
