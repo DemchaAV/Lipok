@@ -16,7 +16,10 @@
 # plan tree with sub-item progress and item history, roles; the board at a pinned clock (every
 # task state and every Unknown / Not available path - a lane stalled by stall-check's rule, a task
 # ready to close, each state's group -, "Now:", lane chips, progress over leaves, who is working,
-# the machine's figures, the summary counts, a PR waiting on the merge not counted running); no secret, token or chat text on
+# the machine's figures, the summary counts, a PR waiting on the merge not counted running); the agents
+# (Manager, workers, executors: each waiting kind - ci, resources by a lock ticket or a hub queue entry,
+# review, blocked, decision, stalled - told apart, a silent worker or Manager "no data", never finished,
+# an executor's open attempt timed from the status events, the watchers apart); no secret, token or chat text on
 # the static or the served page. The layout: the sections in the approved order, each task in
 # its section by state with a card (or a completed line) that opens into its plan tree and who is
 # working, PR links, the filters by project and state (CSS by index only), a stale lane outranked
@@ -829,6 +832,320 @@ elif check == "watchers":   # the Watchers panel: every record, only what it car
     assert ('<tr><td>w-zzz</td><td>Not available</td><td>Not available</td><td class="warn">broken</td>'
             + na6 + "</tr>") in m.render(many, NOW)
 
+elif check == "agents":   # who works on each task: Manager -> workers -> executors, the watchers apart
+    def put(tid, info=None, events=(), lanes=None, chunks=None):
+        d = f"{home}/projects/b-oard/tasks/{tid}"
+        write(d + "/task.json", dict({"title": f"Task {tid}", "status": "active", "repo": "b/oard",
+                                      "created": ts(50 * H)}, **(info or {})))
+        if events:
+            write(d + "/events.jsonl", "".join(json.dumps(dict({"schema": 1, "ts": ts(50 * H), "task": tid,
+                                                                "role": "worker", "session": None}, **e)) + "\n"
+                                               for e in events))
+        for n, kv in (lanes or {}).items():
+            write(f"{d}/lanes/{n}/state.md", "".join("%s: %s\n" % x for x in
+                                                     dict({"chunk": "K1", "chunk-status": "WORKING", "paused": "no"}, **kv).items()))
+        for k, (ls, reports) in (chunks or {}).items():
+            write(f"{d}/chunks/{k}/lane-state.md", "".join("%s: %s\n" % x for x in ls.items()))
+            for name, body in reports.items():
+                write(f"{d}/chunks/{k}/reports/{name}.md", body)
+    def alive(sid, tid, lane, role="worker", seen=60):
+        write(f"{home}/sessions/{sid}.json", {"schema": 1, "id": sid, "role": role, "project": "b/oard", "task": tid,
+                                              "lane": lane, "folder": "/w", "registered": ts(60 * H),
+                                              "last_seen": ts(seen), "ended": None})
+    def report(key, status, turn=ts(600), extra=""):
+        return "STATUS: %s\nKEY: %s\nTURN: %s\nPR: none\n%s---\n" % (status, key, turn, extra)
+    item = lambda i, **kv: dict({"event": "item.added", "id": i, "title": "Item " + i}, **kv)
+    # a decision on the lane (with its wait-since), and a lane that is done: idle
+    put("t40", lanes={"1": {"worker": "local_w40", "chunk-status": "DECISION", "wait-since": ts(2 * H),
+                            "wait-kind": "decision", "last-line": ts(2 * H)},
+                      "2": {"worker": "local_w40b", "chunk": "K2", "chunk-status": "DONE"}})
+    alive("local_w40", "t40", "1")
+    # a hub queue entry (a reservation) naming the lane's key: resources, with no lock ticket
+    put("t41", lanes={"1": {"worker": "local_w41"}},
+        chunks={"K1": ({"key": "t41/L1/K1/r#1", "status": "WORKING", "attempt": "1", "turn": ts(900)}, {})})
+    alive("local_w41", "t41", "1")
+    write(f"{home}/hub/queue/r-41.json", dict(ME, schema=1, job="r-41", repo="b/oard", job_name="b/oard:t41/L1/K1/r#1",
+                                              reservation=True, enqueued=ts(120), heartbeat=ts(10), reason="waits"))
+    # an executor's open attempt: attempt 1 ran and blocked, attempt 2 started 2 h ago, blocked at
+    # 1.5 h, answered 1 h ago (resumed, still open): 1.5 h of work; the chunk handed out 5 h ago
+    k42 = "t42/L1/K1/build#2"
+    put("t42", {"manager": "local_m42"},
+        [item("1", chunk="K1", lane="1"), {"event": "chunk.handed_out", "chunk": "K1", "lane": "1", "ts": ts(5 * H)},
+         {"event": "item.started", "id": "1", "attempt": 1, "key": "item:t42/L1/K1/build#1", "ts": ts(4 * H)},
+         {"event": "item.blocked", "id": "1", "ts": ts(3 * H)},
+         {"event": "item.started", "id": "1", "attempt": 2, "key": "item:" + k42, "ts": ts(2 * H)},
+         {"event": "item.blocked", "id": "1", "ts": ts(H + H // 2)},
+         {"event": "item.answered", "id": "1", "ts": ts(H)},
+         # an active item started with no report, on the same lane; one on a lane with no state.md
+         item("2", chunk="K1", lane="1"), {"event": "item.started", "id": "2", "attempt": 1,
+                                          "key": "item:t42/L1/K1/other#1", "ts": ts(30 * 60)},
+         item("3", chunk="K9", lane="9"), {"event": "item.started", "id": "3", "attempt": 1, "ts": ts(20 * 60)}],
+        {"1": {"worker": "local_w42", "progress-line": ts(H)}},
+        {"K1": ({"key": k42, "status": "WORKING", "attempt": "2", "turn": ts(2 * H)}, {})})
+    alive("local_w42", "t42", "1")
+    alive("local_m42", "t42", None, role="manager", seen=30)
+    # an executor's own report says BLOCKED (the lane's files do not), and one whose report says REVIEWED
+    put("t43", lanes={"1": {"worker": "local_w43"}, "2": {"worker": "local_w43b", "chunk": "K2", "pr": "50"}},
+        chunks={"K1": ({"key": "t43/L1/K1/a#1", "status": "WORKING", "attempt": "1"},
+                       {"a": report("t43/L1/K1/a#1", "BLOCKED")}),
+                "K2": ({"key": "t43/L2/K2/b#1", "status": "WORKING", "attempt": "1", "watch": "t43 50 -"},
+                       {"b": report("t43/L2/K2/b#1", "REVIEWED")})})
+    alive("local_w43", "t43", "1")
+    alive("local_w43b", "t43", "2")
+    # a Manager with no session file, and its log silent
+    put("t44", {"manager": "local_m44"})
+    # a paused lane: its executor and its started item paused with it; an executor whose report says MERGED
+    put("t45", events=[item("1", chunk="K1", lane="1"),
+                       {"event": "item.started", "id": "1", "attempt": 1, "key": "item:t45/L1/K1/p#1", "ts": ts(H)},
+                       item("2", chunk="K1", lane="1"),
+                       {"event": "item.started", "id": "2", "attempt": 1, "key": "item:t45/L1/K1/q#1", "ts": ts(H)}],
+        lanes={"1": {"worker": "local_w45", "paused": "yes"}, "2": {"worker": "local_w45b", "chunk": "K2"}},
+        chunks={"K1": ({"key": "t45/L1/K1/p#1", "status": "WORKING", "attempt": "1"},
+                       {"p": report("t45/L1/K1/p#1", "WORKING")}),
+                "K2": ({"key": "t45/L2/K2/m#1", "status": "WORKING", "attempt": "1"},
+                       {"m": report("t45/L2/K2/m#1", "MERGED")})})
+    alive("local_w45b", "t45", "2")
+    # an executor with no report and no status in its lane-state.md: its plan item's status (ready: review)
+    put("t46", events=[item("1", chunk="K1", lane="1"),
+                       {"event": "item.started", "id": "1", "attempt": 1, "key": "item:t46/L1/K1/n#1", "ts": ts(H)},
+                       {"event": "item.ready", "id": "1", "pr": 9, "ts": ts(H // 2)}],
+        lanes={"1": {"worker": "local_w46"}}, chunks={"K1": ({"key": "t46/L1/K1/n#1", "attempt": "1"}, {})})
+    alive("local_w46", "t46", "1")
+    # blocked since its wait-since (lipok.py writes wait-kind decision for a block too)
+    put("t47", events=[{"event": "chunk.handed_out", "chunk": "K1", "lane": "1", "ts": ts(10 * H)}],
+        lanes={"1": {"worker": "local_w47", "chunk-status": "BLOCKED", "wait-since": ts(2 * H), "wait-kind": "decision"}})
+    # a report STATUS that is no executor state: no data, never the plan item's status
+    put("t48", events=[item("1", chunk="K1", lane="1"),
+                       {"event": "item.started", "id": "1", "attempt": 1, "key": "item:t48/L1/K1/s#1", "ts": ts(H)}],
+        lanes={"1": {"worker": "local_w48"}},
+        chunks={"K1": ({"key": "t48/L1/K1/s#1", "status": "WORKING", "attempt": "1"}, {"s": report("t48/L1/K1/s#1", "READY")})})
+    alive("local_w48", "t48", "1")
+    # a started item with no report on a lane waiting on CI waits with it; a live lock run before a PR watch
+    put("t49", events=[item("1", chunk="K1", lane="1"),
+                       {"event": "item.started", "id": "1", "attempt": 1, "key": "item:t49/L1/K1/c#1", "ts": ts(H)},
+                       item("2", chunk="K1", lane="1"),
+                       {"event": "item.started", "id": "2", "attempt": 1, "key": "item:t49/L1/K1/d#1", "ts": ts(H)}],
+        lanes={"1": {"worker": "local_w49"}, "2": {"worker": "local_w49b", "chunk": "K2"}},
+        chunks={"K1": ({"key": "t49/L1/K1/c#1", "status": "WORKING", "attempt": "1", "watch": "t49 7 -"}, {}),
+                "K2": ({"key": "t49/L2/K2/e#1", "status": "WORKING", "attempt": "1", "watch": "t49 8 -"}, {})})
+    alive("local_w49", "t49", "1")
+    write(f"{home}/locks/build3/holder", "b/oard:t49/L2/K2/e#1 since %s\n" % ts(60))
+    write(f"{home}/locks/build3/meta.json", dict(ME, holder="b/oard:t49/L2/K2/e#1", since=ts(60)))
+    # a lane folder whose name is no number, and a hub queue entry of the task: its agents still told
+    put("t50", lanes={"x": {"worker": "local_w50"}})
+    write(f"{home}/hub/queue/r-50.json", {"schema": 1, "job": "r-50", "repo": "b/oard", "job_name": "t50/L1/K1/z#1",
+                                         "reservation": True, "class": "build-gate", "enqueued": ts(120), "reason": "waits"})
+    # the worker records the merge in lane-state.md and leaves the report REVIEWED: ended; a block after
+    # READY keeps wait-kind merge: since not told
+    put("t51", events=[{"event": "chunk.handed_out", "chunk": "K1", "lane": "1", "ts": ts(10 * H)},
+                       {"event": "chunk.handed_out", "chunk": "K2", "lane": "2", "ts": ts(10 * H)}],
+        lanes={"1": {"worker": "local_w51"}, "2": {"worker": "local_w51b", "chunk": "K2", "chunk-status": "BLOCKED",
+                                                   "wait-since": ts(H), "wait-kind": "merge"}},
+        chunks={"K1": ({"key": "t51/L1/K1/g#1", "status": "MERGED", "attempt": "1"},
+                       {"g": report("t51/L1/K1/g#1", "REVIEWED")})})
+    alive("local_w51", "t51", "1")
+    # a PR sent back after READY: lane-state.md WORKING over the REVIEWED report; a created stamp ahead
+    put("t52", {"manager": "local_m52", "created": ts(-2 * H)}, lanes={"1": {"worker": "local_w52"}},
+        chunks={"K1": ({"key": "t52/L1/K1/h#1", "status": "WORKING", "attempt": "1"},
+                       {"h": report("t52/L1/K1/h#1", "REVIEWED")})})
+    alive("local_w52", "t52", "1")
+    # a `hub run` waiting for admission whose output lies in the lane's chunk folder: resources, on
+    # the chip too; one whose owner is dead, one quiet past QUEUE_QUIET_S and not proven alive, one
+    # of a chunk the lane does not hold: none of them
+    def waiter(job, tid, chunk, **kv):
+        write(f"{home}/hub/queue/{job}.json", dict(dict(ME, schema=1, job=job, repo="b/oard", job_name="tests",
+                                                        enqueued=ts(120), heartbeat=ts(10), reason="waits for memory",
+                                                        output=f"{home}/projects/b-oard/tasks/{tid}/chunks/{chunk}/work/x/hub/tests.txt"), **kv))
+    for tid, kv in (("t53", {}), ("t54", {"pid_start": ME["pid_start"] + 1}),
+                    ("t55", {"pid_space": "elsewhere", "heartbeat": ts(400)}), ("t56", {"chunk": "K2"}),
+                    ("t59", {"heartbeat": ts(400)}), ("t60", {"pid_space": "elsewhere", "heartbeat": None}),
+                    ("t61", {"task": "t53"})):
+        put(tid, lanes={"1": {"worker": "local_w" + tid[1:]}},
+            chunks={"K1": ({"key": tid + "/L1/K1/u#1", "status": "WORKING", "attempt": "1", "turn": ts(900)}, {})})
+        alive("local_w" + tid[1:], tid, "1")
+        waiter("h-" + tid, kv.pop("task", tid), kv.pop("chunk", "K1"), **kv)
+    # a plan sent, no GO yet: waits for the Manager, since its PLAN line (its progress-line); a
+    # progress-line older than the chunk's hand-out is not the PLAN line
+    put("t57", events=[{"event": "chunk.handed_out", "chunk": "K1", "lane": "1", "ts": ts(2 * H)}],
+        lanes={"1": {"worker": "local_w57", "chunk-status": "PLAN", "progress-line": ts(H)}})
+    alive("local_w57", "t57", "1")
+    put("t58", events=[{"event": "chunk.handed_out", "chunk": "K1", "lane": "1", "ts": ts(2 * H)}],
+        lanes={"1": {"worker": "local_w58", "chunk-status": "PLAN", "progress-line": ts(3 * H)}})
+    alive("local_w58", "t58", "1")
+    rec = m.build(home, NOW)
+    tasks = {t["id"]: t for p in rec["projects"] for t in p["tasks"]}
+    def nodes(t):
+        a = t["agents"]
+        out = [a["manager"]] if a["manager"] else []
+        for w in a["workers"]:
+            out += [w] + w["executors"]
+        return out + a["loose"]
+    every = [n for t in tasks.values() for n in nodes(t)]
+    fields = ["role", "who", "lane", "state", "waiting", "doing", "since", "duration_s", "last_activity",
+              "last_activity_age", "why"]
+    for n in every:   # every node has every field, a known state and wait; silence is never "finished"
+        assert all(k in n for k in fields), n
+        assert n["state"] in m.AGENT_STATES and n["waiting"] in m.WAIT_KINDS, n
+    assert not [t for t in tasks.values() if "agent_src" in t], "the agents' sources left on the record"
+    def w(tid, lane="1"):
+        return next(x for x in tasks[tid]["agents"]["workers"] if x["lane"] == lane)
+    # each waiting kind told apart, from its own file
+    kinds = {tid: (w(tid)["state"], w(tid)["waiting"]) for tid in ("t3", "t4", "t5", "t8", "t29", "t40", "t41")}
+    assert kinds == {"t3": ("waiting", "blocked"), "t4": ("waiting", "review"), "t5": ("waiting", "resources"),
+                     "t8": ("waiting", "ci"), "t29": ("waiting", "stalled"), "t40": ("waiting", "decision"),
+                     "t41": ("waiting", "resources")}, kinds
+    assert w("t3")["why"] == "its chunk-status says BLOCKED", w("t3")["why"]
+    assert w("t4")["why"] == "pr-status READY: the PR waits on the merge", w("t4")["why"]
+    assert w("t5")["why"] == "a live lock-queue ticket of t5/L1/K1/x#1 for gate", w("t5")["why"]
+    assert w("t41")["why"] == "a hub queue entry r-41 names b/oard:t41/L1/K1/r#1", w("t41")["why"]
+    assert w("t8")["why"] == "its chunk's lane-state.md names a PR watch", w("t8")["why"]
+    assert w("t29")["why"].startswith("stall-check's rule: no progress line for 5h00m"), w("t29")["why"]
+    assert w("t40")["why"] == "its chunk-status says DECISION", w("t40")["why"]
+    # the wait's own start: a decision since wait-since
+    assert (w("t40")["since"], w("t40")["duration_s"]) == (ts(2 * H), 2 * H), w("t40")
+    # the queue entry of another lane, a dead ticket and a foreign one do not make a lane wait
+    assert (w("t15")["waiting"], w("t16")["waiting"]) == ("none", "none"), (w("t15"), w("t16"))
+    # a silent worker (named, no session file, no line on its lane): no data, never finished
+    assert (w("t10")["state"], w("t10")["waiting"], w("t10")["last_activity"]) == ("no data", "none", None), w("t10")
+    assert w("t10")["why"] == "no session file for local_w10; nothing on the lane records activity", w("t10")["why"]
+    assert (w("t11")["who"], w("t11")["state"]) == (None, "no data") and \
+        w("t11")["why"] == "no worker named in its state.md; nothing on the lane records activity", w("t11")
+    # a stale session: lost, what its lane waits for kept apart; an ended one; paused; a lane that is done
+    assert (w("t6")["state"], w("t6")["waiting"]) == ("lost", "none"), w("t6")
+    assert (w("t26")["state"], w("t24")["state"], w("t24")["waiting"]) == ("ended", "lost", "ci"), (w("t26"), w("t24"))
+    assert (w("t14")["state"], w("t14")["waiting"]) == ("paused", "none"), w("t14")
+    assert (w("t40", "2")["state"], w("t40", "2")["executors"]) == ("idle", []), w("t40", "2")
+    # an active worker; a working one by a live lock run with no session file
+    assert (w("t9")["state"], w("t9")["waiting"], w("t9")["doing"]) == (
+        "working", "none", "item build, attempt 2, report WORKING, CI failed (1 failed)"), w("t9")
+    # a live lock run outranks a stale session, as on the lane chip (t7: Running)
+    assert (w("t7")["state"], w("t7")["why"], w("t34")["state"]) == (
+        "working", "a live lock run of the lane holds a lock", "waiting"), (w("t7"), w("t34"))
+    # the executor of an open attempt: its duration from the status events (2 h ago, 0.5 h, then 1 h
+    # resumed), since its start; the worker since its chunk's hand-out
+    t42 = tasks["t42"]["agents"]
+    ex = w("t42")["executors"]
+    assert [(e["who"], e["item"], e["attempt"], e["state"], e["waiting"]) for e in ex] == [
+        (k42, "1", 2, "working", "none"), ("t42/L1/K1/other#1", "2", 1, "working", "none")], ex
+    assert (ex[0]["since"], ex[0]["duration_s"], ex[0]["doing"]) == (ts(2 * H), 1.5 * H, "item 1 Item 1"), ex[0]
+    assert ex[0]["why"] == "its chunk's lane-state.md says WORKING", ex[0]["why"]
+    assert (ex[0]["last_activity"], ex[0]["last_activity_age"]) == (ts(2 * H), 2 * H), ex[0]
+    assert (ex[1]["since"], ex[1]["duration_s"], ex[1]["why"]) == (ts(30 * 60), 30 * 60, "no report; its plan item 2 is working"), ex[1]
+    assert (w("t42")["since"], w("t42")["duration_s"], w("t42")["last_activity"]) == (ts(5 * H), 5 * H, ts(60)), w("t42")
+    assert [(e["who"], e["lane"], e["state"]) for e in t42["loose"]] == [("item 3 attempt 1", "9", "working")], t42["loose"]
+    mg = t42["manager"]
+    assert (mg["who"], mg["state"], mg["since"], mg["duration_s"], mg["last_activity"]) == (
+        "local_m42", "working", ts(50 * H), 50 * H, ts(30)), mg
+    # an executor's report: BLOCKED from its own report; REVIEWED with a PR watch waits on CI
+    a43 = [w("t43")["executors"][0], w("t43", "2")["executors"][0]]
+    assert [(e["state"], e["waiting"], e["why"]) for e in a43] == [
+        ("waiting", "blocked", "its report says BLOCKED"),
+        ("waiting", "ci", "its lane waits: its chunk's lane-state.md names a PR watch")], a43
+    assert (w("t43")["waiting"], w("t43", "2")["waiting"]) == ("blocked", "ci")
+    # a paused lane's executors are paused; a merged report ends the executor; a plan item's status
+    e45 = [(e["who"], e["state"], e["waiting"]) for e in w("t45")["executors"]]
+    assert e45 == [("t45/L1/K1/p#1", "paused", "none"), ("t45/L1/K1/q#1", "paused", "none")], e45
+    e = w("t45", "2")["executors"][0]
+    assert (e["state"], e["waiting"], e["why"]) == ("ended", "none", "its report says MERGED"), e
+    e = w("t46")["executors"][0]
+    assert (e["state"], e["waiting"], e["why"], e["duration_s"]) == (
+        "waiting", "review", "no report; its plan item 1 is ready", H // 2), e
+    assert (w("t47")["waiting"], w("t47")["since"], w("t47")["duration_s"]) == ("blocked", ts(2 * H), 2 * H), w("t47")
+    assert (w("t3")["since"], w("t3")["duration_s"]) == (None, None), w("t3")   # no wait-since, no hand-out
+    e = w("t48")["executors"][0]
+    assert (e["state"], e["waiting"], e["why"]) == ("no data", "none", "its report says READY, which is no executor state"), e
+    e49 = [(e["who"], e["state"], e["waiting"]) for e in w("t49")["executors"]]
+    assert e49 == [("t49/L1/K1/c#1", "waiting", "ci"), ("t49/L1/K1/d#1", "waiting", "ci")], e49
+    assert (w("t49", "2")["state"], w("t49", "2")["waiting"], w("t49", "2")["executors"][0]["state"]) == (
+        "working", "none", "working"), w("t49", "2")
+    assert not [n for n in rec["notes"] if "agents cannot be told" in n], rec["notes"]
+    # the hub queue: its waiter of the lane's chunk makes the worker, its executor and the chip wait for resources
+    assert (w("t53")["state"], w("t53")["waiting"], w("t53")["why"]) == (
+        "waiting", "resources", "a hub queue entry h-t53 (tests) writes to chunk K1"), w("t53")
+    e = w("t53")["executors"][0]
+    assert (e["state"], e["waiting"]) == ("waiting", "resources"), e
+    c = tasks["t53"]["chips"][0]
+    assert (c["state"], c["stage"], c["why"]) == ("Waiting for resources", "item u, attempt 1, queued in the hub (tests)",
+                                                  "a hub queue entry h-t53 (tests) writes to chunk K1"), c
+    assert tasks["t53"]["state"] == "Waiting for resources", tasks["t53"]["state"]
+    assert tasks["t41"]["chips"][0]["state"] == "Waiting for resources", tasks["t41"]["chips"][0]
+    # an owner proven alive counts however old its heartbeat
+    assert (w("t59")["waiting"], tasks["t59"]["chips"][0]["state"]) == ("resources", "Waiting for resources"), w("t59")
+    # dead, quiet and not proven alive, another chunk, no heartbeat and not proven alive, another task's chunk
+    for tid in ("t54", "t55", "t56", "t60", "t61"):
+        assert (w(tid)["state"], w(tid)["waiting"], tasks[tid]["chips"][0]["state"]) == ("working", "none", "Running"), (tid, w(tid))
+    # the Manager's GO: waiting manager, since the PLAN line; the chip stays Running
+    assert (w("t57")["state"], w("t57")["waiting"], w("t57")["why"], w("t57")["since"], w("t57")["duration_s"]) == (
+        "waiting", "manager", "chunk-status PLAN: the plan waits for the Manager's GO", ts(H), H), w("t57")
+    assert (tasks["t57"]["chips"][0]["state"], tasks["t57"]["chips"][0]["stage"]) == ("Running", "plan sent, waits for GO")
+    assert (w("t58")["waiting"], w("t58")["since"], w("t58")["duration_s"]) == ("manager", None, None), w("t58")
+    assert (w("t50", "x")["state"], w("t50", "x")["waiting"]) == ("no data", "none"), w("t50", "x")
+    e = w("t51")["executors"][0]
+    assert (e["state"], e["waiting"], e["why"]) == ("ended", "none", "its chunk's lane-state.md says MERGED"), e
+    assert (w("t51", "2")["waiting"], w("t51", "2")["since"], w("t51", "2")["duration_s"]) == ("blocked", None, None), w("t51", "2")
+    e = w("t52")["executors"][0]
+    assert (e["state"], e["waiting"], e["why"]) == ("working", "none", "its chunk's lane-state.md says WORKING"), e
+    m52 = tasks["t52"]["agents"]["manager"]
+    assert (m52["since"], m52["duration_s"]) == (ts(-2 * H), None), m52
+    # a Manager with no session file and no event: no data, never finished
+    m44 = tasks["t44"]["agents"]["manager"]
+    assert (m44["state"], m44["last_activity"], m44["doing"]) == ("no data", None, "no event in the log"), m44
+    assert m44["why"] == "no session file for local_m44; no event of its session in the log", m44["why"]
+    # the Unified Watcher apart: the task's watcher records, not agents of the tree; the page's watchers model
+    wt = tasks["t9"]["agents"]["watchers"]
+    assert [(x["id"], x["state"], x["task"], x["session"], x["last_tick"], x["age"], x["rss_bytes"], x["cpu_s"])
+            for x in wt] == [("w-dead", "dead", "t9", "local_m9", ts(20), 20, 10 ** 9, 1.5),
+                             ("w-live", "live", "t9", "local_m9", ts(20), 20, 20 * 1024 ** 2, 1.5)], wt
+    assert not [n for n in every if n["role"] not in ("manager", "worker", "executor")]
+    assert tasks["t10"]["agents"]["watchers"] == [] and tasks["t9"]["agents"]["watchers_why"] is None
+    assert rec["watchers_model"] is rec["machine"]["watchers"] and rec["watchers_model"]["total"] == 2
+    # the existing fields stay
+    assert [(x["who"], x["state"]) for x in tasks["t9"]["who"]["executors"]] == [("t9/L1/K1/build#2", "WORKING")]
+    assert any(r["role"] == "executor" for r in tasks["t9"]["roles"])
+    # where a watcher cannot be judged: no rows, the reason
+    real = m.can_judge
+    m.can_judge = lambda: False
+    try:
+        r = m.build(home, NOW)
+    finally:
+        m.can_judge = real
+    t9 = {t["id"]: t for p in r["projects"] for t in p["tasks"]}["t9"]["agents"]
+    assert t9["watchers"] is None and "start ps" in t9["watchers_why"], t9
+    # a task whose agents cannot be told: a note, the rest of the page goes on
+    real = m.agents_model
+    def broken(st, t, *a):
+        if t["id"] == "t9":
+            raise KeyError("x")
+        return real(st, t, *a)
+    m.agents_model = broken
+    try:
+        r = m.build(home, NOW)
+    finally:
+        m.agents_model = real
+    t9 = {t["id"]: t for p in r["projects"] for t in p["tasks"]}
+    assert t9["t9"]["agents"]["workers"] == [] and t9["t9"]["agents"]["watchers_why"] == "cannot be told (KeyError)"
+    assert t9["t42"]["agents"]["workers"] and "b-oard t9: its agents cannot be told: KeyError: 'x'" in r["notes"], r["notes"]
+    assert "agent_src" not in t9["t9"]
+    # a waiter kept by its heartbeat alone (its owner not provable): the page wakes when the hub
+    # would stop keeping it, and then the lane no longer waits
+    one = os.path.join(ROOT, "agents-wake")
+    shutil.rmtree(one, ignore_errors=True)
+    home = one
+    put("t1", lanes={"1": {"worker": "local_w1"}})
+    alive("local_w1", "t1", "1", seen=10)
+    waiter("h-1", "t1", "K1", pid_space="elsewhere", heartbeat=ts(100))
+    r = m.build(one, NOW)
+    lane1 = r["projects"][0]["tasks"][0]["agents"]["workers"][0]
+    assert (lane1["waiting"], r["wake"]) == ("resources", NOW - 100 + m.QUEUE_QUIET_S + 1), (lane1, r["wake"])
+    lane1 = m.build(one, NOW + 200)["projects"][0]["tasks"][0]["agents"]["workers"][0]
+    assert lane1["waiting"] == "resources", lane1   # quiet only past QUEUE_QUIET_S
+    lane1 = m.build(one, NOW + 201)["projects"][0]["tasks"][0]["agents"]["workers"][0]
+    assert lane1["waiting"] == "none", lane1
+    # PLAN after a hub waiter: resources, as on the chip (lane_view's order)
+    put("t1", lanes={"1": {"worker": "local_w1", "chunk-status": "PLAN"}})
+    r = m.build(one, NOW)["projects"][0]["tasks"][0]
+    assert (r["agents"]["workers"][0]["waiting"], r["chips"][0]["state"]) == ("resources", "Waiting for resources"), r["chips"]
+
 elif check == "summary":
     # running: t5, t7, t8, t9, t18, t23, t25, t28 (t4's PR waits on the merge: waiting_review);
     # ready_to_close: t13
@@ -1138,7 +1455,7 @@ else:
 print("OK")
 PYEOF
 mkdir -p "$T/board"
-for c in states needs needs-groups now progress old-progress who machine watchers summary unknown odd deterministic page; do
+for c in states needs needs-groups now progress old-progress who agents machine watchers summary unknown odd deterministic page; do
   t "board-$c" 0 "OK" -- python -I "$T/board.py" "$c" "$T/a b/lipok_dashboard.py" "$T/board"
 done
 t board-anchors 0 "OK" -- "${C[@]}" anchors "$T/board/board.html"
@@ -1255,6 +1572,93 @@ printf '%s\n%s%s\n%s' \
 dp glued 0 "DASHBOARD $T/out/glued.html tasks=1 sessions=0" "$G" -- "${D[@]}" --html --out "$T/out/glued.html"
 t glued-counted 0 "OK" -- "${C[@]}" has "$T/out/glued.html" "log: lines 3, records 2, torn 1, glued 1, invalid 0" "<summary><b>2</b> Glued back" "plan: replayed from events.jsonl in memory (plan.json missing)"
 t glued-no-third 0 "OK" -- "${C[@]}" lacks "$T/out/glued.html" "<td>3</td>" "<b>3</b>"
+
+# --- a hub queue entry ties to its chunk by resolved path: the home through a link, either name --
+cat > "$T/qreal.py" <<'PYEOF'
+import importlib.util, json, os, pathlib, sys, time
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("lipok_dashboard", sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+base = pathlib.Path(sys.argv[2])
+real, link, ext = base / "real", base / "link", base / "ext"
+CH = "projects/b-oard/tasks/t1/chunks"
+for k in ("K1", "K10"):
+    (real / CH / k / "work").mkdir(parents=True)
+(ext / "t2" / "chunks" / "K1").mkdir(parents=True)
+def make_link(src, dst):   # a symlink; on Windows without the privilege a junction (no process)
+    try:
+        os.symlink(src, dst, target_is_directory=True)
+        return "symlink"
+    except (OSError, NotImplementedError, AttributeError):
+        if os.name != "nt":
+            return None
+    try:
+        import _winapi
+        _winapi.CreateJunction(str(src), str(dst))
+        return "junction"
+    except (OSError, ImportError, AttributeError):
+        return None
+how = make_link(real, link)
+def tie(home, out):
+    return m.queue_chunk(str(out), m.queue_roots(pathlib.Path(home)))
+def want(task, chunk):
+    return {"folder": m.fold("b-oard"), "task": m.fold(task), "chunk": m.fold(chunk), "lane": None}
+out1 = real / CH / "K1" / "work" / "x" / "hub" / "tests.txt"
+assert tie(real, out1) == want("t1", "K1"), tie(real, out1)
+# K1 never takes K10's output, nor a sibling folder whose name starts like the home
+t10 = tie(real, real / CH / "K10" / "work" / "tests.txt")
+assert t10 == want("t1", "K10"), t10
+q = dict(t10, job="h-10", job_name="tests", until=None)
+assert m.queue_hits([q], {"folder": "b-oard", "id": "t1"}, {"lane": "1", "chunk": "K1"}) == []
+assert m.queue_hits([q], {"folder": "b-oard", "id": "t1"}, {"lane": "1", "chunk": "K10"}) != []
+assert tie(real, base / "real2" / CH / "K1" / "tests.txt") is None
+assert tie(real, base / "real" / "projects-x" / "b-oard/tasks/t1/chunks/K1/tests.txt") is None
+# relative (lipok_hub writes it absolute; the entry records no cwd), too short, or a dot part: none
+cwd = os.getcwd()
+os.chdir(real)   # even where it would resolve into the home's chunk folder
+try:
+    assert tie(real, pathlib.Path(CH) / "K1" / "tests.txt") is None
+finally:
+    os.chdir(cwd)
+assert tie(real, real / "tasks/t1/chunks/K1/w/tests.txt") is None   # beside projects, not in it
+assert tie(real, real / CH / "K1") is None
+assert tie(real, real / "projects/b-oard/tasks/t1/chunks/../chunks/K1/w/tests.txt") == want("t1", "K1")
+assert tie(real, real / "projects/b-oard/tasks/t9/../t1/chunks/K1/w/tests.txt") == want("t1", "K1")
+if os.name == "nt":   # the same folder in another case: the file system's names, case folded
+    assert tie(real, str(out1).upper()) == want("t1", "K1"), tie(real, str(out1).upper())
+    assert tie(str(real).upper(), out1) == want("t1", "K1")
+    # and where no folder is there yet to give realpath its case on disk
+    assert tie(real, str(real / "projects/b-oard/tasks/t3/chunks/K1/w/tests.txt").upper()) == want("t3", "K1")
+ran = ["dot-dot"] + (["case"] if os.name == "nt" else [])
+if how:
+    # the lane's home through the link, the entry's output through the real path, and the reverse
+    assert tie(link, out1) == want("t1", "K1"), tie(link, out1)
+    assert tie(real, link / CH / "K1" / "work" / "tests.txt") == want("t1", "K1")
+    assert tie(link, link / CH / "K1" / "work" / "tests.txt") == want("t1", "K1")
+    assert tie(link, link / CH / "K10" / "work" / "tests.txt") == want("t1", "K10")
+    # a task folder that is itself a link: its output through the link's name ties
+    if make_link(ext / "t2", real / "projects/b-oard/tasks/t2"):
+        assert tie(real, real / "projects/b-oard/tasks/t2/chunks/K1/w/tests.txt") == want("t2", "K1")
+        assert tie(link, link / "projects/b-oard/tasks/t2/chunks/K1/w/tests.txt") == want("t2", "K1")
+        ran.append("linked task folder")
+    else:
+        print("SKIP the linked task folder: a second link cannot be made")
+    # through the whole model: a live waiter of the linked home tied by its real output path
+    (real / "hub" / "queue").mkdir(parents=True)
+    now = time.time()
+    beat = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+    (real / "hub" / "queue" / "h-1.json").write_text(json.dumps({"schema": 1, "job": "h-1", "repo": "b/oard",
+        "job_name": "tests", "heartbeat": beat, "output": out1.as_posix()}), encoding="utf-8")
+    got = m.hub_queue_model(None, link, None, None, now, [])
+    assert [(x["job"], x["task"], x["chunk"]) for x in got] == [("h-1", m.fold("t1"), m.fold("K1"))], got
+    ran.append(how)
+else:
+    print(f"SKIP the link cases: this machine cannot create a symlink or a junction under {base}")
+print("RAN " + ", ".join(ran))
+print("OK")
+PYEOF
+mkdir -p "$T/qreal"
+t queue-realpath 0 "OK" -- python -I "$T/qreal.py" "$T/a b/lipok_dashboard.py" "$T/qreal"
 
 # --- the page is written atomically, and never under LIPOK_HOME ---------------------------------
 cat > "$T/atomic.py" <<'PYEOF'
@@ -2404,6 +2808,10 @@ try:
             if synth:
                 lines.append({"schema": 1, "event": "plan.imported", "task": tid, "ts": "2026-12-04T00:00:00Z",
                               "source": "plan.md", "synthesized": ["2"]})
+            lines.append({"schema": 1, "event": "chunk.handed_out", "task": tid, "ts": "2026-12-04T00:00:00Z",
+                          "chunk": "K1", "lane": "1", "session": "s1"})   # the worker's since (agents_model)
+            lines.append({"schema": 1, "event": "item.started", "task": tid, "ts": "2026-12-04T00:00:00Z", "id": "1",
+                          "attempt": 1, "key": "item:%s/L1/K1/x#0" % tid, "session": "s1"})   # the lane's current key
             return "".join(json.dumps(x) + "\n" for x in lines)
         tids = ("t1", "t2")
         logs = {tid: str(pathlib.Path(HOME) / "projects" / "o-r" / "tasks" / tid / "events.jsonl") for tid in tids}
@@ -2418,6 +2826,12 @@ try:
                 os.makedirs(os.path.dirname(logs[tid]))
                 with open(logs[tid], "w", newline="") as f:
                     f.write(head(tid, seed != 2) + "".join(gen(rnd, tid, i) + "\n" for i in range(12)))
+                # a lane holding K1 at an attempt key the log may name: the agents compared too
+                lane = pathlib.Path(logs[tid]).parent
+                os.makedirs(lane / "lanes" / "1")
+                os.makedirs(lane / "chunks" / "K1")
+                (lane / "lanes" / "1" / "state.md").write_text("chunk: K1\nchunk-status: WORKING\nworker: s1\n")
+                (lane / "chunks" / "K1" / "lane-state.md").write_text("key: %s/L1/K1/x#0\nstatus: WORKING\n" % tid)
             cache = m.Cache(st)
             def check_all(where):
                 served, fresh = m.build(HOME, now, cache=cache), m.build(HOME, now)
