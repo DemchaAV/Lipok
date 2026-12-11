@@ -870,6 +870,338 @@ elif check == "series-noline":   # <home>: a stretch with no newline keeps read_
     (folder / "2026-12-10.jsonl").write_bytes(lines([d1]) + b"\0" * CAP + b"\n" + lines([d1 + 15]))
     s = m.read_series(home, d1, ["cpu.percent"], 100000, now=d1 + 15)
     assert s["samples"] == 1 and s["skipped"] == 1 and len(s["notes"]) == 1, s
+elif check == "sampler":   # <home>: sample_once in process - the lock, the floor, the results
+    import json, pathlib, subprocess, threading, time
+    home = pathlib.Path(expected[0])
+    lock = home / "hub" / "sampler.lock"
+    folder = home / "hub" / "samples"
+    def written():
+        return sum(len(p.read_text(encoding="utf-8").splitlines()) for p in folder.glob("*.jsonl")) if folder.is_dir() else 0
+    live = sys.platform == "win32" or os.path.isdir("/proc/self")   # a start time read in process
+    # _runner() from eight threads: each gets the module whole, never one still loading
+    # (its loading slowed down, so the others arrive while it runs)
+    sys.modules.pop("lipok_runner", None)
+    import importlib.util as iu
+    real_spec = iu.spec_from_file_location
+    def slow_spec(*a, **k):
+        spec = real_spec(*a, **k)
+        run = spec.loader.exec_module
+        spec.loader.exec_module = lambda mod: (time.sleep(0.3), run(mod))[1]
+        return spec
+    iu.spec_from_file_location = slow_spec
+    got = []
+    def load():
+        mod = m._runner()
+        got.append(callable(getattr(mod, "process_start", None)))
+    ts = [threading.Thread(target=load) for _ in range(8)]
+    ts[0].start()
+    time.sleep(0.1)   # the first is loading now; the others arrive meanwhile
+    [t.start() for t in ts[1:]]; [t.join() for t in ts]
+    iu.spec_from_file_location = real_spec
+    assert got == [True] * 8, got
+    R = m._runner()
+    space = m.pid_space()
+    me = R.process_start(os.getpid()) if live else None
+    def hold(pid, start, age=0, space=space, thread="T"):
+        lock.parent.mkdir(parents=True, exist_ok=True)
+        lock.write_text(json.dumps({"pid": pid, "pid_start": start, "pid_space": space, "thread": thread,
+                                    "since": "2026-12-11T00:00:00Z", "token": "x" * 16}) + "\n", encoding="utf-8")
+        if age:
+            os.utime(lock, (time.time() - age, time.time() - age))
+    # 1. a write: the result shape, the record on disk, the lock gone, plain JSON
+    for bad in (-1, float("nan"), float("inf"), "10", True, None):
+        try:
+            m.sample_once(home, min_interval_s=bad)
+        except ValueError as e:
+            assert "min_interval_s must be a finite number of seconds >= 0" in str(e), e
+        else:
+            raise AssertionError("accepted %r" % (bad,))
+    assert m.SAMPLE_MIN_INTERVAL_S == 10 and m.SAMPLER_STALE_S == 120, (m.SAMPLE_MIN_INTERVAL_S, m.SAMPLER_STALE_S)
+    r = m.sample_once(home, interval=0)
+    assert r["written"] is True and set(r) == {"written", "path", "record", "notes"} and r["notes"] == [], r
+    rec = r["record"]
+    assert "categories" in rec and "processes" not in rec and "gpu" not in rec, sorted(rec)   # categories by default
+    p = pathlib.Path(r["path"])
+    assert p == folder / (rec["t"][:10] + ".jsonl") and json.loads(p.read_text(encoding="utf-8").splitlines()[-1]) == rec, p
+    assert not lock.exists() and json.loads(json.dumps(r)) == r, r
+    assert sorted(x.name for x in (home / "hub").iterdir()) == ["samples"], list((home / "hub").iterdir())
+    # 2. the rate floor: within min_interval_s of the newest written t it skips, under the lock
+    r2 = m.sample_once(home, min_interval_s=3600, interval=0)
+    assert r2["written"] is False and r2["skip"] == "rate" and set(r2) == {"written", "skip", "last_t", "age_s", "min_interval_s"}, r2
+    assert r2["last_t"] == rec["t"] and 0 <= r2["age_s"] < 3600 and r2["min_interval_s"] == 3600, r2
+    assert written() == 1 and not lock.exists(), written()
+    seen = []
+    take = m.take_sample
+    m.take_sample = lambda *a, **k: (seen.append(lock.exists()), take(*a, **k))[1]
+    r3 = m.sample_once(home, min_interval_s=0, interval=0)   # no floor: writes
+    assert r3["written"] and written() == 2 and seen == [True], (r3, seen)   # sampled under the lock
+    m.take_sample = take
+    # the floor counts from the newest t of the newest day file: a damaged last line is passed
+    # over, a t in the future (a clock set back) is no floor, and a new day reads yesterday's file
+    fl = home / "floor"
+    f = fl / "hub" / "samples" / (m._iso(time.time())[:10] + ".jsonl")
+    f.parent.mkdir(parents=True)
+    f.write_bytes(b'{"schema": 1, "t": "' + m._iso(time.time() - 5).encode() + b'"}\n{"t": broken\n')
+    assert abs(m.last_sample_t(fl) - (time.time() - 5)) < 2, m.last_sample_t(fl)
+    r4 = m.sample_once(fl, min_interval_s=30, interval=0)
+    assert r4["written"] is False and r4["skip"] == "rate" and 4 <= r4["age_s"] < 30, r4
+    r5 = m.sample_once(fl, min_interval_s=2, interval=0)
+    assert r5["written"] is True, r5   # past the floor: writes
+    f.write_bytes(b'{"schema": 1, "t": "' + m._iso(time.time() + 3600).encode() + b'"}\n')
+    assert m.sample_once(fl, min_interval_s=30, interval=0)["written"] is True   # age < 0: no floor
+    d = home / "day"
+    (d / "hub" / "samples").mkdir(parents=True)
+    (d / "hub" / "samples" / "2026-12-10.jsonl").write_text('{"t": "2026-12-10T23:59:50Z"}\n', encoding="utf-8")
+    (d / "hub" / "samples" / "2026-12-12.jsonl").write_text('{"t": "2026-12-12T00:00:00Z"}\n', encoding="utf-8")   # after now: not read
+    (d / "hub" / "samples" / "2026-12-11.jsonl").write_text('not json\n', encoding="utf-8")
+    assert m.last_sample_t(d, now=m._epoch("2026-12-11T00:00:05Z")) == m._epoch("2026-12-10T23:59:50Z")
+    assert m.last_sample_t(home / "nowhere") is None
+    big = home / "big"; (big / "hub" / "samples").mkdir(parents=True)
+    (big / "hub" / "samples" / "2026-12-11.jsonl").write_bytes(b'{"t": "2026-12-11T10:00:00Z", "pad": "' + b"x" * (3 * m.SAMPLE_TAIL) + b'"}\n')
+    assert m.last_sample_t(big, now=m._epoch("2026-12-11T10:00:05Z")) == m._epoch("2026-12-11T10:00:00Z")   # a long last line
+    # 3. held by a live holder: skipped at once, naming it; the lock is left as it was
+    if live:
+        hold(os.getpid(), me, thread="worker")
+        t0 = time.monotonic()
+        r = m.sample_once(home, min_interval_s=0, interval=0)
+        assert time.monotonic() - t0 < 1.0, "waited for the lock"
+        assert r == {"written": False, "skip": "locked", "holder": {"pid": os.getpid(), "thread": "worker",
+                     "since": "2026-12-11T00:00:00Z", "state": "alive"}}, r
+        assert json.loads(lock.read_text(encoding="utf-8"))["thread"] == "worker", "the live holder's lock was touched"
+        child = subprocess.Popen([sys.executable, "-I", "-c", "import time; time.sleep(60)"])
+        try:
+            hold(child.pid, R.process_start(child.pid))
+            r = m.sample_once(home, min_interval_s=0, interval=0)
+            assert r["skip"] == "locked" and r["holder"]["pid"] == child.pid and r["holder"]["state"] == "alive", r
+        finally:
+            child.kill(); child.wait()
+        # 4. a dead holder is taken over: its pid gone, or the pid alive with another start time
+        hold(child.pid, R.process_start(os.getpid()))
+        r = m.sample_once(home, min_interval_s=0, interval=0)
+        assert r["written"] is True and not lock.exists(), r
+        hold(os.getpid(), me + 1)
+        assert m.sample_once(home, min_interval_s=0, interval=0)["written"] is True and not lock.exists()
+    # an unknown holder (another pid space; an empty file being written) is respected while
+    # fresh and taken over once older than SAMPLER_STALE_S; a live one too, when that old
+    hold(4242, 1, space="elsewhere")
+    r = m.sample_once(home, min_interval_s=0, interval=0)
+    assert r["skip"] == "locked" and r["holder"] == {"pid": 4242, "thread": "T", "since": "2026-12-11T00:00:00Z", "state": "unknown"}, r
+    lock.write_bytes(b"")
+    r = m.sample_once(home, min_interval_s=0, interval=0)
+    assert r == {"written": False, "skip": "locked", "holder": {"pid": None, "thread": None, "since": None, "state": "unknown"}}, r
+    os.utime(lock, (time.time() - 121, time.time() - 121))
+    assert m.sample_once(home, min_interval_s=0, interval=0)["written"] is True and not lock.exists()
+    hold(4242, 1, space="elsewhere", age=121)
+    assert m.sample_once(home, min_interval_s=0, interval=0)["written"] is True and not lock.exists()
+    if live:
+        hold(os.getpid(), me, age=121)
+        assert m.sample_once(home, min_interval_s=0, interval=0)["written"] is True and not lock.exists()
+    # a holder that was taken over never removes its successor's lock
+    token, skip = m._sampler_lock(lock, time.time())
+    assert token and skip is None and json.loads(lock.read_text(encoding="utf-8"))["token"] == token
+    hold(4242, 1, space="elsewhere")
+    m._sampler_unlock(lock, token)
+    assert json.loads(lock.read_text(encoding="utf-8"))["pid"] == 4242, "removed another holder's lock"
+    # two takers of one stale lock: the one whose rename moved a lock it did not judge puts it back
+    hold(4242, 1, space="elsewhere", age=121)
+    judged = m._read_lock(lock)
+    fresh = {"pid": 77, "pid_start": 1, "pid_space": "elsewhere", "thread": "won", "since": "x", "token": "y" * 16}
+    real = m._read_lock
+    def swapped(path):   # the judging read sees the stale lock; then a faster taker replaces it
+        if path == lock and not swapped.done:
+            swapped.done = True
+            lock.write_text(json.dumps(fresh) + "\n", encoding="utf-8")
+            return judged
+        return real(path)
+    swapped.done = False
+    m._read_lock = swapped
+    r = m.sample_once(home, min_interval_s=0, interval=0)
+    m._read_lock = real
+    assert r == {"written": False, "skip": "locked", "holder": {"pid": 77, "thread": "won", "since": "x", "state": "unknown"}}, r   # judged: another pid space
+    assert json.loads(lock.read_text(encoding="utf-8")) == fresh, "the winner's lock was not put back"
+    assert [x.name for x in (home / "hub").iterdir() if x.name.endswith(".old")] == [], "an aside file was left"
+    lock.unlink()
+    # the same race with empty files (a sampler between its create and its write): told apart by
+    # the modification time, so the newer empty file is put back, not taken
+    lock.write_bytes(b"")
+    os.utime(lock, (time.time() - 121, time.time() - 121))
+    judged = m._read_lock(lock)
+    def swapped_empty(path):
+        if path == lock and not swapped_empty.done:
+            swapped_empty.done = True
+            lock.write_bytes(b"")
+            os.utime(lock, None)
+            return judged
+        return real(path)
+    swapped_empty.done = False
+    m._read_lock = swapped_empty
+    r = m.sample_once(home, min_interval_s=0, interval=0)
+    m._read_lock = real
+    assert r == {"written": False, "skip": "locked", "holder": {"pid": None, "thread": None, "since": None, "state": "unknown"}}, r
+    assert lock.exists() and lock.read_bytes() == b"" and time.time() - lock.stat().st_mtime < 60, "the newer empty lock was taken"
+    lock.unlink()
+    # a lock that cannot be written is an error and leaves no file; a folder that refuses the
+    # file is an error, not a holder; a rename refused for a moment is retried and a dead holder
+    # is never reported as one
+    real_write, real_open, real_rename = os.write, os.open, os.rename
+    def full(fd, b):
+        raise OSError(28, "No space left on device")
+    os.write = full
+    try:
+        token, skip = m._sampler_lock(lock, time.time())
+    finally:
+        os.write = real_write
+    assert token is None and skip["skip"] == "error" and "No space left" in skip["error"] and not lock.exists(), skip
+    os.write = lambda fd, b: real_write(fd, b[:5])
+    try:
+        token, skip = m._sampler_lock(lock, time.time())
+    finally:
+        os.write = real_write
+    assert token is None and "short write" in skip["error"] and not lock.exists(), skip
+    def refused(p, *a, **k):
+        if str(p) == str(lock):
+            raise PermissionError(13, "Access is denied", str(p))
+        return real_open(p, *a, **k)
+    os.open = refused
+    try:
+        r = m.sample_once(home, min_interval_s=0, interval=0)
+    finally:
+        os.open = real_open
+    assert r["written"] is False and r["skip"] == "error" and r["error"].startswith("cannot write ") and "Access is denied" in r["error"], r
+    hold(4242, 1, space="elsewhere", age=121)
+    def busy(a, b):
+        if str(a) == str(lock):
+            raise PermissionError(32, "in use", str(a))
+        return real_rename(a, b)
+    os.rename = busy
+    try:
+        r = m.sample_once(home, min_interval_s=0, interval=0)
+    finally:
+        os.rename = real_rename
+    assert r["skip"] == "locked" and r["holder"]["pid"] == 4242 and r["holder"]["state"] == "unknown", r
+    if live:
+        hold(os.getpid(), me + 1)   # dead: another start time
+        os.rename = busy
+        try:
+            r = m.sample_once(home, min_interval_s=0, interval=0)
+        finally:
+            os.rename = real_rename
+        assert r["skip"] == "locked" and r["holder"]["state"] == "unknown", r   # never "dead"
+    lock.unlink()
+    # a takeover on the last attempt still takes the lock it freed: three refused renames, then one
+    hold(4242, 1, space="elsewhere", age=121)
+    refusals = [0]
+    def busy3(a, b):
+        if str(a) == str(lock) and refusals[0] < 3:
+            refusals[0] += 1
+            raise PermissionError(32, "in use", str(a))
+        return real_rename(a, b)
+    os.rename = busy3
+    try:
+        r = m.sample_once(home, min_interval_s=0, interval=0)
+    finally:
+        os.rename = real_rename
+    assert refusals[0] == 3 and r["written"] is True and not lock.exists(), (refusals, r)
+    # a sampler that lost the lock while sampling writes nothing
+    n0 = written()
+    def lose(*a, **k):
+        rec = take(*a, **k)
+        hold(4242, 1, space="elsewhere")
+        return rec
+    m.take_sample = lose
+    try:
+        r = m.sample_once(home, min_interval_s=0, interval=0)
+    finally:
+        m.take_sample = take
+    assert r == {"written": False, "skip": "locked", "holder": {"pid": 4242, "thread": "T", "since": "2026-12-11T00:00:00Z", "state": "unknown"}}, r
+    assert written() == n0 and json.loads(lock.read_text(encoding="utf-8"))["pid"] == 4242, "wrote, or removed the new holder's lock"
+    lock.unlink()
+    # 5. from threads: eight at once give one sample; the others skip as locked or rate
+    n0 = written()
+    barrier, out = threading.Barrier(8), []
+    def go():
+        barrier.wait()
+        out.append(m.sample_once(home, min_interval_s=3600, interval=0.5))
+    ts = [threading.Thread(target=go) for _ in range(8)]
+    [t.start() for t in ts]; [t.join() for t in ts]
+    assert sum(1 for x in out if x["written"]) == 0 and all(x["skip"] in ("locked", "rate") for x in out), out   # samples exist: all rate or locked
+    import shutil
+    shutil.rmtree(folder)
+    out.clear(); barrier = threading.Barrier(8)
+    ts = [threading.Thread(target=go) for _ in range(8)]
+    [t.start() for t in ts]; [t.join() for t in ts]
+    assert sum(1 for x in out if x["written"]) == 1 and written() == 1, out
+    assert all(x["skip"] in ("locked", "rate") for x in out if not x["written"]), out
+    assert any(x.get("skip") == "locked" for x in out), out   # the 0.5 s sample overlaps the others
+    assert not lock.exists()
+    json.dumps(out)
+    # 6. errors are results, never raised: hub/ cannot be made (LIPOK_HOME a file), the samples
+    #    folder cannot be written (a file in its place)
+    (home / "afile").write_text("x", encoding="utf-8")
+    r = m.sample_once(home / "afile", interval=0)
+    assert r["written"] is False and r["skip"] == "error" and r["error"].startswith("cannot write "), r
+    e = home / "err"; (e / "hub").mkdir(parents=True); (e / "hub" / "samples").write_text("x", encoding="utf-8")
+    r = m.sample_once(e, interval=0)
+    assert r["written"] is False and r["skip"] == "error" and r["error"].startswith("cannot write "), r
+    assert not (e / "hub" / "sampler.lock").exists(), "the lock outlived an error"
+    def oserr(*a, **k):
+        raise OSError("no counters")
+    m.take_sample = oserr
+    r = m.sample_once(home / "err2", interval=0)
+    m.take_sample = take
+    assert r == {"written": False, "skip": "error", "error": "cannot sample: OSError: no counters"}, r
+    assert not (home / "err2" / "hub" / "sampler.lock").exists()
+elif check == "sampler-spawn":   # <home>: sample_once starts no process, a ledger job and a dead holder included
+    import json, pathlib, time
+    home = pathlib.Path(expected[0])
+    R = m._runner()   # loaded before the watch, as a caller's earlier call would have
+    events = []
+    SPAWN = {"subprocess.Popen", "os.system", "os.exec", "os.posix_spawn", "os.spawn", "os.fork",
+             "os.forkpty", "os.startfile", "os.popen", "_winapi.CreateProcess"}
+    def audit(event, args):
+        if event in SPAWN or (event == "ctypes.dlsym" and any(w in str(args[-1]) for w in ("CreateProcess", "ShellExecute", "WinExec"))):
+            events.append((event, str(args)[:200]))
+    sys.addaudithook(audit)
+    (home / "hub" / "ledger").mkdir(parents=True)
+    now = m._iso(time.time())
+    me = {"pid": os.getpid(), "pid_start": R.process_start(os.getpid())}
+    (home / "hub" / "ledger" / "h-20260101-000000-0000c2.json").write_text(json.dumps(
+        {"schema": 1, "job": "h-20260101-000000-0000c2", "repo": "o/r", "job_name": "gate", "class": "build-gate",
+         "owner": me, "pid": None, "started": now, "heartbeat": now, "admitted": True,
+         "pid_space": m.pid_space()}), encoding="utf-8")
+    (home / "hub" / "sampler.lock").write_text(json.dumps({"pid": 2 ** 22 + 7, "pid_start": 5, "pid_space": m.pid_space(),
+                                                           "thread": "T", "since": now, "token": "z"}), encoding="utf-8")
+    r = m.sample_once(home, min_interval_s=0, processes=True, gpu=True, interval=0.2)
+    assert r["written"] is True, r   # the dead holder (no such pid) taken over
+    c = r["record"]["categories"]
+    if c["available"]:
+        assert c["hub-builds"]["count"] >= 1, c   # the ledger was judged, liveness included
+    r = m.sample_once(home, min_interval_s=3600, interval=0)
+    assert r["skip"] == "rate", r
+    assert events == [], events
+    import subprocess
+    subprocess.run([sys.executable, "-I", "-c", "pass"])   # the watch itself is live
+    assert any(e == "subprocess.Popen" for e, _ in events), events
+elif check == "sampler-proc":   # <home> <barrier dir> <n>: one process of the two below
+    import json, pathlib, time
+    bar = pathlib.Path(expected[1])
+    (bar / str(os.getpid())).write_text("ready")
+    end = time.time() + 120
+    while len(list(bar.iterdir())) < int(expected[2]) and time.time() < end:   # every process loaded
+        time.sleep(0.005)
+    print(json.dumps(m.sample_once(expected[0], min_interval_s=3600, interval=0.5)))
+elif check == "sampler-procs":   # <home>: two processes at once write one sample
+    import json, pathlib, subprocess, time
+    home = pathlib.Path(expected[0])
+    bar = home.parent / (home.name + "-barrier")
+    bar.mkdir(parents=True)
+    ps = [subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), path, "sampler-proc", str(home), str(bar), "2"],
+                           stdout=subprocess.PIPE, text=True) for _ in range(2)]
+    res = [json.loads([l for l in p.communicate(timeout=120)[0].splitlines() if l.startswith("{")][-1]) for p in ps]
+    assert sorted(r["written"] for r in res) == [False, True], res
+    assert [r["skip"] for r in res if not r["written"]] == ["locked"], res   # they met: the lock, not the floor
+    lines = [l for f in (home / "hub" / "samples").glob("*.jsonl") for l in f.read_text(encoding="utf-8").splitlines()]
+    assert len(lines) == 1 and not (home / "hub" / "sampler.lock").exists(), lines
 elif check == "append-writer":   # <file> <tag> <n>: one of the concurrent writers below
     import json
     for i in range(int(expected[2])):
@@ -2836,6 +3168,22 @@ t sample-days 0 "OK sample-days" -- "${P[@]}" sample-days
 t prune 0 "OK prune" -- "${P[@]}" prune "$T/prune-home"
 t series 0 "OK series" -- "${P[@]}" series "$T/series-home"
 t series-noline 0 "OK series-noline" -- "${P[@]}" series-noline "$T/series-noline-home"
+# one sampler per machine (architecture section 6): sample_once in process and from threads, two
+# processes at once, no child process on its path; hub sample through the same lock
+t sampler 0 "OK sampler" -- "${P[@]}" sampler "$T/sampler-home"
+t sampler-spawn 0 "OK sampler-spawn" -- "${P[@]}" sampler-spawn "$T/sampler-spawn-home"
+t sampler-procs 0 "OK sampler-procs" -- "${P[@]}" sampler-procs "$T/sampler-procs-home"
+SL="$T/sampler-cli"; mkdir -p "$SL/hub"
+python -I -c "import json,sys; open(sys.argv[1],'w').write(json.dumps({'pid': 4242, 'pid_start': 1, 'pid_space': 'elsewhere', 'thread': 'MainThread', 'since': '2026-12-11T00:00:00Z', 'token': 't'}))" "$SL/hub/sampler.lock"
+rp sample-locked 4 "REFUSED another sampler holds $SL/hub/sampler.lock: pid 4242 thread MainThread since 2026-12-11T00:00:00Z (unknown); try again in a moment" "$SL" -- "${H[@]}" sample --json
+t sample-locked-none 1 "" -- test -e "$SL/hub/samples"
+t sample-locked-kept 0 "" -- grep -q '"pid": 4242' "$SL/hub/sampler.lock"
+python -I -c "import os,sys,time; os.utime(sys.argv[1], (time.time() - 121, time.time() - 121))" "$SL/hub/sampler.lock"
+rp sample-locked-stale 0 "SAMPLE *" "$SL" -- "${H[@]}" sample
+t sample-locked-stale-gone 1 "" -- test -e "$SL/hub/sampler.lock"
+# a person's one shot bypasses the rate floor: a second sample right after the first is written
+rp sample-no-floor 0 "SAMPLE *" "$SL" -- "${H[@]}" sample
+t sample-no-floor-two 0 "2" -- sh -c "cat '$SL'/hub/samples/*.jsonl | wc -l | tr -d ' '"
 # hub sample prunes on write: an old day file goes, a day file inside the window and any other
 # name stay; an invalid LIPOK_HUB_SAMPLE_DAYS keeps 31 days and says so on stderr, exit 0
 PW="$T/prune-write"; mkdir -p "$PW/hub/samples"

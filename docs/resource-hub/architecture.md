@@ -477,7 +477,7 @@ All of it is files. Nothing has to be running.
 
 | What | Where | Written by |
 |---|---|---|
-| machine samples, `"schema": 1` (CPU, physical memory total and available, commit total, limit and peak, pagefile use and peak, paging rate; top processes by working set and commit with `--processes`; GPU engines, memory and top processes with `--gpu`, Windows only; memory and CPU per process category with `--categories`, below) | `hub/samples/YYYY-MM-DD.jsonl`, kept 31 days (below) | `hub sample` (one shot; a scheduled task or a Lipok watch may call it); read back by `read_series` |
+| machine samples, `"schema": 1` (CPU, physical memory total and available, commit total, limit and peak, pagefile use and peak, paging rate; top processes by working set and commit with `--processes`; GPU engines, memory and top processes with `--gpu`, Windows only; memory and CPU per process category with `--categories`, below) | `hub/samples/YYYY-MM-DD.jsonl`, kept 31 days (below) | `sample_once`, one sampler at a time per machine (below): `hub sample` (one shot; a scheduled task may call it) and callers that load `lipok_hub.py` by path; read back by `read_series` |
 | per-job accounting, `"schema": 1` (wait, duration, CPU seconds, peak commit, peak working set, exit, verdict, SHA, reason (`exit`, `timeout`, `killed`, `memory-limit`, `parent-died`); `adhoc` and `cmd_hash` for an ad-hoc command, `recovered` for a line written by reaping; `mem_limit`, `backend_limit`, `survivors`, `retry` and `offer` only where they apply (§2, §4, §5)) | `hub/history/YYYY-MM.jsonl` | `hub run` at the end of each job, or the reaper |
 | running and waiting jobs and reservations, with *why* each one waits (a queue entry under deferral adds `wait_estimate` and, once offered, `offer`) | `hub/ledger/`, `hub/queue/` | `hub run`, `hub reserve`, admission |
 | locks, their holder, age, PID liveness | `locks/` + `meta.json` | Lipok + hub |
@@ -609,6 +609,67 @@ JSON-serialisable dict:
   and the change from 15 s to the watcher's 5 minutes is not. This includes the stretch from
   `since` to the first sample and from the last sample to `now`. A bucket can straddle a gap,
   and the `gaps` list is what marks that.
+
+**One sampler per machine (per `LIPOK_HOME`, which is one per machine in normal use): `sample_once(home, min_interval_s=10, processes=False, gpu=False,
+categories=True, interval=0.5)`**, for a caller that loads `lipok_hub.py` by path (the
+watcher every 5 minutes while a task runs, the dashboard every 15 s while a tab is open) and for
+`hub sample` itself. It takes one sample (`take_sample`, the categories block by default, with
+`home`'s ledger), appends it (`append_line`) and prunes (`prune_samples`), all under the
+sampler lock, unless another sampler is at it or a sample was written too recently. Several
+callers together therefore give one sample per period, not one each.
+
+- **No process, any thread.** Nothing on its path starts a process: no `docker`, `wsl`,
+  `tasklist`, PowerShell or `ps`. Process times are read through the OS API or `/proc`, and on
+  another OS a holder's liveness rests on its pid alone. It sets no signal handler, changes no
+  folder and holds nothing between calls but the modules it loaded, so a server thread may call
+  it while another thread does too (`lipok_runner.py` is loaded once, under a lock). `tests/hub.sh` checks this with an
+  audit hook that records every process start, `ctypes` lookups of `CreateProcess*` included.
+- **The sampler lock** is `<home>/hub/sampler.lock`, created exclusively. Its holder is never
+  waited for: held, the call returns at once (reading or removing the file may retry for a few
+  seconds while Windows refuses it to another process for a moment). It names its holder: `pid`, `pid_start` and `pid_space` (as a
+  ledger entry does), `thread`, `since` and a token. A lock whose holder is proven dead (its pid
+  gone, or alive with another start time, in this pid space) is taken over, and so is one older
+  than `SAMPLER_STALE_S` (120 s, `admit.lock`'s rule) whoever holds it: a sample takes a second
+  or two. A fresh lock with an unknown holder (another pid space, a file still being written) is
+  respected. A takeover renames the old file aside and checks that it moved the file it judged
+  (the same record and modification time). When a faster sampler replaced it in between, that
+  file itself is put back (never over a newer one) and the call skips. A lock file that cannot be
+  written is removed again and the call is an error, so no lock is left that nobody holds. A
+  takeover does not spend one of the call's four tries. Before it appends, a sampler reads the
+  lock again and writes nothing when it no longer holds it (a takeover of a lock thought stale,
+  or a put-back that failed): it returns `locked`. The lock is removed at the end only while it
+  still holds the caller's token, so a holder that was taken over never removes its
+  successor's (the read and the removal are two steps, so after 120 s that is very likely but
+  not certain). Two samples in one period are then left to a narrow case: three samplers on a
+  dead or stale lock in the same moment, one of them losing the lock just after its check.
+- **The rate floor** is checked under the lock: the call skips while the newest written sample's
+  `t` is less than `min_interval_s` seconds old (`last_sample_t(home, now)`: the largest `t` in
+  the last 64 KiB of the newest day file dated today or earlier, or of the one before it when
+  that one has no readable `t`, as on a new day; up to 1 MiB when a tail holds no readable
+  line). A `t` in the future (a clock set
+  back) is no floor. `t` is whole seconds taken when the sample starts, so a caller passes a
+  little less than its period. `0` turns the floor off. A `min_interval_s` that is not a finite
+  number of at least 0 is a `ValueError`.
+- **The result** is a plain JSON-serialisable dict, never an exception for the files:
+
+```json
+{"written": true, "path": ".../hub/samples/2026-12-11.jsonl", "record": {"schema": 1, "t": "...", "...": "..."}, "notes": []}
+{"written": false, "skip": "locked", "holder": {"pid": 4242, "thread": "MainThread", "since": "2026-12-11T10:00:00Z", "state": "alive"}}
+{"written": false, "skip": "rate", "last_t": "2026-12-11T10:00:00Z", "age_s": 4.2, "min_interval_s": 10}
+{"written": false, "skip": "error", "error": "cannot write .../hub/sampler.lock: ..."}
+```
+
+  `state` is `alive` or `unknown`: a dead holder's lock is taken over, and one that could not be
+  (Windows refused the rename every time) is reported as `unknown`. `notes` are the retention
+  problems `hub sample` prints as `NOTE` lines. An error (the hub folder, the lock file or the
+  samples folder cannot be written, the counters raise `OSError`) leaves no lock behind.
+- **`hub sample`** goes through the same lock with the floor off: a person asking for a sample
+  gets one unless another sampler is taking one at that moment. Then it writes nothing and ends
+  `REFUSED another sampler holds <path>: pid <pid> thread <name> since <time> (<state>); try
+  again in a moment`, exit 4, Lipok's code for a refusal. It is not exit 0, because the sample
+  that was asked for was not taken, and a script reading 0 as done would be wrong. A scheduled
+  task that runs `hub sample` while the dashboard or the watcher samples gets this 4 now and
+  then: for it, 4 means skipped, not failed.
 
 - `hub status` gives one screen: running jobs (admitted or record-only) with their owner's
   liveness, the reservations, the queue in line order with the reason each waiter last wrote.
