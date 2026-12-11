@@ -505,8 +505,8 @@ process of the process table into exactly one category, the first rule that matc
 | `other` | anything else |
 
 A script is the first word of the command line, or after an interpreter (a shell, node, bun,
-deno, python, py) its first word that is not an option or the value of one (`-X`, `-W`, `-r`,
-`--require`, `--import`, `--loader`, `-o`, `-O`). A child is classified by its own command
+deno, python, py) its first word that is not an option or the value of one (a shell's `-o` and `-O`; python's
+and node's `-X`, `-W`, `-r`, `--require`, `--import`, `--loader`). A child is classified by its own command
 line: a shell a Claude Code session started is `other`, unless it is in a hub job's tree.
 
 ```json
@@ -529,7 +529,10 @@ line: a shell a Claude Code session started is `other`, unless it is in a hub jo
   after it (`GetProcessTimes` on Windows, `utime` + `stime` of `/proc/<pid>/stat` on Linux), and
   only a process present at both reads with the same pid and start counts. `cpu_rows` says how
   many it covers. A category with no such process has no `cpu` key; `0` always means measured.
-  `cpu_interval_s` is the time between the two reads, longer than `interval_s`.
+  `cpu_interval_s` is the time between the two reads, longer than `interval_s`. The
+  categories' `cpu` need not add up to the `cpu` section's `percent`: a process this user cannot
+  open (no start time) is not measured, and the windows differ. `lipok-hub` includes the sampling
+  process itself, so the cost of the measurement shows in the `lipok` overhead.
 - The block starts no process (no `docker`, `wsl`, `tasklist` or PowerShell): Docker and WSL
   are recognised by process names. A ledger that cannot be judged leaves `hub-builds` empty and
   adds `notes`. A process table that cannot be read makes the block

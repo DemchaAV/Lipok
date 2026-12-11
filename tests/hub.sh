@@ -385,6 +385,8 @@ elif check == "categories-fixture":
         (58, 4, "python.exe", "python -I C:\\x\\lipok.py lock run x"),          # not the hub: other
         (59, 4, "python.exe", "python tool.py --watch lipok_watch.py"),         # a word, not the script
         (61, 4, "python.exe", "python -X utf8 -I C:\\x\\lipok_watch.py arm"),  # an option's value is skipped
+        (62, 4, "python.exe", "python -O C:\\x\\lipok_watch.py arm"),          # python's -O takes none
+        (63, 4, "bash.exe", "bash -O extglob /x/wait-pr.sh 7 o/r"),              # bash's -O does
         (60, 4, "python.exe", "python -c pass"),                                # the sampler: self_pid
         (70, 4, "python.exe", "python -I C:\\x\\lipok_hub.py run --repo o/r --job gate"),   # hub run's parent
         (71, 70, "cmd.exe", "cmd /c gradlew.bat test"), (72, 71, "java.exe", "java GradleDaemon"),
@@ -411,7 +413,8 @@ elif check == "categories-fixture":
             out.append(r)
         return out
     want_w = {1: "other", 4: "other", 10: "claude-code", 11: "claude-code", 12: "other", 13: "other",
-              14: "other", 15: "other", 16: "claude-code", 61: "lipok-watchers",
+              14: "other", 15: "other", 16: "claude-code", 61: "lipok-watchers", 62: "lipok-watchers",
+              63: "lipok-watchers",
               20: "java-gradle", 21: "java-gradle", 22: "java-gradle", 30: "docker", 31: "docker",
               32: "docker", 33: "docker", 40: "wsl", 41: "wsl", 42: "wsl", 43: "wsl", 44: "wsl",
               50: "lipok-watchers", 51: "lipok-watchers", 52: "lipok-watchers", 53: "lipok-dashboard",
@@ -451,7 +454,7 @@ elif check == "categories-fixture":
     assert b["docker"] == {"count": 4, "ws": 63000, "private_ws": 6300, "commit": 630, "cpu": 0.0, "cpu_rows": 2}, b["docker"]
     assert b["other"]["count"] == 8 and b["other"]["cpu_rows"] == 5 and b["other"]["cpu"] == 0.0, b["other"]   # 12 and 13 not measured
     lp = [b[c] for c in ("lipok-watchers", "lipok-dashboard", "lipok-hub")]
-    assert b["lipok"]["count"] == sum(g["count"] for g in lp) == 10, b["lipok"]
+    assert b["lipok"]["count"] == sum(g["count"] for g in lp) == 12, b["lipok"]
     assert b["lipok"]["ws"] == sum(g["ws"] for g in lp), b["lipok"]
     assert b["hub-builds"]["count"] == 4 and b["hub-builds"]["cpu"] == 0.0, b["hub-builds"]
     # no table before: no cpu anywhere; nothing in a category: the count alone

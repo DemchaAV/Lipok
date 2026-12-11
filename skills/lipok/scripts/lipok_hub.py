@@ -2070,8 +2070,10 @@ CLAUDE_PACKAGE = re.compile(r"(?i)[\\/]@anthropic-ai[\\/]claude-code[\\/]")
 # The Claude desktop app is also a program named claude: its install folders, and its Electron
 # helpers' --type=... argument, keep it out of claude-code.
 CLAUDE_DESKTOP = re.compile(r"(?i)[\\/](?:WindowsApps[\\/]Claude_[^\\/]*|AnthropicClaude|Claude\.app)[\\/]")
-# Options of an interpreter that take the next word as their value (python, node, a shell).
-VALUE_OPTIONS = {"-X", "-W", "-r", "--require", "--import", "--loader", "-o", "-O"}
+# Options that take the next word as their value: a shell's, and python's and node's (whose -O
+# is a plain flag, so it is never theirs).
+SHELL_VALUE_OPTIONS = {"-o", "-O"}
+VALUE_OPTIONS = {"-X", "-W", "-r", "--require", "--import", "--loader"}
 SIZE_KEYS = ("ws", "private_ws", "commit")
 
 
@@ -2081,16 +2083,18 @@ def _base(word):
 
 def _script_words(cmdline):
     """The words of a command line from its script on: after an interpreter (a shell, node, bun,
-    deno, python, py) its options are skipped (with the value of one in VALUE_OPTIONS); any other
+    deno, python, py) its options are skipped (with the value of one in SHELL_VALUE_OPTIONS for a shell,
+    VALUE_OPTIONS for the rest); any other
     program is its own script."""
     words = split_cmdline(cmdline or "")
     if not words:
         return []
     head = prog(words[0])
     if head in SHELLS or head in ("py", "pythonw") or SCRIPT_HOSTS.match(head):
+        takes = SHELL_VALUE_OPTIONS if head in SHELLS else VALUE_OPTIONS
         rest = words[1:]
         while rest and rest[0].startswith("-"):
-            rest = rest[2:] if rest[0] in VALUE_OPTIONS else rest[1:]
+            rest = rest[2:] if rest[0] in takes else rest[1:]
         return rest
     return words
 
