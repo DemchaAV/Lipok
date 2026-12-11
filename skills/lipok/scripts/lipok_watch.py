@@ -266,15 +266,17 @@ LIPOK_WATCH_GH_SLOW_S, LIPOK_WATCH_GH_BACKOFF_MAX_S, LIPOK_WATCH_GH_SETTLE_S,
 LIPOK_WATCH_GH_MISSING_S.
 
 Machine samples - while a watch runs it also keeps the Resource Hub's machine record: it calls
-lipok_hub.sample_once(<LIPOK_HOME>, min_interval_s=SAMPLE_FLOOR_S, categories=True) (lipok_hub.py
+lipok_hub.sample_once(<LIPOK_HOME>, min_interval_s=<29/30 of the period>, categories=True) (lipok_hub.py
 loaded by path from this file's folder, as lipok_state is) once every SAMPLE_EVERY_S (300 s) on
-its own monotonic clock, the first after the first poll. A sample is taken only on the pass that
-polled, right after the poll's work (so with --every above a second the next poll is never kept
-waiting by it), never while a coalescing poll holds a batch and never once a stop is requested;
+its own monotonic clock, the first after the first poll, each next one a period after the start
+of the pass that took the last (so the time a poll's work takes never adds up). A sample is taken
+only on the pass that polled, right after the poll's work (so the next poll waits for it only
+when --every is shorter than the sample, about 0.6 s, 1.4 s for the first while lipok_hub.py
+loads), never while a coalescing poll holds a batch and never once a stop is requested;
 one takes about 0.6 s when written (a stop requested meanwhile is seen after it) and a few ms
 when skipped. sample_once is machine-wide: of
 the watchers (and dashboards) of one LIPOK_HOME, one writes the period's sample - another
-holding the sampler lock gives `locked`, a sample younger than SAMPLE_FLOOR_S (290 s, a little
+holding the sampler lock gives `locked`, a sample younger than that floor (290 s, a little
 under the period, so that drift never skips a period) gives `rate`. Both are normal outcomes; an
 `error` result, or an exception (lipok_hub.py missing or broken included), is counted and the
 watch goes on. The record's `sampling` holds on (whether this watcher samples), every_s,
@@ -338,7 +340,6 @@ STOP_GRACE_S = 10.0         # how long stop waits for a watcher to end itself be
 KILL_WAIT_S = 5.0           # how long it waits for an ended process to be gone
 SLICE_S = 1.0               # the loop's sleep: a stop request is seen within this long
 SAMPLE_EVERY_S = 300.0      # a running watch's machine sample (lipok_hub.sample_once), this often
-SAMPLE_FLOOR_S = SAMPLE_EVERY_S * 29 / 30   # sample_once's rate floor: 29/30 of the period (290 s)
 SAMPLE_ENV = "LIPOK_WATCH_SAMPLE"       # "0": no machine samples
 SAMPLE_EVERY_ENV = "LIPOK_WATCH_SAMPLE_S"   # test-only: the period in seconds
 SAMPLE_OUTCOMES = ("written", "locked", "rate", "error")
@@ -1247,9 +1248,10 @@ class _Sampler:
         self.every = self.stats["every_s"]
         self.next = time.monotonic()
 
-    def take(self):
+    def take(self, now):
+        """The sample, on the pass that began at `now` (the next is due a period after it)."""
         start = time.monotonic()
-        self.next = start + self.every
+        self.next = now + self.every
         error = None
         try:
             got = _load("lipok_hub").sample_once(self.home, min_interval_s=self.every * 29 / 30,
@@ -1323,7 +1325,7 @@ def _loop(w, rec, cur, sources, every, hours, once, record_every, coalesce=None,
         # The machine sample: right after a poll's work (a coalescing poll holding a batch went on
         # above, so never then), never once a stop is requested.
         if sampler is not None and polled and now >= sampler.next and not w.stop_requested():
-            sampler.take()
+            sampler.take(now)
         rec["counters"]["ticks"] += 1
         if now >= next_write:
             if not w.write():   # the record is gone (stopped or reclaimed): the cursor is not ours

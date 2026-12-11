@@ -1478,6 +1478,17 @@ hub.sample_once = lambda h, **kw: at.append(time.monotonic()) or {"written": Fal
 code, line, sp = run("p13", ["--every", "2", "--hours", "0.002"], sources=[Timed()], env=FAST)
 assert code == 0 and len(polls) >= 3 and len(at) >= 3, (polls, at)
 assert all(0 <= a - max(p for p in polls if p <= a) < 0.3 for a in at), (polls, at)
+# the period holds although each poll's work takes time: one sample every 3 s with polls 1 s apart
+# that each take 20 ms (a clock started after the work slips one poll per period: 4 s)
+del at[:]
+class Slow:
+    def poll(self, now):
+        time.sleep(0.02)
+        return []
+code, line, sp = run("p14", ["--every", "1", "--hours", "0.003"], sources=[Slow()],
+                     env={"LIPOK_WATCH_SAMPLE_S": "3"})
+gaps = [round(y - x, 2) for x, y in zip(at, at[1:])]
+assert code == 0 and len(gaps) >= 2 and all(g < 3.5 for g in gaps), gaps
 # lipok_hub.py missing: an error counted, the watch goes on
 del sys.modules["lipok_hub"]
 m.__file__ = str(home / "nohub" / "lipok_watch.py")   # _load reads its folder from here
