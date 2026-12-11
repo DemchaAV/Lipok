@@ -613,6 +613,8 @@ def fixture(home):
     write(f"{home}/locks/build2/holder", "b/oard:t34/L1/K1/y#1 since %s\n" % ts(60))
     write(f"{home}/locks/build2/meta.json", dict(ME, holder="b/oard:t34/L1/K1/y#1", since=ts(60)))
     task("t35", lanes={"1": lane(progress_line=ts(5 * H))}, chunks={"K1": watched})
+    # a closed task's lane is never Stalled (as "Needs you" adds nothing for it)
+    task("t36", {"status": "closed"}, lanes={"1": lane(progress_line=ts(5 * H))})
     # the watcher registry: a live watcher of t9 (this process), a dead one
     w = {"schema": 1, "pid_space": watch.pid_space(), "session": "local_m9", "project": "b/oard", "task": "t9",
          "lanes": ["1"], "started": ts(H), "last_tick": ts(20), "every_s": 30, "hours": 12, "seq": 3,
@@ -643,7 +645,8 @@ if check == "states":
             "t14": "Idle", "t15": "Unknown", "t16": "Unknown", "t17": "Idle", "t18": "Running", "t19": "Idle", "t21": "Idle",
             "t22": "Blocked", "t23": "Waiting for resources", "t24": "Stale", "t25": "Waiting for CI",
             "t26": "Stale", "t27": "Idle", "t28": "Running", "t29": "Stalled", "t30": "Stalled",
-            "t31": "Blocked", "t32": "Stalled", "t33": "Stalled", "t34": "Stalled", "t35": "Stalled"}
+            "t31": "Blocked", "t32": "Stalled", "t33": "Stalled", "t34": "Stalled", "t35": "Stalled",
+            "t36": "Completed"}
     want["t13"] = "Ready to close"   # every live leaf merged, no lane holding a chunk
     assert state == want, {k: (state[k], want[k]) for k in want if state.get(k) != want[k]}
     assert set(want.values()) == set(m.STATES), set(m.STATES) - set(want.values())
@@ -660,6 +663,7 @@ if check == "states":
     assert [c["state"] for c in tasks["t18"]["chips"]] == ["Waiting for review", "Running", "Stale"]
     assert [c["state"] for c in tasks["t30"]["chips"]] == ["Running", "Stalled", "Waiting for review", "Idle"]
     assert [c["state"] for c in tasks["t31"]["chips"]] == ["Blocked", "Stalled"]
+    assert [c["state"] for c in tasks["t36"]["chips"]] == ["Unknown"], tasks["t36"]["chips"]
     assert why["t29"] == "lane 1: stall-check's rule: no progress line for 5h00m (since %s, chunk-status WORKING)" % ts(5 * H), why["t29"]
     assert why["t30"] == "lane 2: stall-check's rule: no progress line for 5h00m (since %s, chunk-status WORKING)" % ts(5 * H), why["t30"]
     assert why["t32"].startswith("lane 1: stall-check's rule: no progress line"), why["t32"]

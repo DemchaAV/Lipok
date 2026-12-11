@@ -42,7 +42,8 @@ records count as not judged.)
             current keys' reports) and the Unified Watcher (lipok_watch.list_watchers, loaded by
             path). A lane is Stalled when lipok.py stall-check's rule (stall, under needs) calls
             it stalled, ranked right after Blocked; a task with every live plan leaf merged and
-            no lane holding a chunk is Ready to close. Stale only from a session file (lipok_state.session_state); a live lock run or
+            no lane holding a chunk is Ready to close (a closed task's lanes are never Stalled).
+            Stale only from a session file (lipok_state.session_state); a live lock run or
             lock-queue ticket of the lane (<LIPOK_HOME>/locks, judged by its process identity)
             makes it Running or Waiting for resources; what the files cannot tell is Unknown
   plan      the items as a tree of <details> (an item with open sub-items opens by itself), each
@@ -1100,7 +1101,7 @@ def board_task(st, t, every, locks, watchers, watchers_why, now):
         chips.append(lane_view(ln, c, reports.get(key) if key else None,
                                by_id.get(w) if w not in NONE else None,
                                [x for x in mine if x["lane"] == ln["lane"]], repo,
-                               stall(st, ln, c, now, t["rule"])))
+                               None if t["status"] == "closed" else stall(st, ln, c, now, t["rule"])))
     items = [i for i in (t["plan"] or {}).get("items", []) if isinstance(i, dict)]
     nodes = tree_model(t, items, repo)
     progress = progress_model(t, nodes)
