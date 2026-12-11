@@ -123,14 +123,32 @@ on its first touch. Design: [docs/architecture.md](docs/architecture.md); the lo
   and the watcher counts an entry whose `output` lies in the lane's chunk folder while the hub
   itself would keep it (`lipok_hub.waiter_kept`: owner alive, or not provably dead with a
   heartbeat within 300 s). An entry without the field is read as before and ties no lane.
-- `tests/bench/`: the watcher against the 1.1.0 watches on 10 projects × 5 lanes with a fake `gh`.
-  Over 5 steady minutes the watcher with the workers' `wait-pr.sh` up to READY peaked at 948 MB
-  RSS against 3286 MB, used 36 s of CPU against 219 s, and woke the Manager 0 times against 20
-  false wakes; on the scripted timeline every one of its 50 wakes was news (the 1.1.0 watches: 60
-  false of 100, and every unseen line missed), within the latency targets. GitHub reads are
-  higher while READY PRs are open: 1104 an hour against 960 in the steady phase, 962 against 544
-  over the timeline, since a READY PR is read every 60 s for a prompt merge. CI runs the bench's
-  `--self-test` and `--smoke`; the full run is by hand.
+- `tests/bench/`: the watcher against the 1.1.0 watches on a synthetic machine with a fake `gh`: one
+  worker and one executor transcript per lane, `--lanes N` working lanes past the 5 scripted ones,
+  `--baseline-ref` to run the baseline from a tag's own scripts (`git archive`), `--configs` to run
+  one configuration alone. CI runs the bench's `--self-test` and `--smoke`; the full run is by hand.
+- Measured with `tests/bench/run.sh` on Windows 11 (build 26300), a 6-core / 12-thread Intel Core
+  i7-9750H, 32 GB RAM, Python 3.14: 5 steady minutes at real scale, then the scripted timeline
+  compressed ×10; each run 3 times, the median given with the min–max of the 3 as noise.
+  - 10 projects × 5 lanes (100 agents), the v1.1.0 watches (`--baseline-ref v1.1.0`) against the
+    watcher with the workers' `wait-pr.sh` up to READY: memory peak 1015 MB (1007–1064) against 3292
+    MB (3288–3294), average 903 MB against 3244 MB; CPU 39 s (38–43) against 254 s (245–280);
+    processes at once 88 (87–94) against 336 (335–337), started 850 against 9247; Manager wakes in
+    the steady phase 0 against 20, all false. On the timeline 50 wakes, all news, against 100 with
+    60 false and every unseen line missed. Detection, real-equivalent seconds, worst of the run
+    (median of 3): error 152 against 151 (within noise), quiet 14 s past the window against 3, CI 59
+    against 172, merge 88 against 168, unseen 33 past the window (one run 36, over its 35-s target)
+    against never; the 1.1.0 session watch cannot be compressed, so its error and quiet figures are
+    real seconds on a 2-minute quiet window. GitHub reads stay higher: 1080 an hour (1068–1080)
+    against 960 steady, 955 (954–965) against 547 over the timeline, since a READY PR is read every
+    60 s.
+  - 10 projects × 50 lanes (1000 agents), the watcher alone: no 1.1.0 baseline (does not fit the
+    machine). It counts false notifications and cost, not detection of events beyond lanes 1–5
+    (lanes 6–50 work and carry no event). Memory peak 1064 MB (1056–1073), average 906 MB; CPU 46 s
+    (46–48), of it the watchers' own 16 s (14–16) against 9 s (9–11) at 5 lanes; processes at once
+    92; GitHub 1020 reads an hour (972–1044); 0 steady wakes, and on the timeline 50 wakes, all
+    news, 0 false. Detection as at 5 lanes except quiet: 32 s past the window (20–39; one run over
+    its 35-s target).
 
 ### Protocol
 - The Manager arms ONE watcher for the task (`W` beside `A` in the scripts' variables) instead of
