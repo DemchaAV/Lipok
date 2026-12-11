@@ -383,9 +383,8 @@ the appended line itself. It starts no process and writes nothing else but that 
 retention: after the write, day files older than LIPOK_HUB_SAMPLE_DAYS UTC days (1 to 3650; 31
 when unset, the UTC dates hub report's default 30 days touch; today's counts) are deleted
 (prune_samples: only regular files named exactly YYYY-MM-DD.jsonl in that folder); an invalid
-value keeps 31, and it or a file
-that cannot be removed is a `NOTE ...` line on stderr, the exit code unchanged. read_series reads the
-samples back as thinned time series (architecture section 6). Every section of the
+value keeps 31, and it or a file that cannot be removed is a `NOTE ...` line on stderr, the
+exit code unchanged. read_series reads the samples back as thinned time series (architecture section 6). Every section of the
 record carries "available"; a section that cannot be read on this OS is
 {"available": false, "reason": ...} and the command still exits 0. Sizes are bytes.
   schema (1), t, os, interval_s
@@ -1587,12 +1586,12 @@ def _series_start(f, since):
     one line before its first line whose t is at or after `since`, every line before it earlier
     than `since`: a bisection on the line times, since lines are appended in time order (the
     caller aims SERIES_SLACK_S early, for a sample stamped at its start and appended after a
-    later one). A line whose t cannot be read counts as in the window, so damage costs bytes
+    later one). A line whose t cannot be read counts as in the window, so such damage costs bytes
     read, never samples. A probe inside a stretch with no newline (_line_at stops it at
     SERIES_LINE_MAX) counts as in the window too, so the bisection moves before it (each halving
     reads at most two probes of SERIES_LINE_MAX + SERIES_PROBE bytes), and read_series then stops
-    that file at the stretch: such damage costs the file's samples after it, those of the window
-    included when the stretch lies before it."""
+    that file at the stretch: such damage costs the file's samples after it, and when the stretch
+    lies before `since` the bisection can stop before it, so up to the file's whole window."""
     hi = f.seek(0, os.SEEK_END)
     lo = 0
     while hi - lo > SERIES_BLOCK:
@@ -1651,7 +1650,7 @@ def read_series(home, since, fields, points, agg="max", now=None):
     the slack or the bisection's last block counts too. A stretch of SERIES_LINE_MAX bytes with no
     newline (a damaged file) ends the reading of that file: it counts as one skipped line and a
     note, the samples after it in that file are not read (a gap, when nothing else covers it;
-    with the stretch before `since` in the oldest file, the whole window of that file), and the
+    with the stretch before `since` in the oldest file, up to the whole window of that file), and the
     bytes read stay bounded, a probe reading at most SERIES_LINE_MAX + SERIES_PROBE. Points
     are in time order (sorted by t). A clock stepped back by more than the slack inside the
     oldest file can hide the lines stamped before the step from the bisection.

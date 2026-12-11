@@ -590,8 +590,8 @@ JSON-serialisable dict:
   inside the window, and the reading of that file ends at the stretch: one `skipped` line, a
   `notes` line `hub/samples/<file>: no newline in 1048576 bytes from byte <n>; the rest of the
   file is skipped`, and the file's later samples are not read (a gap when nothing else covers
-  them). When the stretch lies before `since` in the oldest file, that is the file's whole
-  window. A damaged file of any length then costs at most two capped probes per halving plus
+  them). When the stretch lies before `since` in the oldest file, the bisection can stop before
+  it, so that can be up to the file's whole window. A damaged file of any length then costs at most two capped probes per halving plus
   one capped line and one `SERIES_BLOCK` of read-ahead, never a whole read: about 1 MiB per
   halving, some 20 MiB for a 32 MiB file, on every call while the file stays damaged. Each
   probe copies its bytes once, so the cost is linear in the bytes read. `tests/hub.sh` checks

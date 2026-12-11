@@ -528,7 +528,7 @@ elif check == "categories-live":
     c = m.take_sample(categories=True, processes=True, interval=0, home=home)
     assert c["categories"] == {"available": False, "reason": "OSError: no table"}, c["categories"]
     assert c["processes"] == {"available": False, "reason": "OSError: no table"}, c["processes"]
-elif check == "sample-days":   # LIPOK_HUB_SAMPLE_DAYS: 1..3650, else 30 and a problem said
+elif check == "sample-days":   # LIPOK_HUB_SAMPLE_DAYS: 1..3650, else 31 and a problem said
     assert m.SAMPLE_DAYS == 31   # the UTC dates hub report's default 30 x 24 h touch
     assert m.sample_days({}) == (31, None) and m.sample_days({"LIPOK_HUB_SAMPLE_DAYS": ""}) == (31, None)
     for v, want in (("14", 14), (" 7 ", 7), ("1", 1), ("3650", 3650)):
@@ -862,10 +862,14 @@ elif check == "series-noline":   # <home>: a stretch with no newline keeps read_
     probes = math.ceil(math.log2(size / m.SERIES_BLOCK)) + 1
     assert count[0] <= probes * 2 * (CAP + m.SERIES_PROBE) + CAP + m.SERIES_BLOCK, (count[0], probes)
     (folder / "2026-12-09.jsonl").unlink()
-    # 5. a newline-free stretch under the cap is one damaged line, read past; the file goes on
+    # 5. a newline-free stretch under the cap is one damaged line, read past; the file goes on;
+    #    CAP bytes before the newline is the stretch itself: the rest of the file is skipped
     (folder / "2026-12-10.jsonl").write_bytes(lines([d1]) + b"\0" * (CAP - 1) + b"\n" + lines([d1 + 15]))
     s = m.read_series(home, d1, ["cpu.percent"], 100000, now=d1 + 15)
     assert s["samples"] == 2 and s["skipped"] == 1 and s["notes"] == [], s
+    (folder / "2026-12-10.jsonl").write_bytes(lines([d1]) + b"\0" * CAP + b"\n" + lines([d1 + 15]))
+    s = m.read_series(home, d1, ["cpu.percent"], 100000, now=d1 + 15)
+    assert s["samples"] == 1 and s["skipped"] == 1 and len(s["notes"]) == 1, s
 elif check == "append-writer":   # <file> <tag> <n>: one of the concurrent writers below
     import json
     for i in range(int(expected[2])):
