@@ -13,8 +13,9 @@
 # tasks, each with its answer; closed tasks, old reports, READY lanes and CI failures left out),
 # sessions as active / paused / lost / ended, projects with an active session first, the nested
 # plan tree with sub-item progress and item history, roles; the board at a pinned clock (every
-# task state and every Unknown / Not available path, "Now:", lane chips, progress over leaves,
-# who is working, the machine's figures, the summary counts); no secret, token or chat text on
+# task state and every Unknown / Not available path - a lane stalled by stall-check's rule, a task
+# ready to close, each state's group -, "Now:", lane chips, progress over leaves, who is working,
+# the machine's figures, the summary counts, a PR waiting on the merge not counted running); no secret, token or chat text on
 # the static or the served page. The layout: the sections in the approved order, each task in
 # its section by state with a card (or a completed line) that opens into its plan tree and who is
 # working, PR links, the filters by project and state (CSS by index only), a stale lane outranked
@@ -591,6 +592,27 @@ def fixture(home):
     task("t28", events=[add("1", "Done"), {"event": "item.merged", "id": "1", "pr": 7}],
          lanes={"1": lane("local_w28")})   # every item merged, a lane still working: not "finished"
     session("local_w28", "t28", "1", ts(60))
+    # Stalled: lipok.py stall-check's rule (the default 3 h window) on a held lane, ranked after
+    # Blocked and above every other lane state; a lane inside the window, a READY one and a
+    # paused one are not stalled
+    task("t29", lanes={"1": lane("local_w29", progress_line=ts(5 * H))})   # an active worker, 5 h quiet
+    session("local_w29", "t29", "1", ts(60))
+    task("t30", lanes={"1": lane("local_w30a", progress_line=ts(2 * H)),
+                       "2": lane("local_w30b", chunk="K2", progress_line=ts(5 * H)),
+                       "3": lane(chunk="K3", pr="41", pr_status="READY", progress_line=ts(5 * H)),
+                       "4": lane(chunk="K4", paused="yes", progress_line=ts(5 * H))})
+    session("local_w30a", "t30", "1", ts(60))
+    session("local_w30b", "t30", "2", ts(60))
+    task("t31", lanes={"1": lane("local_w31", "BLOCKED"), "2": lane(chunk="K2", progress_line=ts(5 * H))})
+    task("t32", lanes={"1": lane("local_w32", progress_line=ts(5 * H))})   # Stalled before Stale
+    session("local_w32", "t32", "1", ts(7 * H))
+    # Stalled before a live lock-queue ticket, a live lock run and a PR watch; the lock stays on the stage
+    task("t33", lanes={"1": lane(progress_line=ts(5 * H))})
+    write(f"{home}/locks/.queue/gate/00000000000000000005-5", dict(ME, holder="b/oard:t33/L1/K1/q#1", since=ts(60), poll=10))
+    task("t34", lanes={"1": lane(progress_line=ts(5 * H))})
+    write(f"{home}/locks/build2/holder", "b/oard:t34/L1/K1/y#1 since %s\n" % ts(60))
+    write(f"{home}/locks/build2/meta.json", dict(ME, holder="b/oard:t34/L1/K1/y#1", since=ts(60)))
+    task("t35", lanes={"1": lane(progress_line=ts(5 * H))}, chunks={"K1": watched})
     # the watcher registry: a live watcher of t9 (this process), a dead one
     w = {"schema": 1, "pid_space": watch.pid_space(), "session": "local_m9", "project": "b/oard", "task": "t9",
          "lanes": ["1"], "started": ts(H), "last_tick": ts(20), "every_s": 30, "hours": 12, "seq": 3,
@@ -620,7 +642,9 @@ if check == "states":
             "t9": "Running", "t10": "Unknown", "t11": "Unknown", "t12": "Idle", "t13": "Idle",
             "t14": "Idle", "t15": "Unknown", "t16": "Unknown", "t17": "Idle", "t18": "Running", "t19": "Idle", "t21": "Idle",
             "t22": "Blocked", "t23": "Waiting for resources", "t24": "Stale", "t25": "Waiting for CI",
-            "t26": "Stale", "t27": "Idle", "t28": "Running"}
+            "t26": "Stale", "t27": "Idle", "t28": "Running", "t29": "Stalled", "t30": "Stalled",
+            "t31": "Blocked", "t32": "Stalled", "t33": "Stalled", "t34": "Stalled", "t35": "Stalled"}
+    want["t13"] = "Ready to close"   # every live leaf merged, no lane holding a chunk
     assert state == want, {k: (state[k], want[k]) for k in want if state.get(k) != want[k]}
     assert set(want.values()) == set(m.STATES), set(m.STATES) - set(want.values())
     why = {k: t["why"] for k, t in tasks.items()}
@@ -634,6 +658,23 @@ if check == "states":
     assert why["t13"] == "no lane holds a chunk; all 1 items merged (no lane)", why["t13"]
     assert why["t14"] == "lane 1: its state.md says paused: yes", why["t14"]
     assert [c["state"] for c in tasks["t18"]["chips"]] == ["Waiting for review", "Running", "Stale"]
+    assert [c["state"] for c in tasks["t30"]["chips"]] == ["Running", "Stalled", "Waiting for review", "Idle"]
+    assert [c["state"] for c in tasks["t31"]["chips"]] == ["Blocked", "Stalled"]
+    assert why["t29"] == "lane 1: stall-check's rule: no progress line for 5h00m (since %s, chunk-status WORKING)" % ts(5 * H), why["t29"]
+    assert why["t30"] == "lane 2: stall-check's rule: no progress line for 5h00m (since %s, chunk-status WORKING)" % ts(5 * H), why["t30"]
+    assert why["t32"].startswith("lane 1: stall-check's rule: no progress line"), why["t32"]
+    assert tasks["t29"]["chips"][0]["stage"] == "chunk K1 working", tasks["t29"]["chips"][0]["stage"]
+    assert [tasks[k]["chips"][0]["stage"] for k in ("t33", "t34", "t35")] == [
+        "chunk K1 working, waits for the lock gate", "chunk K1 working, holds the lock build2",
+        "item w, attempt 1, PR watch armed"], [tasks[k]["chips"][0]["stage"] for k in ("t33", "t34", "t35")]
+    assert why["t13"] == "no lane holds a chunk; all 1 items merged (no lane)", why["t13"]
+    assert why["t28"] == "lane 1: worker local_w28's session file says active", why["t28"]
+    # the group of every state, and of every task
+    assert set(m.STATE_GROUP) == set(m.STATES), set(m.STATE_GROUP) ^ set(m.STATES)
+    assert {k: t["state_group"] for k, t in tasks.items()} == {k: m.STATE_GROUP[v] for k, v in state.items()}
+    assert {k: tasks[k]["state_group"] for k in ("t7", "t4", "t8", "t5", "t29", "t13", "t2", "t6", "t10", "t12", "t1")} == {
+        "t7": "running", "t4": "waiting", "t8": "waiting", "t5": "waiting", "t29": "attention", "t13": "attention",
+        "t2": "attention", "t6": "attention", "t10": "attention", "t12": "idle", "t1": "done"}
 
 elif check == "needs":
     got = sorted((n["kind"], n["where"], n["answer"]) for n in rec["needs"])
@@ -646,7 +687,13 @@ elif check == "needs":
                    ("lost session", "b-oard t24", m.ANSWERS["lost session"]),
                    ("idle", "b-oard t12", "hand out the next chunk, or close the task?"),
                    ("idle", "b-oard t17", "hand out the next chunk, or close the task?"),
-                   ("finished", "b-oard t13", "close the task?")])
+                   ("finished", "b-oard t13", "close the task?"),
+                   ("stall", "b-oard t29", m.ANSWERS["stall"]), ("stall", "b-oard t30", m.ANSWERS["stall"]),
+                   ("BLOCKED", "b-oard t31", "what unblocks it"), ("stall", "b-oard t31", m.ANSWERS["stall"]),
+                   ("stall", "b-oard t32", m.ANSWERS["stall"]),
+                   ("lost session", "b-oard t32", m.ANSWERS["lost session"]),
+                   ("stall", "b-oard t33", m.ANSWERS["stall"]), ("stall", "b-oard t34", m.ANSWERS["stall"]),
+                   ("stall", "b-oard t35", m.ANSWERS["stall"])])
     assert got == want, got
     assert not [n for n in rec["needs"] if "CI" in n["what"] or n["kind"] == "CI failure"], rec["needs"]
     assert [n["kind"] for n in rec["needs"]] == sorted((n["kind"] for n in rec["needs"]), key=m.NEEDS.index)
@@ -774,8 +821,17 @@ elif check == "watchers":   # the Watchers panel: every record, only what it car
             + na6 + "</tr>") in m.render(many, NOW)
 
 elif check == "summary":
-    assert rec["summary"] == {"tasks_running": 9, "agents_working": 8, "prs_in_progress": 3,
-                              "ready_to_merge": 2, "need_you": 12}, rec["summary"]
+    # running: t5, t7, t8, t9, t18, t23, t25, t28 (t4's PR waits on the merge: waiting_review);
+    # ready_to_close: t13
+    assert rec["summary"] == {"tasks_running": 8, "waiting_review": 1, "ready_to_close": 1,
+                              "agents_working": 11, "prs_in_progress": 3,
+                              "ready_to_merge": 3, "need_you": 21}, rec["summary"]
+    one = lambda st_, status="active": {"status": status, "state": st_, "folder": "f", "id": "t1"}
+    for st_, want in (("Waiting for review", (0, 1, 0)), ("Ready to close", (0, 0, 1)), ("Running", (1, 0, 0)),
+                      ("Waiting for CI", (1, 0, 0)), ("Waiting for resources", (1, 0, 0)), ("Stalled", (0, 0, 0)),
+                      ("Idle", (0, 0, 0)), ("Completed", (0, 0, 0))):
+        s = m.summary_model([one(st_)], [], [])
+        assert (s["tasks_running"], s["waiting_review"], s["ready_to_close"]) == want, (st_, s)
 
 elif check == "unknown":   # every path that cannot tell: Not available, never a guess
     bare = os.path.join(ROOT, "bare")
@@ -858,8 +914,11 @@ elif check == "deterministic":
 
 elif check == "page":
     page = m.page(rec)
-    for s in ('<div class="n">9</div><div class="l">tasks running</div>',
-              '<div class="stat alert"><div class="n">12</div><div class="l">need you</div>',
+    for s in ('<div class="n">8</div><div class="l">tasks running</div>',
+              '<div class="stat alert"><div class="n">21</div><div class="l">need you</div>',
+              '<span class="pill p-stop">Stalled</span>', '<span class="sc p-stop">Stalled</span>',
+              '<span class="pill p-warn">Ready to close</span>', '<b>state</b> <span class="bad">Stalled</span>',
+              '<b>state</b> <span class="c1">Ready to close</span>',
               '<div class="act">close the task?</div>',
               '<b>state</b> <span class="c1">Waiting for review</span>',
               '<span class="pill p-warn">Waiting for review</span>',
@@ -880,7 +939,7 @@ elif check == "page":
               # Running outranks a stale lane: the pill says so
               '<span class="pill p-run">Running · 1 lane stale</span>',
               # Completed: one line, opening like a card
-              '<details class="done t p0 s8" id="task-b.2d.oard-t1"><summary><span><b>oard</b> — Task t1 <span class="muted">t1</span></span><span class="muted">1 of 1, closed '):
+              '<details class="done t p0 s%d" id="task-b.2d.oard-t1"><summary>' % m.STATES.index("Completed") + '<span><b>oard</b> — Task t1 <span class="muted">t1</span></span><span class="muted">1 of 1, closed '):
         assert s in page, "missing: " + s
     # the sections hold the tasks by state: Running now the in-flight ones, the rest below, closed
     # ones in Completed; every task opens (a <details> with its plan tree and who is working)
@@ -888,13 +947,17 @@ elif check == "page":
     mach, comp = page.index('<h2 id="machine">'), page.index('<h2 id="completed">')
     sess = page.index('<h2 id="sessions">')
     where = {}
-    for i, k in re.findall(r'<details class="(?:card|done) t p0 s([0-9])" id="task-b.2d.oard-(t[0-9]+)">', page):
+    for i, k in re.findall(r'<details class="(?:card|done) t p0 s([0-9]+)" id="task-b.2d.oard-(t[0-9]+)">', page):
         where[k] = m.STATES[int(i)]
     assert where == state, {k: (where.get(k), state[k]) for k in state if where.get(k) != state[k]}
     for k, st_ in state.items():
         at = page.index('id="task-b.2d.oard-%s">' % k)
         sec = (run < at < other) and "running" or (other < at < mach) and "open" or (comp < at < sess) and "completed"
-        assert sec == ("completed" if st_ == "Completed" else "running" if st_ in m.IN_FLIGHT else "open"), (k, st_, sec)
+        assert sec == ("completed" if st_ == "Completed" else "running" if st_ in m.RUNNING_NOW else "open"), (k, st_, sec)
+    # a PR waiting on the merge stays under Running now, though not counted running; a stalled
+    # task and one ready to close are below it
+    for k, sec_ in (("t4", (run, other)), ("t29", (other, mach)), ("t13", (other, mach))):
+        assert sec_[0] < page.index('id="task-b.2d.oard-%s">' % k) < sec_[1], k
     assert page.count("<h3>Plan</h3>") == page.count("<h3>Who is working</h3>") == len(state)
     # the filters: one per state present and per project, the CSS by index only
     for j, st_ in enumerate(m.STATES):
