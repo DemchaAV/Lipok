@@ -53,6 +53,9 @@ on its first touch. Design: [docs/architecture.md](docs/architecture.md); the lo
   sub-items are all merged or dropped, with the PR of its highest-numbered merged sub-item; one
   that is not finished stays, and a `STATE` line names it. A lane item dropped through its lane
   state drops its sub-item.
+- `book` of a PR that several unfinished items carry (a migrated 1.1.0 checklist line annotated
+  with the PR its chunk's line carries too) merges the lane's item of them, else the one that is a
+  sub-item of all the others; two unrelated carriers stay unmerged, with a `STATE` line naming them.
 
 ### The live plan
 - `lipok.py plan show [--item ID | --chunk K<n>] [--json]` and `plan next [--json]` read the

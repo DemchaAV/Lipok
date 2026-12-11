@@ -103,18 +103,15 @@ o=$(LP bump "$TA/chunks/K4/lane-state.md" 2>&1)
 eq touch-once "KEY t1/L2/K4/json#4" "$(printf '%s' "$o" | tr -d '\r')"
 
 # --- the task goes on: #16 merges, K3 is done, item 5 starts; only marks change in the checklist -
-# Known gap (XFAIL): the 1.1.0 Manager annotated item 3's checklist line with its PR, "(#16)", so
-# the migration gives both 3 and its chunk's line 3.1 PR 16 (as schema.md says); `book` merges
-# only the one unfinished item that carries the PR, finds two, merges neither and says
-# "PR #16 is no item of the plan" - so 3.1 stays ready, and CHUNK_DONE leaves 3 ready.
-XFAIL_CHECKS="shared-pr-book-merges-3.1 shared-pr-chunk-done-merges-3 shared-pr-mark-3"
+# The 1.1.0 Manager annotated item 3's checklist line with its PR, "(#16)", so the migration gives
+# both 3 and its chunk's line 3.1 PR 16 (as schema.md says); `book` merges the lane's item of the
+# two, 3.1, and CHUNK_DONE then merges 3.
 R16="$TA/chunks/K3/reports/layout.md"
 sed -i "s#^GATE: none#GATE: $GATE#" "$R16"
 t verify-16 0 "VERIFY OK 16 abc1234" -- manager_verify example/demo "$TA" 1 16 "$R16"
 BOOK16=$(manager_book example/demo "$TA" 1 16 2>&1); rc=$?
 eq book-16 "0 1" "$rc $(printf '%s' "$BOOK16" | grep -c 'BOOKED 16 fedcba9')"
-# the gap as it shows today; the fix turns this check over together with the XFAILs
-eq shared-pr-gap-today "1" "$(printf '%s' "$BOOK16" | grep -c 'STATE item.merged: PR #16 is no item of the plan')"
+eq shared-pr-no-state "0" "$(printf '%s' "$BOOK16" | grep -c 'STATE item.merged')"
 eq shared-pr-book-merges-3.1 "merged" "$(H item "$TA/plan.json" 3.1)"
 worker_set "$TA" K3 status=MERGED >/dev/null
 t chunk-done-3 0 "LINE CHUNK_DONE" -- manager_line "$TA" 1 CHUNK_DONE t1/L1/K3
