@@ -116,7 +116,7 @@ elif check == "table":
         assert ("\n  " + c + " ") in m.__doc__, "the docstring does not list " + c
     status = [l for l in m.__doc__.splitlines() if l.startswith("  status ")]
     assert status and "--orphans" in status[0] and "--unmanaged" in status[0], status
-elif check in ("plain", "json", "utc", "processes", "gpu", "unwritable"):
+elif check in ("plain", "json", "utc", "processes", "gpu", "unwritable", "categories"):
     # <check> <stdout file> [<copy of the samples file before the run>]: `hub sample` output.
     import json
     from datetime import datetime, timedelta, timezone
@@ -164,7 +164,7 @@ elif check in ("plain", "json", "utc", "processes", "gpu", "unwritable"):
         rec = json.loads(recs[0])
         sane(rec)
         assert os.path.normcase(file_for(rec)) == os.path.normcase(f), (rec["t"], f)
-        assert "processes" not in rec and "gpu" not in rec, sorted(rec)
+        assert "processes" not in rec and "gpu" not in rec and "categories" not in rec, sorted(rec)
         assert any(l.startswith("cpu ") for l in out.splitlines()), out
         assert any(l.startswith("commit ") for l in out.splitlines()), out
     else:
@@ -199,6 +199,31 @@ elif check in ("plain", "json", "utc", "processes", "gpu", "unwritable"):
                     assert set(e) == {"pid", "name", "util", "engines", "dedicated", "shared"}, e
             if rec["os"] != "windows":
                 assert not g["available"], g
+        elif check == "categories":   # hub sample --categories --processes --json, live
+            c = rec["categories"]
+            assert isinstance(c.get("available"), bool), c
+            if rec["os"] in ("windows", "linux"):
+                assert c["available"], c
+                names = list(m.CATEGORIES)
+                assert names == ["claude-code", "claude-desktop", "java-gradle", "docker", "wsl", "lipok-watchers",
+                                 "lipok-dashboard", "lipok-hub", "hub-builds", "other"], names
+                assert set(c) == {"available", "count", "cpu_interval_s", "cpu_count", "lipok"} | set(names), sorted(c)
+                assert sum(c[n]["count"] for n in names) == c["count"] == rec["processes"]["count"] > 1, c
+                assert c["lipok-hub"]["count"] >= 1, c   # the sampling process itself
+                assert c["cpu_count"] == rec["cpu"]["count"] and c["cpu_interval_s"] >= rec["interval_s"], c
+                for n in names + ["lipok"]:
+                    g = c[n]
+                    assert set(g) <= {"count", "ws", "private_ws", "commit", "cpu", "cpu_rows"}, (n, g)
+                    assert ("cpu" in g) == ("cpu_rows" in g), (n, g)
+                    if "cpu" in g:
+                        assert 0 < g["cpu_rows"] <= g["count"] and 0 <= g["cpu"] <= 100, (n, g)
+                    if g["count"] == 0:
+                        assert g == {"count": 0}, (n, g)   # nothing measured: no key, never 0
+                assert "cpu" in c["lipok-hub"] and "cpu" in c["other"], c   # its own CPU time reads
+                lp = [c[n] for n in m.LIPOK_OVERHEAD]
+                assert c["lipok"]["count"] == sum(g["count"] for g in lp), c
+            else:
+                assert isinstance(c["reason"], str) and c["reason"], c
 elif check == "own-process":
     # The shared process table lists this probe, with its parent, command line and memory.
     from datetime import datetime, timedelta, timezone
@@ -209,9 +234,13 @@ elif check == "own-process":
             print("OK " + check)
             raise SystemExit(0)
         raise AssertionError("no RuntimeError without /proc")
+    while sum(os.times()[:2]) < 0.6:   # CPU time to read back, however loaded the machine
+        pass
+    used = os.times()
     me = [r for r in m.process_table() if r["pid"] == os.getpid()]
     assert len(me) == 1, me
     me = me[0]
+    assert abs(me["cpu_s"] - (used.user + used.system)) < 0.2 and me["cpu_s"] >= 0.5, (me["cpu_s"], used)
     assert me["ppid"] == os.getppid(), (me, os.getppid())
     assert "python" in me["name"].lower(), me
     assert me["cmdline"] and "own-process" in me["cmdline"], me
@@ -259,7 +288,9 @@ elif check == "linux-fixture":
     out = m._linux_counters(0.0, proc)
     assert out["paging"] == {"available": False, "reason": "no interval to measure a rate over"}, out
     def stat(pid, comm, ppid, start):   # field 22 (starttime) is the 20th word after ")"
-        return f"{pid} ({comm}) S {ppid} " + " ".join(["7"] * 17) + f" {start} 0 0\n"
+        words = ["7"] * 17
+        words[9], words[10] = "5", "3"   # fields 14 and 15: utime, stime
+        return f"{pid} ({comm}) S {ppid} " + " ".join(words) + f" {start} 0 0\n"
     put("42/stat", stat(42, "a) (b", 1, 250))
     put("42/cmdline", b"python\0-c\0x y\0")
     put("42/status", "Name:\ta) (b\nVmRSS:\t    2048 kB\nRssAnon:\t    1024 kB\nVmSwap:\t     512 kB\n")
@@ -281,9 +312,10 @@ elif check == "linux-fixture":
     assert sorted(rows) == [2, 42, 55, 77], sorted(rows)
     assert rows[55]["name"].startswith(word[:7]) and rows[55]["ws"] == 8192, rows[55]
     assert rows[42] == {"pid": 42, "ppid": 1, "name": "a) (b", "cmdline": "python -c x y",
-                        "ws": 2097152, "private_ws": 1048576, "commit": 1572864, "start": iso(250)}, rows[42]
+                        "ws": 2097152, "private_ws": 1048576, "commit": 1572864, "start": iso(250),
+                        "cpu_s": 8 / hz}, rows[42]   # utime 5 + stime 3 ticks
     assert rows[2] == {"pid": 2, "ppid": 0, "name": "kthreadd", "cmdline": None, "ws": None,
-                       "private_ws": None, "commit": None, "start": iso(3)}, rows[2]
+                       "private_ws": None, "commit": None, "start": iso(3), "cpu_s": 8 / hz}, rows[2]
     assert rows[77]["ppid"] == 42 and rows[77]["cmdline"] is None and rows[77]["ws"] is None, rows[77]
 elif check == "gpu-fixture":
     # Utilisation is per engine: a process's type figure is its busiest engine of that type (30,
@@ -323,6 +355,179 @@ elif check == "top-fixture":
     assert [r["pid"] for r in p["by_commit"]] == [3, 1], p["by_commit"]
     assert all("cmdline" not in r for r in p["by_ws"] + p["by_commit"]), p
     assert [r["pid"] for r in m.top_processes(table, n=2)["by_ws"]] == [1, 3]
+elif check == "categories-fixture":
+    # The classifier and the block on fixture tables of both OS shapes: every row in one
+    # category, sizes summed where read, CPU only where measured at both reads.
+    W = [  # Windows rows: exe names, Windows command lines, unreadable services
+        (1, 0, "System", None), (4, 1, "explorer.exe", "C:\\Windows\\explorer.exe"),
+        (10, 4, "claude.exe", "\"C:\\Users\\u\\.local\\bin\\claude.exe\" --resume"),
+        (11, 10, "node.exe", "\"C:\\Program Files\\nodejs\\node.exe\" C:\\Users\\u\\AppData\\Roaming\\npm\\node_modules\\@anthropic-ai\\claude-code\\cli.js"),
+        (12, 10, "node.exe", "node C:\\srv\\mcp-server.js --stdio"),
+        (14, 4, "Claude.exe", "\"C:\\Program Files\\WindowsApps\\Claude_1.0.0_x64__abc\\app\\Claude.exe\" "),   # the desktop app
+        (15, 14, "Claude.exe", "\"C:\\Apps\\Claude\\Claude.exe\" --type=renderer --lang=en"),
+        (16, 4, "claude.exe", "C:\\Users\\u\\AppData\\Roaming\\Claude\\claude-code\\2.1.0\\claude.exe --output-format stream-json"),
+        (17, 4, "claude.exe", "C:\\Users\\u\\AppData\\Local\\AnthropicClaude\\app-0.9.0\\claude.exe"),   # the Squirrel install
+        (18, 4, "chrome-native-host.exe", "\"C:\\Users\\u\\AppData\\Local\\Packages\\Claude_abc\\LocalCache\\Roaming\\Claude-NativeHost\\1.0\\chrome-native-host.exe\" chrome-extension://x/"),
+        (9, 10, "bash.exe", "\"C:\\Program Files\\Git\\bin\\bash.exe\" -c -l \"ls C:/Users/u/AppData/Local/Packages/Claude_abc/LocalCache\""),   # other
+        (19, 14, "claude.exe", "C:\\Users\\u\\AppData\\Local\\Packages\\Claude_abc\\LocalCache\\Roaming\\Claude\\claude-code\\2.1.0\\claude.exe -p"),   # the CLI the app runs
+        (13, 10, "bash.exe", "\"C:\\Program Files\\Git\\bin\\bash.exe\" -c \"echo hi\""),
+        (20, 4, "java.exe", "\"C:\\jdk\\bin\\java.exe\" -Xmx2g org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.10"),
+        (21, 4, "javaw.exe", "javaw -cp k.jar org.jetbrains.kotlin.daemon.KotlinCompileDaemon"),
+        (22, 4, "java.exe", "java -jar tool.jar"),
+        (30, 4, "Docker Desktop.exe", "\"C:\\Program Files\\Docker\\Docker\\Docker Desktop.exe\""),
+        (31, 30, "com.docker.backend.exe", None), (32, 30, "vpnkit.exe", None), (33, 4, "docker.exe", "docker ps"),
+        (40, 1, "vmmemWSL", None), (41, 4, "wsl.exe", "wsl -d Ubuntu"), (42, 1, "wslservice.exe", None),
+        (43, 41, "wslhost.exe", None), (44, 4, "wslrelay.exe", None),
+        (50, 4, "python.exe", "\"C:\\Python312\\python.exe\" -I C:\\Users\\u\\.claude\\skills\\lipok\\scripts\\lipok_watch.py arm --repo o/r"),
+        (51, 4, "bash.exe", "bash C:/Users/u/.claude/skills/lipok/scripts/wait-pr.sh 7 o/r"),
+        (52, 4, "bash.exe", "/usr/bin/bash /x/scripts/watch-session.sh s1"),
+        (53, 4, "python.exe", "python -I C:\\x\\lipok.py hub dashboard --serve"),
+        (54, 4, "python.exe", "python -I C:\\x\\lipok_hub.py dashboard --serve"),
+        (55, 4, "python.exe", "python -I C:\\x\\lipok_dashboard.py --serve"),
+        (56, 4, "python.exe", "python -I C:\\x\\lipok_hub.py status"),
+        (57, 4, "python.exe", "python -I C:\\x\\lipok.py hub sample"),
+        (58, 4, "python.exe", "python -I C:\\x\\lipok.py lock run x"),          # not the hub: other
+        (59, 4, "python.exe", "python tool.py --watch lipok_watch.py"),         # a word, not the script
+        (61, 4, "python.exe", "python -X utf8 -I C:\\x\\lipok_watch.py arm"),  # an option's value is skipped
+        (62, 4, "python.exe", "python -O C:\\x\\lipok_watch.py arm"),          # python's -O takes none
+        (63, 4, "bash.exe", "bash -O extglob /x/wait-pr.sh 7 o/r"),              # bash's -O does
+        (60, 4, "python.exe", "python -c pass"),                                # the sampler: self_pid
+        (70, 4, "python.exe", "python -I C:\\x\\lipok_hub.py run --repo o/r --job gate"),   # hub run's parent
+        (71, 70, "cmd.exe", "cmd /c gradlew.bat test"), (72, 71, "java.exe", "java GradleDaemon"),
+        (73, 70, "python.exe", "python -I C:\\x\\lipok_watch.py arm"),          # a watcher in a job
+    ]
+    L = [  # Linux rows: comm names (15 bytes at most), kernel threads, a container
+        (1, 0, "systemd", "/sbin/init"), (2, 0, "kthreadd", None), (100, 1, "claude", "claude"),
+        (101, 1, "node", "node /usr/lib/node_modules/@anthropic-ai/claude-code/cli.js"),
+        (102, 1, "node", "node /home/u/.local/bin/claude --continue"),
+        (110, 1, "java", "/usr/lib/jvm/bin/java -cp g.jar org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.10"),
+        (120, 1, "dockerd", "/usr/bin/dockerd -H fd://"), (121, 1, "containerd", "/usr/bin/containerd"),
+        (122, 1, "containerd-shim", "/usr/bin/containerd-shim-runc-v2 -namespace moby"),
+        (123, 122, "java", "java -jar app.jar"), (124, 123, "sh", "sh -c true"),
+        (125, 1, "docker-proxy", None), (130, 1, "python3", "python3 -I /x/lipok_watch.py arm"),
+        (131, 1, "bash", "bash /x/wait-pr.sh 1 o/r"), (140, 1, "python3", "python3 -I /x/lipok_hub.py sample"),
+        (150, 1, "electron", "/usr/lib/claude-desktop/node_modules/electron/dist/electron /usr/lib/claude-desktop/app.asar"),
+        (151, 150, "electron", "/usr/lib/claude-desktop/node_modules/electron/dist/electron --type=renderer"),
+        (152, 1, "electron", "/usr/bin/electron /usr/lib/claude-desktop-bin/app.asar"),   # a system electron
+        (153, 1, "electron", "/usr/bin/electron /usr/lib/code/out/main.js"),              # another app: other
+        (154, 1, "bash", "bash -c -l \"ls /usr/lib/claude-desktop/app.asar\""),         # a shell names it: other
+        (155, 1, "sync", "/home/u/claude-desktop-tools/bin/sync --watch"),            # another folder of that prefix: other
+        (156, 1, "claude", "claude -p --type=x"),                                         # not an Electron helper
+    ]
+    def rows(spec, ws=None):
+        out = []
+        for pid, ppid, name, cmd in spec:
+            r = dict(dict.fromkeys(m.PROCESS_FIELDS), pid=pid, ppid=ppid, name=name, cmdline=cmd,
+                     start="2026-01-01T00:00:%02dZ" % (pid % 60), cpu_s=None)
+            if cmd is not None:   # an unreadable process gives neither memory nor CPU time
+                r.update(ws=pid * 1000, private_ws=pid * 100, commit=pid * 10, cpu_s=float(pid))
+            out.append(r)
+        return out
+    want_w = {1: "other", 4: "other", 9: "other", 10: "claude-code", 11: "claude-code", 12: "other", 13: "other",
+              14: "claude-desktop", 15: "claude-desktop", 16: "claude-code", 17: "claude-desktop",
+              18: "claude-desktop", 19: "claude-code", 61: "lipok-watchers", 62: "lipok-watchers",
+              63: "lipok-watchers",
+              20: "java-gradle", 21: "java-gradle", 22: "java-gradle", 30: "docker", 31: "docker",
+              32: "docker", 33: "docker", 40: "wsl", 41: "wsl", 42: "wsl", 43: "wsl", 44: "wsl",
+              50: "lipok-watchers", 51: "lipok-watchers", 52: "lipok-watchers", 53: "lipok-dashboard",
+              54: "lipok-dashboard", 55: "lipok-dashboard", 56: "lipok-hub", 57: "lipok-hub",
+              58: "other", 59: "other", 60: "lipok-hub", 70: "hub-builds", 71: "hub-builds",
+              72: "hub-builds", 73: "hub-builds"}
+    want_l = {1: "other", 2: "other", 100: "claude-code", 101: "claude-code", 102: "claude-code",
+              110: "java-gradle", 120: "docker", 121: "docker", 122: "docker", 123: "docker",
+              124: "docker", 125: "docker", 130: "lipok-watchers", 131: "lipok-watchers", 140: "lipok-hub",
+              150: "claude-desktop", 151: "claude-desktop", 152: "claude-desktop", 153: "other",
+              154: "other", 155: "other", 156: "claude-code"}
+    tw, tl = rows(W), rows(L)
+    managed = {70, 71, 72, 73}
+    assert m.categorize(tw, managed, self_pid=60) == want_w, m.categorize(tw, managed, self_pid=60)
+    assert m.categorize(tl) == want_l, m.categorize(tl)
+    assert m.category_of(tw[[r["pid"] for r in tw].index(55)], self_pid=55) == "lipok-dashboard"   # in-process: its own kind
+    assert m.categorize(tw, (), self_pid=None)[60] == "other" and m.categorize(tw, (), 60)[72] == "java-gradle"
+    # the block: cpu_s grew by 0.8 s for pids 10 and 11 over 2 s on 4 CPUs (10 % each); pid 12 was
+    # reused (another start), 13 is new, 20 ended, 21 used nothing (measured 0), 22 went backwards
+    before = [dict(r) for r in tw if r["pid"] not in (13,)]
+    for r in before:
+        if r["cpu_s"] is not None:
+            r["cpu_s"] -= {10: 0.8, 11: 0.8, 21: 0.0}.get(r["pid"], 0.0)
+        if r["pid"] == 12:
+            r["start"] = "2025-12-31T23:59:59Z"
+        if r["pid"] == 22:
+            r["cpu_s"] += 5
+    for r in tw:   # wsl.exe: memory read, CPU time not
+        if r["pid"] == 41:
+            r["cpu_s"] = None
+    after = [r for r in tw if r["pid"] != 20]
+    b = m.category_block(after, before, 2.0, managed=managed, self_pid=60, notes=["n1"], cpu_count=4)
+    assert b["available"] is True and b["count"] == len(after) and b["notes"] == ["n1"], b
+    assert b["cpu_interval_s"] == 2.0 and b["cpu_count"] == 4, b
+    assert sum(b[c]["count"] for c in m.CATEGORIES) == len(after), b
+    assert b["claude-code"] == {"count": 4, "ws": 56000, "private_ws": 5600, "commit": 560, "cpu": 20.0, "cpu_rows": 4}, b["claude-code"]
+    assert b["claude-desktop"] == {"count": 4, "ws": 64000, "private_ws": 6400, "commit": 640, "cpu": 0.0, "cpu_rows": 4}, b["claude-desktop"]
+    assert b["java-gradle"] == {"count": 2, "ws": 43000, "private_ws": 4300, "commit": 430, "cpu": 0.0, "cpu_rows": 1}, b["java-gradle"]
+    assert b["wsl"] == {"count": 5, "ws": 41000, "private_ws": 4100, "commit": 410}, b["wsl"]   # no cpu: none measured
+    assert b["docker"] == {"count": 4, "ws": 63000, "private_ws": 6300, "commit": 630, "cpu": 0.0, "cpu_rows": 2}, b["docker"]
+    assert b["other"]["count"] == 7 and b["other"]["cpu_rows"] == 4 and b["other"]["cpu"] == 0.0, b["other"]   # 12 and 13 not measured
+    lp = [b[c] for c in ("lipok-watchers", "lipok-dashboard", "lipok-hub")]
+    assert b["lipok"]["count"] == sum(g["count"] for g in lp) == 12, b["lipok"]
+    assert b["lipok"]["ws"] == sum(g["ws"] for g in lp), b["lipok"]
+    assert b["hub-builds"]["count"] == 4 and b["hub-builds"]["cpu"] == 0.0, b["hub-builds"]
+    # no table before: no cpu anywhere; nothing in a category: the count alone
+    b = m.category_block(tl, None, 1.0)
+    assert all("cpu" not in b[c] for c in m.CATEGORIES + ("lipok",)), b
+    assert b["hub-builds"] == {"count": 0} and b["lipok-dashboard"] == {"count": 0} and "notes" not in b, b
+    assert m.category_block(tl, tl, 0.0)["other"].get("cpu") is None   # no time passed: not measured
+    import json
+    json.dumps(b)   # the record is plain JSON
+elif check == "categories-live":
+    # take_sample(categories=True) in process: no child process, the ledger's jobs as hub-builds,
+    # an unreadable ledger said in notes.
+    import json, pathlib, subprocess
+    def boom(*a, **k):
+        raise AssertionError("a child process was started: %r" % (a,))
+    subprocess.Popen = boom   # the one module object lipok_hub and lipok_runner call
+    os.system = os.popen = boom
+    home = pathlib.Path(expected[0])
+    block, seen = m.category_block, {}
+    m.category_block = lambda *a, **k: (seen.update(k), block(*a, **k))[1]
+    rec = m.take_sample(categories=True, interval=0.2, home=home)
+    m.category_block = block
+    c = rec["categories"]
+    if sys.platform != "win32" and not os.path.isdir("/proc/self"):
+        assert c["available"] is False and "RuntimeError" in c["reason"], c
+        print("OK " + check)
+        raise SystemExit(0)
+    assert c["available"] and "processes" not in rec and "notes" not in c, sorted(rec)
+    assert sum(c[n]["count"] for n in m.CATEGORIES) == c["count"], c
+    assert c["lipok-hub"]["count"] >= 1 and c["hub-builds"] == {"count": 0}, c
+    assert seen["self_pid"] == os.getpid(), seen   # the sampler names itself: this probe is lipok-hub
+    assert m.categorize(m.process_table(), (), os.getpid())[os.getpid()] == "lipok-hub"
+    # a running job whose owner is this process: it, and nothing of the hub, is hub-builds now
+    R = m._runner()
+    (home / "hub" / "ledger").mkdir(parents=True, exist_ok=True)
+    now = m._iso(m.time.time())
+    me = {"pid": os.getpid(), "pid_start": R.process_start(os.getpid())}
+    (home / "hub" / "ledger" / "h-20260101-000000-0000c1.json").write_text(json.dumps(
+        {"schema": 1, "job": "h-20260101-000000-0000c1", "repo": "o/r", "job_name": "gate", "class": "build-gate",
+         "owner": me, "pid": None, "started": now, "heartbeat": now, "admitted": True,
+         "pid_space": m.pid_space()}), encoding="utf-8")
+    rec = m.take_sample(categories=True, interval=0.1, home=home)
+    c = rec["categories"]
+    assert c["hub-builds"]["count"] >= 1 and "cpu" in c["hub-builds"] and "notes" not in c, c
+    table = m.process_table()
+    managed, notes = m._managed_now(table, home)
+    assert os.getpid() in managed and notes == [], (managed, notes)
+    assert m.categorize(table, managed, os.getpid())[os.getpid()] == "hub-builds"
+    def broken():
+        raise m.Broken("ERROR cannot load lipok_runner.py: boom")
+    m._runner = broken
+    c = m.take_sample(categories=True, interval=0, home=home)["categories"]
+    assert c["notes"] == ["hub-builds not read: Broken: ERROR cannot load lipok_runner.py: boom"], c
+    assert c["hub-builds"] == {"count": 0} and c["lipok-hub"]["count"] >= 1, c
+    m.process_table = lambda: (_ for _ in ()).throw(OSError("no table"))
+    c = m.take_sample(categories=True, processes=True, interval=0, home=home)
+    assert c["categories"] == {"available": False, "reason": "OSError: no table"}, c["categories"]
+    assert c["processes"] == {"available": False, "reason": "OSError: no table"}, c["processes"]
 elif check == "append-writer":   # <file> <tag> <n>: one of the concurrent writers below
     import json
     for i in range(int(expected[2])):
@@ -2278,7 +2483,13 @@ s sample-tz-east 0 env TZ=XXX-14 "${H[@]}" sample --json
 t sample-tz-east-out 0 "OK utc" -- env TZ=XXX-14 "${P[@]}" utc "$T/sample-tz-east.out" -50400
 s sample-tz-west 0 env TZ=XXX+12 "${H[@]}" sample --json
 t sample-tz-west-out 0 "OK utc" -- env TZ=XXX+12 "${P[@]}" utc "$T/sample-tz-west.out" 43200
-U="USAGE hub sample [--processes] [--gpu] [--json]: unknown argument"
+s sample-categories 0 "${H[@]}" sample --categories --processes --json
+t sample-categories-out 0 "OK categories" -- "${P[@]}" categories "$T/sample-categories.out"
+s sample-categories-plain 0 "${H[@]}" sample --categories
+t sample-categories-plain-out 0 "" -- sh -c "grep -q '^categories of [0-9]* processes:\$' '$T/sample-categories-plain.out' && grep -q '^  lipok  ' '$T/sample-categories-plain.out' && tail -1 '$T/sample-categories-plain.out' | grep -q '^SAMPLE '"
+t categories-fixture 0 "OK categories-fixture" -- "${P[@]}" categories-fixture
+t categories-live 0 "OK categories-live" -- "${P[@]}" categories-live "$T/cat-home"
+U="USAGE hub sample [--processes] [--gpu] [--categories] [--json]: unknown argument"
 t sample-bad-flag 2 "$U --frob" -- "${H[@]}" sample --frob
 t sample-positional 2 "$U now" -- "${H[@]}" sample now
 t sample-stub-args 2 "$U --repo" -- "${H[@]}" sample --repo o/r --json

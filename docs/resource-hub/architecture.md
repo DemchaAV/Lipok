@@ -477,7 +477,7 @@ All of it is files. Nothing has to be running.
 
 | What | Where | Written by |
 |---|---|---|
-| machine samples, `"schema": 1` (CPU, physical memory total and available, commit total, limit and peak, pagefile use and peak, paging rate; top processes by working set and commit with `--processes`; GPU engines, memory and top processes with `--gpu`, Windows only) | `hub/samples/YYYY-MM-DD.jsonl` | `hub sample` (one shot; a scheduled task or a Lipok watch may call it) |
+| machine samples, `"schema": 1` (CPU, physical memory total and available, commit total, limit and peak, pagefile use and peak, paging rate; top processes by working set and commit with `--processes`; GPU engines, memory and top processes with `--gpu`, Windows only; memory and CPU per process category with `--categories`, below) | `hub/samples/YYYY-MM-DD.jsonl` | `hub sample` (one shot; a scheduled task or a Lipok watch may call it) |
 | per-job accounting, `"schema": 1` (wait, duration, CPU seconds, peak commit, peak working set, exit, verdict, SHA, reason (`exit`, `timeout`, `killed`, `memory-limit`, `parent-died`); `adhoc` and `cmd_hash` for an ad-hoc command, `recovered` for a line written by reaping; `mem_limit`, `backend_limit`, `survivors`, `retry` and `offer` only where they apply (§2, §4, §5)) | `hub/history/YYYY-MM.jsonl` | `hub run` at the end of each job, or the reaper |
 | running and waiting jobs and reservations, with *why* each one waits (a queue entry under deferral adds `wait_estimate` and, once offered, `offer`) | `hub/ledger/`, `hub/queue/` | `hub run`, `hub reserve`, admission |
 | locks, their holder, age, PID liveness | `locks/` + `meta.json` | Lipok + hub |
@@ -486,6 +486,59 @@ All of it is files. Nothing has to be running.
 
 VM memory (the WSL / Docker VM's share) is not in a sample: **not built**. A section that
 cannot be read on this OS is `{"available": false, "reason": …}`, and the command still exits 0.
+
+**The categories block** (`hub sample --categories`; `take_sample(categories=True, home=…)` for a
+caller that loads `lipok_hub.py` by path) puts every
+process of the process table into exactly one category, the first rule that matches:
+
+| Category | The rule |
+|---|---|
+| `hub-builds` | in the tree of a running hub job whose owner or root is proven alive (`ledger_view`, `managed_pids`): a Gradle daemon inside a job counts here |
+| `docker` | under a container shim (`containerd-shim*`, `conmon`): a container's own processes |
+| `lipok-dashboard` | its script is `lipok_dashboard.py`, `lipok_hub.py dashboard` or `lipok.py hub dashboard` |
+| `lipok-watchers` | its script is `lipok_watch.py`, `wait-pr.sh` or `watch-session.sh` |
+| `lipok-hub` | its script is `lipok_hub.py` or `lipok.py hub`, or it is the process taking the sample |
+| `claude-desktop` | the Claude desktop app: a program (the command line's first word, never the text a shell runs) in its folders — `WindowsApps\Claude_*`, `Packages\Claude_*` where its Chrome native host lives, `AnthropicClaude`, `Claude.app`, a Linux build's `claude-desktop` or `claude-desktop-bin` (this program rule only: not when its path also has a `claude-code` folder); an `electron` whose command line names such a folder; or a program named `claude` with an Electron helper's `--type=` (`renderer`, `utility`, `gpu-process`, `zygote`, `crashpad-handler`, `broker`). On Linux, a system `electron`'s helper whose command line names none of these folders is `other` |
+| `claude-code` | the Claude Code CLI: any other program named `claude` (the one the desktop app downloads into a `claude-code` folder included), or node / bun / deno running the `@anthropic-ai/claude-code` package or a script named `claude` |
+| `java-gradle` | Java / Gradle (all JVMs): `java` or `javaw`, Gradle and Kotlin compile daemons included |
+| `docker` | `dockerd`, `containerd`, `containerd-shim*`, `docker`, `docker-proxy`, `docker-init`, `com.docker.*`, Docker Desktop, `vpnkit*` |
+| `wsl` | `vmmem*` (the WSL 2 VM, Docker Desktop's under its WSL 2 backend included), `wsl`, `wslhost`, `wslservice`, `wslrelay` |
+| `other` | anything else |
+
+A script is the first word of the command line, or after an interpreter (a shell, node, bun,
+deno, python, py) its first word that is not an option or the value of one (a shell's `-o` and `-O`; python's
+and node's `-X`, `-W`, `-r`, `--require`, `--import`, `--loader`). A child is classified by its own command
+line: a shell a Claude Code session started is `other`, unless it is in a hub job's tree.
+
+```json
+"categories": {"available": true, "count": 416, "cpu_interval_s": 1.35, "cpu_count": 12,
+  "claude-code": {"count": 19, "ws": 4033470464, "private_ws": 1855356928, "commit": 3824066560,
+                  "cpu": 0.39, "cpu_rows": 19},
+  "wsl": {"count": 1},
+  "lipok": {"count": 3, "ws": 130392064, "private_ws": 93536256, "commit": 108613632,
+            "cpu": 5.31, "cpu_rows": 3},
+  "...": "one object for each of the ten categories, always present"}
+```
+
+- `count` is the table's row count, and the categories' counts add up to it. The machine's
+  totals stay in the `memory` and `commit` sections; `lipok` (the Lipok overhead: watchers,
+  dashboard and the hub's own processes) sums three of the categories and is not one itself.
+- `ws`, `private_ws` and `commit` are bytes summed over the rows where the OS gave the number. A
+  key no row had is absent (`wsl` above: the `wslservice` service refuses a limited query).
+- `cpu` is the percent of the whole machine (`cpu_count` logical CPUs) the category used over the
+  sample's interval: the kernel + user CPU time of each process is read in process before and
+  after it (`GetProcessTimes` on Windows, `utime` + `stime` of `/proc/<pid>/stat` on Linux), and
+  only a process present at both reads with the same pid and start counts. `cpu_rows` says how
+  many it covers. A category with no such process has no `cpu` key; `0` always means measured.
+  `cpu_interval_s` is the time between the two reads, longer than `interval_s`. The
+  categories' `cpu` need not add up to the `cpu` section's `percent`: a process this user cannot
+  open (no start time) is not measured, and the windows differ. `lipok-hub` includes the sampling
+  process itself, so the cost of the measurement shows in the `lipok` overhead.
+- The block starts no process (no `docker`, `wsl`, `tasklist` or PowerShell): Docker and WSL
+  are recognised by process names. A ledger that cannot be judged leaves `hub-builds` empty and
+  adds `notes`. A process table that cannot be read makes the block
+  `{"available": false, "reason": …}`.
+- The block is additive: records stay `"schema": 1`, and a reader without it ignores the key.
 
 - `hub status` gives one screen: running jobs (admitted or record-only) with their owner's
   liveness, the reservations, the queue in line order with the reason each waiter last wrote.
@@ -675,7 +728,7 @@ lipok.py hub release  --reservation ID
 lipok.py hub heartbeat ID
 lipok.py hub status   [--json] [--orphans] [--unmanaged [--ws-mb N] [--commit-mb N]]
 lipok.py hub why      <job|reservation|lock> [--json]
-lipok.py hub sample   [--processes] [--gpu] [--json]
+lipok.py hub sample   [--processes] [--gpu] [--categories] [--json]
 lipok.py hub mcp      [--json]
 lipok.py hub reap     [--dry-run] [--json]
 lipok.py hub config-check --repo R [--json]
