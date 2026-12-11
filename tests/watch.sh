@@ -1532,6 +1532,7 @@ print("OK")
 PYEOF
 t sample-two-watchers 0 "OK" -- python -I "$T/samp2.py" "${S1:-null}" "${S2:-null}" "$SH"
 t sample-two-gone 0 "yes" -- "${P[@]}" wait-gone "$S1PID" "$S1START" 15
+t sample-two-gone2 0 "yes" -- "${P[@]}" wait-gone "$S2PID" "$S2START" 15
 
 # --- the CI workflow: this file runs on both OSes; every step prints its output on failure -------
 WF="$(cd "$(dirname "$0")/.." && pwd)/.github/workflows/test.yml"

@@ -273,9 +273,9 @@ of the pass that took the last (so the time a poll's work takes never adds up). 
 only on the pass that polled, right after the poll's work (so the next poll waits for it only
 when --every is shorter than the sample, about 0.6 s, 1.4 s for the first while lipok_hub.py
 loads), never while a coalescing poll holds a batch and never once a stop is requested;
-one takes about 0.6 s when written (a stop requested meanwhile is seen after it) and a few ms
-when skipped. sample_once is machine-wide: of
-the watchers (and dashboards) of one LIPOK_HOME, one writes the period's sample - another
+one takes about 0.6 s when written (a stop requested meanwhile is seen on the next pass,
+within about a second after it) and a few ms when skipped. sample_once is machine-wide: of the
+watchers (and dashboards) of one LIPOK_HOME, one writes the period's sample - another
 holding the sampler lock gives `locked`, a sample younger than that floor (290 s, a little
 under the period, so that drift never skips a period) gives `rate`. Both are normal outcomes; an
 `error` result, or an exception (lipok_hub.py missing or broken included), is counted and the
