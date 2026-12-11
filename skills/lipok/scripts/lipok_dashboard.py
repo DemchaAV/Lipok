@@ -85,7 +85,8 @@ records count as not judged.)
                         no chunk), lost or ended (its session file, lipok_state.session_state),
                         waiting (below), working (its session file says active, or a live lock
                         run of the lane, which also outranks a lost or ended session, as in
-                        lane_view), else no data. The Manager: from its session file. An
+                        lane_view), else no data. Unlike the lane chip, a lost or ended session
+                        comes before a wait (the wait stays in waiting) The Manager: from its session file. An
                         executor: from its chunk's lane-state.md status when that says MERGED,
                         CLOSED or DROPPED, or WORKING over a REVIEWED report (a PR sent back: the
                         worker records these there and leaves the report),
@@ -113,8 +114,8 @@ records count as not judged.)
                         and the seconds since (None when it is not a time or is more than
                         FUTURE_S ahead of the clock): the Manager since task.json created; a worker since its wait
                         for the merge, a decision or a block began (wait-since, by lipok.py's
-                        wait-kind: merge, or decision for both; None while a wait of another kind
-                        is open, as a block after READY), else its chunk's last
+                        wait-kind: merge, or decision for both; None without wait-since or while a
+                        wait of another kind is open, as a block after READY), else its chunk's last
                         chunk.handed_out; an executor since its attempt's start, its duration the
                         attempt's working seconds (durations_model: the attempt's row and its
                         resumed rows, open ones to now)
@@ -1704,8 +1705,8 @@ def agents_model(st, t, every, locks, queue, watchers, watchers_why, now):
         kind = {"review": "merge", "decision": "decision", "blocked": "decision"}.get(wait[0])   # lipok.py's wait-kind
         if not held:
             begun = None
-        elif kind and ws:   # a wait of another kind open (a block after READY keeps merge): not told
-            begun = ws if ln.get("wait-kind") in (kind, None) else None
+        elif kind:   # no wait-since, or one of another kind open (a block after READY keeps merge): not told
+            begun = ws if ws and ln.get("wait-kind") in (kind, None) else None
         else:
             begun = src["handed"].get(ln.get("chunk"))
         node = agent_node("worker", w, ln["lane"], state, wait[0] if held and ln.get("paused") != "yes" else "none",
