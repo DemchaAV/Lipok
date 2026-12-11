@@ -552,7 +552,7 @@ class LogAgg:
       gates, verified  item id (None: the task's) -> this task's last gate.passed or gate.failed,
                 and last pr.verified
       title     the title of the first task.created that has one (None: none)
-      stamped   this task's records whose ts is a time (lipok_state.parse_ts), for the newest
+      stamped   this task's records whose ts has a stamp's form (TS_RE), for the newest
     `count` is the number of records it covers; `walked` the records it has walked (for tests)."""
 
     def __init__(self, tid):
@@ -581,7 +581,8 @@ class LogAgg:
                 self.title = r["title"]
             if r.get("task") != tid:
                 continue
-            if parse_ts(st, r.get("ts")) is not None:
+            ts = r.get("ts")
+            if isinstance(ts, str) and TS_RE.fullmatch(ts):   # parsed (newest) only when looked at
                 self.stamped.append(i)
             if not isinstance(ev, str):   # replay reads only this task's
                 continue
@@ -2618,6 +2619,9 @@ class Cache:
                 r = self.st.read_events_from(path)
                 self.bytes_read += size
                 self.gens += 1
+                for kept in (self.aggs, self.states):   # an older generation's: never gone on from
+                    for k in [k for k in kept if k[0] == path]:
+                        del kept[k]
             gen = c["gen"] if c is not None else self.gens
             got, stats, end, starts, tail = r
             records = (list(c["records"]) if c is not None else []) + got
@@ -2677,7 +2681,7 @@ class Cache:
                 self.records_walked += agg.walked
                 return agg
             hit = self.aggs.get((path, task))
-            if hit is None or hit[0] != c["gen"] or hit[1].count > len(records):
+            if hit is None or hit[0] != c["gen"] or hit[1].count > len(records):   # (the last: defensive)
                 hit = (c["gen"], LogAgg(task))
                 self.aggs[(path, task)] = hit
             before = hit[1].walked
@@ -2691,7 +2695,7 @@ class Cache:
         kept per log and task and given only the records it has not seen, while the log only grew
         (the same generation), and the plan handed out is a deep copy of its to_plan(), which
         shares the live state's items. So an unchanged log is never replayed and an append
-        replays its own records. Without _State (a lipok_state without it), or for a list the
+        replays its own records (and copies the plan once). Without _State (a lipok_state without it), or for a list the
         cache did not give out, the whole replay, kept per list as before."""
         with self.lock:
             State = getattr(self.st, "_State", None)
@@ -2699,7 +2703,7 @@ class Cache:
             if (path is not None and isinstance(State, type) and isinstance(task, str) and TASK_RE.fullmatch(task)
                     and callable(getattr(State, "add", None)) and callable(getattr(State, "to_plan", None))):
                 hit = self.states.get((path, task))
-                if hit is None or hit["gen"] != gen or hit["count"] > len(records):
+                if hit is None or hit["gen"] != gen or hit["count"] > len(records):   # (the last: defensive)
                     hit = {"gen": gen, "state": State(task), "count": 0, "plan": None}
                     self.states[(path, task)] = hit
                 if hit["plan"] is None or hit["count"] < len(records):

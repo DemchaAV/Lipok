@@ -2326,6 +2326,9 @@ try:
             f.seek(size - 20)
             f.write(b"Q")
         st.append_line(ev, rec(3011))
+        assert any(k[0] == ev for k in cache.aggs) and any(k[0] == ev for k in cache.states)
+        cache.read_events(ev)   # a new generation drops the older one's aggregate and state at once
+        assert not any(k[0] == ev for k in list(cache.aggs) + list(cache.states)), "an older generation kept"
         c0 = counters()
         whole = m.build(HOME, now, cache=cache)
         n = len(st.read_events(ev)[0])
@@ -2348,6 +2351,10 @@ try:
         assert stamp == sorted(stamp, reverse=True) and stamp[0] >= "2026-12-04T00:50:11Z", "not newest first"
         assert {r["href"] for r in rows} == {t["anchor"]} and {r["project"] for r in rows} == {"acme-widgets"}
         assert all(r["type"] in ("item", "pr", "gate", "chunk", "task", "session", "other") for r in rows)
+        # a log gone: its aggregate and state go with it
+        assert any(k[0] == ev for k in cache.aggs)
+        os.remove(ev)
+        assert cache.read_events(ev)[0] == [] and not any(k[0] == ev for k in list(cache.aggs) + list(cache.states))
         print("incremental: %d records, append walked 1, replayed 1" % n, file=sys.stderr)
 
     elif check == "activity":   # HOME is this check's own (empty) home: two tasks, a pinned feed size
