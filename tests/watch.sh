@@ -193,7 +193,7 @@ path, pid = sys.argv[1], int(sys.argv[2])
 r = json.load(open(path, encoding="utf-8"))
 want = {"schema", "id", "pid", "pid_start", "pid_space", "session", "project", "task", "lanes",
         "started", "last_tick", "every_s", "hours", "seq", "took_over", "rss_bytes",
-        "rss_peak_bytes", "cpu_s", "counters"}
+        "rss_peak_bytes", "cpu_s", "counters", "sampling"}
 assert set(r) == want, sorted(set(r) ^ want)
 assert r["schema"] == 1 and r["pid"] == pid, r
 assert r["pid_start"] == m._runner().process_start(pid) and type(r["pid_start"]) is int, r
@@ -204,6 +204,10 @@ for k in ("started", "last_tick"):
     assert re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ", r[k]), r
 assert (r["every_s"], r["hours"], r["seq"], r["took_over"]) == (1.0, 0.05, 0, []), r
 assert set(r["counters"]) == {"ticks", "polls", "events", "batches", "record_writes"}, r
+sp = r["sampling"]   # a running watch samples the machine (its own tests below)
+assert set(sp) == {"on", "every_s", "written", "locked", "rate", "error", "last", "last_at",
+                   "last_ms", "last_error"}, sp
+assert sp["on"] is True and sp["every_s"] == 300.0 and sp["error"] == 0, sp
 assert type(r["rss_bytes"]) is int and r["rss_bytes"] > 0, r
 assert type(r["rss_peak_bytes"]) is int and r["rss_peak_bytes"] >= r["rss_bytes"] // 2, r
 assert isinstance(r["cpu_s"], (int, float)) and r["cpu_s"] >= 0, r
@@ -1349,6 +1353,174 @@ t arm-reused-note 0 "WATCH reclaimed w-arm-reused pid=$ZPID (not running)" -- ta
 t arm-reused-alive 0 "yes" -- "${P[@]}" alive "$ZPID" "$ZSTART"
 t arm-reused-end 0 "ended" -- "${P[@]}" end "$ZPID" "$ZSTART"
 
+
+# --- machine samples: one per period per machine, counted in the record, never raised ------------
+# A running watch calls lipok_hub.sample_once on its own clock (LIPOK_WATCH_SAMPLE_S, test-only,
+# shortens the 300 s period); --once and LIPOK_WATCH_SAMPLE=0 take none; a held sampler lock is
+# `locked`, a fresh sample `rate`, a raising or missing hub `error`, and the watch goes on.
+cat > "$T/samp.py" <<'PYEOF'
+import contextlib, importlib.util, io, json, os, pathlib, sys, time
+sys.dont_write_bytecode = True
+path, home = sys.argv[1], pathlib.Path(sys.argv[2])
+os.environ["LIPOK_HOME"] = str(home)
+os.environ.pop("LIPOK_WATCH_SAMPLE", None); os.environ.pop("LIPOK_WATCH_SAMPLE_S", None)
+spec = importlib.util.spec_from_file_location("lipok_watch", path)
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+hub = m._load("lipok_hub")   # the real one, from the module's folder
+(home / "projects" / "o-r" / "tasks" / "t1").mkdir(parents=True)
+recs = []
+keep_remove = m._Watch.remove
+def remove(self):   # the record as the watch ends (the file itself is removed)
+    recs.append(json.loads(json.dumps(self.rec)))
+    keep_remove(self)
+m._Watch.remove = remove
+class Src:
+    def __init__(self, polls=()): self.polls, self.n = list(polls), 0
+    def poll(self, now):
+        self.n += 1
+        return self.polls.pop(0) if self.polls else []
+def run(session, extra=(), sources=None, env=None):
+    old = {k: os.environ.get(k) for k in (env or {})}
+    os.environ.update(env or {})
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()):
+            code = m.main(["watch", "--repo", "o/r", "--task", "t1", "--session", session,
+                           "--every", "0.1", "--hours", "0.0006"] + list(extra), sources=sources or [Src()])
+    finally:
+        for k, v in old.items():
+            os.environ.pop(k) if v is None else os.environ.__setitem__(k, v)
+    return code, out.getvalue().strip().splitlines()[-1], (recs[-1]["sampling"] if recs else None)
+def samples():
+    return sum(len(f.read_text(encoding="utf-8").splitlines()) for f in (home / "hub" / "samples").glob("*.jsonl")) \
+        if (home / "hub" / "samples").is_dir() else 0
+FAST = {"LIPOK_WATCH_SAMPLE_S": "0.4"}
+# real hub, no rival: the first sample after the first poll, then one per period; the counters
+# and the last outcome are in the record
+code, line, sp = run("p1", env=FAST)
+n = samples()
+assert (code, line) == (0, "WATCH END hours 0.0006"), (code, line)
+assert sp["on"] is True and sp["every_s"] == 0.4 and 2 <= sp["written"] == n, (sp, n)
+assert sp["error"] == 0 and sp["last"] in ("written", "rate") and isinstance(sp["last_ms"], int), sp
+assert sp["last_at"] and sp["last_error"] is None, sp
+# a sample younger than the floor: `rate`, nothing written
+hub.sample_once(home, min_interval_s=0)
+n = samples()
+code, line, sp = run("p2", env={"LIPOK_WATCH_SAMPLE_S": "300"})
+assert code == 0 and sp["rate"] == 1 and sp["written"] == 0 and sp["last"] == "rate" and samples() == n, sp
+# another sampler holds the machine-wide lock (this process, alive): `locked`, nothing written
+lock = home / "hub" / hub.SAMPLER_LOCK
+token, skip = hub._sampler_lock(lock, time.time())
+assert token is not None, skip
+try:
+    code, line, sp = run("p3", env=FAST)
+finally:
+    hub._sampler_unlock(lock, token)
+assert code == 0 and sp["locked"] >= 2 and sp["written"] == 0 and sp["last"] == "locked", sp
+assert samples() == n, samples()
+# sample_once raises, then returns an error: counted, never raised; the watch goes on polling
+real = hub.sample_once
+calls = []
+def boom(h, **kw):
+    calls.append(kw)
+    raise RuntimeError("sampler broke")
+hub.sample_once = boom
+src = Src()
+code, line, sp = run("p4", sources=[src], env=FAST)
+assert (code, line) == (0, "WATCH END hours 0.0006"), (code, line)
+assert sp["error"] == len(calls) >= 2 and sp["last"] == "error", sp
+assert sp["last_error"] == "RuntimeError: sampler broke" and src.n >= 10, (sp, src.n)
+assert calls[0] == {"min_interval_s": 0.4 * 29 / 30, "categories": True}, calls[0]
+hub.sample_once = lambda h, **kw: {"written": False, "skip": "error", "error": "cannot write x: full"}
+src = Src()
+code, line, sp = run("p5", sources=[src], env=FAST)
+assert code == 0 and sp["error"] >= 2 and sp["last_error"] == "cannot write x: full" and src.n >= 10, (sp, src.n)
+# the 300 s period and its 290 s floor by default
+del calls[:]
+hub.sample_once = lambda h, **kw: calls.append(kw) or {"written": False, "skip": "rate"}
+code, line, sp = run("p6")
+assert sp["every_s"] == 300.0 and len(calls) == 1 and calls[0]["min_interval_s"] == 290.0, (sp, calls)
+# LIPOK_WATCH_SAMPLE=0: no sample, on false; --once: none either
+del calls[:]
+code, line, sp = run("p7", env=dict(FAST, LIPOK_WATCH_SAMPLE="0"))
+assert code == 0 and not calls and sp["on"] is False and sp["every_s"] is None, (calls, sp)
+code, line, sp = run("p8", ["--once"], env=FAST)
+assert (code, line) == (0, "WATCH END once") and not calls and sp["on"] is False, (line, calls, sp)
+code, line, sp = run("p8b", env=dict(FAST, LIPOK_WATCH_SAMPLE="1"))
+assert code == 0 and calls and sp["on"] is True, sp
+# a bad value is a named usage error, nothing started
+for k, v in (("LIPOK_WATCH_SAMPLE", "no"), ("LIPOK_WATCH_SAMPLE_S", "0"), ("LIPOK_WATCH_SAMPLE_S", "x")):
+    code, line, _ = run("p9", env={k: v})
+    assert code == 2 and line.startswith(f"ERROR usage: {k} must be"), (k, v, line)
+# never while a coalescing poll holds a batch: the batch goes out first, no sample taken
+del calls[:]
+code, line, sp = run("p10", sources=[Src([[("lane1", "READY", "k1")]] * 50)],
+                     env=dict(FAST, LIPOK_WATCH_COALESCE_S="1"))
+assert (code, line) == (0, "WATCH 0 lane1:READY k1") and not calls, (line, calls)
+# a stop requested: no sample taken on the way out
+del calls[:]
+class Stopper:
+    def poll(self, now):
+        next((home / "watchers").glob("*.json")).with_suffix(".stop").touch()
+        return []
+code, line, sp = run("p11", sources=[Stopper()], env=FAST)
+assert (code, line) == (0, "WATCH END stopped") and not calls, (line, calls)
+for f in (home / "watchers").glob("*.stop"):
+    f.unlink()
+# only on the pass that polled, right after its work: with polls 2 s apart (the loop wakes each
+# second between them), every sample follows a poll at once
+polls, at = [], []
+class Timed:
+    def poll(self, now):
+        polls.append(time.monotonic())
+        return []
+hub.sample_once = lambda h, **kw: at.append(time.monotonic()) or {"written": False, "skip": "rate"}
+code, line, sp = run("p13", ["--every", "2", "--hours", "0.002"], sources=[Timed()], env=FAST)
+assert code == 0 and len(polls) >= 3 and len(at) >= 3, (polls, at)
+assert all(0 <= a - max(p for p in polls if p <= a) < 0.3 for a in at), (polls, at)
+# lipok_hub.py missing: an error counted, the watch goes on
+del sys.modules["lipok_hub"]
+m.__file__ = str(home / "nohub" / "lipok_watch.py")   # _load reads its folder from here
+src = Src()
+code, line, sp = run("p12", sources=[src], env=FAST)
+m.__file__ = path
+assert (code, line) == (0, "WATCH END hours 0.0006") and sp["error"] >= 2 and src.n >= 10, (line, sp, src.n)
+assert sp["last_error"].startswith("Broken: cannot load ") and "lipok_hub.py" in sp["last_error"], sp
+print("OK")
+PYEOF
+t sample-module 0 "OK" -- python -I "$T/samp.py" "$M" "$T/samphome"
+# two watchers of one machine (one LIPOK_HOME) over 10 minutes at 1/50 scale (a 6 s period, its
+# floor 5.8 s), the second started half a period after the first so that their clocks never meet in
+# the lock: one sample per period - consecutive samples at least the floor apart (less the second a
+# sample's whole-second `t` may lose) and at most 3 in all, not one per watcher per period (5);
+# the other's turns are rate or locked
+SH="$T/samp2home"; mkdir -p "$SH"
+read -r S1PID S1START < <(LIPOK_HOME="$SH" LIPOK_WATCH_SAMPLE_S=6 pp start "$T/s1.out" -- "${W[@]}" watch --repo o/r --task t40 --session m1 "${WOPT[@]}")
+S1ID=$(pp wait-rec "$SH" "$S1PID" 20)
+sleep 3
+read -r S2PID S2START < <(LIPOK_HOME="$SH" LIPOK_WATCH_SAMPLE_S=6 pp start "$T/s2.out" -- "${W[@]}" watch --repo o/r --task t41 --session m1 "${WOPT[@]}")
+S2ID=$(pp wait-rec "$SH" "$S2PID" 20)
+sleep 7
+# the records first (rewritten each second, so they may lag the files), then the samples once both
+# watchers are stopped: every sample either one wrote is counted
+S1=$(jget "$SH/watchers/$S1ID.json" sampling 2>/dev/null); S2=$(jget "$SH/watchers/$S2ID.json" sampling 2>/dev/null)
+LIPOK_HOME="$SH" "${W[@]}" stop --repo o/r --task t40 >/dev/null 2>&1
+LIPOK_HOME="$SH" "${W[@]}" stop --repo o/r --task t41 >/dev/null 2>&1
+cat > "$T/samp2.py" <<'PYEOF'
+import calendar, glob, json, os, sys, time
+a, b, home = json.loads(sys.argv[1]), json.loads(sys.argv[2]), sys.argv[3]
+ts = sorted(calendar.timegm(time.strptime(json.loads(l)["t"], "%Y-%m-%dT%H:%M:%SZ"))
+            for f in glob.glob(os.path.join(home, "hub", "samples", "*.jsonl"))
+            for l in open(f, encoding="utf-8") if l.strip())
+gaps = [y - x for x, y in zip(ts, ts[1:])]
+assert 2 <= len(ts) <= 3 and all(g >= 4.8 for g in gaps), ("samples", len(ts), "gaps", gaps, a, b)
+assert a["error"] == b["error"] == 0, (a, b)
+assert 1 <= a["written"] + b["written"] <= len(ts), (a, b, len(ts))
+assert a["locked"] + a["rate"] + b["locked"] + b["rate"] >= 1, (a, b)
+print("OK")
+PYEOF
+t sample-two-watchers 0 "OK" -- python -I "$T/samp2.py" "${S1:-null}" "${S2:-null}" "$SH"
+t sample-two-gone 0 "yes" -- "${P[@]}" wait-gone "$S1PID" "$S1START" 15
 
 # --- the CI workflow: this file runs on both OSes; every step prints its output on failure -------
 WF="$(cd "$(dirname "$0")/.." && pwd)/.github/workflows/test.yml"
