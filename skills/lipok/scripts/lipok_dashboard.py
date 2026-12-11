@@ -17,7 +17,8 @@ records count as not judged.)
             memory (replay), and plan.json is never written. A task with neither file (one from
             before the state engine) shows only its lanes and chunks
   summary   at the top: tasks running, agents working, PRs in progress, ready to merge, need
-            you (summary_model)
+            you (summary_model); the model also counts the tasks waiting for review and those
+            ready to close (waiting_review, ready_to_close), which the page does not show yet
   needs     first on the page, "Needs you", each with the answer it waits for: plan items in
             decision or blocked; a chunk whose
             lane-state.md, or the report of its current key, says DECISION or BLOCKED; a lane
@@ -31,13 +32,18 @@ records count as not judged.)
             active). A CI failure or a failed gate is the worker's to fix and shows on its lane.
             A closed task adds nothing; with nothing, "nothing needs you"
   board     each task's state (lane_view and board_task: Running, Waiting for CI, Waiting for
-            resources, Waiting for review, Idle, Blocked, Stale, Completed, else Unknown), the
-            rule that gave it, its "Now:" text, a chip per lane (chunk, PR and its link, stage,
+            resources, Waiting for review, Idle, Blocked, Stalled, Stale, Ready to close,
+            Completed, else Unknown), the rule that gave it, its group (t["state_group"],
+            STATE_GROUP: running, waiting, attention, idle, done), its "Now:" text, a chip per
+            lane (chunk, PR and its link, stage,
             state), progress over the plan's leaves (dropped ones out of the total; a task without
             a plan over its chunk plans' marks), the plan tree with sub-items, open deps and the
             items added during the run, and who is working: Manager, workers, executors (the
             current keys' reports) and the Unified Watcher (lipok_watch.list_watchers, loaded by
-            path). Stale only from a session file (lipok_state.session_state); a live lock run or
+            path). A lane is Stalled when lipok.py stall-check's rule (stall, under needs) calls
+            it stalled, ranked right after Blocked; a task with every live plan leaf merged and
+            no lane holding a chunk is Ready to close (a closed task's lanes are never Stalled).
+            Stale only from a session file (lipok_state.session_state); a live lock run or
             lock-queue ticket of the lane (<LIPOK_HOME>/locks, judged by its process identity)
             makes it Running or Waiting for resources; what the files cannot tell is Unknown
   plan      the items as a tree of <details> (an item with open sub-items opens by itself), each
@@ -905,24 +911,35 @@ ANSWERS = {"DECISION": "your decision", "BLOCKED": "what unblocks it",
            "stall": "look at the lane: resume it or stop it?",
            "finished": "close the task?", "idle": "hand out the next chunk, or close the task?"}
 # A task's state is the first of these its lanes have (a task with a blocked plan item is
-# Blocked); with no lane holding a chunk it is Idle; a closed task is Completed.
-LANE_ORDER = ("Blocked", "Running", "Stale", "Unknown", "Waiting for resources", "Waiting for CI",
-              "Waiting for review", "Idle")
-STATES = LANE_ORDER + ("Completed",)
-IN_FLIGHT = ("Running", "Waiting for resources", "Waiting for CI", "Waiting for review")
+# Blocked); with no lane holding a chunk it is Ready to close when every live plan leaf is merged,
+# else Idle; a closed task is Completed.
+LANE_ORDER = ("Blocked", "Stalled", "Running", "Stale", "Unknown", "Waiting for resources",
+              "Waiting for CI", "Waiting for review", "Idle")
+STATES = LANE_ORDER + ("Ready to close", "Completed")
+# The tasks counted as running (summary tasks_running): a PR that waits on the merge is not.
+IN_FLIGHT = ("Running", "Waiting for resources", "Waiting for CI")
+# Each task state's group, for filters: running, waiting (on CI, a resource or the merge),
+# attention (the user or a look is wanted: blocked, stalled, a stale or unknown lane, a task
+# ready to close), idle, done.
+STATE_GROUP = {"Running": "running", "Waiting for resources": "waiting", "Waiting for CI": "waiting",
+               "Waiting for review": "waiting", "Blocked": "attention", "Stalled": "attention",
+               "Stale": "attention", "Unknown": "attention", "Ready to close": "attention",
+               "Idle": "idle", "Completed": "done"}
 
 
 def pr_url(repo, pr):
     return f"https://github.com/{repo}/pull/{pr}" if repo and pr else None
 
 
-def lane_view(ln, c, report, session, locks, repo):
+def lane_view(ln, c, report, session, locks, repo, stalled=None):
     """One lane's chip: {lane, chunk, key, pr, pr_url, held, stage, state, why}. The state, the
     first rule that holds:
       Idle                   it holds no chunk (chunk-status none, DONE, DROPPED), or is paused
       Blocked                its chunk-status, its chunk's lane-state.md or the current key's
                              report says DECISION or BLOCKED
       Waiting for review     pr-status READY: its PR waits on the merge
+      Stalled                `stalled`, the reason stall gives for this lane (lipok.py
+                             stall-check's rule), is not None
       Waiting for resources  a live lock-queue ticket of this lane (locks_model)
       Stale                  its worker's session file says ended, or stale past the threshold
                              (lipok_state.session_state), and no live lock run of this lane
@@ -971,10 +988,13 @@ def lane_view(ln, c, report, session, locks, repo):
     if report and report["ci"] and CI_FAIL_RE.search(report["ci"]):
         stage += f", CI failed ({report['ci']})"
     wait = next((x for x in locks if x["kind"] == "waits"), None)
+    hold = next((x for x in locks if x["kind"] == "holds"), None)
+    if stalled:   # the lock it waits for or holds stays on its stage: why it may be quiet
+        return done("Stalled", stage + (f", waits for the lock {wait['res']}" if wait else "")
+                    + (f", holds the lock {hold['res']}" if hold else ""), f"stall-check's rule: {stalled}")
     if wait:
         return done("Waiting for resources", f"{stage}, waits for the lock {wait['res']}",
                     f"a live lock-queue ticket of {wait['key']}")
-    hold = next((x for x in locks if x["kind"] == "holds"), None)
     w = ln.get("worker")
     if session is not None and session["state"] in ("ended", "stale") and hold is None:
         return done("Stale", stage, f"worker {w}'s session file says {session['state']}")
@@ -1059,7 +1079,9 @@ def progress_model(t, nodes):
 
 
 def board_task(st, t, every, locks, watchers, watchers_why, now):
-    """The task's board fields: chips (lane_view per lane), state and why, now (the "Now:" text),
+    """The task's board fields: chips (lane_view per lane, each given its stall reason), state
+    (Ready to close instead of Idle when every live leaf is merged), state_group (STATE_GROUP)
+    and why, now (the "Now:" text),
     progress, tree, who {manager, workers, executors, watchers, watchers_why}; and its task-level
     "Needs you" entries appended to t["needs"] (finished: every live leaf merged; idle: no lane
     holds a chunk, items are left, and no session of the task is active). Read only."""
@@ -1078,7 +1100,8 @@ def board_task(st, t, every, locks, watchers, watchers_why, now):
         w = ln.get("worker")
         chips.append(lane_view(ln, c, reports.get(key) if key else None,
                                by_id.get(w) if w not in NONE else None,
-                               [x for x in mine if x["lane"] == ln["lane"]], repo))
+                               [x for x in mine if x["lane"] == ln["lane"]], repo,
+                               None if t["status"] == "closed" else stall(st, ln, c, now, t["rule"])))
     items = [i for i in (t["plan"] or {}).get("items", []) if isinstance(i, dict)]
     nodes = tree_model(t, items, repo)
     progress = progress_model(t, nodes)
@@ -1094,7 +1117,7 @@ def board_task(st, t, every, locks, watchers, watchers_why, now):
         best = min(held, key=lambda c: LANE_ORDER.index(c["state"]))
         state, why = best["state"], f"lane {best['lane']}: {best['why']}"
     else:
-        state = "Idle"
+        state = "Ready to close" if finished else "Idle"
         why = ("no lane holds a chunk" + (f"; all {progress['total']} items merged" if finished else "")
                + ("" if t["lanes"] else " (no lane)"))
     # "Now:": the titles of the items being worked on, else of those handed out, else the
@@ -1149,7 +1172,8 @@ def board_task(st, t, every, locks, watchers, watchers_why, now):
                "seq": r.get("seq") if type(r.get("seq")) is int else None}
               for r in watchers if isinstance(r.get("project"), str)
               and r["project"].replace("/", "-") == t["folder"] and r.get("task") == t["id"]]
-    t.update(chips=chips, state=state, why=why, now=now_, progress=progress, tree=nodes,
+    t.update(chips=chips, state=state, state_group=STATE_GROUP[state], why=why, now=now_,
+             progress=progress, tree=nodes,
              who={"manager": manager, "workers": workers, "executors": executors,
                   "watchers": mw, "watchers_why": watchers_why if watchers is None else None})
     if t["status"] == "closed":
@@ -1340,7 +1364,8 @@ def build(home, now, repo=None, task=None, hub=None, cache=None):
                 board_task(st, t, every, locks, watchers, watchers_why, now)
             except Exception as e:   # a file of a shape no check foresaw: this task's board only
                 notes.append(f"{p['folder']} {t['id']}: its state cannot be told: {type(e).__name__}: {e}")
-                t.update(chips=[], state="Unknown", why=f"cannot be told: {type(e).__name__}",
+                t.update(chips=[], state="Unknown", state_group=STATE_GROUP["Unknown"],
+                         why=f"cannot be told: {type(e).__name__}",
                          now="Unknown", progress=None, tree=[],
                          who={"manager": [], "workers": [], "executors": [], "watchers": None,
                               "watchers_why": "cannot be told"})
@@ -1390,8 +1415,10 @@ def build(home, now, repo=None, task=None, hub=None, cache=None):
 
 def summary_model(tasks, sessions, needs):
     """The counts at the top of the page:
-      tasks_running    tasks in Running, Waiting for resources, Waiting for CI or Waiting for
-                       review (IN_FLIGHT)
+      tasks_running    tasks in Running, Waiting for resources or Waiting for CI (IN_FLIGHT); a
+                       task whose PR waits on the merge is not running
+      waiting_review   tasks in Waiting for review
+      ready_to_close   tasks in Ready to close
       agents_working   Manager and worker sessions on the page whose session file says active
                        (an executor has no session file: not counted)
       prs_in_progress  the PRs of open tasks' lanes holding a chunk, and of plan items handed out,
@@ -1412,6 +1439,8 @@ def summary_model(tasks, sessions, needs):
             elif n["pr"] is not None and n["status"] in ("handed_out", "working", "blocked", "decision"):
                 going.add(k + (n["pr"],))
     return {"tasks_running": sum(t.get("state") in IN_FLIGHT for t in tasks),
+            "waiting_review": sum(t.get("state") == "Waiting for review" for t in tasks),
+            "ready_to_close": sum(t.get("state") == "Ready to close" for t in tasks),
             "agents_working": sum(s["view"] == "active" for s in sessions),
             "prs_in_progress": len(going - ready), "ready_to_merge": len(ready),
             "need_you": len(needs)}
@@ -1735,11 +1764,13 @@ def tree_html(t, items):
 
 STATE_CSS = {"Running": "ok", "Waiting for CI": "c1", "Waiting for resources": "c1",
              "Waiting for review": "c1", "Idle": "muted", "Blocked": "bad", "Stale": "warn",
+             "Stalled": "bad", "Ready to close": "c1",
              "Completed": "ok", "Unknown": "muted"}
 # The pill of a task or lane state, in the mockup's colours: running green, waiting amber,
-# blocked and stale red, the rest grey.
+# blocked, stalled and stale red, ready to close amber (it waits on the user), the rest grey.
 STATE_PILL = {"Running": "p-run", "Waiting for CI": "p-warn", "Waiting for resources": "p-warn",
               "Waiting for review": "p-warn", "Idle": "p-idle", "Blocked": "p-stop", "Stale": "p-stop",
+              "Stalled": "p-stop", "Ready to close": "p-warn",
               "Completed": "p-idle", "Unknown": "p-idle"}
 # The pill of a person's state on "Who is working" (a session's view, a report's STATUS, a
 # watcher's state); anything else grey.
@@ -1750,7 +1781,9 @@ WHO_PILL = {"active": "p-run", "live": "p-run", "WORKING": "p-run", "paused": "p
 # user (decision, blocked), dropped; anything else (pending) not started.
 MARK = {"merged": ("x", "✓"), "handed_out": ("w", "●"), "working": ("w", "●"), "ready": ("w", "●"),
         "decision": ("s", "!"), "blocked": ("s", "!"), "dropped": ("o", "–")}
-RUNNING_NOW = IN_FLIGHT   # the task states shown under "Running now"; other open tasks below it
+# the task states shown under "Running now" (in flight, and a PR waiting on the merge); other
+# open tasks below it
+RUNNING_NOW = IN_FLIGHT + ("Waiting for review",)
 
 
 def link(url, label):
@@ -2211,7 +2244,7 @@ def csp(live=False):
 
 def page(rec, live=False, gen=0):
     """The HTML page of a build() record, in the approved layout: the summary bar, the filters,
-    "Needs you", "Running now" (the cards of the tasks in IN_FLIGHT), the other open tasks'
+    "Needs you", "Running now" (the cards of the tasks in RUNNING_NOW), the other open tasks'
     cards, "Machine", "Completed" (one line per closed task), then the sessions. Every card and
     line opens into its plan tree, who is working and its technical details. `live` (the served
     page) adds the script that keeps the open cards, the filters and the scroll position across
