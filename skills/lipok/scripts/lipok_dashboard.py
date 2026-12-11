@@ -1546,7 +1546,7 @@ def hub_queue_model(st, home, hub, alive, now, notes):
     """The hub queue's waiters that name a lane, read from <home>/hub/queue/*.json (the files
     ledger_view reads; read only, nothing dropped): an entry whose `output` lies in a chunk folder
     <home>/projects/<folder>/tasks/<tid>/chunks/<K>/ (an executor's `hub run --out <work>/...`,
-    tied as lipok_watch ties it, both paths resolved, case folded on Windows), or whose job_name is
+    queue_chunk: the paths compared as written and resolved, case folded on Windows), or whose job_name is
     a key of a lane, <tid>/L<n>/... after <owner/repo>: or alone with the entry's repo (a
     reservation's holder). Only the entries the hub still keeps, by lipok_hub.waiter_kept's rule:
     its owner (pid, pid_start, pid_space) not proven dead (alive, prober's; without it, unknown),
@@ -1561,9 +1561,8 @@ def hub_queue_model(st, home, hub, alive, now, notes):
     quiet_s = getattr(hub, "QUEUE_QUIET_S", QUEUE_QUIET_S)
     if type(quiet_s) not in (int, float) or quiet_s <= 0:
         quiet_s = QUEUE_QUIET_S
-    try:
-        root = fold((home / "projects").resolve().as_posix().rstrip("/") + "/")
-    except (OSError, ValueError, RuntimeError):
+    roots = queue_roots(home)
+    if not roots:
         return out
     for n in listdir(folder, notes)[:ROWS]:
         if not n.endswith(".json"):
@@ -1573,13 +1572,7 @@ def hub_queue_model(st, home, hub, alive, now, notes):
             continue
         tie = None
         if isinstance(q.get("output"), str) and q["output"]:
-            try:
-                o = fold(pathlib.Path(q["output"]).resolve().as_posix())
-            except (OSError, ValueError, RuntimeError):
-                o = ""
-            parts = o[len(root):].split("/") if o.startswith(root) else []
-            if len(parts) >= 6 and parts[1] == "tasks" and parts[3] == "chunks" and all(parts[:6]):
-                tie = {"folder": parts[0], "task": parts[2], "chunk": parts[4], "lane": None}
+            tie = queue_chunk(q["output"], roots)
         if tie is None and isinstance(q.get("job_name"), str):
             m = QUEUE_KEY_RE.fullmatch(q["job_name"].strip())
             repo = (m and m[1]) or (q.get("repo") if isinstance(q.get("repo"), str) else "")
@@ -1596,6 +1589,53 @@ def hub_queue_model(st, home, hub, alive, now, notes):
         until = None if beat is None else beat + quiet_s
         out.append(dict(tie, job=text(q.get("job")) or n[:-5], job_name=text(q.get("job_name")), until=until))
     return out
+
+
+def queue_roots(home):
+    """<home>/projects as a hub queue entry's output may name it (queue_chunk): as written
+    (absolute, normalised) and resolved (os.path.realpath: links and junctions followed, a missing
+    part tolerated, no process started); none when neither can be made."""
+    roots = []
+    for f in (os.path.abspath, os.path.realpath):
+        try:
+            r = os.path.normpath(f(home / "projects"))
+        except (OSError, ValueError):
+            continue
+        if r not in roots:
+            roots.append(r)
+    return roots
+
+
+def queue_chunk(output, roots):
+    """The chunk folder a hub queue entry's `output` lies in, {folder, task, chunk, lane: None}
+    (names as fold gives them, as queue_hits compares them), or None. The output and
+    the roots (queue_roots) are compared as written and as resolved, each side either way, by
+    path components (os.path.relpath, case-blind on Windows: chunk K1 never takes K10's output,
+    nor a folder beside <home>/projects): the Lipok home reached through a link, and a lane or a
+    gate writing through the other name, still tie, and so does a task folder that is itself a
+    link when the output names it through the link. A relative output never ties: lipok_hub
+    writes it absolute (os.path.abspath of --out) and the entry records no cwd to resolve it
+    against."""
+    if not os.path.isabs(output):
+        return None
+    outs = []
+    for f in (os.path.normpath, os.path.realpath):
+        try:
+            o = f(output)
+        except (OSError, ValueError):
+            continue
+        if o not in outs:
+            outs.append(o)
+    for o in outs:
+        for r in roots:
+            try:
+                rel = os.path.relpath(o, r)
+            except ValueError:   # another drive
+                continue
+            parts = pathlib.PurePath(rel).parts
+            if len(parts) >= 6 and parts[0] != os.pardir and fold(parts[1]) == "tasks" and fold(parts[3]) == "chunks":
+                return {"folder": fold(parts[0]), "task": fold(parts[2]), "chunk": fold(parts[4]), "lane": None}
+    return None
 
 
 def fold(v):

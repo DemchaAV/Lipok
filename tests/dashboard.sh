@@ -1573,6 +1573,93 @@ dp glued 0 "DASHBOARD $T/out/glued.html tasks=1 sessions=0" "$G" -- "${D[@]}" --
 t glued-counted 0 "OK" -- "${C[@]}" has "$T/out/glued.html" "log: lines 3, records 2, torn 1, glued 1, invalid 0" "<summary><b>2</b> Glued back" "plan: replayed from events.jsonl in memory (plan.json missing)"
 t glued-no-third 0 "OK" -- "${C[@]}" lacks "$T/out/glued.html" "<td>3</td>" "<b>3</b>"
 
+# --- a hub queue entry ties to its chunk by resolved path: the home through a link, either name --
+cat > "$T/qreal.py" <<'PYEOF'
+import importlib.util, json, os, pathlib, sys, time
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("lipok_dashboard", sys.argv[1])
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+base = pathlib.Path(sys.argv[2])
+real, link, ext = base / "real", base / "link", base / "ext"
+CH = "projects/b-oard/tasks/t1/chunks"
+for k in ("K1", "K10"):
+    (real / CH / k / "work").mkdir(parents=True)
+(ext / "t2" / "chunks" / "K1").mkdir(parents=True)
+def make_link(src, dst):   # a symlink; on Windows without the privilege a junction (no process)
+    try:
+        os.symlink(src, dst, target_is_directory=True)
+        return "symlink"
+    except (OSError, NotImplementedError, AttributeError):
+        if os.name != "nt":
+            return None
+    try:
+        import _winapi
+        _winapi.CreateJunction(str(src), str(dst))
+        return "junction"
+    except (OSError, ImportError, AttributeError):
+        return None
+how = make_link(real, link)
+def tie(home, out):
+    return m.queue_chunk(str(out), m.queue_roots(pathlib.Path(home)))
+def want(task, chunk):
+    return {"folder": m.fold("b-oard"), "task": m.fold(task), "chunk": m.fold(chunk), "lane": None}
+out1 = real / CH / "K1" / "work" / "x" / "hub" / "tests.txt"
+assert tie(real, out1) == want("t1", "K1"), tie(real, out1)
+# K1 never takes K10's output, nor a sibling folder whose name starts like the home
+t10 = tie(real, real / CH / "K10" / "work" / "tests.txt")
+assert t10 == want("t1", "K10"), t10
+q = dict(t10, job="h-10", job_name="tests", until=None)
+assert m.queue_hits([q], {"folder": "b-oard", "id": "t1"}, {"lane": "1", "chunk": "K1"}) == []
+assert m.queue_hits([q], {"folder": "b-oard", "id": "t1"}, {"lane": "1", "chunk": "K10"}) != []
+assert tie(real, base / "real2" / CH / "K1" / "tests.txt") is None
+assert tie(real, base / "real" / "projects-x" / "b-oard/tasks/t1/chunks/K1/tests.txt") is None
+# relative (lipok_hub writes it absolute; the entry records no cwd), too short, or a dot part: none
+cwd = os.getcwd()
+os.chdir(real)   # even where it would resolve into the home's chunk folder
+try:
+    assert tie(real, pathlib.Path(CH) / "K1" / "tests.txt") is None
+finally:
+    os.chdir(cwd)
+assert tie(real, real / "tasks/t1/chunks/K1/w/tests.txt") is None   # beside projects, not in it
+assert tie(real, real / CH / "K1") is None
+assert tie(real, real / "projects/b-oard/tasks/t1/chunks/../chunks/K1/w/tests.txt") == want("t1", "K1")
+assert tie(real, real / "projects/b-oard/tasks/t9/../t1/chunks/K1/w/tests.txt") == want("t1", "K1")
+if os.name == "nt":   # the same folder in another case: the file system's names, case folded
+    assert tie(real, str(out1).upper()) == want("t1", "K1"), tie(real, str(out1).upper())
+    assert tie(str(real).upper(), out1) == want("t1", "K1")
+    # and where no folder is there yet to give realpath its case on disk
+    assert tie(real, str(real / "projects/b-oard/tasks/t3/chunks/K1/w/tests.txt").upper()) == want("t3", "K1")
+ran = ["dot-dot"] + (["case"] if os.name == "nt" else [])
+if how:
+    # the lane's home through the link, the entry's output through the real path, and the reverse
+    assert tie(link, out1) == want("t1", "K1"), tie(link, out1)
+    assert tie(real, link / CH / "K1" / "work" / "tests.txt") == want("t1", "K1")
+    assert tie(link, link / CH / "K1" / "work" / "tests.txt") == want("t1", "K1")
+    assert tie(link, link / CH / "K10" / "work" / "tests.txt") == want("t1", "K10")
+    # a task folder that is itself a link: its output through the link's name ties
+    if make_link(ext / "t2", real / "projects/b-oard/tasks/t2"):
+        assert tie(real, real / "projects/b-oard/tasks/t2/chunks/K1/w/tests.txt") == want("t2", "K1")
+        assert tie(link, link / "projects/b-oard/tasks/t2/chunks/K1/w/tests.txt") == want("t2", "K1")
+        ran.append("linked task folder")
+    else:
+        print("SKIP the linked task folder: a second link cannot be made")
+    # through the whole model: a live waiter of the linked home tied by its real output path
+    (real / "hub" / "queue").mkdir(parents=True)
+    now = time.time()
+    beat = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+    (real / "hub" / "queue" / "h-1.json").write_text(json.dumps({"schema": 1, "job": "h-1", "repo": "b/oard",
+        "job_name": "tests", "heartbeat": beat, "output": out1.as_posix()}), encoding="utf-8")
+    got = m.hub_queue_model(None, link, None, None, now, [])
+    assert [(x["job"], x["task"], x["chunk"]) for x in got] == [("h-1", m.fold("t1"), m.fold("K1"))], got
+    ran.append(how)
+else:
+    print(f"SKIP the link cases: this machine cannot create a symlink or a junction under {base}")
+print("RAN " + ", ".join(ran))
+print("OK")
+PYEOF
+mkdir -p "$T/qreal"
+t queue-realpath 0 "OK" -- python -I "$T/qreal.py" "$T/a b/lipok_dashboard.py" "$T/qreal"
+
 # --- the page is written atomically, and never under LIPOK_HOME ---------------------------------
 cat > "$T/atomic.py" <<'PYEOF'
 import importlib.util, os, pathlib, sys
