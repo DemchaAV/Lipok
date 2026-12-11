@@ -1831,22 +1831,46 @@ def cmd_book(args):
 
 def record_booked(log, pr, sha, item):
     """pr.merged (key book:<pr>) and item.merged (key book:<pr>:item) for the item that
-    carries the PR: the one item of the plan, not final, whose pr it is (item.ready set it),
-    else the lane's item when its lane-state.md names the PR; without one, pr.merged alone
-    (history) and a STATE line."""
+    carries the PR: the item of the plan, not final, whose pr it is (item.ready set it); of
+    several such carriers, the one shared_carrier picks; with none, the lane's item when its
+    lane-state.md names the PR. Without one, pr.merged alone (history) and a STATE line: "is
+    carried by <ids>" when several carry it and none is picked, else "is no item of the plan"."""
     log.emit("pr.merged", f"book:{pr}", pr=pr, sha=sha)
     plan = log.plan()
     if plan is None:
         return
-    ids = [e["id"] for e in plan_entries(plan) if e["pr"] == pr and e["status"] not in ("merged", "dropped")]
-    iid = ids[0] if len(ids) == 1 else None
+    ids = sorted((e["id"] for e in plan_entries(plan)
+                  if e["pr"] == pr and e["status"] not in ("merged", "dropped")), key=id_sort)
+    iid = ids[0] if len(ids) == 1 else shared_carrier(log, ids, item, pr) if ids else None
     if iid is None and not ids and item.get("pr") == str(pr) and item.get("chunk") and item.get("slug"):
         iid = lane_item_id(log, item)
     if iid is None:
-        if plan_items(log):
+        if len(ids) > 1:
+            state_warn("item.merged", f"PR #{pr} is carried by {', '.join(ids)}: none is the "
+                       "lane's item or a sub-item of all the others")
+        elif plan_items(log):
             state_warn("item.merged", f"PR #{pr} is no item of the plan")
         return
     log.emit("item.merged", f"book:{pr}:item", id=iid, pr=pr, sha=sha)
+
+
+def shared_carrier(log, ids, item, pr):
+    """Of several unfinished items `ids` that carry PR `pr` (a 1.1.0 checklist line annotated
+    with the PR its chunk's line carries too), the one book merges: the lane's item (`item`, a
+    lane-state.md's fields naming that PR; lane_item_id) when it is one of them, else the one
+    that is a sub-item of all the others (the deepest of one chain); None when neither rule
+    gives one. A lane item that cannot be read is one STATE line, and the deepest rule still
+    applies."""
+    if item.get("pr") == str(pr) and item.get("chunk") and item.get("slug"):
+        try:
+            iid = lane_item_id(log, item)
+        except Exception as e:
+            state_warn("item.merged", e)
+            iid = None
+        if iid in ids:
+            return iid
+    deepest = [i for i in ids if all(o == i or i.startswith(o + ".") for o in ids)]
+    return deepest[0] if len(deepest) == 1 else None
 
 
 def gh_json(args):
