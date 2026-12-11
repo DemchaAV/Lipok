@@ -2572,10 +2572,13 @@ class Cache:
     read whole again. The counts add up across reads, a torn last line counted from the latest
     read only, as read_events counts it. `bytes_read` counts the log bytes read (for tests). One
     lock: requests read it one at a time. A log read whole gets a new generation ("gen"); one that
-    only grew keeps it. For the latest records of a log, aggregate keeps task_model's LogAgg and
-    replay lipok_state's _State per log and task and give them only the new records while the
-    generation holds (an append costs its own records), from the first record when it changed;
-    `records_walked` and `records_replayed` count the records they took (for tests). replay
+    only grew keeps it, and a new one drops the older one's entries at once (so the generation
+    checks in aggregate and replay are only defensive). For the latest records of a log,
+    aggregate keeps task_model's LogAgg and replay lipok_state's _State per log and task and give
+    them only the new records while the generation holds (an append walks and replays its own
+    records; the plan handed out is still built and copied whole, which grows with the plan),
+    from the first record when it changed; a list a later read overtook is walked whole, under
+    the lock. `records_walked` and `records_replayed` count the records they took (for tests). replay
     relies on lipok_state's internal _State (add, to_plan): without it, the whole replay, as
     before."""
 
