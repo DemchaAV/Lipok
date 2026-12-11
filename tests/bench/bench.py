@@ -6,8 +6,8 @@ Run with `python -I` through tests/bench/run.sh (it passes the Git Bash to use o
                           [--smoke | --self-test]
 
 It builds, in a temporary folder, P projects (default 10) with one task of N lanes each (default
-5) - a worker per lane, so P x N workers (50 by default) - with generated lane states, item reports, worker transcripts
-and a fake GitHub (fakegh.py beside this file, on PATH as `gh` and in LIPOK_GH; it counts every
+5) - a worker per lane, so P x N workers (50 by default) - with generated lane states, item
+reports, worker transcripts and a fake GitHub (fakegh.py beside this file, on PATH as `gh` and in LIPOK_GH; it counts every
 call). Beside each worker's transcript is one executor's (`<worker stem>/subagents/agent-<id>.jsonl`,
 where both watchers look for a worker's subagents), written whenever its worker writes, so the
 machine holds 2 x P x N agents. Lanes 1-5 carry the scripted events below; lanes 6..N are working
@@ -413,7 +413,7 @@ def baseline_scripts(ref, dest):
         if hasattr(tarfile, "data_filter"):
             tf.extractall(dest, filter="data")
         else:
-            tf.extractall(dest)
+            tf.extractall(dest)   # before 3.12: no filter; the archive is this repository's own
     out = dest / "skills" / "lipok" / "scripts"
     missing = [n for n in BASELINE_NEEDS if not (out / n).is_file()]
     if missing:
