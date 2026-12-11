@@ -76,6 +76,26 @@ records count as not judged.)
             from the whole log (per session, per item, the attempts, the last gate run and
             pr.verified, the title, the newest stamp) is one LogAgg per log and task, which walks
             only the records it has not walked yet
+  durations the model's, not shown yet (durations_model): from this task's status events naming
+            an item (STATUS_EVENTS: the item.* events that set its status, and a pr.merged naming
+            it), in file order. An attempt runs from an item.started to the item's next status
+            event (item.ready, item.blocked, item.decision, the next item.started, item.merged,
+            pr.merged, item.dropped, item.handed_out); an item.answered (working again after a
+            block or a decision, the same executor going on) resumes it, as a row of its own with
+            the same attempt number and resumed true; a wait for the merge from an item.ready to
+            its next status event other than item.ready (merged, or back to work, blocked,
+            dropped). Each plan tree node's "durations": {working_s, waiting_merge_s, attempts
+            [{attempt (the item.started's positive int attempt, else one past the highest so
+            far), started, ended, end_event, working_s, open, resumed}] (oldest first, the last
+            ATTEMPT_ROWS), attempts_total (the rows), open (an attempt still runs), waiting_open
+            (a wait still runs)},
+            None when the log has no status event of it with a time (t["item_durations"] holds
+            them by item id, items not in the plan included); the task's t["durations"]:
+            {first_event, last_event ({ts, event}: its first and last record with a time, in
+            file order, a stamp ahead of the clock included), working_s, waiting_merge_s (its
+            items' sums), bad_ts (status events whose ts is not a time: left out, counted)}, None when no record of the task has a
+            time and none was left out. Open intervals are measured to the build's clock (now);
+            an edge before its start counts 0 seconds. They extend with the log (LogAgg.spans)
   activity  the model's feed (rec["activity"], activity_model), not shown yet: the newest
             ACTIVITY_ROWS events across the page's tasks, newest first by ts, merged from each
             task's last ACTIVITY_ROWS records, never the whole history; each {ts, project (the
@@ -214,6 +234,10 @@ MARKS = (" ", "~", ">", "x")
 LANE_KEYS = ("chunk", "chunk-status", "pr", "pr-status", "worker", "paused", "last-line")
 LANE_MORE = ("progress-line", "wait-since", "loop-ack")   # read for the views, not shown as columns
 ITEM_EVENTS = 20        # events shown per plan item, newest first
+# the events that set an item's status (lipok_state.ITEM_STATUS, and a pr.merged naming it): the
+# edges of its durations (LogAgg.spans)
+STATUS_EVENTS = frozenset(("item.handed_out", "item.started", "item.ready", "item.merged", "item.blocked",
+                           "item.decision", "item.answered", "item.dropped", "pr.merged"))
 STALL_H = 3             # lipok.py stall-check's default window (hours without a progress line)
 MAX_ATTEMPTS = 3        # lipok.py stall-check's default attempts before an item counts as a loop
 NEEDS_STALE_H = 72      # a task quiet for longer than this (hours: no event, lane line, chunk turn or
@@ -553,12 +577,52 @@ class LogAgg:
                 and last pr.verified
       title     the title of the first task.created that has one (None: none)
       stamped   this task's records whose ts has a stamp's form (TS_RE), for the newest
+      spans     item id -> the raw edges of its durations, from this task's status events naming
+                it (STATUS_EVENTS) in file order, each ts parsed once: {attempts: [[attempt,
+                started, its seconds, ended, its seconds, end_event, resumed]] (ended None:
+                still open),
+                work, wait (the seconds of its closed attempts and closed waits for the merge),
+                wait_from ((ts, seconds) of the item.ready a wait still open began at, or None)}.
+                An attempt runs from an item.started, or resumes (a row of its own, resumed)
+                from an item.answered, to the item's next status event; a wait
+                for the merge from an item.ready to its next status event other than item.ready.
+                A closed edge before its start counts 0 seconds. Open edges are measured to
+                the build's clock by durations_model, never here
+      bad_ts    this task's status events naming an item whose ts is not a time: left out of
+                the spans, counted
     `count` is the number of records it covers; `walked` the records it has walked (for tests)."""
 
     def __init__(self, tid):
         self.tid, self.count, self.walked = tid, 0, 0
         self.per, self.started, self.attempts, self.by_item = {}, [], {}, {}
         self.gates, self.verified, self.title, self.stamped = {}, {}, None, []
+        self.spans, self.bad_ts = {}, 0
+
+    def span(self, st, r, ev, iid):
+        """One status event `r` (`ev`) of item `iid` into its spans."""
+        ts = r.get("ts")
+        x = parse_ts(st, ts)
+        if x is None:
+            self.bad_ts += 1
+            return
+        d = self.spans.get(iid)
+        if d is None:
+            d = self.spans[iid] = {"attempts": [], "work": 0.0, "wait": 0.0, "wait_from": None}
+        a = d["attempts"]
+        if a and a[-1][3] is None:   # the open attempt ends here
+            a[-1][3:6] = [ts, x, ev]
+            d["work"] += max(0.0, x - a[-1][2])
+        if d["wait_from"] is not None and ev != "item.ready":   # back to work, merged, dropped ...
+            d["wait"] += max(0.0, x - d["wait_from"][1])
+            d["wait_from"] = None
+        if ev == "item.started":
+            n = r.get("attempt")
+            a.append([n if type(n) is int and n > 0 else max((p[0] for p in a), default=0) + 1,
+                      ts, x, None, None, None, False])
+        elif ev == "item.answered":   # working again after a block or a decision: the attempt resumes
+            a.append([a[-1][0] if a else 1, ts, x, None, None, None, True])
+        elif ev == "item.ready" and d["wait_from"] is None:
+            d["wait_from"] = (ts, x)
 
     def add(self, st, records):
         """Walk records[count:], the records not walked yet; `records` begins with the ones
@@ -588,6 +652,8 @@ class LogAgg:
                 continue
             if isinstance(iid, str) and ev.startswith(("item.", "pr.", "gate.")):
                 self.by_item.setdefault(iid, []).append(i)
+                if ev in STATUS_EVENTS:
+                    self.span(st, r, ev, iid)
             if ev in ("gate.passed", "gate.failed"):
                 self.gates[iid if isinstance(iid, str) else None] = i
             elif ev == "pr.verified":
@@ -641,6 +707,14 @@ def task_model(st, home, folder, tid, sessions, notes, every=(), now=0, rule=DEF
         # the log is append-only: its last record of this task with a usable stamp is its newest
         last = next((records[i].get("ts") for i in reversed(agg.stamped)
                      if newest(st, now, [records[i].get("ts")])[0] is not None), None)
+        # the durations' raw edges (the open ones measured to `now` below, outside the lock)
+        spans = {iid: (d["work"], d["wait"], d["wait_from"], [list(a) for a in d["attempts"][-ATTEMPT_ROWS:]],
+                       len(d["attempts"])) for iid, d in agg.spans.items()}
+        ends = [next(((records[i].get("ts"), records[i].get("event")) for i in idx
+                      if parse_ts(st, records[i].get("ts")) is not None), None)
+                for idx in (agg.stamped, reversed(agg.stamped))]
+        bad_ts = agg.bad_ts
+    t["item_durations"], t["durations"] = durations_model(spans, ends, bad_ts, now)
     if not t["title"] and title:   # a task.json without a title: the log's task.created names it
         t["title"] = title
     t["history_total"] = len(records)
@@ -685,6 +759,37 @@ def task_model(st, home, folder, tid, sessions, notes, every=(), now=0, rule=DEF
                            + [ln.get(k) for ln in t["lanes"] for k in ("progress-line", "last-line", "wait-since")]
                            + [c["turn"] for c in t["chunks"]] + [s["last_seen"] for s in mine])
     return t
+
+
+def durations_model(spans, ends, bad_ts, now):
+    """(item id -> its durations, the task's) from a LogAgg's spans (copied: item id -> (work,
+    wait, wait_from, its last ATTEMPT_ROWS attempts, their total)), `ends` (the (ts, event) of
+    the task's first and last record with a time, or None) and bad_ts, with the open edges
+    measured to `now` (one before its start counts 0). An item: {working_s (its attempts'
+    seconds), waiting_merge_s (its waits for the merge), attempts [{attempt, started, ended,
+    end_event, working_s, open, resumed}] (oldest first), attempts_total (the rows), open (an
+    attempt still runs),
+    waiting_open (a wait for the merge still runs)}. The task: {first_event, last_event ({ts,
+    event} or None), working_s, waiting_merge_s (its items' sums), bad_ts}, or None when its log
+    has no record with a time and nothing was left out."""
+    items, work, wait = {}, 0.0, 0.0
+    for iid, (w, q, wait_from, attempts, total) in spans.items():
+        rows = []
+        for n, started, x0, ended, x1, end_event, resumed in attempts:
+            rows.append({"attempt": n, "started": started, "ended": ended, "end_event": end_event,
+                         "working_s": max(0.0, (now if ended is None else x1) - x0), "open": ended is None,
+                         "resumed": resumed})
+        running = bool(rows) and rows[-1]["open"]
+        w += rows[-1]["working_s"] if running else 0
+        q += max(0.0, now - wait_from[1]) if wait_from is not None else 0
+        items[iid] = {"working_s": w, "waiting_merge_s": q, "attempts": rows, "attempts_total": total,
+                      "open": running, "waiting_open": wait_from is not None}
+        work, wait = work + w, wait + q
+    first, last = ({"ts": e[0], "event": text(e[1])} if e else None for e in ends)
+    if first is None and not items and not bad_ts:
+        return items, None
+    return items, {"first_event": first, "last_event": last, "working_s": work, "waiting_merge_s": wait,
+                   "bad_ts": bad_ts}
 
 
 def newest(st, now, stamps):
@@ -1108,9 +1213,12 @@ def tree_model(t, items, repo):
     status, depth, parent, leaf, deps, open_deps (deps not merged or dropped), added (True for
     an item added after the plan's import, by its added_at against the plan's imported_at; None
     when either is not a time), pr, pr_url, merged and live (merged and not dropped items at any
-    depth below it), open (it has a sub-item not merged or dropped)}. An item whose parent is not
-    in the plan is at the top. Built without recursion (ids may nest deep)."""
+    depth below it), open (it has a sub-item not merged or dropped), durations (its entry of
+    t["item_durations"], durations_model's; None when the log has no status event of it with a
+    time)}. An item whose parent is not in the plan is at the top. Built without recursion (ids
+    may nest deep)."""
     ids = {text(i.get("id")) for i in items}
+    durations = t.get("item_durations") or {}
     status = {text(i.get("id")): text(i.get("status")) for i in items}
     kids, top = {}, []
     for i in items:
@@ -1153,7 +1261,8 @@ def tree_model(t, items, repo):
                       "deps": deps, "open_deps": [d for d in deps if status.get(d) not in ("merged", "dropped")],
                       "added": None if added is None or imported is None else added > imported,
                       "pr": pr, "pr_url": pr_url(repo, pr), "merged": m, "live": n,
-                      "open": any(text(c.get("status")) not in ("merged", "dropped") for c in sub)})
+                      "open": any(text(c.get("status")) not in ("merged", "dropped") for c in sub),
+                      "durations": durations.get(k)})
     return nodes
 
 
