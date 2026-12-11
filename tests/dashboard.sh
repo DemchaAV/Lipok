@@ -10,7 +10,8 @@
 # hub data" without them; --repo and --task; `lipok_hub.py dashboard` and `lipok.py hub
 # dashboard` forward to it; without lipok_state.py or lipok_hub.py the page still renders.
 # The views: "Needs you" first (decisions, blocks, stalls, lost sessions, finished and idle
-# tasks, each with its answer; closed tasks, old reports, READY lanes and CI failures left out),
+# tasks, each with its answer; closed tasks, old reports, READY lanes and CI failures left out;
+# grouped by project and task, an entry older than NEEDS_STALE_H folded into its task's line),
 # sessions as active / paused / lost / ended, projects with an active session first, the nested
 # plan tree with sub-item progress and item history, roles; the board at a pinned clock (every
 # task state and every Unknown / Not available path - a lane stalled by stall-check's rule, a task
@@ -982,12 +983,114 @@ elif check == "page":
     assert len(page.encode("utf-8")) < 160 * 1024, len(page.encode("utf-8"))
     open(os.path.join(ROOT, "board.html"), "w", encoding="utf-8").write(page)
 
+elif check == "needs-groups":   # "Needs you" by project and task; old entries fold per task
+    D = 86400
+    groups = lambda r: {(g["folder"], x["id"]): x for g in r["needs_groups"] for x in g["tasks"]}
+    # every entry of the fixture is fresh: the groups hold the flat list, in the page's order
+    flat = sorted((n["folder"], n["task"], n["kind"], n["what"]) for n in rec["needs"])
+    held = sorted((g["folder"], x["id"], n["kind"], n["what"]) for g in rec["needs_groups"]
+                  for x in g["tasks"] for n in x["entries"])
+    assert flat == held and len(flat) == 21, (flat, held)
+    assert not [k for k, x in groups(rec).items() if x["collapsed"]], groups(rec)
+    assert rec["summary"]["need_you"] == 21, rec["summary"]
+    order = [t["id"] for t in rec["projects"][0]["tasks"]]
+    got = [x["id"] for x in rec["needs_groups"][0]["tasks"]]
+    assert [g["folder"] for g in rec["needs_groups"]] == ["b-oard"] and got == [i for i in order if i in got], got
+    assert groups(rec)[("b-oard", "t2")]["title"] == "Task t2" and groups(rec)[("b-oard", "t2")]["href"] == tasks["t2"]["anchor"]
+    # a second project, c/old: a 13-day stall and a 10-day lost session of one task fold together;
+    # a fresh stall and lost session stay; a block exactly NEEDS_STALE_H old stays, one a second
+    # older folds beside a fresh lost session; a finished task (no age) never folds; a lost
+    # session of a task not on the page (t9) folds under its own task; a/lone's goes last
+    def old(home):
+        def task(tid, lanes=None, events=()):
+            d = f"{home}/projects/c-old/tasks/{tid}"
+            write(d + "/task.json", {"title": f"Old {tid}", "status": "active", "repo": "c/old"})
+            if events:
+                write(d + "/events.jsonl", "".join(json.dumps(dict({"schema": 1, "ts": ts(30 * D), "task": tid,
+                                                                    "role": "manager", "session": None}, **e)) + "\n"
+                                                   for e in events))
+            for n, kv in (lanes or {}).items():
+                write(f"{d}/lanes/{n}/state.md", "".join("%s: %s\n" % x for x in dict(
+                    {"chunk": "K1", "chunk-status": "WORKING", "worker": "none", "paused": "no"}, **kv).items()))
+        def session(sid, tid, seen, project="c/old"):
+            write(f"{home}/sessions/{sid}.json", {"schema": 1, "id": sid, "role": "worker", "project": project,
+                                                  "task": tid, "lane": "1", "folder": "/w", "registered": ts(40 * D),
+                                                  "last_seen": seen, "ended": None})
+        return task, session
+    task, session = old(home)
+    task("t1", {"1": {"worker": "local_o1", "progress-line": ts(13 * D)}})
+    session("local_o1", "t1", ts(10 * D))
+    task("t2", {"1": {"worker": "local_o2", "progress-line": ts(5 * H)}})
+    session("local_o2", "t2", ts(7 * H))
+    task("t3", {"1": {"chunk-status": "BLOCKED", "wait-since": ts(m.NEEDS_STALE_H * H)}})
+    task("t4", {"1": {"chunk-status": "BLOCKED", "wait-since": ts(m.NEEDS_STALE_H * H + 1), "worker": "local_o4"}})
+    session("local_o4", "t4", ts(7 * H))
+    task("t5", events=[{"event": "item.added", "id": "1", "title": "One"}, {"event": "item.merged", "id": "1", "pr": 9}])
+    session("local_o9", "t9", ts(20 * D))
+    session("local_a1", "t1", ts(7 * H), project="a/lone")
+    r = m.build(home, NOW)
+    g = groups(r)
+    assert [x["folder"] for x in r["needs_groups"]] == ["b-oard", "c-old", "a-lone"], [x["folder"] for x in r["needs_groups"]]
+    assert [x["id"] for x in r["needs_groups"][1]["tasks"]] == ["t1", "t2", "t3", "t4", "t5", "t9"], r["needs_groups"][1]
+    kinds = lambda x: [n["kind"] for n in x["entries"]]
+    o1 = g[("c-old", "t1")]
+    assert kinds(o1) == [] and o1["collapsed"]["count"] == 2 and o1["collapsed"]["kinds"] == ["stall", "lost session"], o1
+    assert o1["collapsed"]["age"] == 13 * D and o1["collapsed"]["at"] == ts(13 * D), o1["collapsed"]
+    assert o1["collapsed"]["kind"] == "abandoned" and o1["collapsed"]["answer"] == m.ANSWERS["abandoned"], o1["collapsed"]
+    assert o1["collapsed"]["what"] == "abandoned task? close it or resume it: 2 entries older than 72 h, the oldest 13d00h old", o1["collapsed"]["what"]
+    assert sorted(n["kind"] for n in o1["collapsed"]["entries"]) == ["lost session", "stall"], o1["collapsed"]["entries"]
+    assert o1["title"] == "Old t1" and o1["href"] == {t["id"]: t for p in r["projects"] for t in p["tasks"] if p["folder"] == "c-old"}["t1"]["anchor"]
+    assert sorted(kinds(g[("c-old", "t2")])) == ["lost session", "stall"] and g[("c-old", "t2")]["collapsed"] is None, g[("c-old", "t2")]
+    assert kinds(g[("c-old", "t3")]) == ["BLOCKED"] and g[("c-old", "t3")]["collapsed"] is None, g[("c-old", "t3")]
+    o4 = g[("c-old", "t4")]
+    assert kinds(o4) == ["lost session"] and o4["collapsed"]["count"] == 1 and o4["collapsed"]["kinds"] == ["BLOCKED"], o4
+    assert o4["collapsed"]["what"].endswith(": 1 entry older than 72 h, the oldest 3d00h old"), o4["collapsed"]["what"]
+    assert kinds(g[("c-old", "t5")]) == ["finished"] and g[("c-old", "t5")]["collapsed"] is None, g[("c-old", "t5")]
+    o9 = g[("c-old", "t9")]
+    assert o9["title"] is None and o9["href"] is None and kinds(o9) == [] and o9["collapsed"]["count"] == 1, o9
+    assert kinds(g[("a-lone", "t1")]) == ["lost session"] and g[("a-lone", "t1")]["title"] is None, g[("a-lone", "t1")]
+    # need_you counts the visible lines (21 + 1 + 2 + 1 + 2 + 1 + 1 + 1); the flat list keeps every entry
+    assert r["summary"]["need_you"] == 30 and len(r["needs"]) == 31, (r["summary"], len(r["needs"]))
+    assert m.need_lines(r["needs_groups"]) == 30
+    # the threshold is the module's constant: raised to 11 days, the block a second past 72 h and
+    # the 10-day lost session stay listed, the 13-day stall folds
+    m.NEEDS_STALE_H = 11 * 24
+    g = groups(m.build(home, NOW))
+    assert kinds(g[("c-old", "t4")]) == ["BLOCKED", "lost session"] and g[("c-old", "t4")]["collapsed"] is None, g[("c-old", "t4")]
+    assert g[("c-old", "t1")]["collapsed"]["kinds"] == ["stall"] and kinds(g[("c-old", "t1")]) == ["lost session"], g[("c-old", "t1")]
+    m.NEEDS_STALE_H = 72
+    # the served page wakes a second after a fresh entry turns older than the threshold
+    tiny = os.path.join(ROOT, "needs-groups-wake")
+    shutil.rmtree(tiny, ignore_errors=True)
+    task, session = old(tiny)
+    task("t1", {"1": {"chunk-status": "BLOCKED", "wait-since": ts(70 * H)}})
+    r = m.build(tiny, NOW)
+    assert r["wake"] == NOW + 2 * H + 1, r["wake"] - NOW
+    assert kinds(groups(r)[("c-old", "t1")]) == ["BLOCKED"], groups(r)
+    r = m.build(tiny, NOW + 2 * H + 1)
+    assert groups(r)[("c-old", "t1")]["collapsed"]["count"] == 1 and r["summary"]["need_you"] == 1, groups(r)
+    # the groups follow the page's order of projects (one with an active session first), and
+    # tasks not on the page come by number (t9 before t10)
+    order = os.path.join(ROOT, "needs-groups-order")
+    shutil.rmtree(order, ignore_errors=True)
+    task, session = old(order)
+    task("t1", {"1": {"chunk-status": "BLOCKED"}})
+    write(f"{order}/projects/z-y/tasks/t1/task.json", {"title": "Z", "status": "active", "repo": "z/y"})
+    write(f"{order}/projects/z-y/tasks/t1/lanes/1/state.md", "chunk: K1\nchunk-status: BLOCKED\nworker: none\npaused: no\n")
+    session("local_z", "t1", ts(60), project="z/y")
+    session("local_o10", "t10", ts(20 * D))
+    session("local_o9", "t9", ts(20 * D))
+    r = m.build(order, NOW)
+    assert [p["folder"] for p in r["projects"]] == ["z-y", "c-old"], [p["folder"] for p in r["projects"]]
+    assert [x["folder"] for x in r["needs_groups"]] == ["z-y", "c-old"], r["needs_groups"]
+    assert [x["id"] for x in r["needs_groups"][1]["tasks"]] == ["t1", "t9", "t10"], r["needs_groups"][1]
+
 else:
     raise SystemExit("unknown check " + check)
 print("OK")
 PYEOF
 mkdir -p "$T/board"
-for c in states needs now progress old-progress who machine watchers summary unknown odd deterministic page; do
+for c in states needs needs-groups now progress old-progress who machine watchers summary unknown odd deterministic page; do
   t "board-$c" 0 "OK" -- python -I "$T/board.py" "$c" "$T/a b/lipok_dashboard.py" "$T/board"
 done
 t board-anchors 0 "OK" -- "${C[@]}" anchors "$T/board/board.html"
