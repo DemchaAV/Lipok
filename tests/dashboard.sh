@@ -1397,7 +1397,7 @@ t alone-noscript 0 "OK" -- "${C[@]}" noscript "$T/out/alone.html"
 # Every server is started by Popen, found by its --port-file (a bounded wait, no fixed port) and
 # killed by its own handle on every path; every read has a timeout.
 cat > "$T/serve.py" <<'PYEOF'
-import base64, contextlib, hashlib, http.client, importlib.util, io, json, os, pathlib, re, select
+import base64, contextlib, hashlib, http.client, importlib.util, io, json, os, pathlib, random, re, select
 import shutil, signal, socket, subprocess, sys, threading, time, types, urllib.parse
 sys.dont_write_bytecode = True
 check, DASH, HOME, WORK = sys.argv[1:5]
@@ -2357,6 +2357,110 @@ try:
         assert cache.read_events(ev)[0] == [] and not any(k[0] == ev for k in list(cache.aggs) + list(cache.states))
         print("incremental: %d records, append walked 1, replayed 1" % n, file=sys.stderr)
 
+    elif check == "equivalence":   # HOME is this check's own (empty) home: the cache's incremental
+        # path, line by line over generated logs of fixed seeds, against a build with no cache
+        m = load()
+        spec = importlib.util.spec_from_file_location("lipok_state_e", os.path.join(SRC, "lipok_state.py"))
+        st = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(st)
+        now = time.time()
+        def canon(v):   # dicts as sorted (key, value) lists: some have None and text keys
+            if isinstance(v, dict):
+                return sorted(([repr(k), canon(x)] for k, x in v.items()), key=lambda kv: kv[0])
+            return [canon(x) for x in v] if isinstance(v, (list, tuple)) else v
+        def model(r):   # the record without build_s and the machine (the clock and the disk)
+            return json.dumps(canon({k: r[k] for k in ("projects", "activity", "needs", "needs_groups", "summary", "sessions")}),
+                              default=str)
+        def agg_of(a):   # a LogAgg's aggregates, without the count of records it walked
+            return json.dumps(canon({k: v for k, v in vars(a).items() if k != "walked"}), default=str)
+        EVS = ["item.added", "item.started", "item.handed_out", "item.ready", "item.merged", "item.blocked",
+               "item.decision", "item.answered", "item.dropped", "gate.passed", "gate.failed", "pr.opened",
+               "pr.verified", "pr.merged", "task.created", "chunk.done", "plan.imported", "session.seen",
+               "no.such", None, 5]
+        ITEM_EVS = ["item.started", "item.handed_out", "item.ready", "item.merged", "item.blocked", "item.decision",
+                    "item.answered", "item.dropped", "item.edited", "gate.passed", "gate.failed", "pr.verified", "pr.merged"]
+        def gen(rnd, tid, i):   # one record of task `tid`'s log: half well formed on the items the log
+            # begins with (head), half with every field also of a wrong shape
+            if rnd.random() < 0.5:
+                r = {"schema": 1, "event": rnd.choice(ITEM_EVS), "task": tid, "session": rnd.choice(["s1", "s2"]),
+                     "ts": "2026-12-04T00:%02d:%02dZ" % (i // 60 % 60, i % 60), "id": rnd.choice(["1", "2", "2.1", "3"]),
+                     "attempt": rnd.choice([1, 2, 3]), "chunk": "K1", "lane": rnd.choice(["1", "2"]), "pr": 7,
+                     "verdict": "OK", "title": "E%d" % i}
+            else:
+                r = {"schema": 1, "event": rnd.choice(EVS), "task": rnd.choice([tid, tid, tid, "t9", None]),
+                     "ts": rnd.choice(["2026-12-04T00:%02d:%02dZ" % (i // 60 % 60, i % 60)] * 3 + ["bad", None, "2099-01-01T00:00:00Z"]),
+                     "session": rnd.choice(["s1", "s2", None, "", 3]), "id": rnd.choice(["1", "2", "1.1", "3", None, 7]),
+                     "attempt": rnd.choice([1, 2, 3, 0, -1, "x", None, True]), "title": rnd.choice(["T%d" % i, None, ""]),
+                     "chunk": rnd.choice(["K1", None]), "lane": rnd.choice(["1", 2, None]), "pr": rnd.choice([7, None]),
+                     "verdict": rnd.choice(["OK", "FAIL", None]), "migrated": rnd.choice([True, False, None])}
+            if rnd.random() < 0.3:
+                r["key"] = "item:%s/L1/K1/x#%d" % (tid, i)
+            return json.dumps(r)
+        def head(tid, synth):   # items 1, 2, 2.1, 3 of task `tid`; 2 synthesized from 2.1 when `synth`
+            lines = [{"schema": 1, "event": "item.added", "task": tid, "id": iid, "title": "item " + iid,
+                      "ts": "2026-12-04T00:00:00Z", "session": "s1"} for iid in ("1", "2", "2.1", "3")]
+            if synth:
+                lines.append({"schema": 1, "event": "plan.imported", "task": tid, "ts": "2026-12-04T00:00:00Z",
+                              "source": "plan.md", "synthesized": ["2"]})
+            return "".join(json.dumps(x) + "\n" for x in lines)
+        tids = ("t1", "t2")
+        logs = {tid: str(pathlib.Path(HOME) / "projects" / "o-r" / "tasks" / tid / "events.jsonl") for tid in tids}
+        appends = ones = 0
+        statuses = set()   # the item statuses the compared plans held
+        t0 = time.perf_counter()
+        for seed in (1, 2, 3):
+            rnd = random.Random(seed)
+            shutil.rmtree(os.path.join(HOME, "projects"), ignore_errors=True)
+            for tid in tids:
+                os.makedirs(os.path.dirname(logs[tid]))
+                with open(logs[tid], "w", newline="") as f:
+                    f.write(head(tid, seed != 2) + "".join(gen(rnd, tid, i) + "\n" for i in range(12)))
+            cache = m.Cache(st)
+            def check_all(where):
+                served, fresh = m.build(HOME, now, cache=cache), m.build(HOME, now)
+                assert model(served) == model(fresh), "seed %d %s: the served build differs from a fresh one" % (seed, where)
+                for tid in tids:
+                    records = cache.read_events(logs[tid])[0]
+                    plan = st.replay(records, tid)
+                    assert cache.replay(records, tid) == plan, "seed %d %s: %s's plan" % (seed, where, tid)
+                    statuses.update(x["status"] for x in plan["items"])
+                    whole = m.LogAgg(tid)
+                    whole.add(st, records)
+                    assert agg_of(cache.aggregate(logs[tid], tid, records)) == agg_of(whole), \
+                        "seed %d %s: %s's aggregate" % (seed, where, tid)
+            check_all("first build")
+            for i in range(12, 26):
+                tid = rnd.choice(tids)
+                anew = None
+                if i == 16:   # read anew: t1's log cut to its first half, then appended to
+                    with open(logs["t1"], "rb") as f:
+                        lines = f.read().splitlines(True)
+                    with open(logs["t1"], "wb") as f:
+                        f.write(b"".join(lines[:len(lines) // 2]))
+                    anew, tid = "t1", "t1"
+                elif i == 21:   # read anew: t2's log rewritten whole, longer, with other records
+                    with open(logs["t2"], "w", newline="") as f:
+                        f.write(head("t2", seed == 2) + "".join(gen(rnd, "t2", 100 + k) + "\n" for k in range(24)))
+                    anew, tid = "t2", "t2"
+                elif i in (17, 22):   # a log read anew is appended to again
+                    tid = "t1" if i == 17 else "t2"
+                where = "append %d to %s" % (i, tid)
+                n0 = len(cache.read_events(logs[tid])[0]) if not anew else 0
+                st.append_line(logs[tid], gen(rnd, tid, i))
+                appends += 1
+                w0, p0 = cache.records_walked, cache.records_replayed
+                check_all(where)
+                # the incremental path taken: an append costs its own record (none for a line read_events
+                # counts invalid); a log read anew, every record from the first
+                want = len(st.read_events(logs[tid])[0]) - n0
+                assert (cache.records_walked - w0, cache.records_replayed - p0) == (want, want), \
+                    ("seed %d %s" % (seed, where), cache.records_walked - w0, cache.records_replayed - p0, want)
+                ones += want == 1 and not anew
+        assert ones >= appends // 2, (ones, appends)   # most appends went on from the kept aggregate and state
+        assert len(statuses - {"pending"}) >= 4, statuses   # plans of items in several states, not empty ones
+        print("equivalence: %d appends over 3 seeds (%d one record each), each equal to a build with no cache, %.2fs"
+              % (appends, ones, time.perf_counter() - t0), file=sys.stderr)
+
     elif check == "activity":   # HOME is this check's own (empty) home: two tasks, a pinned feed size
         m = load()
         m.ACTIVITY_ROWS = 5
@@ -2506,6 +2610,8 @@ mkdir -p "$SH/cache"; cp -R "$FX" "$SH/cache/home"
 t serve-cache 0 "OK" -- "${SV[@]}" cache "$SD" "$SH/cache/home" "$SH/work"
 mkdir -p "$SH/incremental"; cp -R "$FX" "$SH/incremental/home"
 t serve-incremental 0 "OK" -- "${SV[@]}" incremental "$SD" "$SH/incremental/home" "$SH/work"
+mkdir -p "$SH/equivalence/home"
+t serve-equivalence 0 "OK" -- "${SV[@]}" equivalence "$SD" "$SH/equivalence/home" "$SH/work"
 mkdir -p "$SH/activity/home"
 t serve-activity 0 "OK" -- "${SV[@]}" activity "$SD" "$SH/activity/home" "$SH/work"
 mkdir -p "$SH/wake"
