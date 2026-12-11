@@ -246,11 +246,12 @@ on its first touch. Design: [docs/architecture.md](docs/architecture.md); the lo
   same temporary world with their own commands, `gh` is the fake one. By hand, never in CI.
 - Measured with `bash tests/acceptance/overhead.sh <dir> --runs 15` on the bench's machine (Windows
   11 build 26300, i7-9750H 6-core / 12-thread, Python 3.14): the median of 15 runs per command and
-  side, the sides alternating after a warm-up. Noise: the runs' interquartile range is 4–34 ms
+  side, the sides alternating after a warm-up. Noise: a command's interquartile range is 11–34 ms
   (the dashboard's up to 48 ms), in a second full run up to 54 ms (106); that run was faster
   throughout (each command's median by 18–91 ms, the dashboard's by 67–123 ms: the machine's own
-  load), while each difference moved by up to 27 ms (in brackets), so `set` and `stall-check`,
-  under 30 ms in one of the two runs, are within the noise. `python -I -c pass` alone takes 53 ms.
+  load), while each difference moved by up to 27 ms (in brackets). So `set` (+26, +17) is within
+  the noise, and `stall-check`, `line` and `book` are near its edge in the second run.
+  `python -I -c pass` alone takes 53 ms.
 
   | command | wall ms, 1.1.0 → 1.2.0 | difference | files written |
   |---|---|---|---|
