@@ -2421,6 +2421,8 @@ try:
                 assert model(served) == model(fresh), "seed %d %s: the served build differs from a fresh one" % (seed, where)
                 for tid in tids:
                     records = cache.read_events(logs[tid])[0]
+                    assert (records, cache.read_events(logs[tid])[1]) == st.read_events(logs[tid]), \
+                        "seed %d %s: %s's records" % (seed, where, tid)
                     plan = st.replay(records, tid)
                     assert cache.replay(records, tid) == plan, "seed %d %s: %s's plan" % (seed, where, tid)
                     statuses.update(x["status"] for x in plan["items"])
@@ -2446,7 +2448,17 @@ try:
                     tid = "t1" if i == 17 else "t2"
                 where = "append %d to %s" % (i, tid)
                 n0 = len(cache.read_events(logs[tid])[0]) if not anew else 0
-                st.append_line(logs[tid], gen(rnd, tid, i))
+                line = gen(rnd, tid, i)
+                if i == 13:   # a line written in two parts: the log ends torn, then the rest comes
+                    with open(logs[tid], "ab") as f:
+                        f.write(line[:len(line) // 2].encode())
+                    w0, p0 = cache.records_walked, cache.records_replayed
+                    check_all(where + ", torn")
+                    assert (cache.records_walked - w0, cache.records_replayed - p0) == (0, 0), "a torn line walked"
+                    with open(logs[tid], "ab") as f:
+                        f.write(line[len(line) // 2:].encode() + b"\n")
+                else:
+                    st.append_line(logs[tid], line)
                 appends += 1
                 w0, p0 = cache.records_walked, cache.records_replayed
                 check_all(where)
