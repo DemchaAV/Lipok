@@ -132,23 +132,24 @@ on its first touch. Design: [docs/architecture.md](docs/architecture.md); the lo
   compressed ×10; each run 3 times, the median given with the min–max of the 3 as noise.
   - 10 projects × 5 lanes (100 agents), the v1.1.0 watches (`--baseline-ref v1.1.0`) against the
     watcher with the workers' `wait-pr.sh` up to READY: memory peak 1015 MB (1007–1064) against 3292
-    MB (3288–3294), average 903 MB (903–904) against 3244 MB (3242–3245); CPU 39 s (38–43) against 254 s (245–280);
-    processes at once 88 (87–94) against 336 (335–337), started 850 (849–850) against 9247 (9242–9250); Manager wakes in
-    the steady phase 0 against 20, all false. On the timeline 50 wakes, all news, against 100 with
-    60 false and every unseen line missed. Detection, real-equivalent seconds, worst of the run
-    (median of 3): error 152 against 151 (within noise), quiet 14 s past the window against 3, CI 59
-    against 172, merge 88 against 168, unseen 33 past the window (one run 36, over its 35-s target)
-    against never; the 1.1.0 session watch cannot be compressed, so its error and quiet figures are
-    real seconds on a 2-minute quiet window. GitHub reads stay higher: 1080 an hour (1068–1080)
-    against 960 steady, 955 (954–965) against 547 over the timeline, since a READY PR is read every
-    60 s.
+    MB (3288–3294), average 903 MB (903–904) against 3244 MB (3242–3245); CPU 39 s (38–43) against
+    254 s (245–280); processes at once 88 (87–94) against 336 (335–337), started 850 (849–850)
+    against 9247 (9242–9250); Manager wakes in the steady phase 0 against 20, all false. On the
+    timeline 50 wakes, all news, against 100 with 60 false and every unseen line missed. Detection,
+    real-equivalent seconds, worst of the run (median of 3): error 152 against 151 (within noise),
+    quiet 14 s past the window against 3, CI 59 against 172, merge 88 against 168, unseen 33 past
+    the window (one run 36, over its 35-s target) against never; the 1.1.0 session watch cannot be
+    compressed, so its error and quiet figures are real seconds on a 2-minute quiet window. GitHub
+    reads stay higher: 1080 an hour (1068–1080) against 960 steady, 955 (954–965) against 547 over
+    the timeline, since a READY PR is read every 60 s.
   - 10 projects × 50 lanes (1000 agents), the watcher alone: no 1.1.0 baseline (does not fit the
     machine). It counts false notifications and cost, not detection of events beyond lanes 1–5
-    (lanes 6–50 work and carry no event). Memory peak 1064 MB (1056–1073), average 906 MB (905–906); CPU 46 s
-    (46–48), of it the watchers' own 16 s (14–16) against 9 s (9–11) at 5 lanes; processes at once
-    92 (91–92); GitHub 1020 reads an hour (972–1044); 0 steady wakes, and on the timeline 50 wakes, all
-    news, 0 false. Detection: error 151, CI 60, merge 94 (88–94), unseen 34 past the window (one run 37,
-    over its 35-s target), quiet 32 past the window (20–39; one run over its 35-s target).
+    (lanes 6–50 work and carry no event). Memory peak 1064 MB (1056–1073), average 906 MB (905–906);
+    CPU 46 s (46–48), of it the watchers' own 16 s (14–16) against 9 s (9–11) at 5 lanes; processes
+    at once 92 (91–92); GitHub 1020 reads an hour (972–1044); 0 steady wakes, and on the timeline 50
+    wakes, all news, 0 false. Detection: error 151, CI 60, merge 94 (88–94), unseen 34 past the
+    window (one run 37, over its 35-s target), quiet 32 past the window (20–39; one run over its
+    35-s target).
 
 ### Protocol
 - The Manager arms ONE watcher for the task (`W` beside `A` in the scripts' variables) instead of
