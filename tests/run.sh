@@ -1893,6 +1893,75 @@ SA set "$SLD" status=DROPPED >/dev/null
 t d6-drop-detail 0 "0:" -- lines item "$SLD" --chunk K1 --slug c --item "c — third"
 t d6-drop-detail-ev 0 "1" -- Q "$DD/events.jsonl" item.dropped id=1.1.1 key=drop:$KD/b#1:1.1.1
 t d6-drop-detail-plan 0 "1.1:dropped 1.1.1:dropped" -- pst "$DD/plan.json" 1.1 1.1.1
+# --- book: a PR several unfinished items carry (a 1.1.0 checklist line annotated with the PR its
+# chunk's line carries too, migrated): the lane's item of them, else the one that is a sub-item of
+# all the others; two unrelated, neither the lane's item: none, one STATE line naming them ---
+sptask() { # sptask <plan file> <chunk plan.md text> <lane slug|none>: a migrated 1.1.0 task, PR 16 READY on lane 1
+  local d; d=$(newtask "$1" "1. Renderer")
+  printf '%s' "$2" > "$d/chunks/K1/plan.md"
+  SA set "$d/lanes/1/state.md" chunk-status=WORKING pr=16 pr-status=READY >/dev/null 2>&1
+  [ "$3" = none ] || printf 'task: %s\nlane: 1\nchunk: K1\nkey: %s/L1/K1/%s#2\nslug: %s\nitem: %s — x\nattempt: 2\nstatus: REVIEWED\npr: 16\n' \
+    "$(basename "$d")" "$(basename "$d")" "$3" "$3" "$3" > "$d/chunks/K1/lane-state.md"
+  rm -f "$d/events.jsonl" "$d/plan.json"; SA plan import --repo o/r >/dev/null 2>&1
+  printf '%s\n' "$d"; }
+spbook() { FAKE_GH_CASE=merged lines book "$1/lanes/1/state.md" 16 --repo o/r; }
+spreplay() { LIPOK_HOME="$SE/home" python -I "$(dirname "$PY")/lipok_state.py" replay "$1/events.jsonl" | cmp - "$1/plan.json"; }
+# a chain (1 and its line 1.1 carry #16), no lane item: the deepest, 1.1; CHUNK_DONE then merges 1
+printf '# P\n## Progress\n- [>] 1. Renderer (#16)\n- [ ] 2. Docs\n' > "$SE/plans/SPC.md"
+DSC=$(sptask "$SE/plans/SPC.md" $'# K1\n## Progress\n- [>] grid — the layout grid (#16)\n' none)
+t sp-chain-carriers 0 "1:ready 1.1:ready" -- pst "$DSC/plan.json" 1 1.1
+t sp-chain 0 "0:" -- spbook "$DSC"
+t sp-chain-item 0 "1" -- Q "$DSC/events.jsonl" item.merged id=1.1 pr=16 key=book:16:item
+t sp-chain-plan 0 "1:ready 1.1:merged" -- pst "$DSC/plan.json" 1 1.1
+t sp-chain-again 0 "ALREADY BOOKED 16" -- env FAKE_GH_CASE=merged LIPOK_HOME="$SE/home" $A book "$DSC/lanes/1/state.md" 16 --repo o/r
+t sp-chain-once 0 "1" -- Q "$DSC/events.jsonl" item.merged
+t sp-chain-replay 0 "" -- spreplay "$DSC"
+SA set "$DSC/chunks/K1/lane-state.md" status=MERGED >/dev/null 2>&1
+t sp-chain-done 0 "0:" -- lines line "$DSC/lanes/1/state.md" CHUNK_DONE "$(basename "$DSC")/L1/K1"
+t sp-chain-done-plan 0 "1:merged 1.1:merged" -- pst "$DSC/plan.json" 1 1.1
+# two lines of one chunk carry #16 (1.1, 1.2): the lane's item, 1.2, though it is no sub-item of 1.1
+printf '# P\n## Progress\n- [~] 1. Renderer\n- [ ] 2. Docs\n' > "$SE/plans/SPL.md"
+SPK=$'# K1\n## Progress\n- [>] grid — the layout grid (#16)\n- [>] font — font loading (#16)\n'
+DSL=$(sptask "$SE/plans/SPL.md" "$SPK" font)
+t sp-lane-carriers 0 "1.1:ready 1.2:ready" -- pst "$DSL/plan.json" 1.1 1.2
+t sp-lane 0 "0:" -- spbook "$DSL"
+t sp-lane-item 0 "1" -- Q "$DSL/events.jsonl" item.merged id=1.2 pr=16 key=book:16:item
+t sp-lane-plan 0 "1.1:ready 1.2:merged" -- pst "$DSL/plan.json" 1.1 1.2
+t sp-lane-replay 0 "" -- spreplay "$DSL"
+# the lane's item before the deepest: 1 carries #16 too, the lane's item is 1.1
+printf '# P\n## Progress\n- [>] 1. Renderer (#16)\n- [ ] 2. Docs\n' > "$SE/plans/SPF.md"
+DSF=$(sptask "$SE/plans/SPF.md" "$SPK" grid)
+t sp-first-carriers 0 "1:ready 1.1:ready 1.2:ready" -- pst "$DSF/plan.json" 1 1.1 1.2
+t sp-first 0 "0:" -- spbook "$DSF"
+t sp-first-plan 0 "1:ready 1.1:merged 1.2:ready" -- pst "$DSF/plan.json" 1 1.1 1.2
+# a chain (1.1 and its detail line 1.1.1 carry #16): the lane's item 1.1, not the deepest 1.1.1
+DSD=$(sptask "$SE/plans/SPL.md" $'# K1\n## Progress\n- [>] grid — the layout grid (#16)\n  - [>] cells — the cells (#16)\n' grid)
+t sp-lane-first-carriers 0 "1.1:ready 1.1.1:ready" -- pst "$DSD/plan.json" 1.1 1.1.1
+t sp-lane-first 0 "0:" -- spbook "$DSD"
+t sp-lane-first-plan 0 "1.1:merged 1.1.1:ready" -- pst "$DSD/plan.json" 1.1 1.1.1
+# the lane's item only when its lane state names the PR: another PR there, the deepest 1.1.1
+DSO=$(sptask "$SE/plans/SPL.md" $'# K1\n## Progress\n- [>] grid — the layout grid (#16)\n  - [>] cells — the cells (#16)\n' grid)
+SA set "$DSO/chunks/K1/lane-state.md" pr=99 >/dev/null 2>&1
+t sp-lane-other-pr 0 "0:" -- spbook "$DSO"
+t sp-lane-other-pr-plan 0 "1.1:ready 1.1.1:merged" -- pst "$DSO/plan.json" 1.1 1.1.1
+# a lane item that cannot be read (its brief is not UTF-8): one STATE line, the deepest still merged
+printf '# P\n## Progress\n- [>] 1. Renderer (#16)\n- [ ] 2. Docs\n' > "$SE/plans/SPU.md"   # its own: CHUNK_DONE above marked SPC.md
+DSU=$(sptask "$SE/plans/SPU.md" $'# K1\n## Progress\n- [>] grid — the layout grid (#16)\n' grid)
+printf 'CHUNK: K1\nITEMS:\n- [ ] 1. Renderer \xff\n' > "$DSU/chunks/K1/brief.md"
+t sp-unreadable 0 "1:STATE item.merged:" -- spbook "$DSU"
+t sp-unreadable-plan 0 "1:ready 1.1:merged" -- pst "$DSU/plan.json" 1 1.1
+# the same two, no lane item: a real ambiguity, merged neither; the booking and pr.merged stand
+DSA=$(sptask "$SE/plans/SPL.md" "$SPK" none)
+t sp-ambiguous 0 "1:STATE item.merged: PR #16 is carried by 1.1, 1.2: none is the lane's item or a sub-item of all the others" -- spbook "$DSA"
+t sp-ambiguous-booked 0 "16" -- SA get "$DSA/lanes/1/state.md" booked
+t sp-ambiguous-pr 0 "1" -- Q "$DSA/events.jsonl" pr.merged pr=16 key=book:16
+t sp-ambiguous-item 0 "0" -- Q "$DSA/events.jsonl" item.merged pr=16
+t sp-ambiguous-plan 0 "1.1:ready 1.2:ready" -- pst "$DSA/plan.json" 1.1 1.2
+# one of the two already merged: the other alone carries #16, as for one carrier
+DSM=$(sptask "$SE/plans/SPL.md" $'# K1\n## Progress\n- [x] grid — the layout grid (#16)\n- [>] font — font loading (#16)\n' none)
+t sp-merged-carrier 0 "0:" -- spbook "$DSM"
+t sp-merged-carrier-plan 0 "1.1:merged 1.2:merged" -- pst "$DSM/plan.json" 1.1 1.2
+t sp-merged-carrier-item 0 "1" -- Q "$DSM/events.jsonl" item.merged id=1.2 key=book:16:item
 # only CHUNK_DONE loads the engine: the other lines stay read-only for it
 rm -f "$SE/mark"
 for k in ALIVE PLAN READY MERGED; do SB line "$ST3/lanes/1/state.md" "$k" >/dev/null 2>&1; done
