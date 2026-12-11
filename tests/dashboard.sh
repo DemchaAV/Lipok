@@ -2440,9 +2440,12 @@ try:
                     with open(logs["t1"], "wb") as f:
                         f.write(b"".join(lines[:len(lines) // 2]))
                     anew, tid = "t1", "t1"
-                elif i == 21:   # read anew: t2's log rewritten whole, longer, with other records
+                elif i == 21:   # read anew: t2's log rewritten whole, longer, with other records (the cut
+                    # above is caught by the kept count; this one only by the generation)
+                    had = len(cache.read_events(logs["t2"])[0])
                     with open(logs["t2"], "w", newline="") as f:
                         f.write(head("t2", seed == 2) + "".join(gen(rnd, "t2", 100 + k) + "\n" for k in range(24)))
+                    assert len(st.read_events(logs["t2"])[0]) > had, "the rewritten log is not longer"
                     anew, tid = "t2", "t2"
                 elif i in (17, 22):   # a log read anew is appended to again
                     tid = "t1" if i == 17 else "t2"
@@ -2454,6 +2457,7 @@ try:
                         f.write(line[:len(line) // 2].encode())
                     w0, p0 = cache.records_walked, cache.records_replayed
                     check_all(where + ", torn")
+                    assert cache.read_events(logs[tid])[1]["torn"] == 1, "the half line is not torn"
                     assert (cache.records_walked - w0, cache.records_replayed - p0) == (0, 0), "a torn line walked"
                     with open(logs[tid], "ab") as f:
                         f.write(line[len(line) // 2:].encode() + b"\n")
