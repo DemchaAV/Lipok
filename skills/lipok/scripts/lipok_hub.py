@@ -25,7 +25,9 @@ Commands (a machine-readable result comes with --json; the last line is the one 
                                    their state (active, stale, ended)
   why      <job|reservation>       why a job waits, or who holds what it needs (and <lock>)
   sample   [--processes] [--gpu] [--categories]
-                                   one machine sample
+                                   one machine sample, under the machine's sampler lock
+                                   (REFUSED, exit 4, while another sampler holds it;
+                                   sample_once is the in-process entry point)
   report   --html --out FILE [--days N] [--json]
                                    the hub's report page from the ledger, history and samples
                                    (lipok_hub_report.py: its arguments, output, last line and
@@ -735,6 +737,7 @@ import pathlib
 import re
 import shlex
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 
@@ -1453,27 +1456,25 @@ def cmd_sample(args):
         if a not in flags:
             raise Usage(f"hub sample [--processes] [--gpu] [--categories] [--json]: unknown argument {a}")
         flags[a] = True
-    rec = take_sample(processes=flags["--processes"], gpu=flags["--gpu"],
-                      categories=flags["--categories"])
-    # ASCII escapes: a process name may hold an unpaired UTF-16 surrogate, which UTF-8 cannot carry.
-    line = json.dumps(rec)
-    path = lipok_home() / "hub" / "samples" / f"{rec['t'][:10]}.jsonl"
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        append_line(path, line)
-    except OSError as e:
-        raise Broken(f"ERROR cannot write {path}: {e}")
-    # Retention, after the write: a failed prune never loses the sample. Said on stderr, before
-    # stdout, so the last line stays the record or SAMPLE.
-    days, problem = sample_days()
-    pruned = prune_samples(lipok_home(), days, now=_epoch(rec["t"]))
-    for note in ([problem] if problem else []) + pruned["errors"]:
+    # A person's one shot: no rate floor, but the sampler lock as every sampler takes it.
+    r = sample_once(lipok_home(), min_interval_s=0, processes=flags["--processes"],
+                    gpu=flags["--gpu"], categories=flags["--categories"])
+    if not r["written"]:
+        if r["skip"] == "locked":
+            h = r["holder"]
+            print(f"REFUSED another sampler holds {lipok_home() / 'hub' / SAMPLER_LOCK}: pid "
+                  f"{h['pid']} thread {h['thread']} since {h['since']} ({h['state']}); try again "
+                  f"in a moment")
+            return 4
+        raise Broken(f"ERROR {r['error']}")
+    # Retention notes on stderr, before stdout, so the last line stays the record or SAMPLE.
+    for note in r["notes"]:
         print(f"NOTE {note}", file=sys.stderr, flush=True)
     if flags["--json"]:
-        print(line)
+        print(json.dumps(r["record"]))
     else:
-        print("\n".join(_summary(rec)))
-        print(f"SAMPLE {path}")
+        print("\n".join(_summary(r["record"])))
+        print(f"SAMPLE {r['path']}")
     return 0
 
 
@@ -1771,6 +1772,253 @@ def read_series(home, since, fields, points, agg="max", now=None):
                              min(vs) if agg == "min" else vs[-1])
     return {"since": since_s, "until": now, "t": out_t, "values": values, "gaps": gaps,
             "agg": agg, "samples": len(rows), "skipped": skipped, "notes": notes}
+
+
+
+# --- one sampler per machine: sample_once, the sampler lock and the rate floor -----------------
+
+SAMPLER_LOCK = "sampler.lock"   # <home>/hub/sampler.lock: held while one sample is taken and written
+SAMPLER_STALE_S = 120     # a sampler lock older than this is taken over whoever holds it (admit.lock's rule)
+SAMPLE_MIN_INTERVAL_S = 10   # sample_once's default rate floor, in seconds since the last written sample
+SAMPLE_TAIL = 65536       # bytes read from the end of the newest day file for the last written t
+
+
+def _sampler_runner():
+    """lipok_runner (its process_start) where it reads a start time in process: Windows, or a
+    /proc. Elsewhere it would run `ps`, so None, and a holder's liveness rests on its pid alone."""
+    if sys.platform != "win32" and not os.path.isdir("/proc/self"):
+        return None
+    try:
+        return _runner()
+    except Broken:
+        return None
+
+
+def _self_start(runner):
+    try:
+        return runner.process_start(os.getpid()) if runner is not None else None
+    except (OSError, ValueError, OverflowError):
+        return None
+
+
+def _holder_state(m, runner, space):
+    """'alive', 'dead' or 'unknown' for a sampler lock's record: liveness() with lipok_runner's
+    clock; without it, a pid that no running process has is dead and any other is unknown."""
+    if not isinstance(m, dict):
+        return "unknown"
+    if runner is not None:
+        return liveness(m, runner, space)
+    pid = m.get("pid")
+    if m.get("pid_space") != space or type(pid) is not int or pid <= 0:
+        return "unknown"
+    if pid == os.getpid():
+        return "alive"
+    return "unknown" if _pid_present(pid) else "dead"
+
+
+def _sampler_holder(m, state):
+    m = m if isinstance(m, dict) else {}
+    return {"pid": m.get("pid"), "thread": m.get("thread"), "since": m.get("since"), "state": state}
+
+
+def _read_lock(path):
+    """(record or None, mtime or None) of a sampler lock file; a file being written reads as None."""
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        return None, None
+    _, m = _record(path)
+    return m, mtime
+
+
+def _sampler_lock(path, now):
+    """Take <home>/hub/sampler.lock without waiting for a holder: (token, None) when taken, or
+    (None, skip) with skip a result dict: {"skip": "locked", "holder": …} while another sampler
+    holds it, or {"skip": "error", …} when the file cannot be made or written (nothing is left
+    behind then). A lock is taken over when its holder is proven dead (pid gone, or another start
+    time in this pid space) or the file is older than SAMPLER_STALE_S. The takeover renames the
+    file aside and checks it moved the file it judged (the same record and modification time);
+    when another sampler replaced it in between, that file is put back without overwriting
+    anything and the call skips."""
+    runner = _sampler_runner()
+    space = pid_space()
+    token = os.urandom(8).hex()
+    rec = {"pid": os.getpid(), "pid_start": _self_start(runner), "pid_space": space,
+           "thread": threading.current_thread().name, "since": _iso(now), "token": token}
+    data = (json.dumps(rec) + "\n").encode("utf-8")
+    err = lambda e: (None, {"skip": "error", "error": f"cannot write {path}: {e}"})
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError as e:
+        return err(e)
+    tries = 4
+    for attempt in range(tries):
+        try:
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+        except FileExistsError:
+            pass
+        except PermissionError as e:
+            # Windows, while another sampler deletes the file: try again a moment later. With no
+            # file there the folder refuses it: an error, not a holder.
+            if not path.exists():
+                if attempt == tries - 1:
+                    return err(e)
+                time.sleep(0.02)
+                continue
+        except OSError as e:
+            return err(e)
+        else:
+            try:
+                try:
+                    done = os.write(fd, data)
+                finally:
+                    os.close(fd)
+                if done != len(data):
+                    raise OSError(f"short write: {done} of {len(data)} bytes")
+            except OSError as e:
+                _unlink_quiet(path)   # never leave a lock nobody holds
+                return err(e)
+            return token, None
+        m, mtime = _read_lock(path)
+        if mtime is None:   # gone meanwhile: try again
+            continue
+        state = _holder_state(m, runner, space) if m is not None else "unknown"
+        stale = time.time() - mtime > SAMPLER_STALE_S
+        if state != "dead" and not stale:
+            return None, {"skip": "locked", "holder": _sampler_holder(m, state)}
+        aside = path.with_name(f"{path.name}.{os.getpid()}.{token}.old")
+        try:
+            os.rename(path, aside)
+        except FileNotFoundError:
+            continue        # another sampler took it over first: try again
+        except PermissionError:
+            time.sleep(0.02)   # Windows: another sampler has it open for a moment
+            continue
+        except OSError as e:
+            return err(e)
+        moved, moved_at = _read_lock(aside)
+        if (moved, moved_at) != (m, mtime):
+            # Between the judging and the rename another sampler took it over: put its file back
+            # (the file itself, so a write still under way lands in it), never over a newer one.
+            try:
+                if sys.platform == "win32":
+                    os.rename(aside, path)   # fails when the path exists again
+                else:
+                    os.link(aside, path)     # likewise; the aside name goes below
+            except OSError:
+                pass
+            _unlink_quiet(aside)
+            holder = _holder_state(moved, runner, space) if moved is not None else "unknown"
+            return None, {"skip": "locked",
+                          "holder": _sampler_holder(moved, "unknown" if holder == "dead" else holder)}
+        _unlink_quiet(aside)
+    m, mtime = _read_lock(path)
+    if mtime is None:
+        return err("the lock file kept changing")
+    state = _holder_state(m, runner, space) if m is not None else "unknown"
+    return None, {"skip": "locked", "holder": _sampler_holder(m, "unknown" if state == "dead" else state)}
+
+
+def _unlink_quiet(path):
+    try:
+        _unlink(path)
+    except OSError:
+        pass
+
+
+def _sampler_unlock(path, token):
+    """Remove the sampler lock only while it still holds `token`: a holder that was taken over
+    never removes its successor's lock."""
+    m, _ = _read_lock(path)
+    if isinstance(m, dict) and m.get("token") == token:
+        _unlink_quiet(path)
+
+
+def last_sample_t(home, now=None):
+    """The t (epoch seconds) of the newest sample written under <home>/hub/samples: the largest t
+    among the last SAMPLE_TAIL bytes of the newest day file dated on or before the UTC date of
+    `now` (time.time() when None), and of the one before it when that has none (a new day).
+    A tail with no readable line is read again up to SERIES_LINE_MAX bytes. None when there is
+    no such sample or the files cannot be read: reads never raise."""
+    folder = pathlib.Path(home) / "hub" / "samples"
+    today = datetime.fromtimestamp(time.time() if now is None else now, timezone.utc).date()
+    try:
+        days = sorted(((d, e.name) for e in os.scandir(folder)
+                       for d in [_sample_day(e.name)] if d is not None and d <= today), reverse=True)
+    except OSError:
+        return None
+    for _, name in days[:2]:
+        try:
+            with open(folder / name, "rb") as f:
+                size = f.seek(0, 2)
+                for tail in (SAMPLE_TAIL, SERIES_LINE_MAX):
+                    start = max(0, size - tail)
+                    f.seek(start)
+                    lines = f.read(size - start).split(b"\n")
+                    if start > 0:
+                        lines = lines[1:]   # the first piece is the end of a line cut at `start`
+                    ts = [t for t in map(_line_t, lines) if t is not None]
+                    if ts:
+                        return max(ts)
+                    if start == 0:
+                        break
+        except OSError:
+            continue
+    return None
+
+
+def sample_once(home, min_interval_s=SAMPLE_MIN_INTERVAL_S, processes=False, gpu=False,
+                categories=True, interval=SAMPLE_INTERVAL):
+    """Take one machine sample and append it to <home>/hub/samples, unless another sampler is at
+    it or one was written less than `min_interval_s` seconds ago: the in-process entry point for
+    callers that load lipok_hub.py by path (the watcher, the dashboard) and for `hub sample`.
+    Starts no process and is safe from any thread. Never waits: the machine-wide sampler lock
+    (<home>/hub/sampler.lock) is taken or the call skips; the floor is checked under the lock,
+    against the newest written sample's t (last_sample_t). The sample is take_sample(processes,
+    gpu, interval, categories, home), written by append_line, then prune_samples. A plain
+    JSON-serialisable dict:
+      {"written": True, "path": <day file>, "record": <the record>, "notes": [...]}
+      {"written": False, "skip": "locked", "holder": {"pid", "thread", "since", "state"}}
+      {"written": False, "skip": "rate", "last_t": <ISO>, "age_s": <s>, "min_interval_s": <s>}
+      {"written": False, "skip": "error", "error": "cannot write <path>: <reason>"}
+    `notes` are retention problems (a bad LIPOK_HUB_SAMPLE_DAYS, a file prune could not delete).
+    A bad min_interval_s (not a finite number >= 0) is a ValueError; the files never raise."""
+    import math
+    if (isinstance(min_interval_s, bool) or not isinstance(min_interval_s, (int, float))
+            or not math.isfinite(min_interval_s) or min_interval_s < 0):
+        raise ValueError(f"min_interval_s must be a finite number of seconds >= 0, not {min_interval_s!r}")
+    home = pathlib.Path(home)
+    lock = home / "hub" / SAMPLER_LOCK
+    token, skip = _sampler_lock(lock, time.time())
+    if token is None:
+        return {"written": False, **skip}
+    try:
+        if min_interval_s > 0:
+            now = time.time()
+            last = last_sample_t(home, now)
+            if last is not None and 0 <= now - last < min_interval_s:
+                return {"written": False, "skip": "rate", "last_t": _iso(last),
+                        "age_s": round(now - last, 3), "min_interval_s": min_interval_s}
+        try:
+            rec = take_sample(processes=processes, gpu=gpu, interval=interval,
+                              categories=categories, home=home)
+        except OSError as e:
+            return {"written": False, "skip": "error", "error": f"cannot sample: {type(e).__name__}: {e}"}
+        # ASCII escapes: a process name may hold an unpaired UTF-16 surrogate, which UTF-8 cannot carry.
+        line = json.dumps(rec)
+        path = home / "hub" / "samples" / f"{rec['t'][:10]}.jsonl"
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            append_line(path, line)
+        except OSError as e:
+            return {"written": False, "skip": "error", "error": f"cannot write {path}: {e}"}
+        # Retention, after the write: a failed prune never loses the sample.
+        days, problem = sample_days()
+        pruned = prune_samples(home, days, now=_epoch(rec["t"]))
+        return {"written": True, "path": str(path), "record": rec,
+                "notes": ([problem] if problem else []) + pruned["errors"]}
+    finally:
+        _sampler_unlock(lock, token)
 
 
 # --- command lines: MCP server launches, daemons, emulators -------------------------------------
@@ -2835,22 +3083,28 @@ TICKET_QUIET_S = 300
 UNKNOWN_START = -1
 
 
+_RUNNER_LOAD = threading.Lock()   # _runner(): one thread loads lipok_runner.py, the others wait
+
+
 def _runner():
     """lipok_runner.py from this file's folder, loaded by path on first use, as lipok.py's
-    load_runner() loads it (registered in sys.modules: its dataclasses look themselves up)."""
+    load_runner() loads it (registered in sys.modules: its dataclasses look themselves up). Safe
+    from threads: the module is registered before it has run, so a second thread waits for the
+    first to finish loading it instead of taking a module still half made."""
     import importlib.util
-    if "lipok_runner" in sys.modules:
-        return sys.modules["lipok_runner"]
-    path = pathlib.Path(__file__).resolve().parent / "lipok_runner.py"
-    try:
-        spec = importlib.util.spec_from_file_location("lipok_runner", path)
-        mod = importlib.util.module_from_spec(spec)
-        sys.modules["lipok_runner"] = mod
-        spec.loader.exec_module(mod)
-        return mod
-    except Exception as e:   # any failure of its module code: the file is not usable
-        sys.modules.pop("lipok_runner", None)
-        raise Broken(f"ERROR cannot load {path}: {type(e).__name__}: {e}")
+    with _RUNNER_LOAD:
+        if "lipok_runner" in sys.modules:
+            return sys.modules["lipok_runner"]
+        path = pathlib.Path(__file__).resolve().parent / "lipok_runner.py"
+        try:
+            spec = importlib.util.spec_from_file_location("lipok_runner", path)
+            mod = importlib.util.module_from_spec(spec)
+            sys.modules["lipok_runner"] = mod
+            spec.loader.exec_module(mod)
+            return mod
+        except Exception as e:   # any failure of its module code: the file is not usable
+            sys.modules.pop("lipok_runner", None)
+            raise Broken(f"ERROR cannot load {path}: {type(e).__name__}: {e}")
 
 
 def pid_space():
