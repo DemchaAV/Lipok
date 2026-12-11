@@ -477,7 +477,7 @@ All of it is files. Nothing has to be running.
 
 | What | Where | Written by |
 |---|---|---|
-| machine samples, `"schema": 1` (CPU, physical memory total and available, commit total, limit and peak, pagefile use and peak, paging rate; top processes by working set and commit with `--processes`; GPU engines, memory and top processes with `--gpu`, Windows only; memory and CPU per process category with `--categories`, below) | `hub/samples/YYYY-MM-DD.jsonl`, kept 14 days (below) | `hub sample` (one shot; a scheduled task or a Lipok watch may call it); read back by `read_series` |
+| machine samples, `"schema": 1` (CPU, physical memory total and available, commit total, limit and peak, pagefile use and peak, paging rate; top processes by working set and commit with `--processes`; GPU engines, memory and top processes with `--gpu`, Windows only; memory and CPU per process category with `--categories`, below) | `hub/samples/YYYY-MM-DD.jsonl`, kept 31 days (below) | `hub sample` (one shot; a scheduled task or a Lipok watch may call it); read back by `read_series` |
 | per-job accounting, `"schema": 1` (wait, duration, CPU seconds, peak commit, peak working set, exit, verdict, SHA, reason (`exit`, `timeout`, `killed`, `memory-limit`, `parent-died`); `adhoc` and `cmd_hash` for an ad-hoc command, `recovered` for a line written by reaping; `mem_limit`, `backend_limit`, `survivors`, `retry` and `offer` only where they apply (§2, §4, §5)) | `hub/history/YYYY-MM.jsonl` | `hub run` at the end of each job, or the reaper |
 | running and waiting jobs and reservations, with *why* each one waits (a queue entry under deferral adds `wait_estimate` and, once offered, `offer`) | `hub/ledger/`, `hub/queue/` | `hub run`, `hub reserve`, admission |
 | locks, their holder, age, PID liveness | `locks/` + `meta.json` | Lipok + hub |
@@ -544,14 +544,17 @@ line: a shell a Claude Code session started is `other`, unless it is in a hub jo
 UTC date of its `t`, appended in one write (`append_line`), so lines are in time order within a
 file. Each write then prunes (`prune_samples(home, days, now)`): the day files of the last
 `days` UTC dates up to the sample's are kept, its own date included, and older ones are deleted.
-`days` is `LIPOK_HUB_SAMPLE_DAYS` (a whole number, 1 to 3650), 14 when unset. The variable is
+`days` is `LIPOK_HUB_SAMPLE_DAYS` (a whole number, 1 to 3650), 31 when unset. `hub report`'s
+default window is the last 30 × 24 h, which starts on the UTC date 30 days back: keeping 31
+dates, today's included, keeps every sample a default report reads. The variable is
 used rather than a `machine.json` key because sampling must work on a machine with no
-`machine.json` (it is needed only for admission). A value that is not such a number keeps 14:
+`machine.json` (it is needed only for admission). A value that is not such a number keeps 31:
 a typo never deletes more. Only regular files whose name is exactly `YYYY-MM-DD.jsonl` (a real
 date) in that folder are deleted. Other names, folders and links are left alone, and links are
 not followed. `hub sample` prints a bad value, or a file it could not delete (on Windows, one a
 reader holds open: the next write tries again), as a `NOTE …` line on stderr. The exit code
-stays 0 and the sample stays written. `hub report --days N` shows only the days still kept.
+stays 0 and the sample stays written. `hub report --days N` shows only the days still kept, so
+a value below 31 also shortens the default `hub report`.
 
 **Reading samples back: `read_series(home, since, fields, points, agg="max", now=None)`**,
 for a caller that loads `lipok_hub.py` by path (the watcher, the dashboard). It returns a plain
@@ -581,7 +584,17 @@ JSON-serialisable dict:
   one by one and only the asked fields are kept, so memory grows with samples × fields. A clock
   stepped back by more than the slack inside the oldest file can hide lines stamped before the
   step. `skipped` counts damaged lines among those read, the slack and the last block included. A line whose `t` cannot be read counts as
-  inside the window, so damage costs bytes read but never drops a sample. `tests/hub.sh` checks
+  inside the window, so damage costs bytes read but never drops a sample. One kind of damage
+  does drop samples, to keep the reads bounded: a stretch of `SERIES_LINE_MAX` (1 MiB) with no
+  newline. A probe stops there (at most 1 MiB and one probe read), the bisection treats it as
+  inside the window, and the reading of that file ends at the stretch: one `skipped` line, a
+  `notes` line `hub/samples/<file>: no newline in 1048576 bytes from byte <n>; the rest of the
+  file is skipped`, and the file's later samples are not read (a gap when nothing else covers
+  them). When the stretch lies before `since` in the oldest file, that is the file's whole
+  window. A damaged file of any length then costs at most two capped probes per halving plus
+  one capped line and one `SERIES_BLOCK` of read-ahead, never a whole read: about 1 MiB per
+  halving, some 20 MiB for a 32 MiB file, on every call while the file stays damaged. Each
+  probe copies its bytes once, so the cost is linear in the bytes read. `tests/hub.sh` checks
   this on 7 days × 288 samples, counting every byte through a wrapped `open`.
 - **Thinning.** With more samples than `points`, the span from the first to the last sample is
   cut into `points` equal buckets. Each non-empty bucket gives one point, at its last sample's

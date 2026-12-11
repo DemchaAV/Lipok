@@ -380,10 +380,11 @@ sample: reads the machine's counters over SAMPLE_INTERVAL seconds, appends the r
 JSON line to <LIPOK_HOME>/hub/samples/YYYY-MM-DD.jsonl (UTC date; LIPOK_HOME is the environment
 variable, else ~/.lipok) and prints it: a short summary ending in `SAMPLE <file>`, or with --json
 the appended line itself. It starts no process and writes nothing else but that line and the
-retention: after the write, day files older than LIPOK_HUB_SAMPLE_DAYS UTC days (1 to 3650; 14
-when unset; today's counts) are deleted (prune_samples: only regular files named exactly
-YYYY-MM-DD.jsonl in that folder); an invalid value keeps 14, and it or a file that cannot be
-removed is a `NOTE ...` line on stderr, the exit code unchanged. read_series reads the
+retention: after the write, day files older than LIPOK_HUB_SAMPLE_DAYS UTC days (1 to 3650; 31
+when unset, the UTC dates hub report's default 30 days touch; today's counts) are deleted
+(prune_samples: only regular files named exactly YYYY-MM-DD.jsonl in that folder); an invalid
+value keeps 31, and it or a file
+that cannot be removed is a `NOTE ...` line on stderr, the exit code unchanged. read_series reads the
 samples back as thinned time series (architecture section 6). Every section of the
 record carries "available"; a section that cannot be read on this OS is
 {"available": false, "reason": ...} and the command still exits 0. Sizes are bytes.
@@ -1479,7 +1480,9 @@ def cmd_sample(args):
 
 # --- sample history: retention (pruned on write) and read_series --------------------------------
 
-SAMPLE_DAYS = 14          # UTC day files kept by default, today's included (LIPOK_HUB_SAMPLE_DAYS)
+SAMPLE_DAYS = 31          # UTC day files kept by default, today's included (LIPOK_HUB_SAMPLE_DAYS):
+                          # hub report's default 30 x 24 h starts on the date 30 days back, so 31
+                          # dates keep every sample a default report reads
 SAMPLE_DAYS_MAX = 3650
 SAMPLES_NAME = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2})\.jsonl")
 SERIES_GAP_S = 900        # a hole is a gap past this when no neighbouring spacing is known
@@ -1487,6 +1490,7 @@ SERIES_GAP_MIN_S = 60     # ... else past max(this, 3 x the longer neighbouring 
 SERIES_SLACK_S = 120      # the bisection aims this much before since: lines may be a little out of order
 SERIES_BLOCK = 16384      # the bisection of the oldest day file stops this close to the window
 SERIES_PROBE = 4096       # bytes per read of a bisection probe (the file is opened unbuffered)
+SERIES_LINE_MAX = 1 << 20  # a stretch this long without a newline is damage: the rest of that file is skipped
 SERIES_AGG = ("max", "min", "last")
 
 
@@ -1561,17 +1565,21 @@ def _line_t(line):
 
 def _line_at(f, pos):
     """The bytes of the unbuffered file `f` from `pos` through the next newline (or the end), read
-    SERIES_PROBE bytes at a time: a probe costs its line and less than SERIES_PROBE more."""
+    SERIES_PROBE bytes at a time: a probe costs its line and less than SERIES_PROBE more. A
+    stretch without a newline stops at SERIES_LINE_MAX bytes (damage), returned without one: a
+    probe never reads more than SERIES_LINE_MAX + SERIES_PROBE bytes."""
     f.seek(pos)
-    out = b""
-    while True:
+    out = bytearray()   # extended in place: a long line costs its length, not its square
+    while len(out) < SERIES_LINE_MAX:
         chunk = f.read(SERIES_PROBE)
         if not chunk:
-            return out
+            break
         i = chunk.find(b"\n")
         if i >= 0:
-            return out + chunk[:i + 1]
+            out += chunk[:i + 1]
+            break
         out += chunk
+    return bytes(out)
 
 
 def _series_start(f, since):
@@ -1580,14 +1588,19 @@ def _series_start(f, since):
     than `since`: a bisection on the line times, since lines are appended in time order (the
     caller aims SERIES_SLACK_S early, for a sample stamped at its start and appended after a
     later one). A line whose t cannot be read counts as in the window, so damage costs bytes
-    read, never samples."""
+    read, never samples. A probe inside a stretch with no newline (_line_at stops it at
+    SERIES_LINE_MAX) counts as in the window too, so the bisection moves before it (each halving
+    reads at most two probes of SERIES_LINE_MAX + SERIES_PROBE bytes), and read_series then stops
+    that file at the stretch: such damage costs the file's samples after it, those of the window
+    included when the stretch lies before it."""
     hi = f.seek(0, os.SEEK_END)
     lo = 0
     while hi - lo > SERIES_BLOCK:
         mid = (lo + hi) // 2
-        start = mid - 1 + len(_line_at(f, mid - 1))   # past the line that holds mid - 1
-        if start >= hi:                # no line starts in [mid, hi)
-            hi = mid
+        held = _line_at(f, mid - 1)    # the line that holds mid - 1
+        start = mid - 1 + len(held)
+        if start >= hi or not held.endswith(b"\n"):   # no line starts in [mid, hi), or damage
+            hi = mid                   # (no newline in SERIES_LINE_MAX): in the window, unread
             continue
         line = _line_at(f, start)
         t = _line_t(line)
@@ -1635,9 +1648,13 @@ def read_series(home, since, fields, points, agg="max", now=None):
     one and only the asked fields are kept, so memory grows with samples x fields, not bytes. A
     line that is not a JSON object, has another schema or no readable t is skipped and counted;
     a file that cannot be read is a note; `skipped` counts the lines read, so a damaged line in
-    the slack or the bisection's last block counts too. Points are in time order (sorted by t).
-    A clock stepped back by more than the slack inside the oldest file can hide the lines stamped
-    before the step from the bisection.
+    the slack or the bisection's last block counts too. A stretch of SERIES_LINE_MAX bytes with no
+    newline (a damaged file) ends the reading of that file: it counts as one skipped line and a
+    note, the samples after it in that file are not read (a gap, when nothing else covers it;
+    with the stretch before `since` in the oldest file, the whole window of that file), and the
+    bytes read stay bounded, a probe reading at most SERIES_LINE_MAX + SERIES_PROBE. Points
+    are in time order (sorted by t). A clock stepped back by more than the slack inside the
+    oldest file can hide the lines stamped before the step from the bisection.
 
     Thinning: with more samples than `points`, the span from the first to the last sample is cut
     into `points` equal buckets; each non-empty bucket is one point at its last sample's t, each
@@ -1697,7 +1714,17 @@ def read_series(home, since, fields, points, agg="max", now=None):
         try:
             with open(folder / n, "rb", buffering=0) as f:   # probes read only what they ask
                 f.seek(_series_start(f, aim) if day == first else 0)
-                for raw in io.BufferedReader(f):   # the rest, line by line
+                lines = io.BufferedReader(f, SERIES_BLOCK)   # reads ahead at most a block
+                while True:   # the rest, line by line, each at most SERIES_LINE_MAX bytes
+                    pos = lines.tell()
+                    raw = lines.readline(SERIES_LINE_MAX)
+                    if not raw:
+                        break
+                    if len(raw) == SERIES_LINE_MAX and not raw.endswith(b"\n"):
+                        skipped += 1
+                        notes.append(f"hub/samples/{n}: no newline in {SERIES_LINE_MAX} bytes from "
+                                     f"byte {pos}; the rest of the file is skipped")
+                        break
                     if not raw.strip():
                         continue
                     try:

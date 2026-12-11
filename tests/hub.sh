@@ -528,13 +528,14 @@ elif check == "categories-live":
     c = m.take_sample(categories=True, processes=True, interval=0, home=home)
     assert c["categories"] == {"available": False, "reason": "OSError: no table"}, c["categories"]
     assert c["processes"] == {"available": False, "reason": "OSError: no table"}, c["processes"]
-elif check == "sample-days":   # LIPOK_HUB_SAMPLE_DAYS: 1..3650, else 14 and a problem said
-    assert m.sample_days({}) == (14, None) and m.sample_days({"LIPOK_HUB_SAMPLE_DAYS": ""}) == (14, None)
-    for v, want in (("30", 30), (" 7 ", 7), ("1", 1), ("3650", 3650)):
+elif check == "sample-days":   # LIPOK_HUB_SAMPLE_DAYS: 1..3650, else 30 and a problem said
+    assert m.SAMPLE_DAYS == 31   # the UTC dates hub report's default 30 x 24 h touch
+    assert m.sample_days({}) == (31, None) and m.sample_days({"LIPOK_HUB_SAMPLE_DAYS": ""}) == (31, None)
+    for v, want in (("14", 14), (" 7 ", 7), ("1", 1), ("3650", 3650)):
         assert m.sample_days({"LIPOK_HUB_SAMPLE_DAYS": v}) == (want, None), v
     for v in ("0", "abc", "3651", "-1", "1.5", "1e3", "١٤"):
         d, problem = m.sample_days({"LIPOK_HUB_SAMPLE_DAYS": v})
-        assert d == 14 and problem.startswith("LIPOK_HUB_SAMPLE_DAYS must be a whole number of days, 1 to 3650, not ") and problem.endswith(": kept 14"), (v, d, problem)
+        assert d == 31 and problem.startswith("LIPOK_HUB_SAMPLE_DAYS must be a whole number of days, 1 to 3650, not ") and problem.endswith(": kept 31"), (v, d, problem)
 elif check == "prune":   # <home>: prune_samples removes only old YYYY-MM-DD.jsonl regular files
     import pathlib
     from datetime import date, timedelta
@@ -594,6 +595,20 @@ elif check == "prune":   # <home>: prune_samples removes only old YYYY-MM-DD.jso
     assert r["removed"] == ["2026-01-02.jsonl"] and len(r["errors"]) == 1, r
     assert r["errors"][0].startswith("hub/samples/2026-01-01.jsonl cannot be removed (PermissionError"), r
     assert (folder / "2026-01-01.jsonl").exists()
+    # the default keeps the day file holding hub report's default since (now - DAYS x 24 h), at
+    # any time of day, and deletes the date before it
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("lipok_hub_report", os.path.join(os.path.dirname(m.__file__), "lipok_hub_report.py"))
+    rep = importlib.util.module_from_spec(spec); spec.loader.exec_module(rep)
+    from datetime import datetime, timezone
+    for clock in ("00:00:00", "00:00:01", "12:00:00", "23:59:59"):
+        now = m._epoch("2026-12-07T%sZ" % clock)
+        since_day = datetime.fromtimestamp(now - rep.DAYS * 86400, timezone.utc).date()
+        for d in (since_day, since_day - timedelta(days=1)):
+            (folder / (d.isoformat() + ".jsonl")).write_text("x\n", encoding="utf-8")
+        r = m.prune_samples(home, m.SAMPLE_DAYS, now=now)
+        assert (folder / (since_day.isoformat() + ".jsonl")).exists(), (clock, r)
+        assert (since_day - timedelta(days=1)).isoformat() + ".jsonl" in r["removed"], (clock, r)
 elif check == "series":   # <home>: read_series over 7 days x 288 samples
     import io, json, pathlib
     from datetime import date, timedelta
@@ -784,6 +799,73 @@ elif check == "series":   # <home>: read_series over 7 days x 288 samples
             pass
         else:
             raise AssertionError("accepted %r %r" % (since_bad, now_bad))
+elif check == "series-noline":   # <home>: a stretch with no newline keeps read_series bounded
+    import io, json, pathlib
+    home = pathlib.Path(expected[0]); folder = home / "hub" / "samples"; folder.mkdir(parents=True)
+    CAP, MB = m.SERIES_LINE_MAX, 1 << 20
+    assert CAP == MB, CAP
+    count = [0]
+    class Counting(io.FileIO):   # every byte the OS hands over
+        def readinto(self, b):
+            n = super().readinto(b); count[0] += n or 0; return n
+        def read(self, size=-1):
+            data = super().read(size); count[0] += len(data or b""); return data
+        def readall(self):
+            data = super().readall(); count[0] += len(data); return data
+    m.open = lambda p, mode="r", buffering=-1: Counting(p, "r")
+    def lines(times):
+        return b"".join((json.dumps({"schema": 1, "t": m._iso(t), "cpu": {"percent": 3}}) + "\n").encode() for t in times)
+    d0, d1 = m._epoch("2026-12-09T00:00:00Z"), m._epoch("2026-12-10T00:00:00Z")
+    # 1. _line_at stops a newline-free stretch at the cap: one probe reads at most CAP + SERIES_PROBE
+    (folder / "nul.bin").write_bytes(b"\0" * (8 * MB))
+    with Counting(folder / "nul.bin", "r") as f:
+        count[0] = 0
+        got = m._line_at(f, 5)
+        assert len(got) == CAP and b"\n" not in got and count[0] <= CAP + m.SERIES_PROBE, (len(got), count[0])
+    (folder / "nul.bin").unlink()
+    # 2. the oldest (bisected) file: good lines, 32 MiB with no newline, good lines. The window
+    #    before the stretch is read whole; the stretch is one skipped line and a note; the lines
+    #    after it are not read; the bytes stay a few probes of CAP, far under the file
+    head, tail = [d0 + 15 * i for i in range(400)], [d0 + 43200 + 15 * i for i in range(400)]
+    prefix = lines(head)
+    (folder / "2026-12-09.jsonl").write_bytes(prefix + b"\0" * (32 * MB) + b"\n" + lines(tail))
+    size = (folder / "2026-12-09.jsonl").stat().st_size
+    since = head[100]
+    count[0] = 0
+    s = m.read_series(home, since, ["cpu.percent"], 100000, now=head[-1])
+    assert s["samples"] == 300 and s["t"] == head[100:], s["samples"]
+    assert s["skipped"] == 1 and s["notes"] == ["hub/samples/2026-12-09.jsonl: no newline in %d bytes from byte %d; the rest of the file is skipped" % (CAP, len(prefix))], s["notes"]
+    import math
+    probes = math.ceil(math.log2(size / m.SERIES_BLOCK)) + 1
+    assert count[0] <= len(prefix) + probes * 2 * (CAP + m.SERIES_PROBE) + CAP + m.SERIES_BLOCK, (count[0], probes)
+    assert count[0] <= len(prefix) + probes * (CAP + m.SERIES_PROBE) + CAP + m.SERIES_BLOCK, (count[0], probes)   # this shape: one per halving
+    assert count[0] < size / 2, (count[0], size)
+    # 3. a later day file is read from its start: it stops at the stretch, CAP and a block past it
+    #    (the read-ahead is one SERIES_BLOCK); the gap after the last sample read is marked
+    (folder / "2026-12-09.jsonl").unlink()   # since d1 aims at 12-09: no file there, 12-10 read whole
+    (folder / "2026-12-10.jsonl").write_bytes(lines([d1 + 15 * i for i in range(100)]) + b"\0" * (32 * MB) + lines([d1 + 7200]))
+    count[0] = 0
+    s = m.read_series(home, d1, ["cpu.percent"], 100000, now=d1 + 7200)
+    assert s["samples"] == 100 and s["skipped"] == 1 and len(s["notes"]) == 1, (s["samples"], s["notes"])
+    assert s["notes"][0].startswith("hub/samples/2026-12-10.jsonl: no newline in %d bytes from byte " % CAP), s["notes"]
+    assert count[0] <= len(lines([d1 + 15 * i for i in range(100)])) + CAP + m.SERIES_BLOCK, count[0]
+    assert s["gaps"] == [[d1 + 15 * 99, d1 + 7200]], s["gaps"]
+    # 4. a stretch before the window in the oldest file costs that file's window: no sample, a
+    #    note, a gap over the window; still bounded
+    (folder / "2026-12-10.jsonl").unlink()
+    later = [d0 + 43200 + 15 * i for i in range(400)]
+    (folder / "2026-12-09.jsonl").write_bytes(lines(head[:10]) + b"\0" * (8 * MB) + b"\n" + lines(later))
+    count[0] = 0
+    s = m.read_series(home, later[100], ["cpu.percent"], 100000, now=later[-1])
+    assert s["samples"] == 0 and s["skipped"] == 1 and len(s["notes"]) == 1 and s["gaps"] == [[later[100], later[-1]]], s
+    size = (folder / "2026-12-09.jsonl").stat().st_size
+    probes = math.ceil(math.log2(size / m.SERIES_BLOCK)) + 1
+    assert count[0] <= probes * 2 * (CAP + m.SERIES_PROBE) + CAP + m.SERIES_BLOCK, (count[0], probes)
+    (folder / "2026-12-09.jsonl").unlink()
+    # 5. a newline-free stretch under the cap is one damaged line, read past; the file goes on
+    (folder / "2026-12-10.jsonl").write_bytes(lines([d1]) + b"\0" * (CAP - 1) + b"\n" + lines([d1 + 15]))
+    s = m.read_series(home, d1, ["cpu.percent"], 100000, now=d1 + 15)
+    assert s["samples"] == 2 and s["skipped"] == 1 and s["notes"] == [], s
 elif check == "append-writer":   # <file> <tag> <n>: one of the concurrent writers below
     import json
     for i in range(int(expected[2])):
@@ -2749,11 +2831,12 @@ t categories-live 0 "OK categories-live" -- "${P[@]}" categories-live "$T/cat-ho
 t sample-days 0 "OK sample-days" -- "${P[@]}" sample-days
 t prune 0 "OK prune" -- "${P[@]}" prune "$T/prune-home"
 t series 0 "OK series" -- "${P[@]}" series "$T/series-home"
+t series-noline 0 "OK series-noline" -- "${P[@]}" series-noline "$T/series-noline-home"
 # hub sample prunes on write: an old day file goes, a day file inside the window and any other
-# name stay; an invalid LIPOK_HUB_SAMPLE_DAYS keeps 14 days and says so on stderr, exit 0
+# name stay; an invalid LIPOK_HUB_SAMPLE_DAYS keeps 31 days and says so on stderr, exit 0
 PW="$T/prune-write"; mkdir -p "$PW/hub/samples"
-d_old=$(python -I -c "import datetime as d; print((d.datetime.now(d.timezone.utc) - d.timedelta(days=20)).date())")
-d_in=$(python -I -c "import datetime as d; print((d.datetime.now(d.timezone.utc) - d.timedelta(days=10)).date())")
+d_old=$(python -I -c "import datetime as d; print((d.datetime.now(d.timezone.utc) - d.timedelta(days=40)).date())")
+d_in=$(python -I -c "import datetime as d; print((d.datetime.now(d.timezone.utc) - d.timedelta(days=20)).date())")
 d_two=$(python -I -c "import datetime as d; print((d.datetime.now(d.timezone.utc) - d.timedelta(days=2)).date())")
 d_one=$(python -I -c "import datetime as d; print((d.datetime.now(d.timezone.utc) - d.timedelta(days=1)).date())")
 for n in "$d_old.jsonl" "$d_in.jsonl" "$d_two.jsonl" "$d_one.jsonl" "$d_old.jsonl.bak" keep.txt; do printf 'x\n' > "$PW/hub/samples/$n"; done
@@ -2763,7 +2846,7 @@ t sample-prune-quiet 1 "" -- grep -q '^NOTE' "$T/sample-prune.out"
 t sample-prune-old 1 "" -- test -e "$PW/hub/samples/$d_old.jsonl"
 t sample-prune-kept 0 "" -- test -e "$PW/hub/samples/$d_in.jsonl" -a -e "$PW/hub/samples/$d_old.jsonl.bak" -a -e "$PW/hub/samples/keep.txt"
 s sample-prune-bad 0 env LIPOK_HOME="$PW" LIPOK_HUB_SAMPLE_DAYS=abc "${H[@]}" sample
-t sample-prune-bad-note 0 "" -- grep -qx "NOTE LIPOK_HUB_SAMPLE_DAYS must be a whole number of days, 1 to 3650, not 'abc': kept 14" "$T/sample-prune-bad.out"
+t sample-prune-bad-note 0 "" -- grep -qx "NOTE LIPOK_HUB_SAMPLE_DAYS must be a whole number of days, 1 to 3650, not 'abc': kept 31" "$T/sample-prune-bad.out"
 t sample-prune-bad-last 0 "" -- sh -c "tail -1 '$T/sample-prune-bad.out' | grep -q '^SAMPLE '"
 t sample-prune-bad-kept 0 "" -- test -e "$PW/hub/samples/$d_in.jsonl" -a -e "$PW/hub/samples/$d_two.jsonl"
 s sample-prune-two 0 env LIPOK_HOME="$PW" LIPOK_HUB_SAMPLE_DAYS=2 "${H[@]}" sample
