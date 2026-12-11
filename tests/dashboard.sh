@@ -30,7 +30,9 @@
 # (--max-sec), every task shown closed (Closure), their order on a pinned clock (until), Ctrl-C;
 # the Watchers panel of the Machine section (board-watchers); the cache going on from what it
 # walked and replayed (one appended line costs its own record, equal to a fresh build) and the
-# activity feed (bounded, newest first, from each task's tail, its filter fields); and tasks unaffected - the same state commands give byte-identical files and outputs with no
+# activity feed (bounded, newest first, from each task's tail, its filter fields); the item, attempt and task
+# durations from the status events in exact seconds, open ones to a pinned clock, extended by an append; and
+# tasks unaffected - the same state commands give byte-identical files and outputs with no
 # server, with one running, one killed hard and one stopped, and the server leaves nothing behind.
 # Usage: bash tests/dashboard.sh <path to lipok_dashboard.py> <empty test dir>
 # (on Windows the test dir in drive-letter form, `cygpath -m`: paths the scripts print compare to it)
@@ -2407,6 +2409,7 @@ try:
         logs = {tid: str(pathlib.Path(HOME) / "projects" / "o-r" / "tasks" / tid / "events.jsonl") for tid in tids}
         appends = ones = 0
         statuses = set()   # the item statuses the compared plans held
+        spans = set()      # the kinds of durations the compared builds held
         t0 = time.perf_counter()
         for seed in (1, 2, 3):
             rnd = random.Random(seed)
@@ -2419,6 +2422,12 @@ try:
             def check_all(where):
                 served, fresh = m.build(HOME, now, cache=cache), m.build(HOME, now)
                 assert model(served) == model(fresh), "seed %d %s: the served build differs from a fresh one" % (seed, where)
+                for t in served["projects"][0]["tasks"]:   # the durations compared, of every kind
+                    for d in t["item_durations"].values():
+                        spans.update(("open" if a["open"] else "closed") for a in d["attempts"])
+                        spans.update("resumed" for a in d["attempts"] if a["resumed"])
+                        spans.update(["waiting"] * d["waiting_open"] + ["waited"] * (d["waiting_merge_s"] > 0
+                                                                                     and not d["waiting_open"]))
                 for tid in tids:
                     records = cache.read_events(logs[tid])[0]
                     assert (records, cache.read_events(logs[tid])[1]) == st.read_events(logs[tid]), \
@@ -2474,6 +2483,7 @@ try:
                 ones += want == 1 and not anew
         assert ones >= appends // 2, (ones, appends)   # most appends went on from the kept aggregate and state
         assert len(statuses - {"pending"}) >= 4, statuses   # plans of items in several states, not empty ones
+        assert spans == {"open", "closed", "resumed", "waiting", "waited"}, spans   # durations of every kind compared
         print("equivalence: %d appends over 3 seeds (%d one record each), each equal to a build with no cache, %.2fs"
               % (appends, ones, time.perf_counter() - t0), file=sys.stderr)
 
@@ -2515,6 +2525,94 @@ try:
             [x["ts"] for x in rows]
         assert [x["ts"] for x in rows[-3:]] == ["2099-01-01T00:00:00Z", "not a time", "not a time"], rows[-3:]
         assert rows[-1]["agent"] is None and rows[-1]["role"] is None, rows[-1]
+
+    elif check == "durations":   # HOME is this check's own (empty) home: one log, exact seconds
+        m = load()
+        spec = importlib.util.spec_from_file_location("lipok_state_d", os.path.join(SRC, "lipok_state.py"))
+        st = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(st)
+        status_events = set(st.ITEM_STATUS) | {"pr.merged"}   # the events that set an item's status
+        assert m.STATUS_EVENTS == status_events, m.STATUS_EVENTS ^ status_events
+        td = os.path.join(HOME, "projects", "o-r", "tasks", "t1")
+        os.makedirs(td)
+        ev = os.path.join(td, "events.jsonl")
+        def r(ts, event, **kw):   # a record of t1 at 2026-12-05T<ts>Z (a ts not of that form as given)
+            return dict({"schema": 1, "ts": "2026-12-05T%sZ" % ts if len(ts) == 8 and ts[2] == ":" else ts,
+                         "event": event, "task": "t1", "session": None, "role": "worker"}, **kw)
+        lines = [r("09:59:00", "task.created", title="T")]
+        lines += [r("10:00:00", "item.added", id=i, title="item " + i) for i in "12345"]
+        lines += [r("10:00:00", "item.handed_out", id=i, chunk="K1", lane="1") for i in "1234"]
+        lines += [
+            r("10:00:00", "item.started", id="2", attempt=2),
+            r("10:00:10", "item.started", id="1", attempt=1),
+            r("10:10:00", "item.ready", id="2", pr=4, sha="a"),     # 2: attempt 1 600 s, a wait opens
+            r("10:12:00", "item.started", id="2", attempt=0),       # back to work: the wait 120 s; no
+            # usable attempt number: one past the highest (3)
+            r("10:20:10", "item.blocked", id="1"),                  # 1: attempt 1 1200 s
+            r("not a time", "item.blocked", id="2"),               # left out, counted
+            r("2026-12-05T25:00:00Z", "item.ready", id="2", pr=4, sha="a"),   # a stamp's form, no time
+            dict(r("10:25:00", "item.ready", id="2", pr=4, sha="a"), task="t9"),   # another task's
+            r("10:30:00", "item.answered", id="1"),                 # 1: attempt 1 resumes, 600 s
+            r("10:40:00", "item.started", id="1", attempt=2),
+            r("11:00:00", "item.started", id="4", attempt=1),
+            r("11:00:00", "item.ready", id="3", pr=6, sha="c"),     # 3: a wait with no attempt, open
+            r("11:10:00", "item.ready", id="1", pr=5, sha="b"),     # 1: attempt 2 1800 s
+            r("11:10:30", "item.ready", id="1", pr=5, sha="b"),     # a second ready: the same wait
+            r("11:15:30", "pr.merged", id="1", pr=5),               # 1: the wait 330 s
+            r("11:15:31", "item.merged", id="1", pr=5),             # nothing open
+            r("10:59:00", "item.ready", id="4", pr=7, sha="d")]     # before its attempt's start: 0 s
+        with open(ev, "w") as f:
+            f.write("".join(json.dumps(x) + "\n" for x in lines))
+        assert len(st.read_events(ev)[0]) == len(lines), st.read_events(ev)[1]
+        now = st.parse_ts("2026-12-05T12:00:00Z")
+        def att(n, started, ended, end_event, s, resumed=False):
+            return {"attempt": n, "started": "2026-12-05T%sZ" % started,
+                    "ended": None if ended is None else "2026-12-05T%sZ" % ended,
+                    "end_event": end_event, "working_s": s, "open": ended is None, "resumed": resumed}
+        want = {
+            "1": {"working_s": 3600, "waiting_merge_s": 330, "attempts_total": 3, "open": False, "waiting_open": False,
+                  "attempts": [att(1, "10:00:10", "10:20:10", "item.blocked", 1200),
+                               att(1, "10:30:00", "10:40:00", "item.started", 600, resumed=True),
+                               att(2, "10:40:00", "11:10:00", "item.ready", 1800)]},
+            "2": {"working_s": 600 + 6480, "waiting_merge_s": 120, "attempts_total": 2, "open": True, "waiting_open": False,
+                  "attempts": [att(2, "10:00:00", "10:10:00", "item.ready", 600),
+                               att(3, "10:12:00", None, None, 6480)]},   # open: to the pinned clock
+            "3": {"working_s": 0, "waiting_merge_s": 3600, "attempts_total": 0, "open": False, "waiting_open": True,
+                  "attempts": []},
+            "4": {"working_s": 0, "waiting_merge_s": 3660, "attempts_total": 1, "open": False, "waiting_open": True,
+                  "attempts": [att(1, "11:00:00", "10:59:00", "item.ready", 0)]}}
+        task_want = {"first_event": {"ts": "2026-12-05T09:59:00Z", "event": "task.created"},
+                     "last_event": {"ts": "2026-12-05T10:59:00Z", "event": "item.ready"},   # file order
+                     "working_s": 10680, "waiting_merge_s": 7710, "bad_ts": 2}
+        def check_build(rec, want, task_want, where):
+            t = rec["projects"][0]["tasks"][0]
+            assert t["item_durations"] == want, (where, t["item_durations"])
+            assert t["durations"] == task_want, (where, t["durations"])
+            nodes = {n["id"]: n["durations"] for n in t["tree"]}
+            assert nodes == dict(want, **{"5": None}), (where, nodes)   # 5: no status event
+        check_build(m.build(HOME, now), want, task_want, "no cache")
+        cache = m.Cache(st)
+        check_build(m.build(HOME, now, cache=cache), want, task_want, "cache")
+        # an append closes 2's open attempt and opens its wait; the cache walks that record only
+        st.append_line(ev, json.dumps(r("12:30:00", "item.ready", id="2", pr=4, sha="a")))
+        later = st.parse_ts("2026-12-05T13:00:00Z")
+        want["2"] = dict(want["2"], working_s=600 + 8280, waiting_merge_s=120 + 1800, open=False, waiting_open=True,
+                         attempts=[want["2"]["attempts"][0], att(3, "10:12:00", "12:30:00", "item.ready", 8280)])
+        want["3"] = dict(want["3"], waiting_merge_s=7200)
+        want["4"] = dict(want["4"], waiting_merge_s=7260)
+        task_want = dict(task_want, last_event={"ts": "2026-12-05T12:30:00Z", "event": "item.ready"},
+                         working_s=3600 + 8880, waiting_merge_s=330 + 1920 + 7200 + 7260)
+        w0 = cache.records_walked
+        check_build(m.build(HOME, later, cache=cache), want, task_want, "cache after the append")
+        assert cache.records_walked - w0 == 1, cache.records_walked - w0
+        check_build(m.build(HOME, later), want, task_want, "no cache after the append")
+        # a task whose log has no record with a time: no durations
+        os.makedirs(os.path.join(HOME, "projects", "o-r", "tasks", "t2"))
+        with open(os.path.join(HOME, "projects", "o-r", "tasks", "t2", "events.jsonl"), "w") as f:
+            f.write(json.dumps({"schema": 1, "ts": "no", "event": "task.created", "task": "t2", "session": None,
+                                "role": "manager", "title": "U"}) + "\n")
+        t2 = m.build(HOME, later)["projects"][0]["tasks"][1]
+        assert t2["id"] == "t2" and t2["durations"] is None and t2["item_durations"] == {}, t2["durations"]
 
     elif check == "wake":   # HOME is this check's own (empty) home
         os.makedirs(os.path.join(HOME, "sessions"))
@@ -2630,6 +2728,8 @@ mkdir -p "$SH/equivalence/home"
 t serve-equivalence 0 "OK" -- "${SV[@]}" equivalence "$SD" "$SH/equivalence/home" "$SH/work"
 mkdir -p "$SH/activity/home"
 t serve-activity 0 "OK" -- "${SV[@]}" activity "$SD" "$SH/activity/home" "$SH/work"
+mkdir -p "$SH/durations/home"
+t serve-durations 0 "OK" -- "${SV[@]}" durations "$SD" "$SH/durations/home" "$SH/work"
 mkdir -p "$SH/wake"
 t serve-wake 0 "OK" -- "${SV[@]}" wake "$SD" "$SH/wake/home" "$SH/work"
 mkdir -p "$SH/segments/home"
