@@ -28,7 +28,9 @@
 # file changes and none for an unwatched one, a watcher record coming or going but not its
 # rewrite; the stops: idle (held off by page requests, not by an open stream), lifetime
 # (--max-sec), every task shown closed (Closure), their order on a pinned clock (until), Ctrl-C;
-# the Watchers panel of the Machine section (board-watchers); and tasks unaffected - the same state commands give byte-identical files and outputs with no
+# the Watchers panel of the Machine section (board-watchers); the cache going on from what it
+# walked and replayed (one appended line costs its own record, equal to a fresh build) and the
+# activity feed (bounded, newest first, from each task's tail, its filter fields); and tasks unaffected - the same state commands give byte-identical files and outputs with no
 # server, with one running, one killed hard and one stopped, and the server leaves nothing behind.
 # Usage: bash tests/dashboard.sh <path to lipok_dashboard.py> <empty test dir>
 # (on Windows the test dir in drive-letter form, `cygpath -m`: paths the scripts print compare to it)
@@ -1395,8 +1397,8 @@ t alone-noscript 0 "OK" -- "${C[@]}" noscript "$T/out/alone.html"
 # Every server is started by Popen, found by its --port-file (a bounded wait, no fixed port) and
 # killed by its own handle on every path; every read has a timeout.
 cat > "$T/serve.py" <<'PYEOF'
-import base64, contextlib, hashlib, http.client, importlib.util, io, json, os, pathlib, re, select
-import shutil, signal, socket, subprocess, sys, threading, time, urllib.parse
+import base64, contextlib, hashlib, http.client, importlib.util, io, json, os, pathlib, random, re, select
+import shutil, signal, socket, subprocess, sys, threading, time, types, urllib.parse
 sys.dont_write_bytecode = True
 check, DASH, HOME, WORK = sys.argv[1:5]
 SRC = os.path.dirname(DASH)
@@ -2237,6 +2239,283 @@ try:
         assert got == st.read_events(ev) and any(r.get("title") == "late-7f3" for r in got[0]), "the late record"
         print("segments: %d files, append read %d bytes" % (len(st.log_segments(ev)), grown - size), file=sys.stderr)
 
+    elif check == "incremental":   # HOME is this check's own copy; the served page's cache goes on from
+        # what it walked and replayed: one appended line costs its own record
+        m = load()
+        spec = importlib.util.spec_from_file_location("lipok_state_t", os.path.join(SRC, "lipok_state.py"))
+        st = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(st)
+        t1 = os.path.join(HOME, "projects", "acme-widgets", "tasks", "t1")
+        ev = str(pathlib.Path(t1) / "events.jsonl")   # the path as build() names it: the cache's key
+        os.remove(os.path.join(t1, "plan.json"))   # the plan is replayed from the log
+        now = time.time()
+        def canon(v):   # dicts as sorted (key, value) lists: some have None and text keys
+            if isinstance(v, dict):
+                return sorted(([repr(k), canon(x)] for k, x in v.items()), key=lambda kv: kv[0])
+            return [canon(x) for x in v] if isinstance(v, (list, tuple)) else v
+        def model(r):   # the record without build_s and the machine (the clock and the disk)
+            return json.dumps(canon({k: r[k] for k in ("projects", "activity", "needs", "needs_groups", "summary", "sessions")}),
+                              default=str)
+        def rec(i, event="item.added", **kw):
+            r = {"schema": 1, "ts": "2026-12-04T00:%02d:%02dZ" % (i // 60 % 60, i % 60), "event": event,
+                 "task": "t1", "session": "local_wk2", "role": "worker", "id": str(500 + i), "title": "inc %d" % i}
+            r.update(kw)
+            return json.dumps(r, sort_keys=True)
+        with open(ev, "ab") as f:   # a log of some size
+            f.write("".join(rec(i) + "\n" for i in range(3000)).encode())
+        cache = m.Cache(st)
+        def counters():
+            return cache.records_walked, cache.records_replayed, cache.bytes_read
+        first = m.build(HOME, now, cache=cache)
+        n = len(st.read_events(ev)[0])
+        assert counters()[:2] == (n, n), (counters(), n)
+        assert model(first) == model(m.build(HOME, now)), "the served build differs from a fresh one"
+        # unchanged: nothing walked, replayed or read
+        c0 = counters()
+        m.build(HOME, now, cache=cache)
+        assert counters() == c0, (counters(), c0)
+        # one appended line: its own record walked and replayed, its own bytes read
+        held = cache.replay(cache.read_events(ev)[0], "t1")
+        held_items = json.dumps(canon(held), default=str)
+        line = rec(3000, "item.started", id="1", lane="2", attempt=1, key="item:t1/L2/K1/parser#1")
+        st.append_line(ev, line)
+        c0 = counters()
+        after = m.build(HOME, now, cache=cache)
+        d = [a - b for a, b in zip(counters(), c0)]
+        assert d[0] == 1 and d[1] == 1, "one appended line walked %d and replayed %d records" % (d[0], d[1])
+        assert d[2] == len(line) + 1 + m.LOG_WINDOW, (d[2], len(line))
+        assert model(after) == model(m.build(HOME, now)), "after an append the served build differs from a fresh one"
+        assert json.dumps(canon(held), default=str) == held_items, "a plan handed out changed under the page"
+        records = cache.read_events(ev)[0]
+        assert cache.replay(records, "t1") == st.replay(records, "t1"), "the incremental plan differs from a replay"
+        assert cache.replay(records, "t1") is cache.replay(records, "t1"), "replay not kept"
+        t = after["projects"][0]["tasks"][0]
+        assert t["started"]["1"]["count"] >= 1 and "tail" not in t, t["started"]
+        # the bounded slices the page takes: a session's newest SESSION_ROWS, an item's ITEM_EVENTS
+        mine = [r for r in records if r.get("session") == "local_wk2"]
+        row = next(x for x in t["sessions"] if x["id"] == "local_wk2")
+        assert row["events_total"] == len(mine) > m.SESSION_ROWS and len(row["events"]) == m.SESSION_ROWS, row["events_total"]
+        assert row["events"] == [m.event_row(r) for r in mine[::-1][:m.SESSION_ROWS]] and row["last"] == m.event_row(mine[-1])
+        one = [r for r in records if r.get("id") == "1" and r.get("task") == "t1"
+               and str(r.get("event")).startswith(("item.", "pr.", "gate."))]
+        assert t["item_events"]["1"] == (len(one), [m.event_row(r) for r in one[::-1][:m.ITEM_EVENTS]]), t["item_events"]["1"]
+        # more appends, of several kinds: each build costs its records only, and equals a fresh one
+        for k, (event, kw) in enumerate([("item.handed_out", {"id": "2", "chunk": "K1", "lane": "1"}),
+                                         ("gate.passed", {"id": "1", "verdict": "OK"}),
+                                         ("pr.verified", {"id": "1", "pr": 7, "verdict": "OK"}),
+                                         ("session.seen", {"session": "local_new", "sid": "local_new"})]):
+            st.append_line(ev, rec(3001 + k, event, **kw))
+        c0 = counters()
+        again = m.build(HOME, now, cache=cache)
+        d = [a - b for a, b in zip(counters(), c0)]
+        assert d[:2] == [4, 4], d
+        assert model(again) == model(m.build(HOME, now)), "after four appends the served build differs"
+        records = cache.read_events(ev)[0]
+        assert cache.replay(records, "t1") == st.replay(records, "t1"), "the plan after four appends"
+        # a build that a later read overtook: its list is walked whole, and the kept aggregate stays
+        old = records
+        st.append_line(ev, rec(3010))
+        new = cache.read_events(ev)[0]
+        w0 = cache.records_walked
+        agg = cache.aggregate(ev, "t1", old)
+        assert agg.count == len(old) and cache.records_walked - w0 == len(old), "an overtaken list"
+        assert cache.aggregate(ev, "t1", new).count == len(new) and cache.records_walked - w0 == len(old) + 1
+        # read whole again (the tail rewritten in place): walked and replayed from the first record
+        size = os.path.getsize(ev)
+        with open(ev, "r+b") as f:
+            f.seek(size - 20)
+            f.write(b"Q")
+        st.append_line(ev, rec(3011))
+        assert any(k[0] == ev for k in cache.aggs) and any(k[0] == ev for k in cache.states)
+        cache.read_events(ev)   # a new generation drops the older one's aggregate and state at once
+        assert not any(k[0] == ev for k in list(cache.aggs) + list(cache.states)), "an older generation kept"
+        c0 = counters()
+        whole = m.build(HOME, now, cache=cache)
+        n = len(st.read_events(ev)[0])
+        d = [a - b for a, b in zip(counters(), c0)]
+        assert d[:2] == [n, n], (d, n)
+        assert model(whole) == model(m.build(HOME, now)), "after a whole read the served build differs"
+        # a lipok_state without _State: the whole replay, once per change
+        bare = types.SimpleNamespace(**{k: v for k, v in vars(st).items() if k != "_State"})
+        lean = m.Cache(bare)
+        records = lean.read_events(ev)[0]
+        assert lean.replay(records, "t1") == st.replay(records, "t1") and lean.records_replayed == len(records)
+        lean.replay(records, "t1")
+        assert lean.records_replayed == len(records), "replayed again with nothing changed"
+        # the activity feed: bounded, newest first by ts, the filter fields, from each task's tail
+        rows = whole["activity"]
+        assert len(rows) == m.ACTIVITY_ROWS == 200, len(rows)
+        keys = ["agent", "event", "href", "project", "role", "session", "task", "ts", "type", "what"]
+        assert all(sorted(r) == keys for r in rows), sorted(rows[0])
+        stamp = [r["ts"] if r["ts"] and m.TS_RE.fullmatch(r["ts"]) else "" for r in rows]
+        assert stamp == sorted(stamp, reverse=True) and stamp[0] >= "2026-12-04T00:50:11Z", "not newest first"
+        assert {r["href"] for r in rows} == {t["anchor"]} and {r["project"] for r in rows} == {"acme-widgets"}
+        assert all(r["type"] in ("item", "pr", "gate", "chunk", "task", "session", "other") for r in rows)
+        # a log gone: its aggregate and state go with it
+        assert any(k[0] == ev for k in cache.aggs)
+        os.remove(ev)
+        assert cache.read_events(ev)[0] == [] and not any(k[0] == ev for k in list(cache.aggs) + list(cache.states))
+        print("incremental: %d records, append walked 1, replayed 1" % n, file=sys.stderr)
+
+    elif check == "equivalence":   # HOME is this check's own (empty) home: the cache's incremental
+        # path, line by line over generated logs of fixed seeds, against a build with no cache
+        m = load()
+        spec = importlib.util.spec_from_file_location("lipok_state_e", os.path.join(SRC, "lipok_state.py"))
+        st = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(st)
+        now = time.time()
+        def canon(v):   # dicts as sorted (key, value) lists: some have None and text keys
+            if isinstance(v, dict):
+                return sorted(([repr(k), canon(x)] for k, x in v.items()), key=lambda kv: kv[0])
+            return [canon(x) for x in v] if isinstance(v, (list, tuple)) else v
+        def model(r):   # the record without build_s and the machine (the clock and the disk)
+            return json.dumps(canon({k: r[k] for k in ("projects", "activity", "needs", "needs_groups", "summary", "sessions")}),
+                              default=str)
+        def agg_of(a):   # a LogAgg's aggregates, without the count of records it walked
+            return json.dumps(canon({k: v for k, v in vars(a).items() if k != "walked"}), default=str)
+        EVS = ["item.added", "item.started", "item.handed_out", "item.ready", "item.merged", "item.blocked",
+               "item.decision", "item.answered", "item.dropped", "gate.passed", "gate.failed", "pr.opened",
+               "pr.verified", "pr.merged", "task.created", "chunk.done", "plan.imported", "session.seen",
+               "no.such", None, 5]
+        ITEM_EVS = ["item.started", "item.handed_out", "item.ready", "item.merged", "item.blocked", "item.decision",
+                    "item.answered", "item.dropped", "item.edited", "gate.passed", "gate.failed", "pr.verified", "pr.merged"]
+        def gen(rnd, tid, i):   # one record of task `tid`'s log: half well formed on the items the log
+            # begins with (head), half with every field also of a wrong shape
+            if rnd.random() < 0.5:
+                r = {"schema": 1, "event": rnd.choice(ITEM_EVS), "task": tid, "session": rnd.choice(["s1", "s2"]),
+                     "ts": "2026-12-04T00:%02d:%02dZ" % (i // 60 % 60, i % 60), "id": rnd.choice(["1", "2", "2.1", "3"]),
+                     "attempt": rnd.choice([1, 2, 3]), "chunk": "K1", "lane": rnd.choice(["1", "2"]), "pr": 7,
+                     "verdict": "OK", "title": "E%d" % i}
+            else:
+                r = {"schema": 1, "event": rnd.choice(EVS), "task": rnd.choice([tid, tid, tid, "t9", None]),
+                     "ts": rnd.choice(["2026-12-04T00:%02d:%02dZ" % (i // 60 % 60, i % 60)] * 3 + ["bad", None, "2099-01-01T00:00:00Z"]),
+                     "session": rnd.choice(["s1", "s2", None, "", 3]), "id": rnd.choice(["1", "2", "1.1", "3", None, 7]),
+                     "attempt": rnd.choice([1, 2, 3, 0, -1, "x", None, True]), "title": rnd.choice(["T%d" % i, None, ""]),
+                     "chunk": rnd.choice(["K1", None]), "lane": rnd.choice(["1", 2, None]), "pr": rnd.choice([7, None]),
+                     "verdict": rnd.choice(["OK", "FAIL", None]), "migrated": rnd.choice([True, False, None])}
+            if rnd.random() < 0.3:
+                r["key"] = "item:%s/L1/K1/x#%d" % (tid, i)
+            return json.dumps(r)
+        def head(tid, synth):   # items 1, 2, 2.1, 3 of task `tid`; 2 synthesized from 2.1 when `synth`
+            lines = [{"schema": 1, "event": "item.added", "task": tid, "id": iid, "title": "item " + iid,
+                      "ts": "2026-12-04T00:00:00Z", "session": "s1"} for iid in ("1", "2", "2.1", "3")]
+            if synth:
+                lines.append({"schema": 1, "event": "plan.imported", "task": tid, "ts": "2026-12-04T00:00:00Z",
+                              "source": "plan.md", "synthesized": ["2"]})
+            return "".join(json.dumps(x) + "\n" for x in lines)
+        tids = ("t1", "t2")
+        logs = {tid: str(pathlib.Path(HOME) / "projects" / "o-r" / "tasks" / tid / "events.jsonl") for tid in tids}
+        appends = ones = 0
+        statuses = set()   # the item statuses the compared plans held
+        t0 = time.perf_counter()
+        for seed in (1, 2, 3):
+            rnd = random.Random(seed)
+            shutil.rmtree(os.path.join(HOME, "projects"), ignore_errors=True)
+            for tid in tids:
+                os.makedirs(os.path.dirname(logs[tid]))
+                with open(logs[tid], "w", newline="") as f:
+                    f.write(head(tid, seed != 2) + "".join(gen(rnd, tid, i) + "\n" for i in range(12)))
+            cache = m.Cache(st)
+            def check_all(where):
+                served, fresh = m.build(HOME, now, cache=cache), m.build(HOME, now)
+                assert model(served) == model(fresh), "seed %d %s: the served build differs from a fresh one" % (seed, where)
+                for tid in tids:
+                    records = cache.read_events(logs[tid])[0]
+                    assert (records, cache.read_events(logs[tid])[1]) == st.read_events(logs[tid]), \
+                        "seed %d %s: %s's records" % (seed, where, tid)
+                    plan = st.replay(records, tid)
+                    assert cache.replay(records, tid) == plan, "seed %d %s: %s's plan" % (seed, where, tid)
+                    statuses.update(x["status"] for x in plan["items"])
+                    whole = m.LogAgg(tid)
+                    whole.add(st, records)
+                    assert agg_of(cache.aggregate(logs[tid], tid, records)) == agg_of(whole), \
+                        "seed %d %s: %s's aggregate" % (seed, where, tid)
+            check_all("first build")
+            for i in range(12, 26):
+                tid = rnd.choice(tids)
+                anew = None
+                if i == 16:   # read anew: t1's log cut to its first half, then appended to
+                    with open(logs["t1"], "rb") as f:
+                        lines = f.read().splitlines(True)
+                    with open(logs["t1"], "wb") as f:
+                        f.write(b"".join(lines[:len(lines) // 2]))
+                    anew, tid = "t1", "t1"
+                elif i == 21:   # read anew: t2's log rewritten whole, longer, with other records (the cut
+                    # above is caught by the kept count; this one only by the generation)
+                    had = len(cache.read_events(logs["t2"])[0])
+                    with open(logs["t2"], "w", newline="") as f:
+                        f.write(head("t2", seed == 2) + "".join(gen(rnd, "t2", 100 + k) + "\n" for k in range(24)))
+                    assert len(st.read_events(logs["t2"])[0]) > had, "the rewritten log is not longer"
+                    anew, tid = "t2", "t2"
+                elif i in (17, 22):   # a log read anew is appended to again
+                    tid = "t1" if i == 17 else "t2"
+                where = "append %d to %s" % (i, tid)
+                n0 = len(cache.read_events(logs[tid])[0]) if not anew else 0
+                line = gen(rnd, tid, i)
+                if i == 13:   # a line written in two parts: the log ends torn, then the rest comes
+                    with open(logs[tid], "ab") as f:
+                        f.write(line[:len(line) // 2].encode())
+                    w0, p0 = cache.records_walked, cache.records_replayed
+                    check_all(where + ", torn")
+                    assert cache.read_events(logs[tid])[1]["torn"] == 1, "the half line is not torn"
+                    assert (cache.records_walked - w0, cache.records_replayed - p0) == (0, 0), "a torn line walked"
+                    with open(logs[tid], "ab") as f:
+                        f.write(line[len(line) // 2:].encode() + b"\n")
+                else:
+                    st.append_line(logs[tid], line)
+                appends += 1
+                w0, p0 = cache.records_walked, cache.records_replayed
+                check_all(where)
+                # the incremental path taken: an append costs its own record (none for a line read_events
+                # counts invalid); a log read anew, every record from the first
+                want = len(st.read_events(logs[tid])[0]) - n0
+                assert (cache.records_walked - w0, cache.records_replayed - p0) == (want, want), \
+                    ("seed %d %s" % (seed, where), cache.records_walked - w0, cache.records_replayed - p0, want)
+                ones += want == 1 and not anew
+        assert ones >= appends // 2, (ones, appends)   # most appends went on from the kept aggregate and state
+        assert len(statuses - {"pending"}) >= 4, statuses   # plans of items in several states, not empty ones
+        print("equivalence: %d appends over 3 seeds (%d one record each), each equal to a build with no cache, %.2fs"
+              % (appends, ones, time.perf_counter() - t0), file=sys.stderr)
+
+    elif check == "activity":   # HOME is this check's own (empty) home: two tasks, a pinned feed size
+        m = load()
+        m.ACTIVITY_ROWS = 5
+        for tid, base in (("t1", 0), ("t2", 1)):
+            td = os.path.join(HOME, "projects", "o-r", "tasks", tid)
+            os.makedirs(td)
+            lines = [{"schema": 1, "ts": "2026-12-05T00:00:%02dZ" % 59, "event": "task.created", "task": tid,
+                      "session": "local_m", "role": "manager", "title": "T " + tid}]   # newest ts, oldest line
+            lines += [{"schema": 1, "ts": "2026-12-05T00:00:%02dZ" % (2 * i + base), "event": ev, "task": tid,
+                       "session": "local_w", "role": "worker", "id": "1", "lane": 3,
+                       "key": "item:%s/L3/K1/one#%d" % (tid, i)}
+                      for i, ev in enumerate(["item.started", "pr.opened", "gate.passed", "chunk.done", "plan.set",
+                                              "session.seen", "item.ready"])]
+            lines.append({"schema": 1, "ts": "not a time", "event": "item.ready", "task": tid, "id": "1"})
+            if tid == "t1":   # a stamp far ahead of the clock sorts with the ones that are not times
+                lines.append({"schema": 1, "ts": "2099-01-01T00:00:00Z", "event": "item.ready", "task": tid, "id": "1"})
+            with open(os.path.join(td, "events.jsonl"), "w") as f:
+                f.write("".join(json.dumps(x) + "\n" for x in lines))
+        r = m.build(HOME, time.time())
+        rows = r["activity"]
+        assert len(rows) == 5, len(rows)
+        got = [(x["task"], x["ts"][-3:-1], x["event"], x["type"]) for x in rows]
+        # each task's last 5 records: t1 ts 08 10 12, "not a time", 2099; t2 07 09 11 13, one; the
+        # task.created of ts 59 is outside both tails and never shows
+        assert got == [("t2", "13", "item.ready", "item"), ("t1", "12", "item.ready", "item"),
+                       ("t2", "11", "session.seen", "session"), ("t1", "10", "session.seen", "session"),
+                       ("t2", "09", "plan.set", "other")], got
+        x = rows[0]
+        t2 = r["projects"][0]["tasks"][1]
+        assert x["agent"] == "worker lane 3 t2/L3/K1/one#6" and x["role"] == "worker" and x["session"] == "local_w", x
+        assert x["href"] == t2["anchor"] and x["project"] == "o-r" and x["what"] == "id 1, lane 3", x
+        assert all("tail" not in t for t in r["projects"][0]["tasks"])
+        m.ACTIVITY_ROWS = 50
+        rows = m.build(HOME, time.time())["activity"]
+        assert len(rows) == 19 and rows[0]["ts"] == "2026-12-05T00:00:59Z" and rows[-1]["ts"] == "not a time", \
+            [x["ts"] for x in rows]
+        assert [x["ts"] for x in rows[-3:]] == ["2099-01-01T00:00:00Z", "not a time", "not a time"], rows[-3:]
+        assert rows[-1]["agent"] is None and rows[-1]["role"] is None, rows[-1]
+
     elif check == "wake":   # HOME is this check's own (empty) home
         os.makedirs(os.path.join(HOME, "sessions"))
         os.makedirs(os.path.join(HOME, "projects", "o-r", "tasks", "t1"))
@@ -2345,6 +2624,12 @@ t serve-home-unchanged 0 "" -- test "$before" = "$(snap "$SH/home")"
 t serve-sse 0 "OK" -- "${SV[@]}" sse "$SD" "$SH/sse/home" "$SH/work"
 mkdir -p "$SH/cache"; cp -R "$FX" "$SH/cache/home"
 t serve-cache 0 "OK" -- "${SV[@]}" cache "$SD" "$SH/cache/home" "$SH/work"
+mkdir -p "$SH/incremental"; cp -R "$FX" "$SH/incremental/home"
+t serve-incremental 0 "OK" -- "${SV[@]}" incremental "$SD" "$SH/incremental/home" "$SH/work"
+mkdir -p "$SH/equivalence/home"
+t serve-equivalence 0 "OK" -- "${SV[@]}" equivalence "$SD" "$SH/equivalence/home" "$SH/work"
+mkdir -p "$SH/activity/home"
+t serve-activity 0 "OK" -- "${SV[@]}" activity "$SD" "$SH/activity/home" "$SH/work"
 mkdir -p "$SH/wake"
 t serve-wake 0 "OK" -- "${SV[@]}" wake "$SD" "$SH/wake/home" "$SH/work"
 mkdir -p "$SH/segments/home"
