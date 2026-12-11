@@ -24,7 +24,8 @@ Commands (a machine-readable result comes with --json; the last line is the one 
                                    the Lipok sessions under <LIPOK_HOME>/sessions and
                                    their state (active, stale, ended)
   why      <job|reservation>       why a job waits, or who holds what it needs (and <lock>)
-  sample   [--processes] [--gpu]   one machine sample
+  sample   [--processes] [--gpu] [--categories]
+                                   one machine sample
   report   --html --out FILE [--days N] [--json]
                                    the hub's report page from the ledger, history and samples
                                    (lipok_hub_report.py: its arguments, output, last line and
@@ -393,6 +394,16 @@ record carries "available"; a section that cannot be read on this OS is
   gpu        (--gpu, Windows PDH) engines (utilisation % per engine type: its busiest
              engine, every process on it added), dedicated, shared, by_util and by_dedicated: the top SAMPLE_TOP
              processes, each with pid, name, util, engines, dedicated, shared
+  categories (--categories) every process of the table in one category (category_of's rules,
+             in this order: hub-builds, docker for a container's processes, lipok-dashboard,
+             lipok-watchers, lipok-hub, claude-code, java-gradle, docker, wsl, other):
+             count (the table's rows; the categories' counts add up to it), cpu_interval_s,
+             cpu_count, then one object per CATEGORIES name and "lipok" (lipok-watchers +
+             lipok-dashboard + lipok-hub), each with count; ws, private_ws and commit summed
+             where the OS gave them (absent where no row had one); cpu (percent of the whole
+             machine over the interval, from each process's CPU time read before and after it)
+             and cpu_rows (the processes it covers) only where measured, never 0 for unknown;
+             notes when the hub ledger could not be judged. Additive: still schema 1
 
 mcp: maps agent sessions to their stdio MCP servers. Report only: it starts no process but
 `docker ps -q --no-trunc` and `docker inspect` (when docker is on PATH), and writes nothing.
@@ -741,7 +752,8 @@ COMMANDS = (
 
 SAMPLE_INTERVAL = 0.5   # seconds over which CPU %, the paging rate and GPU utilisation are measured
 SAMPLE_TOP = 10         # processes listed per ranking
-# A process_table() row. The sample keeps every field but cmdline (it can hold secrets).
+# A process_table() row. The sample keeps every field but cmdline (it can hold secrets). A row
+# also carries cpu_s, outside this tuple: the categories block reads it, the top lists do not.
 PROCESS_FIELDS = ("pid", "ppid", "name", "cmdline", "ws", "private_ws", "commit", "start")
 
 
@@ -771,11 +783,13 @@ def _off(reason):
 def process_table(proc="/proc"):
     """Every process this user can see, as a list of dicts:
     pid, ppid, name, cmdline (str, or None where unreadable), ws (working set, bytes),
-    private_ws (private working set, bytes), commit (private committed bytes), start (ISO UTC).
+    private_ws (private working set, bytes), commit (private committed bytes), start (ISO UTC),
+    cpu_s (kernel + user CPU seconds the process has used so far).
     A number that cannot be read is None. Windows: a Toolhelp snapshot plus, per process,
     GetProcessMemoryInfo, GetProcessTimes and the command line, with limited query rights.
     Linux (`proc` is the /proc root): stat, status and cmdline; private_ws is RssAnon and commit
-    is RssAnon + VmSwap (anonymous memory, resident or swapped). Raises RuntimeError elsewhere."""
+    is RssAnon + VmSwap (anonymous memory, resident or swapped); cpu_s is stat's utime + stime.
+    Raises RuntimeError elsewhere."""
     if sys.platform == "win32":
         return _win_process_table()
     if os.path.isdir(os.path.join(proc, "self")) or proc != "/proc":
@@ -810,11 +824,15 @@ def _linux_process_table(proc):
             stat = _read(os.path.join(base, "stat"), "rb").decode("utf-8", "replace")
             rest = stat[stat.rfind(")") + 2:].split()
             row = dict(dict.fromkeys(PROCESS_FIELDS), pid=int(entry), ppid=int(rest[1]),
-                       name=stat[stat.find("(") + 1:stat.rfind(")")])
+                       name=stat[stat.find("(") + 1:stat.rfind(")")], cpu_s=None)
             if btime is not None:
                 row["start"] = _iso(btime + int(rest[19]) / tick)
         except (OSError, ValueError, IndexError):
             continue   # gone between listdir and read, or not a stat line
+        try:
+            row["cpu_s"] = (int(rest[11]) + int(rest[12])) / tick   # fields 14 and 15
+        except (ValueError, IndexError):
+            pass
         try:
             words = _read(os.path.join(base, "cmdline"), "rb").split(b"\0")
             text = " ".join(w.decode("utf-8", "replace") for w in words if w)
@@ -925,7 +943,7 @@ def _win_process_table():
 
     out = []
     for pid, (ppid, name) in _win_snapshot().items():
-        row = dict(dict.fromkeys(PROCESS_FIELDS), pid=pid, ppid=ppid, name=name)
+        row = dict(dict.fromkeys(PROCESS_FIELDS), pid=pid, ppid=ppid, name=name, cpu_s=None)
         out.append(row)
         handle = k32.OpenProcess(0x1000, False, pid) if pid else None   # QUERY_LIMITED_INFORMATION
         if not handle:
@@ -946,6 +964,7 @@ def _win_process_table():
                 created = _filetime(times[0])
                 if created:
                     row["start"] = _iso((created - 116444736000000000) / 1e7)
+                row["cpu_s"] = (_filetime(times[2]) + _filetime(times[3])) / 1e7   # kernel + user
             row["cmdline"] = cmdline(handle)
         finally:
             k32.CloseHandle(handle)
@@ -1287,23 +1306,44 @@ def top_processes(table, n=SAMPLE_TOP):
             "by_commit": rank("commit")}
 
 
-def take_sample(processes=False, gpu=False, interval=SAMPLE_INTERVAL):
-    """One sample record (a dict); see the module docstring for its sections."""
+def take_sample(processes=False, gpu=False, interval=SAMPLE_INTERVAL, categories=False, home=None):
+    """One sample record (a dict); see the module docstring for its sections. categories=True adds
+    the categories block: the process table is read before and after the counters' interval, so
+    each process's CPU time is read twice; `home` is the LIPOK_HOME whose hub ledger names the
+    running jobs (lipok_home() when None). Starts no process."""
     t = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     linux = sys.platform.startswith("linux") and os.path.isdir("/proc/self")
     rec = {"schema": 1, "t": t, "os": "windows" if sys.platform == "win32" else ("linux" if linux else sys.platform),
            "interval_s": interval}
+    def read_table():   # (table, its middle on the monotonic clock, None) or (None, None, reason)
+        t0 = time.monotonic()
+        try:
+            rows = process_table()
+        except (OSError, RuntimeError, ValueError, IndexError) as e:
+            return None, None, f"{type(e).__name__}: {e}"
+        return rows, (t0 + time.monotonic()) / 2, None
+
+    before = before_at = before_err = None
+    if categories:
+        before, before_at, before_err = read_table()
     if sys.platform == "win32":
         rec.update(_win_counters(interval, gpu))
     elif linux:
         rec.update(_linux_counters(interval))
     else:
         rec.update(_other_counters(interval))
+    table = table_at = table_err = None
+    if processes or (categories and before is not None):
+        table, table_at, table_err = read_table()
     if processes:
-        try:
-            rec["processes"] = top_processes(process_table())
-        except (OSError, RuntimeError, ValueError, IndexError) as e:
-            rec["processes"] = _off(f"{type(e).__name__}: {e}")
+        rec["processes"] = top_processes(table) if table is not None else _off(table_err)
+    if categories:
+        if before is None or table is None:
+            rec["categories"] = _off(before_err or table_err)
+        else:
+            managed, notes = _managed_now(table, lipok_home() if home is None else home)
+            rec["categories"] = category_block(table, before, table_at - before_at, managed=managed,
+                                               self_pid=os.getpid(), notes=notes)
     if gpu and "gpu" not in rec:
         rec["gpu"] = _off("GPU counters are read through PDH, on Windows only")
     return rec
@@ -1346,6 +1386,18 @@ def _summary(rec):
                 lines.append(f"  {p['pid']:>7} {p['util']}% {_gb(p['dedicated'])} GB  {p['name']}")
         else:
             lines.append(f"gpu: {s.get('reason')}")
+    s = rec.get("categories")
+    if s is not None:
+        if s.get("available"):
+            lines.append(f"categories of {s['count']} processes:")
+            for c in CATEGORIES + ("lipok",):
+                g = s[c]
+                ws = g.get("private_ws", g.get("ws"))
+                cpu = f"{g['cpu']}% cpu" if "cpu" in g else "cpu ?"
+                lines.append(f"  {c:<16}{g['count']:>5}  {_gb(ws)} GB ws, {_gb(g.get('commit'))} GB commit, {cpu}")
+            lines.extend(f"  {n}" for n in s.get("notes", ()))
+        else:
+            lines.append(f"categories: {s.get('reason')}")
     return lines
 
 
@@ -1390,12 +1442,13 @@ def append_line(path, line):
 
 
 def cmd_sample(args):
-    flags = {"--processes": False, "--gpu": False, "--json": False}
+    flags = {"--processes": False, "--gpu": False, "--categories": False, "--json": False}
     for a in args:
         if a not in flags:
-            raise Usage(f"hub sample [--processes] [--gpu] [--json]: unknown argument {a}")
+            raise Usage(f"hub sample [--processes] [--gpu] [--categories] [--json]: unknown argument {a}")
         flags[a] = True
-    rec = take_sample(processes=flags["--processes"], gpu=flags["--gpu"])
+    rec = take_sample(processes=flags["--processes"], gpu=flags["--gpu"],
+                      categories=flags["--categories"])
     # ASCII escapes: a process name may hold an unpaired UTF-16 surrogate, which UTF-8 cannot carry.
     line = json.dumps(rec)
     path = lipok_home() / "hub" / "samples" / f"{rec['t'][:10]}.jsonl"
@@ -2000,6 +2053,166 @@ def managed_pids(table, view):
             if pid in rows:
                 out.update(r["pid"] for r in tree.subtree(rows[pid]))
     return out
+
+
+# --- the categories block of a sample -------------------------------------------------------------
+
+# The block's categories, in the order its keys are written. A process lands in exactly one: the
+# first rule of category_of() that matches it.
+CATEGORIES = ("claude-code", "java-gradle", "docker", "wsl", "lipok-watchers", "lipok-dashboard",
+              "lipok-hub", "hub-builds", "other")
+LIPOK_OVERHEAD = ("lipok-watchers", "lipok-dashboard", "lipok-hub")   # summed as the block's "lipok"
+LIPOK_WATCHERS = {"lipok_watch.py", "wait-pr.sh", "watch-session.sh"}
+DOCKER_PROCESS = re.compile(r"^(?:docker|dockerd|docker-proxy|docker-init|containerd|containerd-shim.*"
+                            r"|com\.docker\..+|docker desktop|vpnkit.*)$")
+WSL_PROCESS = re.compile(r"^(?:vmmem.*|wsl|wslhost|wslservice|wslrelay)$")
+CLAUDE_PACKAGE = re.compile(r"(?i)[\\/]@anthropic-ai[\\/]claude-code[\\/]")
+# The Claude desktop app is also a program named claude: its install folders, and its Electron
+# helpers' --type=... argument, keep it out of claude-code.
+CLAUDE_DESKTOP = re.compile(r"(?i)[\\/](?:WindowsApps[\\/]Claude_[^\\/]*|AnthropicClaude|Claude\.app)[\\/]")
+# Options of an interpreter that take the next word as their value (python, node, a shell).
+VALUE_OPTIONS = {"-X", "-W", "-r", "--require", "--import", "--loader", "-o", "-O"}
+SIZE_KEYS = ("ws", "private_ws", "commit")
+
+
+def _base(word):
+    return re.split(r"[\\/]", word)[-1].lower()
+
+
+def _script_words(cmdline):
+    """The words of a command line from its script on: after an interpreter (a shell, node, bun,
+    deno, python, py) its options are skipped (with the value of one in VALUE_OPTIONS); any other
+    program is its own script."""
+    words = split_cmdline(cmdline or "")
+    if not words:
+        return []
+    head = prog(words[0])
+    if head in SHELLS or head in ("py", "pythonw") or SCRIPT_HOSTS.match(head):
+        rest = words[1:]
+        while rest and rest[0].startswith("-"):
+            rest = rest[2:] if rest[0] in VALUE_OPTIONS else rest[1:]
+        return rest
+    return words
+
+
+def category_of(row, self_pid=None, managed=(), in_container=False):
+    """The category of one process_table() row. The rules, the first that matches:
+      hub-builds       the row's pid is in `managed` (managed_pids: the tree of a running hub job)
+      docker           in_container: the row runs under a container shim (containerd-shim*, conmon)
+      lipok-dashboard  its script is lipok_dashboard.py, or `lipok_hub.py dashboard`, or
+                       `lipok.py hub dashboard`
+      lipok-watchers   its script is lipok_watch.py, wait-pr.sh or watch-session.sh
+      lipok-hub        its script is lipok_hub.py or `lipok.py hub`, or its pid is `self_pid` (the
+                       process taking the sample, when no rule above took it)
+      claude-code      a program named claude that is not the Claude desktop app (CLAUDE_DESKTOP's
+                       folders, or a --type=... Electron helper: those are other), or node/bun/deno
+                       running the @anthropic-ai/claude-code package or a script named claude
+      java-gradle      java or javaw: every JVM (Gradle and Kotlin compile daemons, Gradle clients,
+                       any other JVM a build starts)
+      docker           dockerd, containerd, containerd-shim*, docker, docker-proxy, docker-init,
+                       com.docker.*, Docker Desktop, vpnkit*
+      wsl              vmmem* (the WSL 2 VM's memory, Docker Desktop's included under its WSL 2
+                       backend), wsl, wslhost, wslservice, wslrelay
+      other            anything else.
+    The script of a command line is its first word, or after an interpreter (a shell, node, bun,
+    deno, python, py) the first word that is not an option. Names compare as prog() gives them."""
+    if row["pid"] in managed:
+        return "hub-builds"
+    if in_container:
+        return "docker"
+    words = _script_words(row.get("cmdline"))
+    script, after = (_base(words[0]), [w.lower() for w in words[1:3]]) if words else ("", [])
+    if script == "lipok_dashboard.py" or (script == "lipok_hub.py" and after[:1] == ["dashboard"]) \
+            or (script == "lipok.py" and after == ["hub", "dashboard"]):
+        return "lipok-dashboard"
+    if script in LIPOK_WATCHERS:
+        return "lipok-watchers"
+    if script == "lipok_hub.py" or (script == "lipok.py" and after[:1] == ["hub"]) \
+            or (self_pid is not None and row["pid"] == self_pid):
+        return "lipok-hub"
+    name = prog(row.get("name"))
+    desktop = bool(words) and (CLAUDE_DESKTOP.search(words[0]) is not None
+                               or any(w.startswith("--type=") for w in words[1:]))
+    if (name == "claude" and not desktop) or (name in ("node", "nodejs", "bun", "deno") and words
+                            and (CLAUDE_PACKAGE.search(words[0]) or prog(words[0]) == "claude")):
+        return "claude-code"
+    if name in ("java", "javaw"):
+        return "java-gradle"
+    if DOCKER_PROCESS.match(name):
+        return "docker"
+    if WSL_PROCESS.match(name):
+        return "wsl"
+    return "other"
+
+
+def categorize(table, managed=(), self_pid=None):
+    """{pid: category} for every row of a process table (category_of's rules)."""
+    tree = Tree(table)
+    out = {}
+    for r in table:
+        boxed = any(CONTAINER_SHIMS.match(prog(a.get("name"))) for a in tree.ancestors(r))
+        out[r["pid"]] = category_of(r, self_pid, managed, boxed)
+    return out
+
+
+def category_block(table, before, elapsed, managed=(), self_pid=None, notes=(), cpu_count=None):
+    """The sample's categories block from a process table (`table`, read at the end of the
+    interval) and the same table read `elapsed` seconds earlier (`before`; None: no CPU at all).
+    Every row lands in one category; each category holds count, and ws, private_ws and commit
+    summed over its rows where the OS gave the number (a key no row had is absent). cpu is the
+    percent of the whole machine (cpu_count logical CPUs, os.cpu_count() when None) the
+    category's processes used over the interval, from the kernel + user CPU time of each process
+    present in both tables with the same pid and start; cpu_rows says how many rows it covers.
+    A category with no such row has no cpu key: never 0 for a value not measured. "lipok" sums
+    LIPOK_OVERHEAD's categories."""
+    cats = categorize(table, managed, self_pid)
+    cpu_count = cpu_count or os.cpu_count()
+    prev = {r["pid"]: r for r in before or ()}
+    used = {}
+    for r in table:
+        p = prev.get(r["pid"])
+        if p is None or r.get("start") is None or p.get("start") != r["start"]:
+            continue   # began or ended within the interval, or the pid was reused
+        if r.get("cpu_s") is None or p.get("cpu_s") is None or r["cpu_s"] < p["cpu_s"]:
+            continue
+        used[r["pid"]] = r["cpu_s"] - p["cpu_s"]
+
+    def total(rows):
+        out = {"count": len(rows)}
+        for k in SIZE_KEYS:
+            v = _sum(rows, k)
+            if v is not None:
+                out[k] = v
+        got = [used[r["pid"]] for r in rows if r["pid"] in used]
+        if got and elapsed > 0 and cpu_count:
+            out["cpu"] = round(100.0 * sum(got) / (elapsed * cpu_count), 2)
+            out["cpu_rows"] = len(got)
+        return out
+
+    groups = {c: [] for c in CATEGORIES}
+    for r in table:
+        groups[cats[r["pid"]]].append(r)
+    block = {"available": True, "count": len(table), "cpu_interval_s": round(elapsed, 3),
+             "cpu_count": cpu_count}
+    for c in CATEGORIES:
+        block[c] = total(groups[c])
+    block["lipok"] = total([r for c in LIPOK_OVERHEAD for r in groups[c]])
+    if notes:
+        block["notes"] = list(notes)
+    return block
+
+
+def _managed_now(table, home):
+    """(managed_pids of the jobs <home>'s hub ledger has running, notes). The runner is loaded
+    only when a job runs; a ledger that cannot be judged leaves hub-builds empty and says why."""
+    try:
+        now = time.time()
+        view = ledger_view(home, now)
+        if not view["running"]:
+            return set(), []
+        return managed_pids(table, ledger_view(home, now, _runner(), pid_space())), []
+    except (Broken, OSError, ValueError, TypeError, KeyError) as e:   # a corrupt record: a note
+        return set(), [f"hub-builds not read: {type(e).__name__}: {e}"]
 
 
 def status_report(table, containers, docker_reason=None, unmanaged=False, orphans=False,
