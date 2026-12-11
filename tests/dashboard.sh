@@ -935,6 +935,15 @@ elif check == "agents":   # who works on each task: Manager -> workers -> execut
     put("t50", lanes={"x": {"worker": "local_w50"}})
     write(f"{home}/hub/queue/r-50.json", {"schema": 1, "job": "r-50", "repo": "b/oard", "job_name": "t50/L1/K1/z#1",
                                          "reservation": True, "class": "build-gate", "enqueued": ts(120), "reason": "waits"})
+    # the worker records the merge in lane-state.md and leaves the report REVIEWED: ended; a block after
+    # READY keeps wait-kind merge: since not told
+    put("t51", events=[{"event": "chunk.handed_out", "chunk": "K1", "lane": "1", "ts": ts(10 * H)},
+                       {"event": "chunk.handed_out", "chunk": "K2", "lane": "2", "ts": ts(10 * H)}],
+        lanes={"1": {"worker": "local_w51"}, "2": {"worker": "local_w51b", "chunk": "K2", "chunk-status": "BLOCKED",
+                                                   "wait-since": ts(H), "wait-kind": "merge"}},
+        chunks={"K1": ({"key": "t51/L1/K1/g#1", "status": "MERGED", "attempt": "1"},
+                       {"g": report("t51/L1/K1/g#1", "REVIEWED")})})
+    alive("local_w51", "t51", "1")
     rec = m.build(home, NOW)
     tasks = {t["id"]: t for p in rec["projects"] for t in p["tasks"]}
     def nodes(t):
@@ -981,7 +990,9 @@ elif check == "agents":   # who works on each task: Manager -> workers -> execut
     # an active worker; a working one by a live lock run with no session file
     assert (w("t9")["state"], w("t9")["waiting"], w("t9")["doing"]) == (
         "working", "none", "item build, attempt 2, report WORKING, CI failed (1 failed)"), w("t9")
-    assert (w("t7")["state"], w("t34")["state"]) == ("lost", "waiting"), (w("t7"), w("t34"))
+    # a live lock run outranks a stale session, as on the lane chip (t7: Running)
+    assert (w("t7")["state"], w("t7")["why"], w("t34")["state"]) == (
+        "working", "a live lock run of the lane holds a lock", "waiting"), (w("t7"), w("t34"))
     # the executor of an open attempt: its duration from the status events (2 h ago, 0.5 h, then 1 h
     # resumed), since its start; the worker since its chunk's hand-out
     t42 = tasks["t42"]["agents"]
@@ -991,7 +1002,7 @@ elif check == "agents":   # who works on each task: Manager -> workers -> execut
     assert (ex[0]["since"], ex[0]["duration_s"], ex[0]["doing"]) == (ts(2 * H), 1.5 * H, "item 1 Item 1"), ex[0]
     assert ex[0]["why"] == "its chunk's lane-state.md says WORKING", ex[0]["why"]
     assert (ex[0]["last_activity"], ex[0]["last_activity_age"]) == (ts(2 * H), 2 * H), ex[0]
-    assert (ex[1]["since"], ex[1]["duration_s"], ex[1]["why"]) == (ts(30 * 60), 30 * 60, "no report; its plan item is working"), ex[1]
+    assert (ex[1]["since"], ex[1]["duration_s"], ex[1]["why"]) == (ts(30 * 60), 30 * 60, "no report; its plan item 2 is working"), ex[1]
     assert (w("t42")["since"], w("t42")["duration_s"], w("t42")["last_activity"]) == (ts(5 * H), 5 * H, ts(60)), w("t42")
     assert [(e["who"], e["lane"], e["state"]) for e in t42["loose"]] == [("item 3 attempt 1", "9", "working")], t42["loose"]
     mg = t42["manager"]
@@ -1021,6 +1032,9 @@ elif check == "agents":   # who works on each task: Manager -> workers -> execut
         "working", "none", "working"), w("t49", "2")
     assert not [n for n in rec["notes"] if "agents cannot be told" in n], rec["notes"]
     assert (w("t50", "x")["state"], w("t50", "x")["waiting"]) == ("no data", "none"), w("t50", "x")
+    e = w("t51")["executors"][0]
+    assert (e["state"], e["waiting"], e["why"]) == ("ended", "none", "its chunk's lane-state.md says MERGED"), e
+    assert (w("t51", "2")["waiting"], w("t51", "2")["since"], w("t51", "2")["duration_s"]) == ("blocked", None, None), w("t51", "2")
     # a Manager with no session file and no event: no data, never finished
     m44 = tasks["t44"]["agents"]["manager"]
     assert (m44["state"], m44["last_activity"], m44["doing"]) == ("no data", None, "no event in the log"), m44

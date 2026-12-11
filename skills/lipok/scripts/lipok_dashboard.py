@@ -84,8 +84,11 @@ records count as not judged.)
                         is never read as finished. A worker: paused (its state.md), idle (it holds
                         no chunk), lost or ended (its session file, lipok_state.session_state),
                         waiting (below), working (its session file says active, or a live lock
-                        run of the lane), else no data. The Manager: from its session file. An
-                        executor: from its report's STATUS, else its chunk's lane-state.md status
+                        run of the lane, which also outranks a lost or ended session, as in
+                        lane_view), else no data. The Manager: from its session file. An
+                        executor: from its chunk's lane-state.md status when that says MERGED,
+                        CLOSED or DROPPED (the worker records them there and leaves the report),
+                        else its report's STATUS, else its chunk's lane-state.md status
                         (REPORT_STATE: WORKING working; DECISION, BLOCKED, REVIEWED waiting;
                         PAUSED paused; MERGED, CLOSED, DROPPED ended), else, with neither, its
                         plan item's status (ITEM_STATE); working turns waiting while it waits; on
@@ -107,7 +110,8 @@ records count as not judged.)
               since, duration_s  when the current work began and the seconds since (None when
                         not a time): the Manager since task.json created; a worker since its wait
                         for the merge, a decision or a block began (wait-since, by lipok.py's
-                        wait-kind: merge, or decision for both), else its chunk's last
+                        wait-kind: merge, or decision for both; None while a wait of another kind
+                        is open, as a block after READY), else its chunk's last
                         chunk.handed_out; an executor since its attempt's start, its duration the
                         attempt's working seconds (durations_model: the attempt's row and its
                         resumed rows, open ones to now)
@@ -1498,7 +1502,7 @@ ITEM_WAIT = {"ready": "review", "blocked": "blocked", "decision": "decision"}
 QUEUE_KEY_RE = re.compile(r"(?:([A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+):)?(t[1-9][0-9]*)/L([0-9]+)/\S+")
 
 
-def agent(role, who, lane, state, waiting, doing, since_, duration, activity, why, **more):
+def agent_node(role, who, lane, state, waiting, doing, since_, duration, activity, why, **more):
     """One node of agents_model: activity is newest's (stamp, age)."""
     return dict({"role": role, "who": who, "lane": lane, "state": state, "waiting": waiting, "doing": doing,
                  "since": since_, "duration_s": duration, "last_activity": activity[0],
@@ -1600,7 +1604,7 @@ def agents_model(st, t, every, locks, queue, watchers, watchers_why, now):
         act = newest(st, now, [last and last["ts"], s and s["last_seen"]])
         if state == "no data" and act[0] is None:
             why += "; no event of its session in the log"
-        manager = agent("manager", t["manager"], None, state, "none",
+        manager = agent_node("manager", t["manager"], None, state, "none",
                         f"{last['event']} {last['what']}".strip() if last else "no event in the log",
                         t["created"] or None, age_of(t["created"]), act, why)
     chunks = {c["chunk"]: c for c in t["chunks"]}
@@ -1614,9 +1618,12 @@ def agents_model(st, t, every, locks, queue, watchers, watchers_why, now):
         iid = next((i for i in ids if i in durations), ids[0] if ids else None)
         n = re.search(r"#([0-9]+)$", key)
         n = int(n[1]) if n else None
-        status, from_ = ((report["status"], "its report") if report and report["status"] else
-                         (c.get("status"), "its chunk's lane-state.md") if c and c.get("key") == key
-                         and c.get("status") not in NONE else (None, None))
+        ls = c.get("status") if c and c.get("key") == key and c.get("status") not in NONE else None
+        # the worker records a merge, a close or a drop in lane-state.md and leaves the report as
+        # it was (REVIEWED): there that status wins; otherwise the report's, then lane-state.md's
+        status, from_ = ((ls, "its chunk's lane-state.md") if ls in ("MERGED", "CLOSED", "DROPPED") else
+                         (report["status"], "its report") if report and report["status"] else
+                         (ls, "its chunk's lane-state.md") if ls else (None, None))
         own = next((x for x in mine if x["kind"] == "waits" and x["key"] == key), None)
         state, why, item_wait = REPORT_STATE.get(status), f"{from_} says {status}" if status else None, None
         if status is None and iid in items and text(items[iid].get("status")) in ITEM_STATE:
@@ -1649,7 +1656,7 @@ def agents_model(st, t, every, locks, queue, watchers, watchers_why, now):
         slug = key.rsplit("/", 1)[-1].split("#")[0]
         doing = (f"item {iid}" + (f" {title}" if title else "") if iid else f"item {slug}") \
             + (f", report {report['status']}" if report and report["status"] else "")
-        return agent("executor", key, lane, state, waiting, doing, begun, took, act, why,
+        return agent_node("executor", key, lane, state, waiting, doing, begun, took, act, why,
                      item=iid, attempt=n)
 
     workers, cur_ids, cur_keys, waits = [], set(), set(), {}
@@ -1674,13 +1681,14 @@ def agents_model(st, t, every, locks, queue, watchers, watchers_why, now):
             state, why = "idle", f"chunk-status {status}: it holds no chunk"
         else:
             state, why = by_session(s, w) if w else ("no data", "no worker named in its state.md")
-            if state in ("lost", "ended"):
+            hold = any(x["kind"] == "holds" for x in locks_)
+            if state in ("lost", "ended") and not hold:   # lane_view: a live lock run is no Stale lane
                 pass
             elif wait[0] != "none":
                 state, why = "waiting", wait[1]
             elif state == "working":
                 pass
-            elif any(x["kind"] == "holds" for x in locks_):
+            elif hold:
                 state, why = "working", "a live lock run of the lane holds a lock"
             elif state == "no data":
                 why += ("; nothing on the lane records activity" if act[0] is None else
@@ -1688,9 +1696,13 @@ def agents_model(st, t, every, locks, queue, watchers, watchers_why, now):
         # since: its wait for the merge or a decision (wait-since), else its chunk's hand-out
         ws = ln.get("wait-since") if ln.get("wait-since") not in NONE else None
         kind = {"review": "merge", "decision": "decision", "blocked": "decision"}.get(wait[0])   # lipok.py's wait-kind
-        begun = ws if held and ws and kind and ln.get("wait-kind") in (kind, None) else \
-            (src["handed"].get(ln.get("chunk")) if held else None)
-        node = agent("worker", w, ln["lane"], state, wait[0] if held and ln.get("paused") != "yes" else "none",
+        if not held:
+            begun = None
+        elif kind and ws:   # a wait of another kind open (a block after READY keeps merge): not told
+            begun = ws if ln.get("wait-kind") in (kind, None) else None
+        else:
+            begun = src["handed"].get(ln.get("chunk"))
+        node = agent_node("worker", w, ln["lane"], state, wait[0] if held and ln.get("paused") != "yes" else "none",
                      chip["stage"] if chip else f"chunk {ln.get('chunk') or '-'} {status.lower()}",
                      begun, age_of(begun), act, why, executors=[])
         if held and key and ln.get("paused") != "yes":
@@ -1716,11 +1728,11 @@ def agents_model(st, t, every, locks, queue, watchers, watchers_why, now):
         lane = text(i.get("lane")) or None
         d = durations.get(iid)
         begun, took = attempt_span(d, x["attempt"])
-        node = agent("executor", x["key"] or f"item {iid}" + (f" attempt {x['attempt']}" if x["attempt"] else ""),
+        node = agent_node("executor", x["key"] or f"item {iid}" + (f" attempt {x['attempt']}" if x["attempt"] else ""),
                      lane, ITEM_STATE.get(s_, "no data"), ITEM_WAIT.get(s_, "none"),
                      f"item {iid}" + (f" {text(i.get('title'))}" if text(i.get("title")) else ""),
                      begun or x["ts"], took, newest(st, now, [x["ts"]] + [e["ts"] for e in t["item_events"].get(iid, (0, []))[1]]),
-                     f"no report; its plan item is {s_}", item=iid, attempt=x["attempt"])
+                     f"no report; its plan item {iid} is {s_}", item=iid, attempt=x["attempt"])
         lw = waits.get(lane, ("none", None))
         if node["state"] == "working" and lw[0] != "none":   # its lane's wait, as the lane's current executor
             node.update(state="waiting", waiting=lw[0], why=f"its lane waits: {lw[1]}")
