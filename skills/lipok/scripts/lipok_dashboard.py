@@ -169,7 +169,7 @@ records count as not judged.)
             Limits: a status event left out for its ts closes nothing (an attempt it would have
             ended stays open); a migrated event (an import's) counts from the import's stamp;
             attempt is a label (a re-hand-out may start again at 1), not a key of the rows
-  activity  the model's feed (rec["activity"], activity_model), not shown yet: the newest
+  activity  the model's feed (rec["activity"], activity_model), the Activity view's table: the newest
             ACTIVITY_ROWS events across the page's tasks, newest first by ts, merged from each
             task's last ACTIVITY_ROWS records, never the whole history; each {ts, project (the
             folder), task, event, type (item, pr, gate, chunk, task, session, else other), role,
@@ -206,15 +206,21 @@ value is R<12 hex of an HMAC-SHA256 under a key drawn at random when the module 
 (ANCHOR_KEY): stable within one process, never on the page, so no anchor can be checked against
 a guessed value. The page is self-contained (inline CSS; with --html no script, font or network
 request: its Content-Security-Policy forbids them; the served page adds one script, below),
-in light and dark (the system's colour scheme) and from a phone's width up.
+in a dark and a light theme (System, the default, follows the system's colour scheme) and from a
+phone's width up.
 
-The layout (page): the summary counts; filters by project and by task state (radio inputs and CSS,
-no script); "Needs you", one sentence per entry with its answer; "Running now", a card per task
-in Running or a Waiting state, then "Other open tasks" (project, title, state - with "n lanes
-stale" when a stale lane is outranked -, progress "n of m", "Now:", a chip per lane holding a
-chunk with its PR as a link); "Machine"; "Completed", one line per closed task; the sessions.
-Every card and completed line is a <details> that opens into its plan tree and who is working,
-and below them the task's technical details, folded.
+The layout (page): a sidebar with a link per view (inline icons), the theme switch and when the
+page was built; one view shown at a time, chosen by radio inputs and CSS (no script): Overview
+(the summary counts; filters by project and by task state, also radio inputs and CSS, their ids
+from the project's folder and the state's name; "Needs you", one sentence per entry with its
+answer; "Running now", a card per task in Running or a Waiting state), Projects (the filters;
+"Other open tasks": project, title, state - with "n lanes stale" when a stale lane is
+outranked -, progress "n of m", "Now:", a chip per lane holding a chunk with its PR as a link;
+"Completed", one line per closed task), Agents (the sessions), Activity (the activity feed) and
+Resources ("Machine"). A section with nothing to show is left out. Every card and completed line
+is a <details> that opens into its plan tree and who is working, and below them the task's
+technical details, folded. The page uses the whole window's width; under 760 px the sidebar is a
+bar across the top.
 
 render(home, now, repo=None, task=None, hub=None, live=False) returns the page as a string
 (build, then page); live is the served page.
@@ -236,23 +242,24 @@ same line's URL to --port-file FILE when given (atomically, as --out). The token
 403), and nothing logs a request. The Host header must be 127.0.0.1:<port> or localhost:<port>
 (else 400: a DNS-rebinding guard); only GET and HEAD are answered (else 405). `/` is the page,
 built fresh on each request, with one inline script (allowed by its hash in the
-Content-Security-Policy, the only script it allows) that opens `/events` and reloads the page on
-`changed`, keeping the open cards, the filters and the scroll position across the reload
-(sessionStorage). `/events` is a server-sent event stream: while one is open, one watcher (Watcher)
+Content-Security-Policy, the only script it allows) that opens `/events` and, on `changed`,
+fetches `/` again and swaps the page's content in place - never a reload, which blinks (LIVE_JS) -
+keeping the view, the theme, the filters, the open <details> that have an id (the cards) and the
+scroll position. `/events` is a server-sent event stream: while one is open, one watcher (Watcher)
 compares the sizes and modification times of the files the page reads about every POLL_SEC - every
 poll for the tasks with recent changes or an open session, once a minute for the rest - and each
 stream sends `changed` when they differ, and a keep-alive comment every KEEPALIVE_SEC. The page is
 rebuilt from a cache (Cache) that reads a file again only when it changed, and of a task log only
 the bytes appended since the last read; it walks and replays only the records appended since
-(LogAgg, and lipok_state's _State, the replay's own step, kept per log and task). The page reloads on file changes, and once when an alert of the "Needs
+(LogAgg, and lipok_state's _State, the replay's own step, kept per log and task). The page updates on file changes, and once when an alert of the "Needs
 you" panel comes due or folds with no file changing (a session turning lost, a lane turning
 stalled, a task with entries turning quiet for longer than NEEDS_STALE_H: the
-page's build gives that time, "wake"); other ages on it ("seen ... ago") move on the next reload. Responses carry
+page's build gives that time, "wake"); other ages on it ("seen ... ago") move on the next update. Responses carry
 Cache-Control: no-store and Referrer-Policy: no-referrer. The port file is created owner-only
 (0600 on POSIX) and removed on stop. Agents never talk to the server, and tasks run the same with
 it running, stopped or killed. --idle-sec N (for tests) is the idle limit in seconds instead of
 --idle-min, and --max-sec N the lifetime in seconds instead of --max-hours. The watcher also
-looks at the names in <LIPOK_HOME>/watchers/ (a watcher started or gone reloads the page; a
+looks at the names in <LIPOK_HOME>/watchers/ (a watcher started or gone updates the page; a
 record's own periodic rewrite does not).
 
 Exit codes (Lipok's): 0 done, 1 the page could not be written (--serve: cannot listen, or the port
@@ -2873,65 +2880,144 @@ def done_html(t, name, cls):
             f'<span class="muted">{esc(tail)}</span></summary>' + card_body(t) + "</details>")
 
 
-def filters(rec, names, index):
+def state_key(state):
+    """A task state as an id part: lower case, each run of other characters one '-' ("Waiting
+    for CI" -> waiting-for-ci). STATES are the code's own words, so the key is stable across
+    releases however the list grows."""
+    return re.sub(r"[^a-z0-9]+", "-", state.lower()).strip("-")
+
+
+def project_key(p):
+    """A project as an id part: its folder through anchor (characters [A-Za-z0-9_.] only, a part
+    that looks like a secret keyed), so the same project keeps its id whatever else the page
+    shows."""
+    return anchor(p["folder"])
+
+
+def task_classes(p, t):
+    """The filter classes of a task's elements (its card or completed line, its "Needs you"
+    rows): p-<project_key> and s-<state_key>."""
+    st_ = t["state"] if t["state"] in STATES else "Unknown"
+    return f"p-{project_key(p)} s-{state_key(st_)}"
+
+
+def sel(x):
+    """An id or class made by anchor or state_key, written into a CSS selector: its dots escaped
+    (the only character of those that a selector reads as syntax)."""
+    return x.replace(".", "\\.")
+
+
+def filters(rec, names):
     """The filters by project and by task state: radio inputs ahead of the page (no script: the
     page's CSS hides every .t element without the chosen class: only a card, a completed line and
-    a "Needs you" row carry the class t), their labels in a bar. Classes
-    and ids are indexes (p<i> the project of index[i], its place by folder name; s<j> the j-th
-    of STATES): no file value reaches the CSS. Returns (inputs, bar, css)."""
-    counts = [len(p["tasks"]) for p in rec["projects"]]
+    a "Needs you" row carry the class t), their labels in a bar (shown on Overview and Projects;
+    the first bar has the id). Ids and classes come from names, never from places: fp-<project_key>
+    and fs-<state_key>, the "All" ones fp and fs, so a filter the served page keeps across an
+    update names the same project or state after projects come and go or STATES grows. Only
+    anchor's and state_key's characters reach the CSS. Returns (inputs, bars, css): bars the
+    two bars' HTML."""
     states = {}
     for p in rec["projects"]:
         for t in p["tasks"]:
             states[t["state"]] = states.get(t["state"], 0) + 1
-    present = [(j, s) for j, s in enumerate(STATES) if s in states]
-    inputs = ['<input class="f" type="radio" name="fp" id="fp" checked="">']
-    inputs += [f'<input class="f" type="radio" name="fp" id="fp{i}">' for i in index]
-    inputs += ['<input class="f" type="radio" name="fs" id="fs" checked="">']
-    inputs += [f'<input class="f" type="radio" name="fs" id="fs{j}">' for j, _ in present]
-    bar = ['<div class="filters" id="filters"><span class="fl">Project</span><label for="fp">All</label>']
-    bar += [f'<label for="fp{index[k]}">{esc(n)} <span class="c">{esc(counts[k])}</span></label>' for k, n in enumerate(names)]
+    present = [s for s in STATES if s in states]
+    pids = [project_key(p) for p in rec["projects"]]
+    ids = ["fp"] + [f"fp-{k}" for k in pids] + ["fs"] + [f"fs-{state_key(s)}" for s in present]
+    inputs = [f'<input class="f" type="radio" name="{x[:2]}" id="{esc(x)}"'
+              + (' checked=""' if x in ("fp", "fs") else "") + ">" for x in ids]
+    bar = ['<span class="fl">Project</span><label for="fp">All</label>']
+    bar += [f'<label for="fp-{esc(k)}">{esc(n)} <span class="c">{esc(len(p["tasks"]))}</span></label>'
+            for k, n, p in zip(pids, names, rec["projects"])]
     bar += ['<span class="fl">State</span><label for="fs">All</label>']
-    bar += [f'<label for="fs{j}">{esc(s)} <span class="c">{esc(states[s])}</span></label>' for j, s in present]
-    bar.append("</div>")
-    ids = ["fp"] + [f"fp{i}" for i in index] + ["fs"] + [f"fs{j}" for j, _ in present]
-    css = [f"#fp{i}:checked~.wrap .t:not(.p{i}){{display:none}}" for i in index]
-    css += [f"#fs{j}:checked~.wrap .t:not(.s{j}){{display:none}}" for j, _ in present]
-    css += [",".join(f"#{x}:checked~.wrap label[for={x}]" for x in ids)
+    bar += [f'<label for="fs-{esc(state_key(s))}">{esc(s)} <span class="c">{esc(states[s])}</span></label>'
+            for s in present]
+    bars = ('<div class="filters" id="filters">' + "".join(bar) + "</div>",
+            '<div class="filters">' + "".join(bar) + "</div>")
+    css = [f"#fp-{sel(k)}:checked~.app .t:not(.p-{sel(k)}){{display:none}}" for k in pids]
+    css += [f"#fs-{state_key(s)}:checked~.app .t:not(.s-{state_key(s)}){{display:none}}" for s in present]
+    css += [",".join(f'#{sel(x)}:checked~.app label[for="{x}"]' for x in ids)
             + "{background:var(--ink);color:var(--bg);border-color:var(--ink)}",
-            ",".join(f"#{x}:focus-visible~.wrap label[for={x}]" for x in ids)
+            ",".join(f'#{sel(x)}:focus-visible~.app label[for="{x}"]' for x in ids)
             + "{outline:2px solid var(--accent);outline-offset:1px}"]
-    return "".join(inputs), "".join(bar), "\n".join(css)
+    return "".join(inputs), bars, "\n".join(css)
 
 
 CSS = """
-:root{--bg:#f6f5f2;--panel:#ffffff;--ink:#1d1d1b;--muted:#6b6a65;--line:#e4e2dc;
---run:#2f7d4f;--run-bg:#e6f2ea;--warn:#a15c00;--warn-bg:#fbf0de;--stop:#b3261e;--stop-bg:#fbe7e5;
---idle:#5a5f73;--idle-bg:#ebecf1;--bar:#e9e7e1;--accent:#2f7d4f;--link:#1f5fbf;--head:#f1efea;--hl:#fff4c2}
-@media (prefers-color-scheme: dark){:root{--bg:#151513;--panel:#1f1f1c;--ink:#ecebe6;--muted:#9a998f;
---line:#2f2e2a;--run:#7cc79a;--run-bg:#1c2e22;--warn:#e5ad5c;--warn-bg:#33281a;--stop:#ef8a82;
---stop-bg:#3a1f1c;--idle:#a9adbf;--idle-bg:#25262d;--bar:#2c2b27;--accent:#7cc79a;--link:#8ab4f8;
---head:#262622;--hl:#3a3216}}
+.app{--bg:#0a0a0b;--panel:#111114;--side:#0c0c0e;--ink:#ededef;--muted:#8f8f99;--line:#232329;
+--run:#3fb950;--run-bg:#0f2a17;--warn:#e3b341;--warn-bg:#3b2a0d;--stop:#f85149;--stop-bg:#3d1716;
+--idle:#a1a1aa;--idle-bg:#1c1c21;--bar:#232329;--accent:#5b8def;--hot:#d29922;--link:#7aa7ff;
+--head:#16161a;--hl:#2a2410;--hover:#17171b;--sel:#1f1f25;color-scheme:dark}
+@media (prefers-color-scheme: light){.app{--bg:#f7f7f8;--panel:#ffffff;--side:#fbfbfc;--ink:#18181b;
+--muted:#6b6b75;--line:#e4e4e7;--run:#1a7f37;--run-bg:#dcf5e3;--warn:#9a6700;--warn-bg:#fff1cc;
+--stop:#cf222e;--stop-bg:#ffebe9;--idle:#57606a;--idle-bg:#eceef1;--bar:#e4e4e7;--accent:#3b6fd8;
+--hot:#bf8700;--link:#1f5fbf;--head:#f4f4f5;--hl:#fff4c2;--hover:#f0f0f2;--sel:#e9e9ee;color-scheme:light}}
+#th-dark:checked~.app{--bg:#0a0a0b;--panel:#111114;--side:#0c0c0e;--ink:#ededef;--muted:#8f8f99;
+--line:#232329;--run:#3fb950;--run-bg:#0f2a17;--warn:#e3b341;--warn-bg:#3b2a0d;--stop:#f85149;
+--stop-bg:#3d1716;--idle:#a1a1aa;--idle-bg:#1c1c21;--bar:#232329;--accent:#5b8def;--hot:#d29922;
+--link:#7aa7ff;--head:#16161a;--hl:#2a2410;--hover:#17171b;--sel:#1f1f25;color-scheme:dark}
+#th-light:checked~.app{--bg:#f7f7f8;--panel:#ffffff;--side:#fbfbfc;--ink:#18181b;--muted:#6b6b75;
+--line:#e4e4e7;--run:#1a7f37;--run-bg:#dcf5e3;--warn:#9a6700;--warn-bg:#fff1cc;--stop:#cf222e;
+--stop-bg:#ffebe9;--idle:#57606a;--idle-bg:#eceef1;--bar:#e4e4e7;--accent:#3b6fd8;--hot:#bf8700;
+--link:#1f5fbf;--head:#f4f4f5;--hl:#fff4c2;--hover:#f0f0f2;--sel:#e9e9ee;color-scheme:light}
 *{box-sizing:border-box}
-body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 system-ui,-apple-system,"Segoe UI",
-Roboto,sans-serif}
-a{color:var(--link)}
-.wrap{max-width:1100px;margin:0 auto;padding:20px 16px 48px}
-header{display:flex;align-items:baseline;justify-content:space-between;gap:12px;flex-wrap:wrap}
-h1{font-size:20px;margin:0}
-.upd{color:var(--muted);font-size:13px}.upd b{color:var(--run);font-weight:600}
-.summary{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:10px;margin:16px 0 14px}
-.stat{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px}
-.stat .n{font-size:26px;font-weight:650;line-height:1.1}.stat .l{color:var(--muted);font-size:13px}
-.stat.alert{border-color:var(--warn);background:var(--warn-bg)}.stat.alert .n{color:var(--warn)}
+body{margin:0;background:#0a0a0b;font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,
+"Helvetica Neue",Arial,sans-serif}
+@media (prefers-color-scheme: light){body{background:#f7f7f8}}
+body:has(#th-dark:checked){background:#0a0a0b}body:has(#th-light:checked){background:#f7f7f8}
+.app{display:flex;min-height:100vh;background:var(--bg);color:var(--ink)}
+a{color:var(--link);text-decoration:none}a:hover{text-decoration:underline}
+.side{flex:0 0 220px;position:sticky;top:0;height:100vh;overflow-y:auto;display:flex;
+flex-direction:column;gap:2px;padding:14px 10px;background:var(--side);border-right:1px solid var(--line)}
+.brand{display:flex;align-items:center;gap:9px;padding:4px 10px 16px;font-weight:600;font-size:15px}
+.logo{width:24px;height:24px;border-radius:6px;background:var(--ink);color:var(--bg);display:flex;
+align-items:center;justify-content:center;font-weight:700;font-size:13px;flex:none}
+.live{margin-left:auto;font-size:12px;font-weight:500;color:var(--run);display:flex;align-items:center;gap:6px}
+.live i{width:7px;height:7px;border-radius:50%;background:var(--run)}.live.off{color:var(--muted)}
+.live.off i{background:var(--muted)}
+.nav{display:flex;align-items:center;gap:10px;padding:7px 10px;border-radius:6px;color:var(--muted);
+cursor:pointer;font-size:14px;white-space:nowrap}
+.nav:hover{background:var(--hover);color:var(--ink)}
+.nav svg{width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-width:1.7;
+stroke-linecap:round;stroke-linejoin:round}
+.badge{margin-left:auto;font-size:11px;font-weight:600;padding:1px 7px;border-radius:99px;
+background:var(--warn-bg);color:var(--warn)}
+.foot{margin-top:auto;padding:14px 10px 2px;font-size:12px;color:var(--muted);line-height:1.5}
+.theme{display:flex;gap:2px;margin-bottom:10px;border:1px solid var(--line);border-radius:7px;padding:2px}
+.theme label{flex:1;text-align:center;padding:2px 6px;border-radius:5px;cursor:pointer}
+.theme label:hover{color:var(--ink)}
+#v-overview:checked~.app label[for=v-overview],#v-projects:checked~.app label[for=v-projects],
+#v-agents:checked~.app label[for=v-agents],#v-activity:checked~.app label[for=v-activity],
+#v-resources:checked~.app label[for=v-resources]{background:var(--sel);color:var(--ink);font-weight:600}
+#th-system:checked~.app label[for=th-system],#th-dark:checked~.app label[for=th-dark],
+#th-light:checked~.app label[for=th-light]{background:var(--sel);color:var(--ink);font-weight:600}
+#v-overview:focus-visible~.app label[for=v-overview],#v-projects:focus-visible~.app label[for=v-projects],
+#v-agents:focus-visible~.app label[for=v-agents],#v-activity:focus-visible~.app label[for=v-activity],
+#v-resources:focus-visible~.app label[for=v-resources],#th-system:focus-visible~.app label[for=th-system],
+#th-dark:focus-visible~.app label[for=th-dark],#th-light:focus-visible~.app label[for=th-light]
+{outline:2px solid var(--accent);outline-offset:1px}
+.main{flex:1;min-width:0;padding:22px 28px 48px}
+.view{display:none}
+#v-overview:checked~.app #view-overview,#v-projects:checked~.app #view-projects,
+#v-agents:checked~.app #view-agents,#v-activity:checked~.app #view-activity,
+#v-resources:checked~.app #view-resources{display:block}
+.vh{margin-bottom:18px}.vh h1{margin:0;font-size:22px;font-weight:600;letter-spacing:-.01em}
+.vh .sub{font-size:13px;color:var(--muted);margin-top:3px}
+.summary{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:1px;margin:0 0 16px;
+background:var(--line);border:1px solid var(--line);border-radius:10px;overflow:hidden}
+.stat{background:var(--panel);padding:13px 16px}
+.stat .n{font-size:26px;font-weight:600;line-height:1.15;font-variant-numeric:tabular-nums}
+.stat .l{color:var(--muted);font-size:12px}
+.stat.alert .n{color:var(--warn)}
 input.f{position:absolute;opacity:0;pointer-events:none}
-.filters{display:flex;flex-wrap:wrap;gap:6px;align-items:center;font-size:13px}
+.filters{display:flex;flex-wrap:wrap;gap:6px;align-items:center;font-size:13px;margin:0 0 4px}
 .filters .fl{color:var(--muted);margin:0 2px 0 8px}.filters .fl:first-child{margin-left:0}
 .filters label{border:1px solid var(--line);background:var(--panel);border-radius:99px;padding:2px 10px;
 cursor:pointer;white-space:nowrap}
 .filters .c{opacity:.7}
-h2{font-size:14px;color:var(--muted);font-weight:600;margin:26px 0 10px;letter-spacing:.01em}
+h2{font-size:14px;font-weight:600;margin:26px 0 10px;letter-spacing:.01em}
+.view>h2:first-of-type{margin-top:18px}
 h3{font-size:13px;color:var(--muted);margin:0 0 8px;font-weight:600}
+h3#watchers{margin-top:16px}
 h4{font-size:13px;margin:14px 0 6px}
 .needs{background:var(--panel);border:1px solid var(--line);border-radius:10px;overflow:hidden}
 .need{display:flex;gap:12px;align-items:flex-start;padding:12px 14px;border-top:1px solid var(--line)}
@@ -3012,34 +3098,76 @@ ul.notes{color:var(--muted);margin:4px 0;padding-left:20px;font-size:13px}
 details.item{margin:2px 0}details.item details.item{margin-left:18px}
 details.item>summary,details.group>summary{cursor:pointer;padding:2px 0}
 details.item>table,details.item>p,details.item>.scroll{margin-left:18px}
-@media (max-width:760px){.summary{grid-template-columns:repeat(2,minmax(0,1fr))}
+@media (max-width:760px){.app{flex-direction:column}
+.side{position:sticky;top:0;z-index:2;height:auto;flex:none;flex-direction:row;align-items:center;
+overflow-x:auto;gap:2px;padding:6px 8px;border-right:0;border-bottom:1px solid var(--line)}
+.brand{padding:0 8px 0 2px}.brand b{display:none}
+.nav{padding:6px 9px}.badge{margin-left:2px}
+.foot{margin:0 0 0 auto;padding:0 2px 0 8px}.foot .upd{display:none}.theme{margin:0}
+.main{padding:16px 14px 40px}
+.summary{grid-template-columns:repeat(2,minmax(0,1fr))}.stat:last-child{grid-column:1/-1}
 .body{grid-template-columns:1fr}.need{display:grid;grid-template-columns:auto minmax(0,1fr)}
 .need .act{grid-column:2}.cards{grid-template-columns:minmax(0,1fr)}}
 """
 
 
-# The served page's one script. It keeps what the reader opened, chose and scrolled to across
-# the reloads: before the page goes (pagehide) it keeps the open state of every <details> with an
-# id, the filters chosen and the scroll position in sessionStorage, and puts them back when the
-# page loads; with nothing kept, it opens the <details> around the address's #target. It opens the
+# The served page's one script. It never reloads the page (DR-002: a reload blinks). When the
+# server says a watched file changed, it fetches the page's own address again (the same URL with
+# its token: connect-src 'self'), parses it (DOMParser, which runs nothing) and swaps the page's
+# #page element (the radios and the whole app) and the filters' <style id="fcss"> for the new
+# ones in one task, then puts back what the reader had: the open state of every <details> with
+# an id, every checked radio of class f (view, theme, filters; by id, which names a view, a
+# theme, a project or a state, never a place) and the scroll position. A change that comes while
+# a fetch runs makes one more fetch after it; a failed fetch leaves the page as it is. The theme
+# chosen is kept in localStorage (lipok-theme) for later visits to the same server (each --serve
+# run listens on a new port, a new origin, which starts again at System); without one the page
+# follows the system's. The same state goes to sessionStorage on pagehide and comes back when
+# the page loads (a reload by hand, or going back to it); with nothing kept, it opens the view
+# and the <details> around the address's #target, as it does on every hashchange and on every
+# click on an in-page link (the same link twice changes no hash). Also kept across a swap: the
+# focused element when it has an id (the radios) and the sidebar's sideways scroll (the phone's
+# bar). Not kept: a <details> without an id (plan rows fold, session groups open again), the focus
+# on an element without an id, a table's sideways scroll - as across the old reload. It opens the
 # event stream at the page's own address (the token taken from it, so the script's text, and its
 # hash in the policy, never change) with the watcher's generation the page was built at (the
-# <html> element's data-g), and reloads the page when the server says a watched file changed.
-LIVE_JS = ('(function(){var d=document,k="lipok-dashboard",s=null;'
+# <html> element's data-g); the stream is never reopened, so a reconnect sends that first
+# generation and the server answers with one `changed`: one more swap, nothing lost.
+LIVE_JS = ('(function(){var d=document,k="lipok-dashboard",tk="lipok-theme",s=null,busy=0,again=0;'
            'try{s=JSON.parse(sessionStorage.getItem(k))}catch(e){}'
            'if("scrollRestoration" in history)history.scrollRestoration="manual";'
+           'function theme(){var v=null,e;try{v=localStorage.getItem(tk)}catch(x){}'
+           'e=v?d.getElementById(v):null;if(e&&e.name=="theme")e.checked=true}'
+           'function show(e){var v=e&&e.closest?e.closest(".view"):null,r=v?d.getElementById("v-"+v.id.slice(5)):null;'
+           'if(r&&r.type=="radio")r.checked=true}'
            'function reveal(){var e=null,t;try{e=location.hash?d.getElementById(decodeURIComponent(location.hash.slice(1))):null}catch(x){}t=e;'
-           'for(;e;e=e.parentElement)if(e.tagName=="DETAILS")e.open=true;if(t)t.scrollIntoView()}'
-           'if(s){(s.o||[]).forEach(function(x){var e=d.getElementById(x[0]);if(e&&e.tagName=="DETAILS")e.open=!!x[1]});'
-           '(s.c||[]).forEach(function(x){var e=d.getElementById(x);if(e&&e.type=="radio")e.checked=true});'
-           'scrollTo(0,+s.y||0)}else reveal();'
-           'addEventListener("hashchange",reveal);'
-           'addEventListener("pagehide",function(){var o=[],c=[];'
+           'show(t);for(;e;e=e.parentElement)if(e.tagName=="DETAILS")e.open=true;if(t)t.scrollIntoView()}'
+           'function keep(){var o=[],c=[];'
            'd.querySelectorAll("details[id]").forEach(function(e){o.push([e.id,e.open])});'
            'd.querySelectorAll("input.f:checked").forEach(function(e){c.push(e.id)});'
-           'try{sessionStorage.setItem(k,JSON.stringify({o:o,c:c,y:scrollY}))}catch(e){}});'
+           'var a=d.activeElement,b=d.querySelector(".side");'
+           'return{o:o,c:c,y:scrollY,f:a&&a.id||"",x:b?b.scrollLeft:0}}'
+           'function put(s){(s.o||[]).forEach(function(x){var e=d.getElementById(x[0]);if(e&&e.tagName=="DETAILS")e.open=!!x[1]});'
+           '(s.c||[]).forEach(function(x){var e=d.getElementById(x);if(e&&e.type=="radio")e.checked=true});'
+           'theme();scrollTo(0,+s.y||0);var b=d.querySelector(".side"),e=s.f?d.getElementById(s.f):null;'
+           'if(b)b.scrollLeft=+s.x||0;if(e&&e.focus)e.focus({preventScroll:true})}'
+           'if(s)put(s);else{theme();reveal()}'
+           'addEventListener("hashchange",reveal);'
+           'd.addEventListener("click",function(e){var a=e.target&&e.target.closest?e.target.closest("a"):null;'
+           'if(a&&(a.getAttribute("href")||"").charAt(0)=="#")setTimeout(reveal,0)});'
+           'd.addEventListener("change",function(e){var x=e.target;'
+           'if(x&&x.name=="theme")try{localStorage.setItem(tk,x.id)}catch(z){}});'
+           'addEventListener("pagehide",function(){try{sessionStorage.setItem(k,JSON.stringify(keep()))}catch(e){}});'
+           'function done(){busy=0;if(again){again=0;swap()}}'
+           'function swap(){if(busy){again=1;return}busy=1;'
+           'fetch(location.href,{cache:"no-store",credentials:"same-origin"})'
+           '.then(function(r){if(!r.ok)throw r.status;return r.text()})'
+           '.then(function(h){var n=new DOMParser().parseFromString(h,"text/html"),'
+           'p=n.getElementById("page"),f=n.getElementById("fcss"),o=d.getElementById("page"),c=d.getElementById("fcss"),s;'
+           'if(!p||!o)return;s=keep();o.replaceWith(d.adoptNode(p));if(f&&c)c.textContent=f.textContent;'
+           'put(s)})'
+           '.then(done,done)}'
            'new EventSource("events"+location.search+"&g="+document.documentElement.dataset.g)'
-           '.addEventListener("changed",function(){location.reload()})})();')
+           '.addEventListener("changed",swap)})();')
 LIVE_HASH = base64.b64encode(hashlib.sha256(LIVE_JS.encode("ascii")).digest()).decode("ascii")
 
 
@@ -3053,26 +3181,64 @@ def csp(live=False):
             " connect-src 'self'; base-uri 'none'; form-action 'none'")
 
 
+# The sidebar's views, in its order: (key, label, icon). An icon is inline SVG markup (no file, no
+# font): strokes in the text's colour, drawn by the page's CSS (.nav svg). Attribute names in lower
+# case only: the HTML parser gives an <svg>'s viewbox its SVG name itself.
+VIEWS = (
+    ("overview", "Overview", '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7"'
+     ' height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14"'
+     ' width="7" height="7" rx="1.5"/>'),
+    ("projects", "Projects", '<path d="M3 7a2 2 0 0 1 2-2h4l2 2h8a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1'
+     '-2-2z"/>'),
+    ("agents", "Agents", '<circle cx="9" cy="8" r="3.5"/><path d="M2.5 20a6.5 6.5 0 0 1 13 0"/><path'
+     ' d="M16 4.5a3.5 3.5 0 0 1 0 7"/><path d="M18 14.5a6.5 6.5 0 0 1 3.5 5.5"/>'),
+    ("activity", "Activity", '<path d="M3 12h4l3-8 4 16 3-8h4"/>'),
+    ("resources", "Resources", '<rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9'
+     ' 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/>'),
+)
+# The themes, in the switch's order: system (the default: the system's colour scheme), dark, light.
+THEMES = (("system", "System"), ("dark", "Dark"), ("light", "Light"))
+
+
+def icon(paths):
+    return f'<svg viewbox="0 0 24 24" aria-hidden="true">{paths}</svg>'
+
+
+def activity_html(rec):
+    """The Activity view's feed: rec["activity"] (activity_model) as it is, newest first - when,
+    project, task (a link to its card), event, agent and what."""
+    rows = rec["activity"]
+    out = ['<h2 id="activity">Events</h2>']
+    if not rows:
+        return out + [nodata("no event in the tasks on the page")]
+    return out + [table(["when", "project", "task", "event", "agent", "what"],
+                        [(r["ts"] or "-", r["project"], ("<a>", r["task"], r["href"]), r["event"] or "?",
+                          r["agent"] or "-", r["what"]) for r in rows])]
+
+
 def page(rec, live=False, gen=0):
-    """The HTML page of a build() record, in the approved layout: the summary bar, the filters,
-    "Needs you", "Running now" (the cards of the tasks in RUNNING_NOW), the other open tasks'
-    cards, "Machine", "Completed" (one line per closed task), then the sessions. Every card and
-    line opens into its plan tree, who is working and its technical details. `live` (the served
-    page) adds the script that keeps the open cards, the filters and the scroll position across
-    the reloads it makes when a watched file changes, its policy, and `gen` (the watcher's
-    generation it was built at) as the <html> element's data-g."""
+    """The HTML page of a build() record, in the approved layout: a sidebar (Lipok, live or
+    static, a link per view with its icon - Overview with the need-you count -, the theme switch
+    and when the page was built) beside the views, one shown at a time (VIEWS; radio inputs and
+    CSS, no script): Overview (the summary counts, the filters, the notes, "Needs you", "Running
+    now": the cards of the tasks in RUNNING_NOW), Projects (the filters, "Other open tasks": the
+    other open tasks' cards, "Completed": one line per closed task), Agents (the sessions),
+    Activity (the activity feed), Resources ("Machine"). A section with nothing to show is left
+    out ("Needs you" says "nothing needs you": that is its answer); a view with nothing says so
+    in one line. Every card and line opens into its plan tree, who is working and its technical
+    details. The theme (THEMES: system, the default, dark or light) is a radio too. Width: the
+    whole window, small margins; under 760 px the sidebar is a bar across the top. Everything
+    but the head is inside #page, and the filters' CSS is in <style id="fcss">: what the served
+    page's script swaps on an update. `live` (the served page) adds that script (LIVE_JS), its
+    policy, and `gen` (the watcher's generation it was built at) as the <html> element's data-g."""
     filt = ", ".join(x for x in (rec["repo"] and f"repo {rec['repo']}",
                                  rec["task"] and f"task {rec['task']}") if x)
     ntasks = sum(len(p["tasks"]) for p in rec["projects"])
     names = [project_name(p) for p in rec["projects"]]
-    # a project's filter index is its place by folder name, not on the page (projects with an
-    # active session come first there): a filter the served page keeps across a reload names the
-    # same project after a session starts or ends
-    fix = {f: k for k, f in enumerate(sorted(p["folder"] for p in rec["projects"]))}
     places, cards, other, done = {}, [], [], []
     for i, p in enumerate(rec["projects"]):
         for t in p["tasks"]:
-            cls = f"p{fix[p['folder']]} s{STATES.index(t['state']) if t['state'] in STATES else STATES.index('Unknown')}"
+            cls = task_classes(p, t)
             places[t["anchor"]] = (names[i], t, cls)
             for x in t["sessions"]:   # a lost session's entry links to the session, in its task
                 places.setdefault(x["anchor"], (names[i], t, cls))
@@ -3085,52 +3251,87 @@ def page(rec, live=False, gen=0):
                 (done if t["state"] == "Completed" else other).append(
                     f'<div class="card t {cls}" id="{esc(t["anchor"])}"><b>{esc(names[i])} {esc(t["id"])}</b>'
                     + nodata(f"cannot be shown: {type(e).__name__}: {e}") + "</div>")
-    inputs, bar, fcss = filters(rec, names, [fix[p["folder"]] for p in rec["projects"]])
+    inputs, bars, fcss = filters(rec, names)
     sm = rec["summary"]
-    out = ['<header><h1>Lipok</h1><div class="upd">'
-           + ("<b>● live</b> · updated " if live else "static page · built ")
-           + f'{esc(rec["t"][11:16])} UTC · {esc(len(rec["projects"]))} projects · {esc(ntasks)} tasks'
-           + (f" · {esc(filt)}" if filt else "") + "</div></header>",
-           '<div class="summary" id="summary">' + "".join(
-               f'<div class="stat{" alert" if k == "need_you" and sm[k] else ""}"><div class="n">{esc(sm[k])}</div>'
-               f'<div class="l">{esc(label)}</div></div>' for k, label in (
-                   ("tasks_running", "tasks running"), ("agents_working", "agents working"),
-                   ("prs_in_progress", "PRs in progress"), ("ready_to_merge", "ready to merge"),
-                   ("need_you", "need you"))) + "</div>", bar]
+    nopen = sum(t["state"] != "Completed" for p in rec["projects"] for t in p["tasks"])
+
+    def head(title, sub):
+        return f'<div class="vh"><h1>{esc(title)}</h1><div class="sub">{esc(sub)}</div></div>'
+    count = f'{len(rec["projects"])} projects · {ntasks} tasks' + (f" · {filt}" if filt else "")
+    ov = [head("Overview", f"{count} · {nopen} open"),
+          '<div class="summary" id="summary">' + "".join(
+              f'<div class="stat{" alert" if k == "need_you" and sm[k] else ""}"><div class="n">{esc(sm[k])}</div>'
+              f'<div class="l">{esc(label)}</div></div>' for k, label in (
+                  ("tasks_running", "tasks running"), ("agents_working", "agents working"),
+                  ("prs_in_progress", "PRs in progress"), ("ready_to_merge", "ready to merge"),
+                  ("need_you", "need you"))) + "</div>"]
+    if rec["projects"]:
+        ov.append(bars[0])
     if rec["notes"]:
-        out.append('<ul class="notes">' + "".join(f"<li>{esc(n)}</li>" for n in rec["notes"][:ROWS])
-                   + "</ul>" + more(min(len(rec["notes"]), ROWS), len(rec["notes"]), "notes"))
+        ov.append('<ul class="notes">' + "".join(f"<li>{esc(n)}</li>" for n in rec["notes"][:ROWS])
+                  + "</ul>" + more(min(len(rec["notes"]), ROWS), len(rec["notes"]), "notes"))
     try:
-        out += needs_html(rec, places)
+        ov += needs_html(rec, places)
     except Exception as e:   # a file of a shape no check foresaw: this panel only
-        out.append('<h2 id="needs">Needs you</h2>' + nodata(f"cannot be shown: {type(e).__name__}: {e}"))
-    out.append('<h2 id="running">Running now</h2>')
-    out.append('<div class="cards">' + "".join(cards) + "</div>" if cards else nodata("no task running"))
+        ov.append('<h2 id="needs">Needs you</h2>' + nodata(f"cannot be shown: {type(e).__name__}: {e}"))
+    if cards:
+        ov.append('<h2 id="running">Running now</h2><div class="cards">' + "".join(cards) + "</div>")
+    pr = [head("Projects", count)]
+    if rec["projects"]:
+        pr.append(bars[1])
     if other:
-        out.append('<h2 id="open">Other open tasks</h2><div class="cards">' + "".join(other) + "</div>")
+        pr.append('<h2 id="open">Other open tasks</h2><div class="cards">' + "".join(other) + "</div>")
+    if done:
+        pr.append('<h2 id="completed">Completed</h2><div class="done-list">' + "".join(done) + "</div>")
     if not rec["projects"]:
-        out.append(nodata("no project with a task"))
+        pr.append(nodata("no project with a task"))
+    elif not other and not done:
+        pr.append(nodata("no other task: the running ones are on Overview"))
+    ag = [head("Agents", f'{len(rec["sessions"])} sessions · stale after {rec["stale_min"]} minutes')]
     try:
-        out += machine_html(rec["machine"])
+        ag += sessions_html(rec)
     except Exception as e:   # a file of a shape no check foresaw: this panel only
-        out.append('<h2 id="machine">Machine</h2>' + nodata(f"cannot be shown: {type(e).__name__}: {e}"))
-    out.append('<h2 id="completed">Completed</h2>')
-    out.append('<div class="done-list">' + "".join(done) + "</div>" if done else nodata("no completed task"))
+        ag.append('<h2 id="sessions">Sessions</h2>' + nodata(f"cannot be shown: {type(e).__name__}: {e}"))
+    ac = [head("Activity", "newest first, across the tasks on the page")]
     try:
-        out += sessions_html(rec)
+        ac += activity_html(rec)
     except Exception as e:   # a file of a shape no check foresaw: this panel only
-        out.append('<h2 id="sessions">Sessions</h2>' + nodata(f"cannot be shown: {type(e).__name__}: {e}"))
-    out.append(f'<div class="note">built {esc(rec["t"])} from {esc(rec["home"])}.'
-               + (" It refreshes by itself when a file it reads changes; open cards, filters and the"
-                  " scroll position stay." if live else " A static page: it does not refresh.")
-               + " Read-only: nothing on it changes a task.</div>")
+        ac.append('<h2 id="activity">Events</h2>' + nodata(f"cannot be shown: {type(e).__name__}: {e}"))
+    rs = [head("Resources", "this machine and the hub")]
+    try:
+        rs += machine_html(rec["machine"])
+    except Exception as e:   # a file of a shape no check foresaw: this panel only
+        rs.append('<h2 id="machine">Machine</h2>' + nodata(f"cannot be shown: {type(e).__name__}: {e}"))
+    body = {"overview": ov, "projects": pr, "agents": ag, "activity": ac, "resources": rs}
+    radios = "".join(f'<input class="f" type="radio" name="theme" id="th-{k}"'
+                     + (' checked=""' if k == "system" else "") + ">" for k, _ in THEMES)
+    radios += "".join(f'<input class="f" type="radio" name="view" id="v-{k}"'
+                      + (' checked=""' if k == "overview" else "") + ">" for k, _, _ in VIEWS)
+    nav = ['<nav class="side" aria-label="Views"><div class="brand"><span class="logo">L</span><b>Lipok</b>'
+           + ('<span class="live"><i></i>live</span>' if live else '<span class="live off"><i></i>static</span>')
+           + "</div>"]
+    for k, label, paths in VIEWS:
+        badge = (f'<span class="badge">{esc(sm["need_you"])}</span>'
+                 if k == "overview" and sm["need_you"] else "")
+        nav.append(f'<label class="nav" for="v-{k}">{icon(paths)}<span>{esc(label)}</span>{badge}</label>')
+    nav.append('<div class="foot"><div class="theme">'
+               + "".join(f'<label for="th-{k}">{esc(label)}</label>' for k, label in THEMES)
+               + '</div><div class="upd">Read-only · local<br>'
+               + ("updated " if live else "built ") + f'{esc(rec["t"][11:16])} UTC</div></div></nav>')
+    views = "".join(f'<section class="view" id="view-{k}">' + "\n".join(body[k]) + "</section>"
+                    for k, _, _ in VIEWS)
+    note = (f'<div class="note">built {esc(rec["t"])} from {esc(rec["home"])}.'
+            + (" It updates in place when a file it reads changes; the view, theme, filters, open"
+               " cards and the scroll position stay (open plan rows inside a card fold)." if live else " A static page: it does not refresh.")
+            + " Read-only: nothing on it changes a task.</div>")
     return ("<!doctype html>\n<html lang=\"en\""
             + (f' data-g="{int(gen)}"' if live else "") + "><head><meta charset=\"utf-8\">"
             f"<meta http-equiv=\"Content-Security-Policy\" content=\"{csp(live)}\">"
             "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">"
-            f"<title>Lipok dashboard</title><style>{CSS}{fcss}</style></head><body>{inputs}<div class=\"wrap\">"
-            + "\n".join(out) + "</div>" + (f"<script>{LIVE_JS}</script>" if live else "")
-            + "</body></html>\n")
+            f"<title>Lipok dashboard</title><style>{CSS}</style><style id=\"fcss\">{fcss}</style></head>"
+            f"<body><div id=\"page\">{radios}{inputs}<div class=\"app\">" + "".join(nav)
+            + '<main class="main">' + views + note + "</main></div></div>"
+            + (f"<script>{LIVE_JS}</script>" if live else "") + "</body></html>\n")
 
 
 def render(home, now, repo=None, task=None, hub=None, live=False, cache=None, gen=0, rec=None):

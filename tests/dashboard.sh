@@ -22,9 +22,14 @@
 # an executor's open attempt timed from the status events, the watchers apart); no secret, token or chat text on
 # the static or the served page. The layout: the sections in the approved order, each task in
 # its section by state with a card (or a completed line) that opens into its plan tree and who is
-# working, PR links, the filters by project and state (CSS by index only), a stale lane outranked
-# by a running one named on the pill, nothing loaded from outside, a size bound; the served
-# page's script keeps open cards, filters and the scroll position across its reload.
+# working, PR links, the filters by project and state (ids from names, so a project coming or
+# going or a state added moves none), a stale lane outranked by a running one named on the pill,
+# nothing loaded from outside, a size bound; the shell: five views and three themes on radios, a
+# sidebar label per view with its icon, the CSS for the checked view and theme, the phone's bar,
+# empty sections left out; the served page's script never reloads (DR-002): it fetches the page
+# again and swaps #page and the filters' CSS in place, keeping the view, the theme, the filters,
+# the open cards and the scroll position (serve-swap: the same radios and <details> ids after a
+# change).
 # --serve (serve.py below drives each server as its own child and kills it by its own handle on
 # every path): bound to 127.0.0.1; the token on every path (403), the Host header (400), GET and
 # HEAD only (405), the headers and the script's hash; the event stream's `changed` after a watched
@@ -112,7 +117,7 @@ elif check == "lacks":
     for a in args:
         assert a not in page, "present: " + a
 elif check == "needs-lacks":   # none is in the "Needs you" panel
-    panel = page[page.index('<h2 id="needs">'):page.index('<h2 id="running">')]
+    panel = page[page.index('<h2 id="needs">'):page.index('<summary>what counts</summary>')]
     for a in args:
         assert a not in panel, "in the panel: " + a
 elif check == "before":
@@ -373,11 +378,19 @@ python -I "$T/views.py" "$V"
 before=$(snap "$V")
 dp views 0 "DASHBOARD $T/out/views.html tasks=3 sessions=6" "$V" -- "${D[@]}" --html --out "$T/out/views.html"
 t views-unchanged 0 "" -- test "$before" = "$(snap "$V")"
+# the views in the sidebar's order, each section in its view: Overview the summary, the filters,
+# "Needs you" and "Running now"; Projects the filters again, the other open tasks and the completed
+# ones; Agents the sessions; Activity the feed; Resources the machine. A section with nothing to
+# show is left out (no task runs here)
 t views-order 0 "OK" -- python -I -c "
 import sys; p = open(sys.argv[1], encoding='utf-8').read()
-at = [p.index(x) for x in ('<div class=\"summary\"', '<div class=\"filters\"', '<h2 id=\"needs\">', '<h2 id=\"running\">',
-                           '<h2 id=\"open\">', '<h2 id=\"machine\">', '<h2 id=\"completed\">', '<h2 id=\"sessions\">')]
+at = [p.index(x) for x in ('<section class=\"view\" id=\"view-overview\">', '<div class=\"summary\"', '<div class=\"filters\" id=\"filters\">',
+                           '<h2 id=\"needs\">', '<section class=\"view\" id=\"view-projects\">',
+                           '<div class=\"filters\">', '<h2 id=\"open\">', '<h2 id=\"completed\">', '<section class=\"view\" id=\"view-agents\">',
+                           '<h2 id=\"sessions\">', '<section class=\"view\" id=\"view-activity\">', '<h2 id=\"activity\">',
+                           '<section class=\"view\" id=\"view-resources\">', '<h2 id=\"machine\">')]
 assert at == sorted(at), at
+assert '<h2 id=\"running\">' not in p and 'no task running' not in p and p.count('<section class=\"view\"') == 5, 'an empty section, or a view twice'
 print('OK')" "$T/out/views.html"
 t views-needs 0 "OK" -- "${C[@]}" has "$T/out/views.html" \
   '<span class="pill p-warn">decision</span><div class="what"><b>z-busy</b> — <a href="#task-z.2d.busy-t1">Busy</a> <span class="muted">t1</span><div class="why">item 2 Waits on a decision · since 1d19h ago</div></div><div class="act">your decision</div>' \
@@ -387,29 +400,42 @@ t views-needs 0 "OK" -- "${C[@]}" has "$T/out/views.html" \
   '<span class="pill p-warn">stalled</span><div class="what"><b>z-busy</b> — <a href="#task-z.2d.busy-t1">Busy</a> <span class="muted">t1</span><div class="why">lane 1, chunk K1: no progress line for 5h00m' '<div class="why">lane 4, chunk K4: a loop: z/L4/K4/d#5 is at attempt 5, past 4 · since' \
   '<span class="pill p-stop">lost</span><div class="what"><b>z-busy</b> — <a href="#s-z.2d.busy-t1-local_w9">Busy</a> <span class="muted">t1</span><div class="why">worker local_w9, lane 9: no sign of life for more than 360 minutes'
 t views-needs-not 0 "OK" -- "${C[@]}" needs-lacks "$T/out/views.html" "z/L1/K1/old#1" "item 5: gate" "item 4: gate" "CI 1 passed" "item 1 Closed decision" "worker local_w2" "chunk K7" "chunk K4, z/L4/K4/d#5: CI" "chunk K1, z/L1/K1/a#2 (report)" "worker local_c" "lane 5, chunk K5" "lane 2, chunk K2"
-t views-needs-count 0 "OK" -- python -I -c "import re,sys; p=open(sys.argv[1],encoding='utf-8').read(); s=p[p.index('<h2 id=\"needs\">'):p.index('<h2 id=\"running\">')]; n=s.count('<div class=\"need '); assert n == 8, n; print('OK')" "$T/out/views.html"
+t views-needs-count 0 "OK" -- python -I -c "import re,sys; p=open(sys.argv[1],encoding='utf-8').read(); s=p[p.index('<h2 id=\"needs\">'):p.index('<summary>what counts</summary>')]; n=s.count('<div class=\"need '); assert n == 8, n; print('OK')" "$T/out/views.html"
 t views-ci-on-lane 0 "OK" -- "${C[@]}" has "$T/out/views.html" '<tr><td>1</td><td>K1</td><td>#7</td><td>item a, attempt 2, report WORKING, CI failed (1 passed, 2 failed)</td>'
 t views-sessions 0 "OK" -- "${C[@]}" has "$T/out/views.html" '<details class="group" open=""><summary>Active <b>2</b></summary>' "<summary>Paused (its lane&#x27;s state says paused: yes) <b>1</b></summary>" "<summary>Lost (stale past the threshold) <b>2</b></summary>" '<details class="group"><summary>Ended <b>1</b></summary>' '<b>local_w2</b> <span class="warn">stale</span> <span class="warn">paused</span>'
 t views-paused-group 0 "OK" -- "${C[@]}" before "$T/out/views.html" "<summary>Paused (its lane" '<a href="#s-z.2d.busy-t1-local_w2">local_w2</a>'
-t views-projects-active-first 0 "OK" -- "${C[@]}" before "$T/out/views.html" '<label for="fp1">z-busy' '<label for="fp0">a-quiet'
-# a project's filter index is its place by folder name, so a filter kept across a reload names the
-# same project when the page's order (active sessions first) changes; a "Needs you" row of no task
-# on the page takes no filter class, so no filter hides it
+t views-projects-active-first 0 "OK" -- "${C[@]}" before "$T/out/views.html" '<label for="fp-z.2d.busy">z-busy' '<label for="fp-a.2d.quiet">a-quiet'
+# a filter's id is its project's folder or its state's name (fp-<anchor>, fs-<state_key>), never a
+# place, so a filter kept across an update names the same project when the page's order (active
+# sessions first) changes, a project comes or goes, or a state is inserted into STATES; a "Needs
+# you" row of no task on the page takes no filter class, so no filter hides it
 t views-filter-stable 0 "OK" -- python -I -c "
 import importlib.util, re, sys, time
 sys.dont_write_bytecode = True
 s = importlib.util.spec_from_file_location('d', sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
 r = m.build(sys.argv[2], time.time())
 def ids(page):
-    return {f: re.search(r'<label for=\"(fp[0-9]+)\">' + f, page).group(1) for f in ('z-busy', 'a-quiet')}
+    return {f: re.search(r'<label for=\"(fp-[^\"]+)\">' + f, page).group(1) for f in ('z-busy', 'a-quiet')}
+def sids(page):
+    return sorted(set(re.findall(r'<input class=\"f\" type=\"radio\" name=\"fs\" id=\"([^\"]+)\"', page)))
 a = m.page(r)
 r['projects'].reverse()
 r['needs'].append({'kind': 'lost session', 'href': None, 'where': 'x/y t9', 'what': 'worker local_x', 'at': None, 'age': None, 'answer': 'resume?'})
 b = m.page(r)
-assert ids(a) == ids(b) == {'z-busy': 'fp1', 'a-quiet': 'fp0'}, (ids(a), ids(b))
-assert b.index('<label for=\"fp0\">a-quiet') < b.index('<label for=\"fp1\">z-busy'), 'labels follow the page order'
-assert re.search(r'<details class=\"card t p1 s[0-9]\" id=\"task-z.2d.busy-t1\">', b)
+assert ids(a) == ids(b) == {'z-busy': 'fp-z.2d.busy', 'a-quiet': 'fp-a.2d.quiet'}, (ids(a), ids(b))
+assert b.index('<label for=\"fp-a.2d.quiet\">a-quiet') < b.index('<label for=\"fp-z.2d.busy\">z-busy'), 'labels follow the page order'
+assert re.search(r'<details class=\"card t p-z\.2d\.busy s-[a-z-]+\" id=\"task-z.2d.busy-t1\">', b)
+assert '#fp-z@.2d@.busy:checked~.app .t:not(.p-z@.2d@.busy){display:none}'.replace('@', chr(92)) in b, 'the dots escaped in the CSS'
 assert '<div class=\"need\"><span class=\"pill p-stop\">lost</span><div class=\"what\"><b>x/y t9</b>' in b
+# one project gone: the other keeps its id
+r['projects'] = [p for p in r['projects'] if p['folder'] != 'a-quiet']
+assert re.search(r'<label for=\"(fp-[^\"]+)\">z-busy', m.page(r)).group(1) == 'fp-z.2d.busy'
+# a state inserted in front of STATES: every state id stays
+before = sids(a)
+m.STATES = ('Brand new',) + m.STATES
+r = m.build(sys.argv[2], time.time())
+assert sids(m.page(r)) == before and all(re.fullmatch(r'fs|fs-[a-z0-9]+(-[a-z0-9]+)*', x) for x in before), (before, sids(m.page(r)))
+assert m.state_key('Waiting for CI') == 'waiting-for-ci' and m.state_key('Ready to close') == 'ready-to-close'
 print('OK')" "$T/a b/lipok_dashboard.py" "$V"
 t views-tree 0 "OK" -- "${C[@]}" has "$T/out/views.html" '<details class="item" open=""><summary><b>1</b> Parent <span class="">pending</span> <span class="muted">sub-items merged 1 of 2</span></summary>' '<details class="item"><summary><b>1.2</b> Child working, renamed <span class="c1">working</span> <span class="muted">owner local_w1, PR #9 verified PASS' '<details class="item"><summary><b>4</b> Gate failed <span class="c1">working</span> <span class="muted">owner local_m, gate failed FAIL'
 t views-tree-nested 0 "OK" -- python -I -c "
@@ -449,12 +475,36 @@ printf '{"progress_window_h": -1, "max_attempts": 0}\n' >"$VP/projects/z-busy/pr
 dp views-prof-neg 0 "DASHBOARD $T/out/views-prof-neg.html tasks=3 sessions=6" "$VP" -- "${D[@]}" --html --out "$T/out/views-prof-neg.html"
 t views-prof-neg-rule 0 "OK" -- "${C[@]}" has "$T/out/views-prof-neg.html" "stall rule 3 h, 3 attempts (lipok.py&#x27;s defaults)" "z-busy/project.json: progress_window_h or max_attempts is not a positive number"
 t views-noscript 0 "OK" -- "${C[@]}" noscript "$T/out/views.html"
+# the shell, with no script: five views and three themes on radios (Overview and System checked),
+# a sidebar label per view with its inline icon (Overview with the need-you count), the CSS that
+# shows the checked view and applies the checked theme, the system's scheme without a choice, the
+# phone's bar under 760 px
+t views-shell 0 "OK" -- python -I -c "
+import re, sys; p = open(sys.argv[1], encoding='utf-8').read()
+r = re.findall(r'<input class=\"f\" type=\"radio\" name=\"(theme|view)\" id=\"([^\"]+)\"( checked=\"\")?>', p)
+assert r == [('theme', 'th-system', ' checked=\"\"'), ('theme', 'th-dark', ''), ('theme', 'th-light', ''),
+             ('view', 'v-overview', ' checked=\"\"'), ('view', 'v-projects', ''), ('view', 'v-agents', ''),
+             ('view', 'v-activity', ''), ('view', 'v-resources', '')], r
+nav = re.findall(r'<label class=\"nav\" for=\"v-([a-z]+)\"><svg viewbox=\"0 0 24 24\" aria-hidden=\"true\">.*?</svg><span>([A-Za-z]+)</span>(.*?)</label>', p)
+assert [(k, n) for k, n, _ in nav] == [('overview', 'Overview'), ('projects', 'Projects'), ('agents', 'Agents'), ('activity', 'Activity'), ('resources', 'Resources')], nav
+need = re.search(r'<div class=\"n\">([0-9]+)</div><div class=\"l\">need you</div>', p).group(1)
+assert nav[0][2] == '<span class=\"badge\">%s</span>' % need and int(need) > 0 and not any(b for _, _, b in nav[1:]), nav
+for k in ('overview', 'projects', 'agents', 'activity', 'resources'):
+    assert '#v-%s:checked~.app #view-%s' % (k, k) in p and p.count('<section class=\"view\" id=\"view-%s\">' % k) == 1, k
+assert re.search(r'\.view\{display:none\}', p)
+for t in ('system', 'dark', 'light'):
+    assert '<label for=\"th-%s\">' % t in p, t
+assert '#th-dark:checked~.app{--bg:#0a0a0b;' in p and '#th-light:checked~.app{--bg:#f7f7f8;' in p
+assert '@media (prefers-color-scheme: light){.app{--bg:#f7f7f8;' in p and '.app{--bg:#0a0a0b;' in p
+assert '@media (max-width:760px){.app{flex-direction:column}' in p and '.wrap' not in p and 'max-width:1100px' not in p
+assert '<span class=\"live off\"><i></i>static</span>' in p and 'script-src' not in p
+print('OK')" "$T/out/views.html"
 # per task, the technical details are folded at the end of its card, after the plan tree and who
 # is working; in them the technical lines (stall rule, plan source, log counts, events applied)
 # are folded again after the history; the "Needs you" rule text is folded too
 t views-tech-folded 0 "OK" -- python -I -c "
 import re, sys; p = open(sys.argv[1], encoding='utf-8').read()
-cards = re.findall(r'<details class=\"card t [^\"]*\" id=\"task-[^\"]*\">.*?<div class=\"open-hint\">.*?(?=<details class=\"card|<h2 )', p, re.S)
+cards = re.findall(r'<details class=\"card t [^\"]*\" id=\"task-[^\"]*\">.*?<div class=\"open-hint\">.*?(?=<details class=\"card|<h2 |</section>)', p, re.S)
 assert len(cards) == 2, len(cards)
 for sec in cards:
     m = sec.index('-tech\"><summary>Technical details</summary>')
@@ -463,7 +513,7 @@ for sec in cards:
     for line in ('stall rule ', 'plan: ', 'log: lines', 'applied '):
         assert line not in sec[:i], 'on top: ' + line
     assert m < sec.index('<h4>Plan</h4>') < sec.index('<h4>Roles</h4>') < sec.index('<h4>History</h4>') < i if '<h4>Plan</h4>' in sec else True
-n = p[p.index('<h2 id=\"needs\">'):p.index('<h2 id=\"running\">')]
+n = p[p.index('<h2 id=\"needs\">'):p.index('<section class=\"view\" id=\"view-projects\">')]
 assert n.index('<details class=\"tech\" id=\"needs-tech\"><summary>what counts</summary>') < n.index('stall (lipok.py')
 print('OK')" "$T/out/views.html"
 t views-rules 0 "OK" -- python -I -c "
@@ -772,9 +822,9 @@ elif check == "watchers":   # the Watchers panel: every record, only what it car
         ("w-dead", "b/oard", "t9", "local_m9", "dead", ts(H), ts(20), 20, 10 ** 9, 1.5, None, 3),
         ("w-live", "b/oard", "t9", "local_m9", "live", ts(H), ts(20), 20, 20 * 1024 ** 2, 1.5, 2, 3)], rows
     page = m.page(rec)
-    mach, comp = page.index('<h2 id="machine">'), page.index('<h2 id="completed">')
+    view, mach = page.index('<section class="view" id="view-resources">'), page.index('<h2 id="machine">')
     at = page.index('<h3 id="watchers">Watchers</h3>')
-    assert mach < at < comp and at < page.index('<details class="tech" id="machine-tech">'), (mach, at, comp)
+    assert view < mach < at < page.index('<details class="tech" id="machine-tech">'), (view, mach, at)
     for s in ('<th>watcher</th><th>task</th><th>session</th><th>state</th><th>started</th><th>last tick</th>'
               '<th>RSS</th><th>CPU</th><th>notifications (this run)</th><th>next seq</th>',
               '<tr><td>w-dead</td><td>b/oard t9</td><td>local_m9</td><td class="bad">dead</td><td>%s</td>'
@@ -1265,43 +1315,47 @@ elif check == "page":
               # Running outranks a stale lane: the pill says so
               '<span class="pill p-run">Running · 1 lane stale</span>',
               # Completed: one line, opening like a card
-              '<details class="done t p0 s%d" id="task-b.2d.oard-t1"><summary>' % m.STATES.index("Completed") + '<span><b>oard</b> — Task t1 <span class="muted">t1</span></span><span class="muted">1 of 1, closed '):
+              '<details class="done t p-b.2d.oard s-completed" id="task-b.2d.oard-t1"><summary><span><b>oard</b> — Task t1 <span class="muted">t1</span></span><span class="muted">1 of 1, closed '):
         assert s in page, "missing: " + s
-    # the sections hold the tasks by state: Running now the in-flight ones, the rest below, closed
-    # ones in Completed; every task opens (a <details> with its plan tree and who is working)
-    run, other = page.index('<h2 id="running">'), page.index('<h2 id="open">')
-    mach, comp = page.index('<h2 id="machine">'), page.index('<h2 id="completed">')
-    sess = page.index('<h2 id="sessions">')
+    # the sections hold the tasks by state: Running now (Overview) the in-flight ones, Other open
+    # tasks (Projects) the rest, closed ones in Completed (Projects); every task opens (a <details>
+    # with its plan tree and who is working)
+    run, proj = page.index('<h2 id="running">'), page.index('<section class="view" id="view-projects">')
+    other, comp = page.index('<h2 id="open">'), page.index('<h2 id="completed">')
+    agents = page.index('<section class="view" id="view-agents">')
+    assert run < proj < other < comp < agents, (run, proj, other, comp, agents)
     where = {}
-    for i, k in re.findall(r'<details class="(?:card|done) t p0 s([0-9]+)" id="task-b.2d.oard-(t[0-9]+)">', page):
-        where[k] = m.STATES[int(i)]
+    for i, k in re.findall(r'<details class="(?:card|done) t p-b\.2d\.oard s-([a-z-]+)" id="task-b.2d.oard-(t[0-9]+)">', page):
+        where[k] = {m.state_key(x): x for x in m.STATES}[i]
     assert where == state, {k: (where.get(k), state[k]) for k in state if where.get(k) != state[k]}
     for k, st_ in state.items():
         at = page.index('id="task-b.2d.oard-%s">' % k)
-        sec = (run < at < other) and "running" or (other < at < mach) and "open" or (comp < at < sess) and "completed"
+        sec = (run < at < proj) and "running" or (other < at < comp) and "open" or (comp < at < agents) and "completed"
         assert sec == ("completed" if st_ == "Completed" else "running" if st_ in m.RUNNING_NOW else "open"), (k, st_, sec)
     # a PR waiting on the merge stays under Running now, though not counted running; a stalled
-    # task and one ready to close are below it
-    for k, sec_ in (("t4", (run, other)), ("t29", (other, mach)), ("t13", (other, mach))):
+    # task and one ready to close are in Other open tasks
+    for k, sec_ in (("t4", (run, proj)), ("t29", (other, comp)), ("t13", (other, comp))):
         assert sec_[0] < page.index('id="task-b.2d.oard-%s">' % k) < sec_[1], k
     assert page.count("<h3>Plan</h3>") == page.count("<h3>Who is working</h3>") == len(state)
-    # the filters: one per state present and per project, the CSS by index only
-    for j, st_ in enumerate(m.STATES):
-        assert ('<label for="fs%d">%s <span class="c">' % (j, st_) in page) == (st_ in state.values()), st_
-        assert ('#fs%d:checked~.wrap .t:not(.s%d){display:none}' % (j, j) in page) == (st_ in state.values()), st_
-    assert '<label for="fp0">oard <span class="c">%d</span></label>' % len(state) in page
-    assert '#fp0:checked~.wrap .t:not(.p0){display:none}' in page
+    # the filters: one per state present and per project, ids and classes from names (in both
+    # bars, Overview's and Projects')
+    for st_ in m.STATES:
+        k = m.state_key(st_)
+        assert page.count('<label for="fs-%s">%s <span class="c">' % (k, st_)) == (2 if st_ in state.values() else 0), st_
+        assert ('#fs-%s:checked~.app .t:not(.s-%s){display:none}' % (k, k) in page) == (st_ in state.values()), st_
+    assert page.count('<label for="fp-b.2d.oard">oard <span class="c">%d</span></label>' % len(state)) == 2
+    assert '#fp-b@.2d@.oard:checked~.app .t:not(.p-b@.2d@.oard){display:none}'.replace("@", chr(92)) in page
     # the filters hide every .t without the chosen class: only a task's own row carries it, never
     # an element inside one (which the filter would hide in a row it keeps)
     for c in re.findall(r' class="([^"]*)"', page):
         if "t" in c.split():
-            assert re.fullmatch(r"(card|done|need) t p[0-9]+ s[0-9]+", c), c
+            assert re.fullmatch(r"(card|done|need) t p-[A-Za-z0-9_.]+ s-[a-z0-9-]+", c), c
     # nothing from outside: no src, no url(), no @import, every link in the page or a PR on GitHub;
-    # the page stays small (27 tasks, every tree and technical detail in it)
+    # the page stays small (27 tasks, every tree and technical detail in it, the activity feed)
     assert not re.search(r"\bsrc=|url\(|@import", page), re.search(r"\bsrc=|url\(|@import", page)
     hrefs = re.findall(r' href="([^"]*)"', page)
     assert hrefs and all(h.startswith("#") or re.fullmatch(r"https://github\.com/b/oard/pull/[0-9]+", h) for h in hrefs), hrefs
-    assert len(page.encode("utf-8")) < 160 * 1024, len(page.encode("utf-8"))
+    assert len(page.encode("utf-8")) < 180 * 1024, len(page.encode("utf-8"))
     open(os.path.join(ROOT, "board.html"), "w", encoding="utf-8").write(page)
 
 elif check == "needs-groups":   # "Needs you" by project and task; old entries fold per task
@@ -1559,7 +1613,7 @@ took=$(( $(date +%s) - start ))
 t big-time 0 "" -- test "$took" -le 30
 echo "big log: ${took}s"
 t big-capped 0 "OK" -- "${C[@]}" has "$T/out/big.html" "200 of 20000 events shown, 19800 more not shown" "50 of 3990 events shown, 3940 more not shown" "100 of 19950 attempts shown, 19850 more not shown" "<td>399 started, last attempt 399</td>" "working <b>50</b>"
-t big-rows 0 "OK" -- python -I -c "import sys; p=open(sys.argv[1],encoding='utf-8').read(); n=p.count('<td>item.started</td>'); assert n == 200 + 5 * 50 + 50 * 20, n; print('OK')" "$T/out/big.html"
+t big-rows 0 "OK" -- python -I -c "import sys; p=open(sys.argv[1],encoding='utf-8').read(); n=p.count('<td>item.started</td>'); assert n == 200 + 5 * 50 + 50 * 20 + 200, n; print('OK')" "$T/out/big.html"
 t big-no-plan 1 "" -- test -e "$BT/plan.json"
 
 # --- torn and glued lines: counted, never fatal ---------------------------------------------------
@@ -2046,15 +2100,37 @@ try:
         scripts = re.findall(r"<script>(.*?)</script>", page, re.S)
         assert len(scripts) == 1 and page.lower().count("<script") == 1, scripts
         assert 'EventSource("events"+location.search+"&g="+document.documentElement.dataset.g)' in scripts[0]
-        assert "location.reload()" in scripts[0] and re.search(r'<html lang="en" data-g="[0-9]+">', page)
-        # the reload keeps the reader's place: open <details>, the filters and the scroll position
-        # go to sessionStorage on pagehide and come back on load
-        for x in ('addEventListener("pagehide"', 'querySelectorAll("details[id]")', 'querySelectorAll("input.f:checked")',
-                  'sessionStorage.setItem(k,JSON.stringify({o:o,c:c,y:scrollY}))', 'sessionStorage.getItem(k)',
+        assert re.search(r'<html lang="en" data-g="[0-9]+">', page)
+        # DR-002: the page is never reloaded (a reload blinks): on `changed` the script fetches its
+        # own address, parses it and swaps #page and the filters' CSS in place
+        assert "reload" not in scripts[0] and "location.assign" not in scripts[0] and "location.href=" not in scripts[0], scripts[0]
+        assert '.addEventListener("changed",swap)' in scripts[0]
+        for x in ('fetch(location.href,{cache:"no-store",credentials:"same-origin"})', 'new DOMParser().parseFromString(h,"text/html")',
+                  'n.getElementById("page")', 'o.replaceWith(d.adoptNode(p))', 'c.textContent=f.textContent',
+                  # a change during a fetch: one more fetch after it, never two at once
+                  'if(busy){again=1;return}', '.then(done,done)',
+                  # the reader's place across the swap: open <details>, every checked radio of
+                  # class f (view, theme, filters) and the scroll position, kept before and put back after
+                  's=keep();', 'put(s)})', 'querySelectorAll("details[id]")', 'querySelectorAll("input.f:checked")',
                   'e.open=!!x[1]', 'e.checked=true', 'scrollTo(0,+s.y||0)',
+                  # and across a reload by hand: sessionStorage on pagehide, back on load
+                  'addEventListener("pagehide"', 'sessionStorage.setItem(k,JSON.stringify(keep()))', 'sessionStorage.getItem(k)',
+                  # the theme, for every later visit
+                  'localStorage.setItem(tk,x.id)', 'localStorage.getItem(tk)', 'tk="lipok-theme"',
+                  # a #target in another view shows that view, also when the same link is
+                  # clicked again (no hashchange)
+                  'e.closest(".view")', 'd.getElementById("v-"+v.id.slice(5))',
+                  'd.addEventListener("click"', 'charAt(0)=="#")setTimeout(reveal,0)',
+                  # the focus and the phone bar's sideways scroll
+                  'f:a&&a.id||""', 'b.scrollLeft=+s.x||0', 'e.focus({preventScroll:true})',
                   # a bad #target (decodeURIComponent throws) must not stop the event stream
                   'try{e=location.hash?d.getElementById(decodeURIComponent(location.hash.slice(1))):null}catch(x){}'):
             assert x in scripts[0], x
+        # what the script swaps is where it looks: one #page holding every radio and the app, the
+        # filters' CSS in <style id="fcss">, the script outside #page
+        assert page.count('id="page"') == page.count('id="fcss"') == 1
+        assert page.index('<body><div id="page">') < page.index('<input class="f"') < page.index('<div class="app">') < page.index("<script>")
+        assert re.search(r'<style id="fcss">[^<]*</style></head>', page)
         assert re.search(r'<details class="card t [^"]*" id="task-', page) and '<input class="f" type="radio"' in page
         digest = base64.b64encode(hashlib.sha256(scripts[0].encode()).digest()).decode()
         policy = h["content-security-policy"]
@@ -2151,6 +2227,38 @@ try:
         new = {x.rsplit(" ", 1)[0] if x.startswith("file") else x for x in after - before}
         assert {x for x in new if not x.startswith("file projects/acme-widgets/tasks/t1/events.jsonl")} == made, sorted(new)
         print("sse: changed after %s s" % ", ".join("%.1f" % x for x in took), file=sys.stderr)
+
+    elif check == "swap":   # HOME is this check's own copy: DR-002's update in place, as the script makes it
+        t1 = os.path.join(HOME, "projects", "acme-widgets", "tasks", "t1")
+        p, url, port, tok = start(HOME)
+        st_, h, b = req(port, "GET", "/?t=" + tok)
+        one = b.decode()
+        g = re.search(r'data-g="([0-9]+)"', one).group(1)
+        s = Stream(port, tok, g)
+        put(os.path.join(t1, "task.json"), json.dumps({"title": "Widgets swapped in place"}))
+        assert s.wait(lambda b: CHANGED in b, 10), "no changed after task.json: %r" % s.buf
+        s.close()
+        st2, h2, b2 = req(port, "GET", "/?t=" + tok)   # the script's fetch: the page's own address
+        two = b2.decode()
+        assert st_ == st2 == 200 and "Widgets swapped in place" in two and "Widgets swapped in place" not in one
+        assert int(re.search(r'data-g="([0-9]+)"', two).group(1)) > int(g)
+        def part(page):   # what the script swaps: #page, up to the script
+            return page[page.index('<div id="page">'):page.index("<script>")]
+        def radios(page):
+            return re.findall(r'<input class="f" type="radio" name="([^"]+)" id="([^"]+)"', part(page))
+        # every radio it puts back by id (view, theme, filters) is there again, and so is every
+        # <details> whose open state it keeps
+        assert radios(one) == radios(two) and len(radios(one)) > 8, (radios(one), radios(two))
+        ids = {i for _, i in radios(one)}
+        assert {"th-system", "th-dark", "th-light", "v-overview", "v-projects", "v-agents", "v-activity",
+                "v-resources", "fp", "fs", "fp-acme.2d.widgets"} <= ids, ids
+        det = lambda page: re.findall(r'<details[^>]* id="([^"]+)"', page)
+        assert det(one) == det(two) and det(one), (det(one), det(two))
+        # the rest of the page stays: the head's CSS, the script and the policy
+        assert one[:one.index('<style id="fcss">')] == two[:two.index('<style id="fcss">')].replace(
+            re.search(r'data-g="[0-9]+"', two).group(0), re.search(r'data-g="[0-9]+"', one).group(0))
+        assert one[one.index("<script>"):] == two[two.index("<script>"):] and h["content-security-policy"] == h2["content-security-policy"]
+        finish(p)
 
     elif check == "idle":   # page requests hold the idle stop off; a tab that only holds its stream does not
         p, url, port, tok = start(HOME, "--idle-sec", "2")
@@ -3134,6 +3242,8 @@ t serve-interrupt 0 "OK" -- "${SV[@]}" interrupt "$SD" "$SH/home" "$SH/work"
 t serve-via-hub 0 "OK" -- "${SV[@]}" via-hub "$SD" "$SH/home" "$SH/work"
 t serve-home-unchanged 0 "" -- test "$before" = "$(snap "$SH/home")"
 t serve-sse 0 "OK" -- "${SV[@]}" sse "$SD" "$SH/sse/home" "$SH/work"
+mkdir -p "$SH/swap"; cp -R "$FX" "$SH/swap/home"
+t serve-swap 0 "OK" -- "${SV[@]}" swap "$SD" "$SH/swap/home" "$SH/work"
 mkdir -p "$SH/cache"; cp -R "$FX" "$SH/cache/home"
 t serve-cache 0 "OK" -- "${SV[@]}" cache "$SD" "$SH/cache/home" "$SH/work"
 mkdir -p "$SH/incremental"; cp -R "$FX" "$SH/incremental/home"
