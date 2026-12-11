@@ -72,7 +72,16 @@ records count as not judged.)
             ([ ] not started, [~] handed out, [>] ready, [x] merged) and chunks/<K>/lane-state.md
   history   the log's events, newest first, at most HISTORY_ROWS, and the count of the rest; per
             session of the task (a session file whose project and task are this task's, or a
-            session id the log names) its own events, at most SESSION_ROWS
+            session id the log names) its own events, at most SESSION_ROWS. What the page takes
+            from the whole log (per session, per item, the attempts, the last gate run and
+            pr.verified, the title, the newest stamp) is one LogAgg per log and task, which walks
+            only the records it has not walked yet
+  activity  the model's feed (rec["activity"], activity_model), not shown yet: the newest
+            ACTIVITY_ROWS events across the page's tasks, newest first by ts, merged from each
+            task's last ACTIVITY_ROWS records, never the whole history; each {ts, project (the
+            folder), task, event, type (item, pr, gate, chunk, task, session, else other), role,
+            session, agent (role, lane and the executor's attempt key, those present), what
+            (event_row's), href (the task's anchor)}
   sessions  sessions/<id>.json through lipok_state.list_sessions; a session is ended, stale (its
             last_seen more than lipok_hub.SESSION_STALE_MIN minutes old, or not a time) or
             active (session_state), and is shown in four groups: active, paused (not ended, and
@@ -141,7 +150,8 @@ compares the sizes and modification times of the files the page reads about ever
 poll for the tasks with recent changes or an open session, once a minute for the rest - and each
 stream sends `changed` when they differ, and a keep-alive comment every KEEPALIVE_SEC. The page is
 rebuilt from a cache (Cache) that reads a file again only when it changed, and of a task log only
-the bytes appended since the last read. The page reloads on file changes, and once when an alert of the "Needs
+the bytes appended since the last read; it walks and replays only the records appended since
+(LogAgg, and lipok_state's _State, the replay's own step, kept per log and task). The page reloads on file changes, and once when an alert of the "Needs
 you" panel comes due or folds with no file changing (a session turning lost, a lane turning
 stalled, a task with entries turning quiet for longer than NEEDS_STALE_H: the
 page's build gives that time, "wake"); other ages on it ("seen ... ago") move on the next reload. Responses carry
@@ -161,6 +171,8 @@ session files on the page); --serve's `DASHBOARD STOPPED interrupt` (Ctrl-C),
 closed` (every task it shows closed).
 """
 import base64
+import contextlib
+import copy
 import hashlib
 import hmac
 import html
@@ -184,6 +196,7 @@ import urllib.parse
 from datetime import datetime, timezone
 
 HISTORY_ROWS = 200      # events of a task's history shown, newest first
+ACTIVITY_ROWS = 200     # events of the page's activity feed (rec["activity"]), newest first
 SESSION_ROWS = 50       # events shown per session under its task
 ITEM_ROWS = 1000        # plan items shown in the tree
 ATTEMPT_ROWS = 100      # executor attempts shown per task
@@ -527,6 +540,61 @@ def stall_rule(home, folder, notes, cache=None):
     return (int(w) if w == int(w) else w, m, "project.json")
 
 
+class LogAgg:
+    """task_model's pass over one task log's records, kept so that it goes on: add(st, records)
+    walks records[count:] only, so a log that grew by one record costs that record (the server's
+    Cache keeps one per log and task, Cache.aggregate; without a cache each build makes one from
+    empty, the same code). For task `tid` it holds, as indexes into the records:
+      per       session id -> its records (any task's: the log is this task's)
+      started   the item.started records with an id; attempts: id -> {count, last} (the number of
+                them, the highest positive int attempt or None)
+      by_item   item id -> this task's item.*, pr.* and gate.* records naming it
+      gates, verified  item id (None: the task's) -> this task's last gate.passed or gate.failed,
+                and last pr.verified
+      title     the title of the first task.created that has one (None: none)
+      stamped   this task's records whose ts is a time (lipok_state.parse_ts), for the newest
+    `count` is the number of records it covers; `walked` the records it has walked (for tests)."""
+
+    def __init__(self, tid):
+        self.tid, self.count, self.walked = tid, 0, 0
+        self.per, self.started, self.attempts, self.by_item = {}, [], {}, {}
+        self.gates, self.verified, self.title, self.stamped = {}, {}, None, []
+
+    def add(self, st, records):
+        """Walk records[count:], the records not walked yet; `records` begins with the ones
+        walked before (the caller's to make sure)."""
+        tid = self.tid
+        for i in range(self.count, len(records)):
+            r = records[i]
+            sid = r.get("session")
+            if isinstance(sid, str) and sid:
+                self.per.setdefault(sid, []).append(i)
+            ev, iid = r.get("event"), r.get("id")
+            if ev == "item.started" and isinstance(iid, str):
+                self.started.append(i)
+                a = r.get("attempt")
+                c = self.attempts.setdefault(iid, {"count": 0, "last": None})
+                c["count"] += 1
+                if type(a) is int and a > 0:
+                    c["last"] = max(c["last"] or 0, a)
+            if self.title is None and ev == "task.created" and isinstance(r.get("title"), str) and r["title"]:
+                self.title = r["title"]
+            if r.get("task") != tid:
+                continue
+            if parse_ts(st, r.get("ts")) is not None:
+                self.stamped.append(i)
+            if not isinstance(ev, str):   # replay reads only this task's
+                continue
+            if isinstance(iid, str) and ev.startswith(("item.", "pr.", "gate.")):
+                self.by_item.setdefault(iid, []).append(i)
+            if ev in ("gate.passed", "gate.failed"):
+                self.gates[iid if isinstance(iid, str) else None] = i
+            elif ev == "pr.verified":
+                self.verified[iid if isinstance(iid, str) else None] = i
+        self.walked += max(0, len(records) - self.count)
+        self.count = max(self.count, len(records))
+
+
 def task_model(st, home, folder, tid, sessions, notes, every=(), now=0, rule=DEFAULT_RULE):
     d = home / "projects" / folder / "tasks" / tid
     info, why = read_json(d / "task.json")
@@ -546,52 +614,45 @@ def task_model(st, home, folder, tid, sessions, notes, every=(), now=0, rule=DEF
     elif t["has_state"]:
         t["source"] = "no plan: lipok_state.py cannot be loaded"
     t["lanes"], t["chunks"] = lanes_model(d, notes)
-    # one pass over the log: history, per-session and per-item history, item.started attempts,
-    # the last gate run and pr.verified of each item (and of the task, for those without an id)
-    per, started, by_item, gates, verified = {}, [], {}, {}, {}
-    for i, r in enumerate(records):
-        sid = r.get("session")
-        if isinstance(sid, str) and sid:
-            per.setdefault(sid, []).append(i)
-        ev, iid = r.get("event"), r.get("id")
-        if ev == "item.started" and isinstance(iid, str):
-            started.append(i)
-        if not isinstance(ev, str) or r.get("task") != tid:   # replay reads only this task's
-            continue
-        if isinstance(iid, str) and ev.startswith(("item.", "pr.", "gate.")):
-            by_item.setdefault(iid, []).append(i)
-        if ev in ("gate.passed", "gate.failed"):
-            gates[iid if isinstance(iid, str) else None] = i
-        elif ev == "pr.verified":
-            verified[iid if isinstance(iid, str) else None] = i
-    if not t["title"]:   # a task.json without a title: the log's task.created names it
-        for r in records:
-            if r.get("event") == "task.created" and isinstance(r.get("title"), str) and r["title"]:
-                t["title"] = r["title"]
-                break
-    t["history_total"] = len(records)
-    t["history"] = [event_row(r) for r in records[:-HISTORY_ROWS - 1:-1]]
-    for i in started:
-        r = records[i]
-        a = r.get("attempt")
-        c = t["started"].setdefault(r["id"], {"count": 0, "last": None})
-        c["count"] += 1
-        if type(a) is int and a > 0:
-            c["last"] = max(c["last"] or 0, a)
-    attempts = report_rows(d, notes) + [
-        {"source": "event", "chunk": text(records[i].get("chunk")), "item": records[i]["id"],
-         "attempt": records[i].get("attempt") if type(records[i].get("attempt")) is int else None,
-         "status": "started" + (" (migrated)" if records[i].get("migrated") is True else ""),
-         "pr": None, "branch": None, "head": None, "when": text(records[i].get("ts")),
-         "key": None, "session": text(records[i].get("session"))}
-        for i in reversed(started)]
-    t["attempts_total"], t["attempts"] = len(attempts), attempts[:ATTEMPT_ROWS]
+    reports = report_rows(d, notes)
     # the task's sessions: its session files, then ids only the log names
     mine = [s for s in sessions if s["task"] == tid
             and (s["project"] or "").replace("/", "-") == folder]
     known = {s["id"] for s in mine}
     files = {s["id"]: s for s in every}
     rows = [dict(s, file=True) for s in mine]
+    # the log's aggregate (LogAgg): kept and extended by the server's Cache, which a concurrent
+    # build may extend past these records, so what this build takes from it (bounded slices,
+    # never a whole index) is copied under the cache's lock; else one pass
+    served = isinstance(st, Cache)
+    with st.lock if served else contextlib.nullcontext():
+        if served:
+            agg = st.aggregate(d / "events.jsonl", tid, records)
+        else:
+            agg = LogAgg(tid)
+            agg.add(st, records)
+        title, started_total = agg.title, len(agg.started)
+        started = agg.started[-ATTEMPT_ROWS:]
+        t["started"] = {iid: dict(c) for iid, c in agg.attempts.items()}
+        per = {sid: (len(idx), idx[-SESSION_ROWS:]) for sid, idx in agg.per.items()}
+        by_item = {iid: (len(idx), idx[-ITEM_EVENTS:]) for iid, idx in agg.by_item.items()}
+        gates, verified = dict(agg.gates), dict(agg.verified)
+        # the log is append-only: its last record of this task with a usable stamp is its newest
+        last = next((records[i].get("ts") for i in reversed(agg.stamped)
+                     if newest(st, now, [records[i].get("ts")])[0] is not None), None)
+    if not t["title"] and title:   # a task.json without a title: the log's task.created names it
+        t["title"] = title
+    t["history_total"] = len(records)
+    t["history"] = [event_row(r) for r in records[:-HISTORY_ROWS - 1:-1]]
+    attempts = [
+        {"source": "event", "chunk": text(records[i].get("chunk")), "item": records[i]["id"],
+         "attempt": records[i].get("attempt") if type(records[i].get("attempt")) is int else None,
+         "status": "started" + (" (migrated)" if records[i].get("migrated") is True else ""),
+         "pr": None, "branch": None, "head": None, "when": text(records[i].get("ts")),
+         "key": None, "session": text(records[i].get("session"))}
+        for i in reversed(started)]
+    t["attempts_total"] = len(reports) + started_total
+    t["attempts"] = (reports + attempts)[:ATTEMPT_ROWS]
     for sid in sorted(per):   # ids only the log names: a file elsewhere, or none at all
         if sid in known:
             continue
@@ -604,23 +665,21 @@ def task_model(st, home, folder, tid, sessions, notes, every=(), now=0, rule=DEF
                              f"{f['project'] or '-'} {f['task'] or '-'}"))
     total, rows = len(rows), rows[:ROWS]   # file-backed first, then the ids only the log names
     for s in rows:
-        idx = per.get(s["id"], [])
+        n, idx = per.get(s["id"], (0, []))
         s["anchor"] = anchor("s", folder, tid, s["id"])
-        s["events_total"] = len(idx)
-        s["events"] = [event_row(records[i]) for i in idx[:-SESSION_ROWS - 1:-1]]
+        s["events_total"] = n
+        s["events"] = [event_row(records[i]) for i in reversed(idx)]
+        s["last"] = event_row(records[idx[-1]]) if idx else None
     t["sessions_total"], t["sessions"] = total, rows
-    t["item_events"] = {iid: (len(idx), [event_row(records[i]) for i in idx[:-ITEM_EVENTS - 1:-1]])
-                        for iid, idx in by_item.items()}
+    t["item_events"] = {iid: (n, [event_row(records[i]) for i in reversed(idx)])
+                        for iid, (n, idx) in by_item.items()}
     t["checks"] = {k: checks_text(records, gates.get(k), verified.get(k)) for k in set(gates) | set(verified)}
+    t["tail"] = records[-ACTIVITY_ROWS:]   # for activity_model, which takes it off
     paused = {ln["lane"] for ln in t["lanes"] if ln.get("paused") == "yes"}
     for s in rows:
         s["view"] = view_of(s["state"], s.get("lane") in paused and s.get("task") == tid)
-        s["last"] = event_row(records[per[s["id"]][-1]]) if per.get(s["id"]) else None
     t["roles"] = roles_model(st, t, rows, now)
     t["needs"] = needs_model(st, t, now)
-    # the log is append-only: its last record of this task with a usable stamp is its newest
-    last = next((r.get("ts") for r in reversed(records) if r.get("task") == tid
-                 and newest(st, now, [r.get("ts")])[0] is not None), None)
     t["activity"] = newest(st, now, [last]
                            + [ln.get(k) for ln in t["lanes"] for k in ("progress-line", "last-line", "wait-since")]
                            + [c["turn"] for c in t["chunks"]] + [s["last_seen"] for s in mine])
@@ -1238,6 +1297,40 @@ def event_row(r):
             "what": ", ".join(what)}
 
 
+FAMILIES = ("item", "pr", "gate", "chunk", "task", "session")   # an activity row's type; else other
+ATTEMPT_KEY_RE = re.compile(r"item:(\S+#[0-9]+)")   # an item.started's key: the executor's attempt
+
+
+def activity_model(st, projects, now):
+    """The page's activity feed: the newest ACTIVITY_ROWS events across its tasks, newest first by
+    ts (a ts that is not a time, or one more than FUTURE_S ahead of `now`, last; equal ones in the
+    page's task order, each task's newest first), from each task's last ACTIVITY_ROWS records (task_model's t["tail"], taken off here),
+    never the whole history. Each row: {ts, project (the folder), task (the task whose log holds it), event, type (the event's
+    family: item, pr, gate, chunk, task, session, else other), role, session, agent (the record's
+    role, "lane <n>" and the executor's attempt key "<chunk key>/<slug>#<n>" of an item:<...> key,
+    those present, space-separated; None when none is), what (event_row's), href (the task's
+    anchor)}."""
+    rows = []
+    for p in projects:
+        for t in p["tasks"]:
+            for r in reversed(t.pop("tail", None) or []):
+                e = event_row(r)
+                ev, lane = e["event"] or "", text(r.get("lane"))
+                key = ATTEMPT_KEY_RE.fullmatch(r["key"]) if isinstance(r.get("key"), str) else None
+                agent = " ".join(x for x in (e["role"], f"lane {lane}" if lane else None,
+                                             key.group(1) if key else None) if x)
+                fam = ev.split(".", 1)[0]
+                rows.append({"ts": e["ts"], "project": p["folder"], "task": t["id"], "event": e["event"],
+                             "type": fam if fam in FAMILIES else "other", "role": e["role"],
+                             "session": e["session"], "agent": agent or None, "what": e["what"],
+                             "href": t["anchor"]})
+    def stamp(x):   # a ts that is not a time, or more than FUTURE_S ahead of now (newest's rule): last
+        v = parse_ts(st, x["ts"]) if x["ts"] and TS_RE.fullmatch(x["ts"]) else None
+        return x["ts"] if v is not None and v <= now + FUTURE_S else ""
+    rows.sort(key=stamp, reverse=True)
+    return rows[:ACTIVITY_ROWS]
+
+
 def latest_sample(folder, notes):
     """The newest schema-1 sample record (a record without schema counts as 1, as the hub's
     report reads them) from the last lines of the newest samples files, or None."""
@@ -1348,7 +1441,7 @@ def machine_figures(home, hub, view, watchers, watchers_why, notes):
 
 def build(home, now, repo=None, task=None, hub=None, cache=None):
     """The page's record: {t, home, filters, notes, sessions, skipped, stale_min, needs,
-    needs_groups, wake,
+    needs_groups, activity, wake,
     summary, build_s, machine, projects [{folder, tasks}]}, each task with its board fields
     (board_task). Reads only; with `cache` (the server's Cache) the task logs, plans, replays and
     session files come from it. Deterministic: the same files and `now` give the same record
@@ -1447,6 +1540,7 @@ def build(home, now, repo=None, task=None, hub=None, cache=None):
     active = {(s["project"] or "").replace("/", "-") for s in sessions if s["view"] == "active"}
     projects.sort(key=lambda p: (p["folder"] not in active, p["folder"]))
     groups = needs_groups(projects, needs, quiet)   # in the page's order: after the sort
+    activity = activity_model(st, projects, now)   # likewise
     tasks = [t for p in projects for t in p["tasks"]]
     machine = machine_model(home, now, hub, hub_why, notes, watchers, watchers_why)
     try:
@@ -1457,7 +1551,7 @@ def build(home, now, repo=None, task=None, hub=None, cache=None):
     return {"t": datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "now": now, "home": str(home), "repo": repo, "task": task, "notes": notes,
             "sessions": sessions, "skipped": skipped, "stale_min": stale_min, "needs": needs,
-            "needs_groups": groups, "wake": min((x for x in turns if x > now), default=None),
+            "needs_groups": groups, "activity": activity, "wake": min((x for x in turns if x > now), default=None),
             "summary": summary_model(tasks, sessions, groups), "machine": machine,
             "projects": projects, "build_s": time.perf_counter() - began}
 
@@ -2476,15 +2570,26 @@ class Cache:
     holds what was read (shorter, rewritten, replaced, a late record in a sealed segment) it is
     read whole again. The counts add up across reads, a torn last line counted from the latest
     read only, as read_events counts it. `bytes_read` counts the log bytes read (for tests). One
-    lock: requests read it one at a time."""
+    lock: requests read it one at a time. A log read whole gets a new generation ("gen"); one that
+    only grew keeps it. For the latest records of a log, aggregate keeps task_model's LogAgg and
+    replay lipok_state's _State per log and task and give them only the new records while the
+    generation holds (an append costs its own records), from the first record when it changed;
+    `records_walked` and `records_replayed` count the records they took (for tests). replay
+    relies on lipok_state's internal _State (add, to_plan): without it, the whole replay, as
+    before."""
 
     def __init__(self, st):
         self.st = st
         self.lock = threading.RLock()
-        self.logs = {}       # path -> {key, end, tail, starts, records, stats, torn}
+        self.logs = {}       # path -> {key, end, tail, starts, records, stats, torn, gen}
         self.parsed = {}     # (kind, path) -> (key, value)
-        self.replays = {}    # (task, id of a records list) -> (records list, plan)
+        self.replays = {}    # (task, id of a records list) -> (records list, plan): st.replay's
+        self.states = {}     # (path, task) -> {gen, state (lipok_state._State), plan}
+        self.aggs = {}       # (path, task) -> (gen, LogAgg)
+        self.gens = 0        # the last log generation given out (a log read whole gets a new one)
         self.bytes_read = 0
+        self.records_walked = 0     # records LogAgg walked for the pages (for tests)
+        self.records_replayed = 0   # records replayed into a plan (for tests)
 
     def __getattr__(self, name):
         return getattr(self.st, name)
@@ -2496,6 +2601,9 @@ class Cache:
             c = self.logs.get(path)
             if all(k is None for _, k in key):
                 self.logs.pop(path, None)
+                for kept in (self.aggs, self.states):
+                    for k in [k for k in kept if k[0] == path]:
+                        del kept[k]
                 return self.st.read_events(path)   # missing: no records; unreadable: its OSError
             if c is not None and c["key"] == key:
                 return c["records"], self.counted(c)
@@ -2509,6 +2617,8 @@ class Cache:
             if r is None:
                 r = self.st.read_events_from(path)
                 self.bytes_read += size
+                self.gens += 1
+            gen = c["gen"] if c is not None else self.gens
             got, stats, end, starts, tail = r
             records = (list(c["records"]) if c is not None else []) + got
             torn = stats["torn"]
@@ -2519,7 +2629,7 @@ class Cache:
             total["torn"] -= torn
             total["records"] = len(records)
             c = {"key": key, "end": end, "tail": tail, "starts": starts, "records": records,
-                 "stats": total, "torn": torn}
+                 "stats": total, "torn": torn, "gen": gen}
             self.logs[path] = c
             return records, self.counted(c)
 
@@ -2544,12 +2654,70 @@ class Cache:
     def load_plan(self, path):
         return self.memo("plan", path, self.st.load_plan)
 
-    def replay(self, records, task):
+    def log_of(self, records):
+        """(path, generation) of the log whose records list `records` is (read_events' latest for
+        it), or (None, None): a list the cache did not give out, or one a later read replaced."""
+        for path, c in self.logs.items():
+            if c["records"] is records:
+                return path, c["gen"]
+        return None, None
+
+    def aggregate(self, path, task, records):
+        """The LogAgg of task `task` over `records`, the records read_events gave for `path`:
+        the kept one extended with the records it has not walked, when it was built from this
+        log's same generation (the log only grew since); a new one walked from the first record
+        when the log was read whole again; one walked whole and not kept when `records` is not
+        the cache's latest list for `path` (a build that a concurrent read overtook)."""
         with self.lock:
+            path = str(path)
+            c = self.logs.get(path)
+            if c is None or c["records"] is not records:
+                agg = LogAgg(task)
+                agg.add(self.st, records)
+                self.records_walked += agg.walked
+                return agg
+            hit = self.aggs.get((path, task))
+            if hit is None or hit[0] != c["gen"] or hit[1].count > len(records):
+                hit = (c["gen"], LogAgg(task))
+                self.aggs[(path, task)] = hit
+            before = hit[1].walked
+            hit[1].add(self.st, records)
+            self.records_walked += hit[1].walked - before
+            return hit[1]
+
+    def replay(self, records, task):
+        """lipok_state.replay(records, task). For the latest records of a log the cache read, the
+        replay goes on: lipok_state's _State (the step replay itself takes, record by record) is
+        kept per log and task and given only the records it has not seen, while the log only grew
+        (the same generation), and the plan handed out is a deep copy of its to_plan(), which
+        shares the live state's items. So an unchanged log is never replayed and an append
+        replays its own records. Without _State (a lipok_state without it), or for a list the
+        cache did not give out, the whole replay, kept per list as before."""
+        with self.lock:
+            State = getattr(self.st, "_State", None)
+            path, gen = self.log_of(records)
+            if (path is not None and isinstance(State, type) and isinstance(task, str) and TASK_RE.fullmatch(task)
+                    and callable(getattr(State, "add", None)) and callable(getattr(State, "to_plan", None))):
+                hit = self.states.get((path, task))
+                if hit is None or hit["gen"] != gen or hit["count"] > len(records):
+                    hit = {"gen": gen, "state": State(task), "count": 0, "plan": None}
+                    self.states[(path, task)] = hit
+                if hit["plan"] is None or hit["count"] < len(records):
+                    try:
+                        for rec in records[hit["count"]:]:
+                            hit["state"].add(rec)
+                            hit["count"] += 1
+                            self.records_replayed += 1
+                        hit["plan"] = copy.deepcopy(hit["state"].to_plan())
+                    except Exception:   # a state that failed half way is not gone on from
+                        self.states.pop((path, task), None)
+                        raise
+                return hit["plan"]
             hit = self.replays.get((task, id(records)))
             if hit is not None and hit[0] is records:
                 return hit[1]
             plan = self.st.replay(records, task)
+            self.records_replayed += len(records)
             if len(self.replays) >= 256:   # lists no log holds any more
                 live = {id(c["records"]) for c in self.logs.values()}
                 self.replays = {k: v for k, v in self.replays.items() if k[1] in live}
