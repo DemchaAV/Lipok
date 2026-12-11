@@ -56,8 +56,8 @@ creation time, so a reused PID never passes for the watcher), pid_space, session
 lanes, started, last_tick, every_s, hours, seq, took_over (the ids of the records it replaced),
 rss_bytes, rss_peak_bytes, cpu_s (the watcher's own memory and CPU time, measured with the
 standard library: GetProcessMemoryInfo and GetProcessTimes on Windows, /proc/self/statm and
-resource.getrusage elsewhere; "n/a" where the facility is missing), and counters (ticks, polls,
-events, batches, record_writes). The record is written at start, then at most once per
+resource.getrusage elsewhere; "n/a" where the facility is missing), counters (ticks, polls,
+events, batches, record_writes) and sampling (the machine samples it takes, below). The record is written at start, then at most once per
 `--record-every` seconds (default 60, at least 1), and removed by the watcher on every exit it gets to run.
 
 A record is judged by identity, never by name: `live` when its pid runs with the recorded start
@@ -265,6 +265,28 @@ GH_SLOW_S + the same. Test-only variables replace these windows: LIPOK_WATCH_GH_
 LIPOK_WATCH_GH_SLOW_S, LIPOK_WATCH_GH_BACKOFF_MAX_S, LIPOK_WATCH_GH_SETTLE_S,
 LIPOK_WATCH_GH_MISSING_S.
 
+Machine samples - while a watch runs it also keeps the Resource Hub's machine record: it calls
+lipok_hub.sample_once(<LIPOK_HOME>, min_interval_s=<29/30 of the period>, categories=True) (lipok_hub.py
+loaded by path from this file's folder, as lipok_state is) once every SAMPLE_EVERY_S (300 s) on
+its own monotonic clock, the first after the first poll, each next one a period after the start
+of the pass that took the last (so the time a poll's work takes never adds up). A sample is taken
+only on the pass that polled, right after the poll's work (so the next poll waits for it only
+when --every is shorter than the sample, about 0.6 s, 1.4 s for the first while lipok_hub.py
+loads), never while a coalescing poll holds a batch and never once a stop is requested;
+one takes about 0.6 s when written (a stop requested meanwhile is seen on the next pass,
+within about a second after it) and a few ms when skipped. sample_once is machine-wide: of the
+watchers (and dashboards) of one LIPOK_HOME, one writes the period's sample - another
+holding the sampler lock gives `locked`, a sample younger than that floor (290 s, a little
+under the period, so that drift never skips a period) gives `rate`. Both are normal outcomes; an
+`error` result, or an exception (lipok_hub.py missing or broken included), is counted and the
+watch goes on. The record's `sampling` holds on (whether this watcher samples), every_s,
+written, locked, rate, error, last (the last outcome), last_at, last_ms (its duration) and
+last_error (the last error's text, at most 300 characters). `watch --once` takes no sample (on:
+false); an `arm` that finds a running watcher takes none and writes no record. LIPOK_WATCH_SAMPLE=0
+turns sampling off (for tests and constrained machines; 1, empty or unset: on; anything else is
+`ERROR usage: ...`).
+Test-only: LIPOK_WATCH_SAMPLE_S=<seconds> replaces the period (the floor stays 29/30 of it).
+
 Test-only: LIPOK_WATCH_CRASH=<point> ends the process with os._exit(70) at one point of the steps
 above - before-emit, after-emit, after-cursor, after-print (the line flushed) or after-ack-emit -
 to prove that each crash leads to exactly one delivery. Nothing else reads it.
@@ -295,8 +317,8 @@ local source: a lane not idle; the GitHub source: a PR a lane names that is not 
 ones included until the lane clears its `pr`); a source without it has none.
 
 Importing this module is safe on every OS and under `python -I`: it imports only the standard
-library modules every platform has. lipok_state.py and lipok_runner.py are loaded by absolute path
-from this file's folder on first use; ctypes and resource only inside the functions that measure.
+library modules every platform has. lipok_state.py, lipok_runner.py and lipok_hub.py are loaded by
+absolute path from this file's folder on first use; ctypes and resource only inside the functions that measure.
 """
 import argparse
 import datetime
@@ -317,6 +339,10 @@ RECORD_EVERY_S = 60.0       # the record is rewritten at most this often (a tick
 STOP_GRACE_S = 10.0         # how long stop waits for a watcher to end itself before ending it
 KILL_WAIT_S = 5.0           # how long it waits for an ended process to be gone
 SLICE_S = 1.0               # the loop's sleep: a stop request is seen within this long
+SAMPLE_EVERY_S = 300.0      # a running watch's machine sample (lipok_hub.sample_once), this often
+SAMPLE_ENV = "LIPOK_WATCH_SAMPLE"       # "0": no machine samples
+SAMPLE_EVERY_ENV = "LIPOK_WATCH_SAMPLE_S"   # test-only: the period in seconds
+SAMPLE_OUTCOMES = ("written", "locked", "rate", "error")
 LOCK_TIMEOUT_S = 10
 
 REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
@@ -350,7 +376,7 @@ class Running(Exception):
 # --- the modules this one uses, loaded by path ---------------------------------------------------
 
 def _load(name):
-    """lipok_state / lipok_runner from this file's folder, loaded by path on first use (`python
+    """lipok_state / lipok_runner / lipok_hub from this file's folder, loaded by path on first use (`python
     -I` leaves the folder off sys.path) and registered in sys.modules, as lipok_hub loads them;
     no bytecode is written beside them."""
     import importlib.util
@@ -1018,7 +1044,8 @@ def _new_id(now):
     return time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now)) + f"-{os.getpid()}"
 
 
-def register(home, repo, task, session, lanes, every, hours, adopt, runner=None, arm=False):
+def register(home, repo, task, session, lanes, every, hours, adopt, runner=None, arm=False,
+             sample_every=None):
     """Write this process's record after the duplicate guard; the record, or Broken. Its `seq`
     is 0 until the watcher has read its cursor and rewritten the record. With `arm` the guard
     covers the whole task, every session: a live watcher of the project and task raises Running
@@ -1052,7 +1079,10 @@ def register(home, repo, task, session, lanes, every, hours, adopt, runner=None,
                        "lanes": lanes, "started": _now_iso(now), "last_tick": _now_iso(now),
                        "every_s": every, "hours": hours, "seq": 0, "took_over": took,
                        "counters": {"ticks": 0, "polls": 0, "events": 0, "batches": 0,
-                                    "record_writes": 1}}
+                                    "record_writes": 1},
+                       "sampling": dict({k: 0 for k in SAMPLE_OUTCOMES}, on=sample_every is not None,
+                                        every_s=sample_every, last=None, last_at=None,
+                                        last_ms=None, last_error=None)}
                 rec.update(self_usage())
                 st.write_atomic(registry_dir(home) / f"{rec['id']}.json",
                                 json.dumps(rec, indent=1, sort_keys=True) + "\n")
@@ -1097,11 +1127,13 @@ def watch(home, repo, task, session, lanes=(), every=DEFAULT_EVERY_S, hours=DEFA
     crosses the watcher's own exit neither leaves its record nor kills it before its line is out.
     `arm`: the task-wide guard (register); a live watcher of the task raises Running."""
     runner = _runner()
+    period = sample_period()
     stop = [0]
     old = _stop_signals(stop)
     sources = list(sources or [])
     try:
-        rec = register(home, repo, task, session, list(lanes), every, hours, adopt, runner, arm)
+        rec = register(home, repo, task, session, list(lanes), every, hours, adopt, runner, arm,
+                       sample_every=None if once else period)
         w = _Watch(home, rec, runner, record_every, stop)
         try:
             cur = Cursor(home, repo, task, session)
@@ -1116,8 +1148,9 @@ def watch(home, repo, task, session, lanes=(), every=DEFAULT_EVERY_S, hours=DEFA
                 code, line = 0, cur.line()
             else:
                 cur.give_sources(sources)
+                sampler = _Sampler(home, rec) if rec["sampling"]["on"] else None
                 code, line = _loop(w, rec, cur, sources, every, hours, once, record_every,
-                                   closed=TaskClosed(home, repo, task))
+                                   closed=TaskClosed(home, repo, task), sampler=sampler)
         finally:
             try:
                 w.remove()
@@ -1186,13 +1219,67 @@ class TaskClosed:
         return self.closed
 
 
-def _loop(w, rec, cur, sources, every, hours, once, record_every, coalesce=None, closed=None):
+def sample_period():
+    """The machine sample's period in seconds, or None when LIPOK_WATCH_SAMPLE=0 turns it off."""
+    raw = os.environ.get(SAMPLE_ENV)
+    if raw not in (None, "", "0", "1"):
+        raise Broken(f"usage: {SAMPLE_ENV} must be 0 (off) or 1 (on), got {raw!r}")
+    if raw == "0":
+        return None
+    raw = os.environ.get(SAMPLE_EVERY_ENV)
+    if raw is None:
+        return SAMPLE_EVERY_S
+    try:
+        v = float(raw)
+        if 0 < v < float("inf"):
+            return v
+    except ValueError:
+        pass
+    raise Broken(f"usage: {SAMPLE_EVERY_ENV} must be a number of seconds above 0, got {raw!r}")
+
+
+class _Sampler:
+    """The running watch's machine sample: lipok_hub.sample_once on its own monotonic clock,
+    due at once (the loop takes it after the first poll), then every `every_s` of the record's
+    `sampling`, whose counters it keeps. An outcome is counted, never raised."""
+
+    def __init__(self, home, rec):
+        self.home, self.stats = home, rec["sampling"]
+        self.every = self.stats["every_s"]
+        self.next = time.monotonic()
+
+    def take(self, now):
+        """The sample, on the pass that began at `now` (the next is due a period after it)."""
+        start = time.monotonic()
+        self.next = now + self.every
+        error = None
+        try:
+            got = _load("lipok_hub").sample_once(self.home, min_interval_s=self.every * 29 / 30,
+                                                 categories=True)
+            status = "written" if got.get("written") is True else got.get("skip")
+            if status == "error":
+                error = str(got.get("error"))
+            elif status not in SAMPLE_OUTCOMES:
+                status, error = "error", f"unexpected result {got!r}"
+        except Exception as e:   # Broken (lipok_hub.py missing or broken) included: the watch goes on
+            status, error = "error", f"{type(e).__name__}: {e}"
+        s = self.stats
+        s[status] += 1
+        s.update(last=status, last_at=_now_iso(), last_ms=round((time.monotonic() - start) * 1000))
+        if error is not None:
+            s["last_error"] = error[:300]
+        return status
+
+
+def _loop(w, rec, cur, sources, every, hours, once, record_every, coalesce=None, closed=None,
+          sampler=None):
     t0 = time.monotonic()
     next_poll, next_write = t0, t0 + record_every
     coalesce = window("coalesce") if coalesce is None else coalesce
     held = None   # while coalescing: the occurrences the first poll took (their sources moved on)
     while True:
         now = time.monotonic()
+        polled = False   # this pass polled and found nothing to send: the sample's moment
         if w.stop_requested():
             return _end(cur, sources, "WATCH END stopped", held)
         if now - t0 >= hours * 3600:
@@ -1234,6 +1321,11 @@ def _loop(w, rec, cur, sources, every, hours, once, record_every, coalesce=None,
             if once:
                 return _end(cur, sources, "WATCH END once")
             next_poll = now + every
+            polled = True
+        # The machine sample: right after a poll's work (a coalescing poll holding a batch went on
+        # above, so never then), never once a stop is requested.
+        if sampler is not None and polled and now >= sampler.next and not w.stop_requested():
+            sampler.take(now)
         rec["counters"]["ticks"] += 1
         if now >= next_write:
             if not w.write():   # the record is gone (stopped or reclaimed): the cursor is not ours
