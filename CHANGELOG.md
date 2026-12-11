@@ -241,6 +241,38 @@ on its first touch. Design: [docs/architecture.md](docs/architecture.md); the lo
 - Acceptance case `migrate`: an anonymised 1.1.0 task (`tests/fixtures/acceptance/migrate-1.1.0`,
   its CRLF files stored as they are) migrated by `plan import` and on its first touch, then driven
   by the 1.1.0 `lipok.py` kept beside it.
+- `tests/acceptance/overhead.sh <test dir> [--runs N] [--projects 1,10,50]`: the cost of each
+  command against 1.1.0, whose scripts it takes with `git archive v1.1.0`; both sides build the
+  same temporary world with their own commands, `gh` is the fake one. By hand, never in CI.
+- Measured with `bash tests/acceptance/overhead.sh <dir> --runs 15` on the bench's machine (Windows
+  11 build 26300, i7-9750H 6-core / 12-thread, Python 3.14): the median of 15 runs per command and
+  side, the sides alternating after a warm-up. Noise: a command's interquartile range is 11–34 ms
+  (the dashboard's up to 48 ms), in a second full run up to 54 ms (106); that run was faster
+  throughout (each command's median by 18–91 ms, the dashboard's by 67–123 ms: the machine's own
+  load), while each difference moved by up to 27 ms (in brackets). So `set` (+26, +17) is within
+  the noise, and `stall-check`, `line` and `book` are near its edge in the second run.
+  `python -I -c pass` alone takes 53 ms.
+
+  | command | wall ms, 1.1.0 → 1.2.0 | difference | files written |
+  |---|---|---|---|
+  | `chunk` | 189 → 255 | +66 (+50) | 2 → 4 |
+  | `item` | 188 → 280 | +91 (+87) | 1 → 5 |
+  | `bump` | 177 → 240 | +63 (+71) | 1 → 3 |
+  | `set` | 185 → 211 | +26 (+17) | 1 → 1 |
+  | `line` | 189 → 239 | +50 (+43) | 1 → 3 |
+  | `stall-check` | 178 → 220 | +42 (+26) | 0 → 0 |
+  | `verify-pr` (fake `gh`) | 441 → 509 | +68 (+41) | 1 → 3 |
+  | `book` (fake `gh`) | 264 → 334 | +70 (+49) | 1 → 3 |
+
+  CPU (counted in 15.6 ms ticks) grows with the wall time (+16 to +94 ms); the peak RSS of the
+  command's process from 27.5–28 MB to 35.7–37.2 MB; bytes written (every process, the OS counter)
+  from 0.5–1.4 KB to 0.5–8.3 KB (`stall-check` writes nothing on either side).
+  Where it goes: `lipok.py`, run as the script, is compiled on every call and grew from 2823 to
+  4656 lines (compiling it alone: 38 → 70 ms); the commands that change the plan append to
+  `events.jsonl` and replace `plan.json`, `item` marks the checklist and `task.json` too, and
+  `line` writes the session files of the Manager and the lane's worker. The dashboard page
+  (`lipok_dashboard.py --html`, no 1.1.0 baseline) over 1, 10 and 50 projects: 308, 383 and 625
+  ms, 36.8, 38.1 and 42.9 MB, a page of about 24, 128 and 590 KB.
 
 ## 1.1.0 — 2026-12-07
 
