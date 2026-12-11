@@ -95,7 +95,10 @@ records count as not judged.)
             file order, a stamp ahead of the clock included), working_s, waiting_merge_s (its
             items' sums), bad_ts (status events whose ts is not a time: left out, counted)}, None when no record of the task has a
             time and none was left out. Open intervals are measured to the build's clock (now);
-            an edge before its start counts 0 seconds. They extend with the log (LogAgg.spans)
+            an edge before its start counts 0 seconds. They extend with the log (LogAgg.spans).
+            Limits: a status event left out for its ts closes nothing (an attempt it would have
+            ended stays open); a migrated event (an import's) counts from the import's stamp;
+            attempt is a label (a re-hand-out may start again at 1), not a key of the rows
   activity  the model's feed (rec["activity"], activity_model), not shown yet: the newest
             ACTIVITY_ROWS events across the page's tasks, newest first by ts, merged from each
             task's last ACTIVITY_ROWS records, never the whole history; each {ts, project (the
