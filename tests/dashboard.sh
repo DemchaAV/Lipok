@@ -10,7 +10,8 @@
 # hub data" without them; --repo and --task; `lipok_hub.py dashboard` and `lipok.py hub
 # dashboard` forward to it; without lipok_state.py or lipok_hub.py the page still renders.
 # The views: "Needs you" first (decisions, blocks, stalls, lost sessions, finished and idle
-# tasks, each with its answer; closed tasks, old reports, READY lanes and CI failures left out),
+# tasks, each with its answer; closed tasks, old reports, READY lanes and CI failures left out;
+# grouped by project and task, a task quiet for longer than NEEDS_STALE_H folded into one line),
 # sessions as active / paused / lost / ended, projects with an active session first, the nested
 # plan tree with sub-item progress and item history, roles; the board at a pinned clock (every
 # task state and every Unknown / Not available path - a lane stalled by stall-check's rule, a task
@@ -982,12 +983,158 @@ elif check == "page":
     assert len(page.encode("utf-8")) < 160 * 1024, len(page.encode("utf-8"))
     open(os.path.join(ROOT, "board.html"), "w", encoding="utf-8").write(page)
 
+elif check == "needs-groups":   # "Needs you" by project and task; old entries fold per task
+    D = 86400
+    groups = lambda r: {(g["folder"], x["id"]): x for g in r["needs_groups"] for x in g["tasks"]}
+    # no task of the fixture is quiet past the threshold: the groups hold the flat list, in the page's order
+    flat = sorted((n["folder"], n["task"], n["kind"], n["what"]) for n in rec["needs"])
+    held = sorted((g["folder"], x["id"], n["kind"], n["what"]) for g in rec["needs_groups"]
+                  for x in g["tasks"] for n in x["entries"])
+    assert flat == held and len(flat) == 21, (flat, held)
+    assert not [k for k, x in groups(rec).items() if x["collapsed"]], groups(rec)
+    assert rec["summary"]["need_you"] == 21, rec["summary"]
+    order = [t["id"] for t in rec["projects"][0]["tasks"]]
+    got = [x["id"] for x in rec["needs_groups"][0]["tasks"]]
+    assert [g["folder"] for g in rec["needs_groups"]] == ["b-oard"] and got == [i for i in order if i in got], got
+    assert groups(rec)[("b-oard", "t2")]["title"] == "Task t2" and groups(rec)[("b-oard", "t2")]["href"] == tasks["t2"]["anchor"]
+    # a second project, c/old. Folding is per task, by its last activity (log event, lane line,
+    # chunk turn, session seen): t1, quiet 13 days, folds its stall and lost session into one
+    # line; t2, live (a lane line an hour old), keeps a 10-day-old DECISION and a 10-day-old lost
+    # session; t3, quiet exactly NEEDS_STALE_H, stays, and t4, a second longer, folds; a finished
+    # task folds by its old log (t5) and stays by a fresh one (t6); a chunk's turn keeps t7 live;
+    # t8 has no stamp at all and never folds; t10 is live by its session alone, t11 by its
+    # progress-line; a lost session of a task not on the page (t9) folds by its own last_seen;
+    # a/lone's goes last
+    def old(home):
+        def task(tid, lanes=None, events=(), chunks=None):
+            d = f"{home}/projects/c-old/tasks/{tid}"
+            write(d + "/task.json", {"title": f"Old {tid}", "status": "active", "repo": "c/old"})
+            if events:
+                write(d + "/events.jsonl", "".join(json.dumps(dict({"schema": 1, "ts": ts(30 * D), "task": tid,
+                                                                    "role": "manager", "session": None}, **e)) + "\n"
+                                                   for e in events))
+            for n, kv in (lanes or {}).items():
+                write(f"{d}/lanes/{n}/state.md", "".join("%s: %s\n" % x for x in dict(
+                    {"chunk": "K1", "chunk-status": "WORKING", "worker": "none", "paused": "no"}, **kv).items()))
+            for k, kv in (chunks or {}).items():
+                write(f"{d}/chunks/{k}/lane-state.md", "".join("%s: %s\n" % x for x in kv.items()))
+        def session(sid, tid, seen, project="c/old", ended=None):
+            write(f"{home}/sessions/{sid}.json", {"schema": 1, "id": sid, "role": "worker", "project": project,
+                                                  "task": tid, "lane": "1", "folder": "/w", "registered": ts(40 * D),
+                                                  "last_seen": seen, "ended": ended})
+        return task, session
+    task, session = old(home)
+    merged = [{"event": "item.added", "id": "1", "title": "One"}, {"event": "item.merged", "id": "1", "pr": 9}]
+    task("t1", {"1": {"worker": "local_o1", "progress-line": ts(13 * D)}})
+    session("local_o1", "t1", ts(13 * D))
+    task("t2", {"1": {"chunk-status": "DECISION", "worker": "local_o2", "last-line": ts(H)}},
+         chunks={"K1": {"status": "DECISION", "key": "K1/a#1", "turn": ts(10 * D)}})
+    session("local_o2", "t2", ts(10 * D))
+    task("t3", {"1": {"chunk-status": "BLOCKED", "wait-since": ts(m.NEEDS_STALE_H * H)}})
+    task("t4", {"1": {"chunk-status": "BLOCKED", "wait-since": ts(m.NEEDS_STALE_H * H + 1)}})
+    task("t5", events=merged)
+    task("t6", events=[dict(e, ts=ts(2 * H)) for e in merged])
+    task("t7", {"1": {"progress-line": ts(13 * D)}}, chunks={"K1": {"status": "WORKING", "turn": ts(H)}})
+    task("t8", {"1": {"chunk-status": "BLOCKED"}})
+    task("t10", {"1": {"progress-line": ts(13 * D), "worker": "local_o10"}})
+    session("local_o10", "t10", ts(60))
+    task("t11", {"1": {"chunk-status": "BLOCKED", "progress-line": ts(2 * H)}})
+    session("local_o11", "t11", ts(10 * D))
+    task("t12", events=merged + [{"event": "item.added", "id": "9", "title": "Foreign", "task": "t99", "ts": ts(H)}])
+    task("t13", {"1": {"chunk-status": "BLOCKED", "wait-since": ts(-10 * D), "last-line": ts(13 * D)}})
+    task("t14", {"1": {"chunk-status": "BLOCKED", "last-line": ts(13 * D)}})
+    session("local_o14", "t14", ts(H), ended=ts(H))
+    session("local_on", None, ts(20 * D))
+    session("local_o9", "t9", ts(20 * D))
+    session("local_a1", "t1", ts(7 * H), project="a/lone")
+    r = m.build(home, NOW)
+    g = groups(r)
+    assert [x["folder"] for x in r["needs_groups"]] == ["b-oard", "c-old", "a-lone"], [x["folder"] for x in r["needs_groups"]]
+    assert [x["id"] for x in r["needs_groups"][1]["tasks"]] == ["t1", "t2", "t3", "t4", "t5", "t6", "t7", "t8", "t10", "t11", "t12", "t13", "t14", "t9", "-"], r["needs_groups"][1]
+    kinds = lambda x: sorted(n["kind"] for n in x["entries"])
+    live = lambda k, want: g[("c-old", k)]["collapsed"] is None and kinds(g[("c-old", k)]) == want
+    o1 = g[("c-old", "t1")]
+    assert kinds(o1) == [] and o1["collapsed"]["count"] == 2 and o1["collapsed"]["kinds"] == ["stall", "lost session"], o1
+    assert o1["collapsed"]["age"] == 13 * D and o1["collapsed"]["at"] == ts(13 * D), o1["collapsed"]
+    assert o1["collapsed"]["kind"] == "abandoned" and o1["collapsed"]["answer"] == m.ANSWERS["abandoned"], o1["collapsed"]
+    assert o1["collapsed"]["what"] == "abandoned task? close it or resume it: 2 entries, nothing on the task for 13d00h (more than 72 h)", o1["collapsed"]["what"]
+    assert sorted(n["kind"] for n in o1["collapsed"]["entries"]) == ["lost session", "stall"], o1["collapsed"]["entries"]
+    assert o1["title"] == "Old t1" and o1["href"] == {t["id"]: t for p in r["projects"] for t in p["tasks"] if p["folder"] == "c-old"}["t1"]["anchor"]
+    o2 = g[("c-old", "t2")]
+    assert live("t2", ["DECISION", "lost session"]), o2
+    assert sorted(n["age"] for n in o2["entries"]) == [10 * D, 10 * D], o2["entries"]
+    assert live("t3", ["BLOCKED"]), g[("c-old", "t3")]
+    o4 = g[("c-old", "t4")]
+    assert kinds(o4) == [] and o4["collapsed"]["count"] == 1 and o4["collapsed"]["kinds"] == ["BLOCKED"], o4
+    assert o4["collapsed"]["what"].endswith(": 1 entry, nothing on the task for 3d00h (more than 72 h)"), o4["collapsed"]["what"]
+    o5 = g[("c-old", "t5")]
+    assert kinds(o5) == [] and o5["collapsed"]["kinds"] == ["finished"] and o5["collapsed"]["age"] == 30 * D, o5
+    assert live("t6", ["finished"]), g[("c-old", "t6")]
+    assert live("t7", ["stall"]), g[("c-old", "t7")]
+    assert live("t8", ["BLOCKED"]), g[("c-old", "t8")]
+    assert live("t10", ["stall"]), g[("c-old", "t10")]
+    assert live("t11", ["BLOCKED", "lost session"]), g[("c-old", "t11")]
+    # a record of another task in t12's log is not t12's activity; a stamp in the future is not
+    # taken (t13 folds by its 13-day lane line); an ended session's last_seen is (t14, its lane line 13 days old, stays); a
+    # lost session with no task folds by its own last_seen
+    o12 = g[("c-old", "t12")]
+    assert kinds(o12) == [] and o12["collapsed"]["age"] == 30 * D, o12
+    o13 = g[("c-old", "t13")]
+    assert kinds(o13) == [] and o13["collapsed"]["age"] == 13 * D and o13["collapsed"]["kinds"] == ["BLOCKED"], o13
+    assert live("t14", ["BLOCKED"]), g[("c-old", "t14")]
+    on = g[("c-old", "-")]
+    assert on["title"] is None and kinds(on) == [] and on["collapsed"]["count"] == 1 and on["collapsed"]["age"] == 20 * D, on
+    o9 = g[("c-old", "t9")]
+    assert o9["title"] is None and o9["href"] is None and kinds(o9) == [] and o9["collapsed"]["count"] == 1, o9
+    assert o9["collapsed"]["age"] == 20 * D, o9["collapsed"]
+    assert kinds(g[("a-lone", "t1")]) == ["lost session"] and g[("a-lone", "t1")]["title"] is None, g[("a-lone", "t1")]
+    # need_you counts the visible lines (21 + 1 + 2 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 2 + 1 + 1 + 1 + 1 + 1 + 1); the flat list keeps every entry
+    assert r["summary"]["need_you"] == 39 and len(r["needs"]) == 40, (r["summary"], len(r["needs"]))
+    assert m.need_lines(r["needs_groups"]) == 39
+    # the threshold is the module's constant: raised to 11 days, t4 stays listed, t1 and t9 still fold
+    try:
+        m.NEEDS_STALE_H = 11 * 24
+        g = groups(m.build(home, NOW))
+    finally:
+        m.NEEDS_STALE_H = 72
+    assert live("t4", ["BLOCKED"]), g[("c-old", "t4")]
+    assert g[("c-old", "t1")]["collapsed"]["count"] == 2 and g[("c-old", "t9")]["collapsed"]["count"] == 1, g
+    # the served page wakes a second after the task's last activity turns older than the
+    # threshold, not its oldest entry: a block 70 h old in a task with a lane line 10 h old
+    tiny = os.path.join(ROOT, "needs-groups-wake")
+    shutil.rmtree(tiny, ignore_errors=True)
+    task, session = old(tiny)
+    task("t1", {"1": {"chunk-status": "BLOCKED", "wait-since": ts(70 * H), "last-line": ts(10 * H)}})
+    r = m.build(tiny, NOW)
+    assert r["wake"] == NOW + 62 * H + 1, r["wake"]
+    assert kinds(groups(r)[("c-old", "t1")]) == ["BLOCKED"], groups(r)
+    r = m.build(tiny, NOW + 2 * H + 1)
+    assert kinds(groups(r)[("c-old", "t1")]) == ["BLOCKED"] and r["wake"] == NOW + 62 * H + 1, groups(r)
+    r = m.build(tiny, NOW + 62 * H + 1)
+    assert groups(r)[("c-old", "t1")]["collapsed"]["count"] == 1 and r["summary"]["need_you"] == 1, groups(r)
+    assert r["wake"] is None, r["wake"]
+    # the groups follow the page's order of projects (one with an active session first), and
+    # tasks not on the page come by number (t9 before t10)
+    order = os.path.join(ROOT, "needs-groups-order")
+    shutil.rmtree(order, ignore_errors=True)
+    task, session = old(order)
+    task("t1", {"1": {"chunk-status": "BLOCKED"}})
+    write(f"{order}/projects/z-y/tasks/t1/task.json", {"title": "Z", "status": "active", "repo": "z/y"})
+    write(f"{order}/projects/z-y/tasks/t1/lanes/1/state.md", "chunk: K1\nchunk-status: BLOCKED\nworker: none\npaused: no\n")
+    session("local_z", "t1", ts(60), project="z/y")
+    session("local_o10", "t10", ts(20 * D))
+    session("local_o9", "t9", ts(20 * D))
+    r = m.build(order, NOW)
+    assert [p["folder"] for p in r["projects"]] == ["z-y", "c-old"], [p["folder"] for p in r["projects"]]
+    assert [x["folder"] for x in r["needs_groups"]] == ["z-y", "c-old"], r["needs_groups"]
+    assert [x["id"] for x in r["needs_groups"][1]["tasks"]] == ["t1", "t9", "t10"], r["needs_groups"][1]
+
 else:
     raise SystemExit("unknown check " + check)
 print("OK")
 PYEOF
 mkdir -p "$T/board"
-for c in states needs now progress old-progress who machine watchers summary unknown odd deterministic page; do
+for c in states needs needs-groups now progress old-progress who machine watchers summary unknown odd deterministic page; do
   t "board-$c" 0 "OK" -- python -I "$T/board.py" "$c" "$T/a b/lipok_dashboard.py" "$T/board"
 done
 t board-anchors 0 "OK" -- "${C[@]}" anchors "$T/board/board.html"
