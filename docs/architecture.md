@@ -531,12 +531,13 @@ creates a file under `~/.lipok`, and never writes `plan.json`; agents never talk
 
 The Manager wakes only on events — a worker's line or a watch's exit — and reads a few lines each
 time; watches cost no tokens while they wait. On a bench of 10 projects × 5 lanes (medians of 3
-runs) the one watcher per task (with the workers' `wait-pr.sh` up to READY) measured, against the
-1.1.0 per-lane watches it replaced: a memory peak of 1015 MB against 3292, CPU 39 s against 254,
-88 processes at once against 336, and no false Manager wakes against 80. The watcher reads GitHub
-more, 1080 times an hour against 960 in the steady phase, since a READY PR is read every minute.
-At 10 projects × 50 lanes the watcher alone (no 1.1.0 baseline: it does not fit the machine)
-peaked at 1064 MB and 46 s of CPU, with no false wakes. Method, machine and noise: `CHANGELOG.md`
+runs), the one watcher per task (with the workers' `wait-pr.sh` up to READY), against the 1.1.0
+per-lane watches it replaced, measured: a memory peak of 1015 MB against 3292, CPU 39 s against
+254, 88 processes at once against 336, and no false Manager wakes against 80 (20 steady, 60 on
+the timeline). The watcher reads GitHub more, since a READY PR is read every minute: 1080 times an
+hour against 960 in the steady phase, 955 against 547 over the timeline. At 10 projects × 50
+lanes the watcher alone (no 1.1.0 baseline: it does not fit the machine) peaked at 1064 MB of
+memory and used 46 s of CPU, with no false wakes. Method, machine and noise: `CHANGELOG.md`
 (1.2.0) and `tests/bench/run.sh`. Workers spend their turns on coordination. Executors do the bulk
 of the tokens.
 
