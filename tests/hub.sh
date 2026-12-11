@@ -1088,6 +1088,34 @@ elif check == "sampler":   # <home>: sample_once in process - the lock, the floo
             os.rename = real_rename
         assert r["skip"] == "locked" and r["holder"]["state"] == "unknown", r   # never "dead"
     lock.unlink()
+    # a takeover on the last attempt still takes the lock it freed: three refused renames, then one
+    hold(4242, 1, space="elsewhere", age=121)
+    refusals = [0]
+    def busy3(a, b):
+        if str(a) == str(lock) and refusals[0] < 3:
+            refusals[0] += 1
+            raise PermissionError(32, "in use", str(a))
+        return real_rename(a, b)
+    os.rename = busy3
+    try:
+        r = m.sample_once(home, min_interval_s=0, interval=0)
+    finally:
+        os.rename = real_rename
+    assert refusals[0] == 3 and r["written"] is True and not lock.exists(), (refusals, r)
+    # a sampler that lost the lock while sampling writes nothing
+    n0 = written()
+    def lose(*a, **k):
+        rec = take(*a, **k)
+        hold(4242, 1, space="elsewhere")
+        return rec
+    m.take_sample = lose
+    try:
+        r = m.sample_once(home, min_interval_s=0, interval=0)
+    finally:
+        m.take_sample = take
+    assert r == {"written": False, "skip": "locked", "holder": {"pid": 4242, "thread": "T", "since": "2026-12-11T00:00:00Z", "state": "unknown"}}, r
+    assert written() == n0 and json.loads(lock.read_text(encoding="utf-8"))["pid"] == 4242, "wrote, or removed the new holder's lock"
+    lock.unlink()
     # 5. from threads: eight at once give one sample; the others skip as locked or rate
     n0 = written()
     barrier, out = threading.Barrier(8), []
@@ -1154,19 +1182,24 @@ elif check == "sampler-spawn":   # <home>: sample_once starts no process, a ledg
     import subprocess
     subprocess.run([sys.executable, "-I", "-c", "pass"])   # the watch itself is live
     assert any(e == "subprocess.Popen" for e, _ in events), events
-elif check == "sampler-proc":   # <home> <start epoch>: one process of the two below
-    import json, time
-    time.sleep(max(0.0, float(expected[1]) - time.time()))
+elif check == "sampler-proc":   # <home> <barrier dir> <n>: one process of the two below
+    import json, pathlib, time
+    bar = pathlib.Path(expected[1])
+    (bar / str(os.getpid())).write_text("ready")
+    end = time.time() + 120
+    while len(list(bar.iterdir())) < int(expected[2]) and time.time() < end:   # every process loaded
+        time.sleep(0.005)
     print(json.dumps(m.sample_once(expected[0], min_interval_s=3600, interval=0.5)))
 elif check == "sampler-procs":   # <home>: two processes at once write one sample
     import json, pathlib, subprocess, time
     home = pathlib.Path(expected[0])
-    at = str(time.time() + 2.0)
-    ps = [subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), path, "sampler-proc", str(home), at],
+    bar = home.parent / (home.name + "-barrier")
+    bar.mkdir(parents=True)
+    ps = [subprocess.Popen([sys.executable, "-I", os.path.abspath(__file__), path, "sampler-proc", str(home), str(bar), "2"],
                            stdout=subprocess.PIPE, text=True) for _ in range(2)]
     res = [json.loads([l for l in p.communicate(timeout=120)[0].splitlines() if l.startswith("{")][-1]) for p in ps]
     assert sorted(r["written"] for r in res) == [False, True], res
-    assert [r["skip"] for r in res if not r["written"]][0] in ("locked", "rate"), res
+    assert [r["skip"] for r in res if not r["written"]] == ["locked"], res   # they met: the lock, not the floor
     lines = [l for f in (home / "hub" / "samples").glob("*.jsonl") for l in f.read_text(encoding="utf-8").splitlines()]
     assert len(lines) == 1 and not (home / "hub" / "sampler.lock").exists(), lines
 elif check == "append-writer":   # <file> <tag> <n>: one of the concurrent writers below

@@ -1851,8 +1851,9 @@ def _sampler_lock(path, now):
         path.parent.mkdir(parents=True, exist_ok=True)
     except OSError as e:
         return err(e)
-    tries = 4
-    for attempt in range(tries):
+    tries, attempt, takeovers = 4, 0, 0
+    while attempt < tries:
+        attempt += 1
         try:
             fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
         except FileExistsError:
@@ -1861,7 +1862,7 @@ def _sampler_lock(path, now):
             # Windows, while another sampler deletes the file: try again a moment later. With no
             # file there the folder refuses it: an error, not a holder.
             if not path.exists():
-                if attempt == tries - 1:
+                if attempt == tries:
                     return err(e)
                 time.sleep(0.02)
                 continue
@@ -1912,6 +1913,9 @@ def _sampler_lock(path, now):
             return None, {"skip": "locked",
                           "holder": _sampler_holder(moved, "unknown" if holder == "dead" else holder)}
         _unlink_quiet(aside)
+        if takeovers < tries:   # the lock is free now: creating it does not spend an attempt
+            takeovers += 1
+            attempt -= 1
     m, mtime = _read_lock(path)
     if mtime is None:
         return err("the lock file kept changing")
@@ -1928,7 +1932,8 @@ def _unlink_quiet(path):
 
 def _sampler_unlock(path, token):
     """Remove the sampler lock only while it still holds `token`: a holder that was taken over
-    never removes its successor's lock."""
+    never removes its successor's lock. The read and the removal are two steps: a successor that
+    takes the lock over between them (only once it is SAMPLER_STALE_S old) loses it."""
     m, _ = _read_lock(path)
     if isinstance(m, dict) and m.get("token") == token:
         _unlink_quiet(path)
@@ -2007,6 +2012,11 @@ def sample_once(home, min_interval_s=SAMPLE_MIN_INTERVAL_S, processes=False, gpu
         # ASCII escapes: a process name may hold an unpaired UTF-16 surrogate, which UTF-8 cannot carry.
         line = json.dumps(rec)
         path = home / "hub" / "samples" / f"{rec['t'][:10]}.jsonl"
+        # Still ours? A sampler that lost the lock while sampling (a takeover of a lock thought
+        # stale, or a put-back that failed) writes nothing: the holder now samples for the period.
+        held, _ = _read_lock(lock)
+        if not isinstance(held, dict) or held.get("token") != token:
+            return {"written": False, "skip": "locked", "holder": _sampler_holder(held, "unknown")}
         try:
             path.parent.mkdir(parents=True, exist_ok=True)
             append_line(path, line)

@@ -610,7 +610,7 @@ JSON-serialisable dict:
   `since` to the first sample and from the last sample to `now`. A bucket can straddle a gap,
   and the `gaps` list is what marks that.
 
-**One sampler per machine: `sample_once(home, min_interval_s=10, processes=False, gpu=False,
+**One sampler per machine (per `LIPOK_HOME`, which is one per machine in normal use): `sample_once(home, min_interval_s=10, processes=False, gpu=False,
 categories=True, interval=0.5)`**, for a caller that loads `lipok_hub.py` by path (the
 watcher every 5 minutes while a task runs, the dashboard every 15 s while a tab is open) and for
 `hub sample` itself. It takes one sample (`take_sample`, the categories block by default, with
@@ -634,9 +634,14 @@ callers together therefore give one sample per period, not one each.
   respected. A takeover renames the old file aside and checks that it moved the file it judged
   (the same record and modification time). When a faster sampler replaced it in between, that
   file itself is put back (never over a newer one) and the call skips. A lock file that cannot be
-  written is removed again and the call is an error, so no lock is left that nobody holds. The
-  lock is removed at the end only while it still holds the caller's token, so a holder that was
-  taken over never removes its successor's.
+  written is removed again and the call is an error, so no lock is left that nobody holds. A
+  takeover does not spend one of the call's four tries. Before it appends, a sampler reads the
+  lock again and writes nothing when it no longer holds it (a takeover of a lock thought stale,
+  or a put-back that failed): it returns `locked`. The lock is removed at the end only while it
+  still holds the caller's token, so a holder that was taken over never removes its
+  successor's (the read and the removal are two steps, so after 120 s that is very likely but
+  not certain). Two samples in one period are then left to a narrow case: three samplers on a
+  dead or stale lock in the same moment, one of them losing the lock just after its check.
 - **The rate floor** is checked under the lock: the call skips while the newest written sample's
   `t` is less than `min_interval_s` seconds old (`last_sample_t(home, now)`: the largest `t` in
   the last 64 KiB of the newest day file dated today or earlier, or of the one before it when
@@ -662,7 +667,9 @@ callers together therefore give one sample per period, not one each.
   gets one unless another sampler is taking one at that moment. Then it writes nothing and ends
   `REFUSED another sampler holds <path>: pid <pid> thread <name> since <time> (<state>); try
   again in a moment`, exit 4, Lipok's code for a refusal. It is not exit 0, because the sample
-  that was asked for was not taken, and a script reading 0 as done would be wrong.
+  that was asked for was not taken, and a script reading 0 as done would be wrong. A scheduled
+  task that runs `hub sample` while the dashboard or the watcher samples gets this 4 now and
+  then: for it, 4 means skipped, not failed.
 
 - `hub status` gives one screen: running jobs (admitted or record-only) with their owner's
   liveness, the reservations, the queue in line order with the reason each waiter last wrote.
