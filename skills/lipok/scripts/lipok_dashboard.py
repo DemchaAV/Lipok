@@ -34,9 +34,15 @@ records count as not judged.)
             A closed task adds nothing; with nothing, "nothing needs you". The page lists the
             entries flat (needs); the model also groups them by project and task (needs_groups:
             [{folder, tasks: [{id, title, href, entries, collapsed}]}], a lost session under its
-            task), where an entry older than NEEDS_STALE_H hours folds into one "abandoned task?
-            close it or resume it" line per task with the count and the oldest age; the summary's
-            need you counts the groups' lines (need_lines), not the flat entries
+            task), where a task quiet for longer than NEEDS_STALE_H hours folds all its entries
+            into one "abandoned task? close it or resume it" line with the count and how long it
+            has been quiet. Quiet is per task (t["activity"]: the newest of its own last log event
+            (none when lipok_state.py cannot be loaded), its lanes' progress-line, last-line and
+            wait-since, its chunks' lane-state turn and its sessions' last_seen, ended ones
+            included, a stamp more than FUTURE_S ahead left out; for a task not on the page, its
+            sessions'): in a task with activity within the threshold nothing folds, an
+            unanswered DECISION or BLOCKED of any age included. The summary's need you counts the groups' lines (need_lines), not the
+            flat entries
   board     each task's state (lane_view and board_task: Running, Waiting for CI, Waiting for
             resources, Waiting for review, Idle, Blocked, Stalled, Stale, Ready to close,
             Completed, else Unknown), the rule that gave it, its group (t["state_group"],
@@ -137,7 +143,7 @@ stream sends `changed` when they differ, and a keep-alive comment every KEEPALIV
 rebuilt from a cache (Cache) that reads a file again only when it changed, and of a task log only
 the bytes appended since the last read. The page reloads on file changes, and once when an alert of the "Needs
 you" panel comes due or folds with no file changing (a session turning lost, a lane turning
-stalled, an entry turning older than NEEDS_STALE_H: the
+stalled, a task with entries turning quiet for longer than NEEDS_STALE_H: the
 page's build gives that time, "wake"); other ages on it ("seen ... ago") move on the next reload. Responses carry
 Cache-Control: no-store and Referrer-Policy: no-referrer. The port file is created owner-only
 (0600 on POSIX) and removed on stop. Agents never talk to the server, and tasks run the same with
@@ -197,8 +203,9 @@ LANE_MORE = ("progress-line", "wait-since", "loop-ack")   # read for the views, 
 ITEM_EVENTS = 20        # events shown per plan item, newest first
 STALL_H = 3             # lipok.py stall-check's default window (hours without a progress line)
 MAX_ATTEMPTS = 3        # lipok.py stall-check's default attempts before an item counts as a loop
-NEEDS_STALE_H = 72      # a "Needs you" entry older than this (hours, by its age) folds into its task's
-                        # "abandoned task?" line (needs_groups)
+NEEDS_STALE_H = 72      # a task quiet for longer than this (hours: no event, lane line, chunk turn or
+                        # session seen) folds its "Needs you" entries into one "abandoned task?" line
+FUTURE_S = 300          # a task's activity stamp further ahead of the clock than this is not taken
 DEFAULT_RULE = (STALL_H, MAX_ATTEMPTS, "lipok.py's defaults")
 ANCHOR_KEY = secrets.token_bytes(32)   # the key of a redacted anchor's HMAC: never on the page
 LANE_IDLE = ("none", "DONE", "DROPPED", "PLAN", "DECISION", "BLOCKED", "PAUSED")   # not stalled
@@ -611,7 +618,25 @@ def task_model(st, home, folder, tid, sessions, notes, every=(), now=0, rule=DEF
         s["last"] = event_row(records[per[s["id"]][-1]]) if per.get(s["id"]) else None
     t["roles"] = roles_model(st, t, rows, now)
     t["needs"] = needs_model(st, t, now)
+    # the log is append-only: its last record of this task with a usable stamp is its newest
+    last = next((r.get("ts") for r in reversed(records) if r.get("task") == tid
+                 and newest(st, now, [r.get("ts")])[0] is not None), None)
+    t["activity"] = newest(st, now, [last]
+                           + [ln.get(k) for ln in t["lanes"] for k in ("progress-line", "last-line", "wait-since")]
+                           + [c["turn"] for c in t["chunks"]] + [s["last_seen"] for s in mine])
     return t
+
+
+def newest(st, now, stamps):
+    """(the newest stamp that is a time, its age in seconds), or (None, None) when none is. A
+    stamp more than FUTURE_S past `now` (a clock ahead, a hand edit) is not taken: it would keep
+    a task live for as long as it stays in the future."""
+    best = None
+    for v in stamps:
+        x = parse_ts(st, v)
+        if x is not None and x <= now + FUTURE_S and (best is None or x > best[0]):
+            best = (x, v)
+    return (best[1], now - best[0]) if best else (None, None)
 
 
 def checks_text(records, gate, verified):
@@ -1323,7 +1348,7 @@ def machine_figures(home, hub, view, watchers, watchers_why, notes):
 
 def build(home, now, repo=None, task=None, hub=None, cache=None):
     """The page's record: {t, home, filters, notes, sessions, skipped, stale_min, needs,
-    needs_groups (needs_groups), wake,
+    needs_groups, wake,
     summary, build_s, machine, projects [{folder, tasks}]}, each task with its board fields
     (board_task). Reads only; with `cache` (the server's Cache) the task logs, plans, replays and
     session files come from it. Deterministic: the same files and `now` give the same record
@@ -1399,10 +1424,18 @@ def build(home, now, repo=None, task=None, hub=None, cache=None):
             needs += [dict(n, href=t["anchor"], where=f"{p['folder']} {t['id']}", folder=p["folder"], task=t["id"])
                       for n in t["needs"]]
     needs.sort(key=lambda n: (NEEDS.index(n["kind"]), -(n["age"] or 0)))
+    # each task with an entry: its last activity (task_model's activity; a task not on the page,
+    # the newest last_seen of its sessions)
+    quiet = {}
+    for n in needs:
+        k = (n["folder"], n["task"])
+        if k not in quiet:
+            quiet[k] = places[k]["activity"] if k in places else newest(st, now, [
+                s["last_seen"] for s in every if (s["task"] or "-") == k[1] and (s["project"] or "-").replace("/", "-") == k[0]])
     # when an alert appears or folds with no file changing: a session turning lost, a lane turning
-    # stalled, an entry turning older than NEEDS_STALE_H (a second past it: "older than")
+    # stalled, a task with entries turning quiet for longer than NEEDS_STALE_H (a second past it)
     turns = [now + stale_min * 60 - s["age"] for s in sessions if s["view"] == "active" and s["age"] is not None]
-    turns += [now + NEEDS_STALE_H * 3600 - n["age"] + 1 for n in needs if n["age"] is not None]
+    turns += [now + NEEDS_STALE_H * 3600 - age + 1 for _, age in quiet.values() if age is not None]
     for p in projects:
         for t in p["tasks"]:
             for ln in t["lanes"]:
@@ -1413,7 +1446,7 @@ def build(home, now, repo=None, task=None, hub=None, cache=None):
                     turns.append(now + t["rule"][0] * 3600 - at)
     active = {(s["project"] or "").replace("/", "-") for s in sessions if s["view"] == "active"}
     projects.sort(key=lambda p: (p["folder"] not in active, p["folder"]))
-    groups = needs_groups(projects, needs)   # in the page's order: after the sort
+    groups = needs_groups(projects, needs, quiet)   # in the page's order: after the sort
     tasks = [t for p in projects for t in p["tasks"]]
     machine = machine_model(home, now, hub, hub_why, notes, watchers, watchers_why)
     try:
@@ -1434,16 +1467,18 @@ def need_lines(groups):
     return sum(len(x["entries"]) + (x["collapsed"] is not None) for g in groups for x in g["tasks"])
 
 
-def needs_groups(projects, needs):
+def needs_groups(projects, needs, quiet):
     """The "Needs you" entries (build's flat list, sorted) grouped by project and task:
     [{folder, tasks: [{id, title, href, entries, collapsed}]}], the projects and tasks in the
-    page's order; a lost session goes under its task, and one of a task not on the page under its
+    order of the record's projects; a lost session goes under its task, and one of a task not on the page under its
     own (title and href None), after the project's tasks on the page (projects not on the page
-    last, by folder; such tasks by number, then any other id). An entry older than NEEDS_STALE_H hours
-    (its age, strictly more) leaves entries and folds into the task's one collapsed line:
-    {kind "abandoned", what, answer, count, age and at (of the oldest), kinds (in NEEDS order),
-    entries (the folded ones)}; collapsed is None when nothing folds. An entry without an age
-    (finished, idle, a stamp that is not a time) never folds."""
+    last, by folder; such tasks by number, then any other id). Folding is per task: `quiet` maps
+    (folder, task) to (at, age) of the task's last activity, and a task quiet for longer than
+    NEEDS_STALE_H hours (strictly more) moves every entry into its one collapsed line:
+    {kind "abandoned", what, answer, count, age and at (of the last activity), kinds (in NEEDS
+    order), entries (the folded ones)}, leaving entries empty. A task with activity within the
+    threshold, or with no activity that is a time, folds nothing (collapsed None): there an
+    unanswered DECISION or BLOCKED shows at any age."""
     places = {(p["folder"], t["id"]): t for p in projects for t in p["tasks"]}
     by = {}
     for n in needs:
@@ -1456,26 +1491,27 @@ def needs_groups(projects, needs):
         keys += sorted((k for k in by if k[0] == folder and k not in places),
                        key=lambda k: (0, int(k[1][1:]), "") if TASK_RE.fullmatch(k[1]) else (1, 0, k[1]))
         if keys:
-            out.append({"folder": folder, "tasks": [needs_row(places.get(k), k[1], by[k]) for k in keys]})
+            out.append({"folder": folder, "tasks": [needs_row(places.get(k), k[1], by[k], quiet.get(k, (None, None)))
+                                                    for k in keys]})
     return out
 
 
-def needs_row(t, tid, entries):
-    """One task of needs_groups (t its task on the page, else None): its fresh entries and its
-    collapsed "abandoned" line."""
-    stale = [n["age"] is not None and n["age"] > NEEDS_STALE_H * 3600 for n in entries]
-    old = [n for n, x in zip(entries, stale) if x]
-    collapsed = None
-    if old:
-        oldest = max(old, key=lambda n: n["age"])
-        collapsed = {"kind": "abandoned", "count": len(old), "age": oldest["age"], "at": oldest["at"],
-                     "what": f"abandoned task? close it or resume it: {len(old)}"
-                             f" {'entry' if len(old) == 1 else 'entries'} older than {NEEDS_STALE_H} h,"
-                             f" the oldest {ago(oldest['age'])} old",
-                     "answer": ANSWERS["abandoned"],
-                     "kinds": [k for k in NEEDS if any(n["kind"] == k for n in old)], "entries": old}
-    return {"id": tid, "title": t["title"] if t else None, "href": t["anchor"] if t else None,
-            "entries": [n for n, x in zip(entries, stale) if not x], "collapsed": collapsed}
+def needs_row(t, tid, entries, activity):
+    """One task of needs_groups (t its task on the page, else None; activity the (at, age) of its
+    last activity): its entries, or, when the task is quiet past NEEDS_STALE_H, its one collapsed
+    "abandoned" line holding them all."""
+    at, age = activity
+    row = {"id": tid, "title": t["title"] if t else None, "href": t["anchor"] if t else None,
+           "entries": entries, "collapsed": None}
+    if age is not None and age > NEEDS_STALE_H * 3600:
+        row["entries"], row["collapsed"] = [], {
+            "kind": "abandoned", "count": len(entries), "age": age, "at": at,
+            "what": f"abandoned task? close it or resume it: {len(entries)}"
+                    f" {'entry' if len(entries) == 1 else 'entries'}, nothing on the task for {ago(age)}"
+                    f" (more than {NEEDS_STALE_H} h)",
+            "answer": ANSWERS["abandoned"],
+            "kinds": [k for k in NEEDS if any(n["kind"] == k for n in entries)], "entries": entries}
+    return row
 
 
 def summary_model(tasks, sessions, groups):
@@ -1490,7 +1526,7 @@ def summary_model(tasks, sessions, groups):
                        working, blocked or in decision, not ready to merge: each (task, PR) once
       ready_to_merge   the PRs of lanes with pr-status READY and of plan items ready: each once
       need_you         the lines of the grouped "Needs you" (needs_groups, need_lines): each
-                       task's fresh entries plus one per task with entries folded as abandoned"""
+                       task's listed entries plus one per task folded as abandoned"""
     ready, going = set(), set()
     for t in tasks:
         if t["status"] == "closed":
