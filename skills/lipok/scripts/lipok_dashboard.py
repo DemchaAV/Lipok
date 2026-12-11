@@ -87,7 +87,8 @@ records count as not judged.)
                         run of the lane, which also outranks a lost or ended session, as in
                         lane_view), else no data. The Manager: from its session file. An
                         executor: from its chunk's lane-state.md status when that says MERGED,
-                        CLOSED or DROPPED (the worker records them there and leaves the report),
+                        CLOSED or DROPPED, or WORKING over a REVIEWED report (a PR sent back: the
+                        worker records these there and leaves the report),
                         else its report's STATUS, else its chunk's lane-state.md status
                         (REPORT_STATE: WORKING working; DECISION, BLOCKED, REVIEWED waiting;
                         PAUSED paused; MERGED, CLOSED, DROPPED ended), else, with neither, its
@@ -104,11 +105,13 @@ records count as not judged.)
                         watch), else none. An executor: DECISION or BLOCKED of its own status (as
                         for its state), its own lock-queue ticket, its lane's wait, review for a
                         REVIEWED report; a started item with no report: ready review, blocked,
-                        decision (ITEM_WAIT), else its lane's wait. The Manager: none
+                        decision (ITEM_WAIT), else its lane's wait. The Manager, a paused
+                        or idle worker: none
               doing     the worker's lane stage (lane_view); the executor's item and title and its
                         report's STATUS; the Manager's last event of its session
-              since, duration_s  when the current work began and the seconds since (None when
-                        not a time): the Manager since task.json created; a worker since its wait
+              since, duration_s  when the current work began, the stamp as its file gives it,
+                        and the seconds since (None when it is not a time or is more than
+                        FUTURE_S ahead of the clock): the Manager since task.json created; a worker since its wait
                         for the merge, a decision or a block began (wait-since, by lipok.py's
                         wait-kind: merge, or decision for both; None while a wait of another kind
                         is open, as a block after READY), else its chunk's last
@@ -801,6 +804,7 @@ def task_model(st, home, folder, tid, sessions, notes, every=(), now=0, rule=DEF
         t["agent_src"] = {"keys": {k: [start(i) for i in agg.keys[k]] for k in lane_keys if k in agg.keys},
                           "starts": {k: start(agg.last_started[k]) for k in active if k in agg.last_started},
                           "handed": {k: text(records[i].get("ts")) for k, i in agg.handed.items()}}
+    t["agent_src"]["reports"] = {a["key"]: a for a in reports if a["key"]}   # every report, uncut by ATTEMPT_ROWS
     t["item_durations"], t["durations"] = durations_model(spans, ends, bad_ts, now)
     if not t["title"] and title:   # a task.json without a title: the log's task.created names it
         t["title"] = title
@@ -1585,16 +1589,16 @@ def agents_model(st, t, every, locks, queue, watchers, watchers_why, now):
     """t["agents"]: who works on task t, as a tree, from the files only (never a model call):
     {manager, workers, loose, watchers, watchers_why}. Each node {role, who, lane, state, waiting,
     doing, since, duration_s, last_activity, last_activity_age, why}; see the module docstring."""
-    src = t.pop("agent_src", None) or {"keys": {}, "starts": {}, "handed": {}}
+    src = t.pop("agent_src", None) or {"keys": {}, "starts": {}, "handed": {}, "reports": {}}
     views = session_views(t, every)
     rows = {s["id"]: s for s in t["sessions"]}
     closed = t["status"] == "closed"
     items = {text(i.get("id")): i for i in (t["plan"] or {}).get("items", []) if isinstance(i, dict)}
     durations = t.get("item_durations") or {}
 
-    def age_of(stamp):
+    def age_of(stamp):   # newest's rule: a stamp more than FUTURE_S ahead of the clock is not taken
         x = parse_ts(st, stamp)
-        return None if x is None else now - x
+        return None if x is None or x > now + FUTURE_S else now - x
 
     manager = None
     if t["manager"]:
@@ -1608,7 +1612,7 @@ def agents_model(st, t, every, locks, queue, watchers, watchers_why, now):
                         f"{last['event']} {last['what']}".strip() if last else "no event in the log",
                         t["created"] or None, age_of(t["created"]), act, why)
     chunks = {c["chunk"]: c for c in t["chunks"]}
-    reports = {a["key"]: a for a in t["attempts"] if a["source"] == "report" and a["key"]}
+    reports = src["reports"]
     chips = {c["lane"]: c for c in t.get("chips") or []}
     mine = [x for x in locks if x["folder"] == t["folder"] and x["task"] == t["id"]]
 
@@ -1619,9 +1623,11 @@ def agents_model(st, t, every, locks, queue, watchers, watchers_why, now):
         n = re.search(r"#([0-9]+)$", key)
         n = int(n[1]) if n else None
         ls = c.get("status") if c and c.get("key") == key and c.get("status") not in NONE else None
-        # the worker records a merge, a close or a drop in lane-state.md and leaves the report as
-        # it was (REVIEWED): there that status wins; otherwise the report's, then lane-state.md's
-        status, from_ = ((ls, "its chunk's lane-state.md") if ls in ("MERGED", "CLOSED", "DROPPED") else
+        # the worker records a merge, a close or a drop in lane-state.md, and a PR sent back after
+        # READY as WORKING there, and leaves the report as it was (REVIEWED): there lane-state.md's
+        # status wins; otherwise the report's (an executor's DECISION or BLOCKED), then lane-state.md's
+        back = ls == "WORKING" and report and report["status"] == "REVIEWED"
+        status, from_ = ((ls, "its chunk's lane-state.md") if ls in ("MERGED", "CLOSED", "DROPPED") or back else
                          (report["status"], "its report") if report and report["status"] else
                          (ls, "its chunk's lane-state.md") if ls else (None, None))
         own = next((x for x in mine if x["kind"] == "waits" and x["key"] == key), None)
@@ -1736,7 +1742,7 @@ def agents_model(st, t, every, locks, queue, watchers, watchers_why, now):
         lw = waits.get(lane, ("none", None))
         if node["state"] == "working" and lw[0] != "none":   # its lane's wait, as the lane's current executor
             node.update(state="waiting", waiting=lw[0], why=f"its lane waits: {lw[1]}")
-        if lane in by_lane and by_lane[lane]["state"] == "paused":
+        if lane in by_lane and by_lane[lane]["state"] == "paused" and node["state"] in ("working", "waiting"):
             node.update(state="paused", waiting="none", why="its lane's state.md says paused: yes")
         (by_lane[lane]["executors"] if lane in by_lane else loose).append(node)
     rows_ = None if watchers is None else [watcher_row(st, r, now) for r in watchers

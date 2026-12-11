@@ -944,6 +944,11 @@ elif check == "agents":   # who works on each task: Manager -> workers -> execut
         chunks={"K1": ({"key": "t51/L1/K1/g#1", "status": "MERGED", "attempt": "1"},
                        {"g": report("t51/L1/K1/g#1", "REVIEWED")})})
     alive("local_w51", "t51", "1")
+    # a PR sent back after READY: lane-state.md WORKING over the REVIEWED report; a created stamp ahead
+    put("t52", {"manager": "local_m52", "created": ts(-2 * H)}, lanes={"1": {"worker": "local_w52"}},
+        chunks={"K1": ({"key": "t52/L1/K1/h#1", "status": "WORKING", "attempt": "1"},
+                       {"h": report("t52/L1/K1/h#1", "REVIEWED")})})
+    alive("local_w52", "t52", "1")
     rec = m.build(home, NOW)
     tasks = {t["id"]: t for p in rec["projects"] for t in p["tasks"]}
     def nodes(t):
@@ -1035,6 +1040,10 @@ elif check == "agents":   # who works on each task: Manager -> workers -> execut
     e = w("t51")["executors"][0]
     assert (e["state"], e["waiting"], e["why"]) == ("ended", "none", "its chunk's lane-state.md says MERGED"), e
     assert (w("t51", "2")["waiting"], w("t51", "2")["since"], w("t51", "2")["duration_s"]) == ("blocked", None, None), w("t51", "2")
+    e = w("t52")["executors"][0]
+    assert (e["state"], e["waiting"], e["why"]) == ("working", "none", "its chunk's lane-state.md says WORKING"), e
+    m52 = tasks["t52"]["agents"]["manager"]
+    assert (m52["since"], m52["duration_s"]) == (ts(-2 * H), None), m52
     # a Manager with no session file and no event: no data, never finished
     m44 = tasks["t44"]["agents"]["manager"]
     assert (m44["state"], m44["last_activity"], m44["doing"]) == ("no data", None, "no event in the log"), m44
