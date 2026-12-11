@@ -34,14 +34,14 @@ records count as not judged.)
             A closed task adds nothing; with nothing, "nothing needs you". The page lists the
             entries flat (needs); the model also groups them by project and task (needs_groups:
             [{folder, tasks: [{id, title, href, entries, collapsed}]}], a lost session under its
-            task), where a task quiet for longer than NEEDS_STALE_H hours folds all its entries
-            into one "abandoned task? close it or resume it" line with the count and how long it
-            has been quiet. Quiet is per task (t["activity"]: the newest of its own last log event
-            (none when lipok_state.py cannot be loaded), its lanes' progress-line, last-line and
-            wait-since, its chunks' lane-state turn and its sessions' last_seen, ended ones
-            included, a stamp more than FUTURE_S ahead left out; for a task not on the page, its
-            sessions'): in a task with activity within the threshold nothing folds, an
-            unanswered DECISION or BLOCKED of any age included. The summary's need you counts the groups' lines (need_lines), not the
+            task), where a task quiet for longer than NEEDS_STALE_H hours folds all its entries into
+            one "abandoned task? close it or resume it" line with the count and how long it has been
+            quiet. Quiet is per task (t["activity"]: the newest of its own last log event (none when
+            lipok_state.py cannot be loaded), its lanes' progress-line, last-line and wait-since,
+            its chunks' lane-state turn and its sessions' last_seen, ended ones included, a stamp
+            more than FUTURE_S ahead left out; for a task not on the page, its sessions'): in a task
+            with activity within the threshold nothing folds, an unanswered DECISION or BLOCKED of
+            any age included. The summary's need you counts the groups' lines (need_lines), not the
             flat entries
   board     each task's state (lane_view and board_task: Running, Waiting for CI, Waiting for
             resources, Waiting for review, Idle, Blocked, Stalled, Stale, Ready to close,
@@ -1468,17 +1468,17 @@ def need_lines(groups):
 
 
 def needs_groups(projects, needs, quiet):
-    """The "Needs you" entries (build's flat list, sorted) grouped by project and task:
-    [{folder, tasks: [{id, title, href, entries, collapsed}]}], the projects and tasks in the
-    order of the record's projects; a lost session goes under its task, and one of a task not on the page under its
-    own (title and href None), after the project's tasks on the page (projects not on the page
+    """The "Needs you" entries (build's flat list, sorted) grouped by project and task: [{folder,
+    tasks: [{id, title, href, entries, collapsed}]}], the projects and tasks in the order of the
+    record's projects; a lost session goes under its task, and one of a task not on the page under
+    its own (title and href None), after the project's tasks on the page (projects not on the page
     last, by folder; such tasks by number, then any other id). Folding is per task: `quiet` maps
     (folder, task) to (at, age) of the task's last activity, and a task quiet for longer than
-    NEEDS_STALE_H hours (strictly more) moves every entry into its one collapsed line:
-    {kind "abandoned", what, answer, count, age and at (of the last activity), kinds (in NEEDS
-    order), entries (the folded ones)}, leaving entries empty. A task with activity within the
-    threshold, or with no activity that is a time, folds nothing (collapsed None): there an
-    unanswered DECISION or BLOCKED shows at any age."""
+    NEEDS_STALE_H hours (strictly more) moves every entry into its one collapsed line: {kind
+    "abandoned", what, answer, count, age and at (of the last activity), kinds (in NEEDS order),
+    entries (the folded ones)}, leaving entries empty. A task with activity within the threshold, or
+    with no activity that is a time, folds nothing (collapsed None): there an unanswered DECISION or
+    BLOCKED shows at any age."""
     places = {(p["folder"], t["id"]): t for p in projects for t in p["tasks"]}
     by = {}
     for n in needs:
