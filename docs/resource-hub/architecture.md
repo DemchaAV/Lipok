@@ -498,8 +498,9 @@ process of the process table into exactly one category, the first rule that matc
 | `lipok-dashboard` | its script is `lipok_dashboard.py`, `lipok_hub.py dashboard` or `lipok.py hub dashboard` |
 | `lipok-watchers` | its script is `lipok_watch.py`, `wait-pr.sh` or `watch-session.sh` |
 | `lipok-hub` | its script is `lipok_hub.py` or `lipok.py hub`, or it is the process taking the sample |
-| `claude-code` | a program named `claude` that is not the Claude desktop app (its `WindowsApps\Claude_*`, `AnthropicClaude` or `Claude.app` folder, or an Electron helper with `--type=…`: those are `other`), or node / bun / deno running the `@anthropic-ai/claude-code` package or a script named `claude` |
-| `java-gradle` | `java` or `javaw`: every JVM, Gradle and Kotlin compile daemons included |
+| `claude-desktop` | the Claude desktop app: a program (the command line's first word, never the text a shell runs) in its folders — `WindowsApps\Claude_*`, `Packages\Claude_*` where its Chrome native host lives, `AnthropicClaude`, `Claude.app`, a Linux build's `claude-desktop` or `claude-desktop-bin` (not when the path also has a `claude-code` folder); an `electron` whose command line names such a folder; or a program named `claude` with an Electron helper's `--type=` (`renderer`, `utility`, `gpu-process`, `zygote`, `crashpad-handler`, `broker`). On Linux, a system `electron`'s helper whose command line names none of these folders is `other` |
+| `claude-code` | the Claude Code CLI: any other program named `claude` (the one the desktop app downloads into a `claude-code` folder included), or node / bun / deno running the `@anthropic-ai/claude-code` package or a script named `claude` |
+| `java-gradle` | Java / Gradle (all JVMs): `java` or `javaw`, Gradle and Kotlin compile daemons included |
 | `docker` | `dockerd`, `containerd`, `containerd-shim*`, `docker`, `docker-proxy`, `docker-init`, `com.docker.*`, Docker Desktop, `vpnkit*` |
 | `wsl` | `vmmem*` (the WSL 2 VM, Docker Desktop's under its WSL 2 backend included), `wsl`, `wslhost`, `wslservice`, `wslrelay` |
 | `other` | anything else |
@@ -516,7 +517,7 @@ line: a shell a Claude Code session started is `other`, unless it is in a hub jo
   "wsl": {"count": 1},
   "lipok": {"count": 3, "ws": 130392064, "private_ws": 93536256, "commit": 108613632,
             "cpu": 5.31, "cpu_rows": 3},
-  "...": "one object for each of the nine categories, always present"}
+  "...": "one object for each of the ten categories, always present"}
 ```
 
 - `count` is the table's row count, and the categories' counts add up to it. The machine's

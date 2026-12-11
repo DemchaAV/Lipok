@@ -205,7 +205,7 @@ elif check in ("plain", "json", "utc", "processes", "gpu", "unwritable", "catego
             if rec["os"] in ("windows", "linux"):
                 assert c["available"], c
                 names = list(m.CATEGORIES)
-                assert names == ["claude-code", "java-gradle", "docker", "wsl", "lipok-watchers",
+                assert names == ["claude-code", "claude-desktop", "java-gradle", "docker", "wsl", "lipok-watchers",
                                  "lipok-dashboard", "lipok-hub", "hub-builds", "other"], names
                 assert set(c) == {"available", "count", "cpu_interval_s", "cpu_count", "lipok"} | set(names), sorted(c)
                 assert sum(c[n]["count"] for n in names) == c["count"] == rec["processes"]["count"] > 1, c
@@ -366,6 +366,10 @@ elif check == "categories-fixture":
         (14, 4, "Claude.exe", "\"C:\\Program Files\\WindowsApps\\Claude_1.0.0_x64__abc\\app\\Claude.exe\" "),   # the desktop app
         (15, 14, "Claude.exe", "\"C:\\Apps\\Claude\\Claude.exe\" --type=renderer --lang=en"),
         (16, 4, "claude.exe", "C:\\Users\\u\\AppData\\Roaming\\Claude\\claude-code\\2.1.0\\claude.exe --output-format stream-json"),
+        (17, 4, "claude.exe", "C:\\Users\\u\\AppData\\Local\\AnthropicClaude\\app-0.9.0\\claude.exe"),   # the Squirrel install
+        (18, 4, "chrome-native-host.exe", "\"C:\\Users\\u\\AppData\\Local\\Packages\\Claude_abc\\LocalCache\\Roaming\\Claude-NativeHost\\1.0\\chrome-native-host.exe\" chrome-extension://x/"),
+        (9, 10, "bash.exe", "\"C:\\Program Files\\Git\\bin\\bash.exe\" -c -l \"ls C:/Users/u/AppData/Local/Packages/Claude_abc/LocalCache\""),   # other
+        (19, 14, "claude.exe", "C:\\Users\\u\\AppData\\Local\\Packages\\Claude_abc\\LocalCache\\Roaming\\Claude\\claude-code\\2.1.0\\claude.exe -p"),   # the CLI the app runs
         (13, 10, "bash.exe", "\"C:\\Program Files\\Git\\bin\\bash.exe\" -c \"echo hi\""),
         (20, 4, "java.exe", "\"C:\\jdk\\bin\\java.exe\" -Xmx2g org.gradle.launcher.daemon.bootstrap.GradleDaemon 8.10"),
         (21, 4, "javaw.exe", "javaw -cp k.jar org.jetbrains.kotlin.daemon.KotlinCompileDaemon"),
@@ -402,6 +406,13 @@ elif check == "categories-fixture":
         (123, 122, "java", "java -jar app.jar"), (124, 123, "sh", "sh -c true"),
         (125, 1, "docker-proxy", None), (130, 1, "python3", "python3 -I /x/lipok_watch.py arm"),
         (131, 1, "bash", "bash /x/wait-pr.sh 1 o/r"), (140, 1, "python3", "python3 -I /x/lipok_hub.py sample"),
+        (150, 1, "electron", "/usr/lib/claude-desktop/node_modules/electron/dist/electron /usr/lib/claude-desktop/app.asar"),
+        (151, 150, "electron", "/usr/lib/claude-desktop/node_modules/electron/dist/electron --type=renderer"),
+        (152, 1, "electron", "/usr/bin/electron /usr/lib/claude-desktop-bin/app.asar"),   # a system electron
+        (153, 1, "electron", "/usr/bin/electron /usr/lib/code/out/main.js"),              # another app: other
+        (154, 1, "bash", "bash -c -l \"ls /usr/lib/claude-desktop/app.asar\""),         # a shell names it: other
+        (155, 1, "sync", "/home/u/claude-desktop-tools/bin/sync --watch"),            # another folder of that prefix: other
+        (156, 1, "claude", "claude -p --type=x"),                                         # not an Electron helper
     ]
     def rows(spec, ws=None):
         out = []
@@ -412,8 +423,9 @@ elif check == "categories-fixture":
                 r.update(ws=pid * 1000, private_ws=pid * 100, commit=pid * 10, cpu_s=float(pid))
             out.append(r)
         return out
-    want_w = {1: "other", 4: "other", 10: "claude-code", 11: "claude-code", 12: "other", 13: "other",
-              14: "other", 15: "other", 16: "claude-code", 61: "lipok-watchers", 62: "lipok-watchers",
+    want_w = {1: "other", 4: "other", 9: "other", 10: "claude-code", 11: "claude-code", 12: "other", 13: "other",
+              14: "claude-desktop", 15: "claude-desktop", 16: "claude-code", 17: "claude-desktop",
+              18: "claude-desktop", 19: "claude-code", 61: "lipok-watchers", 62: "lipok-watchers",
               63: "lipok-watchers",
               20: "java-gradle", 21: "java-gradle", 22: "java-gradle", 30: "docker", 31: "docker",
               32: "docker", 33: "docker", 40: "wsl", 41: "wsl", 42: "wsl", 43: "wsl", 44: "wsl",
@@ -423,7 +435,9 @@ elif check == "categories-fixture":
               72: "hub-builds", 73: "hub-builds"}
     want_l = {1: "other", 2: "other", 100: "claude-code", 101: "claude-code", 102: "claude-code",
               110: "java-gradle", 120: "docker", 121: "docker", 122: "docker", 123: "docker",
-              124: "docker", 125: "docker", 130: "lipok-watchers", 131: "lipok-watchers", 140: "lipok-hub"}
+              124: "docker", 125: "docker", 130: "lipok-watchers", 131: "lipok-watchers", 140: "lipok-hub",
+              150: "claude-desktop", 151: "claude-desktop", 152: "claude-desktop", 153: "other",
+              154: "other", 155: "other", 156: "claude-code"}
     tw, tl = rows(W), rows(L)
     managed = {70, 71, 72, 73}
     assert m.categorize(tw, managed, self_pid=60) == want_w, m.categorize(tw, managed, self_pid=60)
@@ -448,11 +462,12 @@ elif check == "categories-fixture":
     assert b["available"] is True and b["count"] == len(after) and b["notes"] == ["n1"], b
     assert b["cpu_interval_s"] == 2.0 and b["cpu_count"] == 4, b
     assert sum(b[c]["count"] for c in m.CATEGORIES) == len(after), b
-    assert b["claude-code"] == {"count": 3, "ws": 37000, "private_ws": 3700, "commit": 370, "cpu": 20.0, "cpu_rows": 3}, b["claude-code"]
+    assert b["claude-code"] == {"count": 4, "ws": 56000, "private_ws": 5600, "commit": 560, "cpu": 20.0, "cpu_rows": 4}, b["claude-code"]
+    assert b["claude-desktop"] == {"count": 4, "ws": 64000, "private_ws": 6400, "commit": 640, "cpu": 0.0, "cpu_rows": 4}, b["claude-desktop"]
     assert b["java-gradle"] == {"count": 2, "ws": 43000, "private_ws": 4300, "commit": 430, "cpu": 0.0, "cpu_rows": 1}, b["java-gradle"]
     assert b["wsl"] == {"count": 5, "ws": 41000, "private_ws": 4100, "commit": 410}, b["wsl"]   # no cpu: none measured
     assert b["docker"] == {"count": 4, "ws": 63000, "private_ws": 6300, "commit": 630, "cpu": 0.0, "cpu_rows": 2}, b["docker"]
-    assert b["other"]["count"] == 8 and b["other"]["cpu_rows"] == 5 and b["other"]["cpu"] == 0.0, b["other"]   # 12 and 13 not measured
+    assert b["other"]["count"] == 7 and b["other"]["cpu_rows"] == 4 and b["other"]["cpu"] == 0.0, b["other"]   # 12 and 13 not measured
     lp = [b[c] for c in ("lipok-watchers", "lipok-dashboard", "lipok-hub")]
     assert b["lipok"]["count"] == sum(g["count"] for g in lp) == 12, b["lipok"]
     assert b["lipok"]["ws"] == sum(g["ws"] for g in lp), b["lipok"]

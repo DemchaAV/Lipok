@@ -396,7 +396,8 @@ record carries "available"; a section that cannot be read on this OS is
              processes, each with pid, name, util, engines, dedicated, shared
   categories (--categories) every process of the table in one category (category_of's rules,
              in this order: hub-builds, docker for a container's processes, lipok-dashboard,
-             lipok-watchers, lipok-hub, claude-code, java-gradle, docker, wsl, other):
+             lipok-watchers, lipok-hub, claude-desktop (the Claude desktop app), claude-code
+             (the Claude Code CLI), java-gradle (every JVM), docker, wsl, other):
              count (the table's rows; the categories' counts add up to it), cpu_interval_s,
              cpu_count, then one object per CATEGORIES name and "lipok" (lipok-watchers +
              lipok-dashboard + lipok-hub), each with count; ws, private_ws and commit summed
@@ -2059,17 +2060,23 @@ def managed_pids(table, view):
 
 # The block's categories, in the order its keys are written. A process lands in exactly one: the
 # first rule of category_of() that matches it.
-CATEGORIES = ("claude-code", "java-gradle", "docker", "wsl", "lipok-watchers", "lipok-dashboard",
-              "lipok-hub", "hub-builds", "other")
+CATEGORIES = ("claude-code", "claude-desktop", "java-gradle", "docker", "wsl", "lipok-watchers",
+              "lipok-dashboard", "lipok-hub", "hub-builds", "other")
 LIPOK_OVERHEAD = ("lipok-watchers", "lipok-dashboard", "lipok-hub")   # summed as the block's "lipok"
 LIPOK_WATCHERS = {"lipok_watch.py", "wait-pr.sh", "watch-session.sh"}
 DOCKER_PROCESS = re.compile(r"^(?:docker|dockerd|docker-proxy|docker-init|containerd|containerd-shim.*"
                             r"|com\.docker\..+|docker desktop|vpnkit.*)$")
 WSL_PROCESS = re.compile(r"^(?:vmmem.*|wsl|wslhost|wslservice|wslrelay)$")
 CLAUDE_PACKAGE = re.compile(r"(?i)[\\/]@anthropic-ai[\\/]claude-code[\\/]")
-# The Claude desktop app is also a program named claude: its install folders, and its Electron
-# helpers' --type=... argument, keep it out of claude-code.
-CLAUDE_DESKTOP = re.compile(r"(?i)[\\/](?:WindowsApps[\\/]Claude_[^\\/]*|AnthropicClaude|Claude\.app)[\\/]")
+# The Claude desktop app's folders: its MSIX install (WindowsApps\Claude_*) and package data
+# (Packages\Claude_*, where its Chrome native host lives), its Squirrel install (AnthropicClaude),
+# Claude.app on macOS, and a Linux build's claude-desktop or claude-desktop-bin folder. The Claude
+# Code CLI the app downloads sits in a claude-code folder (CLAUDE_CLI): that one stays claude-code.
+CLAUDE_DESKTOP = re.compile(r"(?i)[\\/](?:(?:WindowsApps|Packages)[\\/]Claude_[^\\/]*|AnthropicClaude"
+                            r"|Claude\.app|claude-desktop(?:-bin)?)[\\/]")
+# The --type= of an Electron helper process (the desktop app's own claude.exe helpers).
+ELECTRON_HELPER = re.compile(r"--type=(?:renderer|utility|gpu-process|zygote|crashpad-handler|broker)$")
+CLAUDE_CLI = re.compile(r"(?i)[\\/]claude-code[\\/]")
 # Options that take the next word as their value: a shell's, and python's and node's (whose -O
 # is a plain flag, so it is never theirs).
 SHELL_VALUE_OPTIONS = {"-o", "-O"}
@@ -2108,8 +2115,11 @@ def category_of(row, self_pid=None, managed=(), in_container=False):
       lipok-watchers   its script is lipok_watch.py, wait-pr.sh or watch-session.sh
       lipok-hub        its script is lipok_hub.py or `lipok.py hub`, or its pid is `self_pid` (the
                        process taking the sample, when no rule above took it)
-      claude-code      a program named claude that is not the Claude desktop app (CLAUDE_DESKTOP's
-                       folders, or a --type=... Electron helper: those are other), or node/bun/deno
+      claude-desktop   the Claude desktop app: a program (the command line's first word, never a
+                       shell's -c text) in CLAUDE_DESKTOP's folders and not in a claude-code folder,
+                       an electron whose command line names such a folder (a Linux build), or a
+                       program named claude with an Electron helper's --type= (ELECTRON_HELPER)
+      claude-code      the Claude Code CLI: any other program named claude, or node/bun/deno
                        running the @anthropic-ai/claude-code package or a script named claude
       java-gradle      java or javaw: every JVM (Gradle and Kotlin compile daemons, Gradle clients,
                        any other JVM a build starts)
@@ -2135,9 +2145,12 @@ def category_of(row, self_pid=None, managed=(), in_container=False):
             or (self_pid is not None and row["pid"] == self_pid):
         return "lipok-hub"
     name = prog(row.get("name"))
-    desktop = bool(words) and (CLAUDE_DESKTOP.search(words[0]) is not None
-                               or any(w.startswith("--type=") for w in words[1:]))
-    if (name == "claude" and not desktop) or (name in ("node", "nodejs", "bun", "deno") and words
+    argv = split_cmdline(row.get("cmdline") or "")   # the program itself, not a shell's -c text
+    if argv and ((CLAUDE_DESKTOP.search(argv[0]) and not CLAUDE_CLI.search(argv[0]))
+                 or (name.startswith("electron") and any(CLAUDE_DESKTOP.search(w) for w in argv))
+                 or (name == "claude" and any(ELECTRON_HELPER.match(w) for w in argv[1:]))):
+        return "claude-desktop"
+    if name == "claude" or (name in ("node", "nodejs", "bun", "deno") and words
                             and (CLAUDE_PACKAGE.search(words[0]) or prog(words[0]) == "claude")):
         return "claude-code"
     if name in ("java", "javaw"):
