@@ -222,6 +222,15 @@ is a <details> that opens into its plan tree and who is working, and below them 
 technical details, folded. The page uses the whole window's width; under 760 px the sidebar is a
 bar across the top.
 
+Every <details> has an id from what it shows, never from its place: a task's card its anchor, a
+plan row anchor("i", folder, task, item id), the others a fixed name or the card's anchor with a
+suffix, so the served page can put each one's open state back after an update. Navigation is by
+the view radios only, so it works with no script: a link inside a view to an element in the same
+view is an <a href="#id">; a link to an element in another view is a <label class="go"
+for="v-<view>" data-to="<id>"> (go), which checks that view's radio - an <a> would change the
+address and leave the view hidden. The served page's script also opens and scrolls to data-to.
+A later view (a task's own view, say) is one more radio of name "view", and links to it labels.
+
 render(home, now, repo=None, task=None, hub=None, live=False) returns the page as a string
 (build, then page); live is the served page.
 
@@ -244,7 +253,7 @@ same line's URL to --port-file FILE when given (atomically, as --out). The token
 built fresh on each request, with one inline script (allowed by its hash in the
 Content-Security-Policy, the only script it allows) that opens `/events` and, on `changed`,
 fetches `/` again and swaps the page's content in place - never a reload, which blinks (LIVE_JS) -
-keeping the view, the theme, the filters, the open <details> that have an id (the cards) and the
+keeping the view, the theme, the filters, which <details> are open (each has an id) and the
 scroll position. `/events` is a server-sent event stream: while one is open, one watcher (Watcher)
 compares the sizes and modification times of the files the page reads about every POLL_SEC - every
 poll for the tasks with recent changes or an open session, once a minute for the rest - and each
@@ -2273,10 +2282,27 @@ def esc(v):
     return html.escape(redact(s.encode("utf-8", "replace").decode("utf-8")), quote=True)
 
 
+def go(inner, target, view=None):
+    """An in-page link to the element with id `target`, `inner` its HTML: an <a href="#target">
+    when the target is in the view the link is in (`view` None), else a <label for="v-<view>">
+    with data-to="target" - the static page's pattern for a link into another view (VIEWS): a
+    label checks that view's radio with no script, where an <a> would only change the address
+    of a view that stays hidden. The served page's script also opens and scrolls to data-to, and
+    lets Enter or Space follow it (LIVE_JS); the label is in the tab order either way, but with no
+    script a key does not follow it (a click does)."""
+    if view is None:
+        return f'<a href="#{esc(target)}">{inner}</a>'
+    return (f'<label class="go" for="v-{esc(view)}" data-to="{esc(target)}" tabindex="0" role="link">'
+            f"{inner}</label>")
+
+
 def table(headers, rows):
     """A table; a cell given as (value, css class) gets that class; ("<a>", text, anchor) a link
-    within the page, ("<url>", text, url) a link to the url."""
+    within the page, ("<a>", text, anchor, view) one into another view (go), ("<url>", text,
+    url) a link to the url."""
     def cell(c):
+        if isinstance(c, tuple) and len(c) == 4:
+            return f"<td>{go(esc(c[1]), c[2], c[3])}</td>" if c[2] else f"<td>{esc(c[1])}</td>"
         if isinstance(c, tuple) and len(c) == 3:
             href = (f"#{esc(c[2])}" if c[0] == "<a>" else esc(c[2])) if c[2] else None
             rel = ' rel="noreferrer"' if c[0] == "<url>" else ""
@@ -2461,7 +2487,11 @@ SESSION_GROUPS = (("active", "Active"), ("paused", "Paused (its lane's state say
                   ("lost", "Lost (stale past the threshold)"), ("ended", "Ended"))
 
 
-def sessions_html(rec):
+def sessions_html(rec, where=None):
+    """The Agents view's sessions, by group (SESSION_GROUPS); a session's link goes to its entry
+    in its task's card, in the view `where` (anchor -> view key) gives; a session with no entry
+    on the page (none, or past its card's ROWS) is plain text."""
+    where = where or {}
     out = ['<h2 id="sessions">Sessions</h2>',
            f'<p class="muted">stale after {esc(rec["stale_min"])} minutes without a sign of life;'
            " a link opens the session in its task</p>"]
@@ -2473,14 +2503,14 @@ def sessions_html(rec):
         if not group:
             continue
         rows = table(["state", "session", "role", "project", "task", "lane", "last seen"],
-                     [((s["state"], STATUS_CSS.get(s["state"], "")), ("<a>", s["id"], s["href"]),
+                     [((s["state"], STATUS_CSS.get(s["state"], "")), ("<a>", s["id"], s["href"] if s["href"] in where else None, where.get(s["href"])),
                        s["role"], s["project"], s["task"] or "-", s["lane"] or "-",
                        f"{ago(s['age'])} ago ({s['last_seen']})" if s["age"] is not None
                        else f"? ({s['last_seen']})")
                       for s in group[:ROWS]]) + more(min(len(group), ROWS), len(group), "sessions")
         head = f'{esc(title)} <b>{esc(len(group))}</b>'
-        out.append(f'<details class="group" open=""><summary>{head}</summary>{rows}</details>'
-                   if view != "ended" else f'<details class="group"><summary>{head}</summary>{rows}</details>')
+        out.append(f'<details class="group" id="sessions-{view}"{OPEN if view != "ended" else ""}>'
+                   f"<summary>{head}</summary>{rows}</details>")
     if rec["skipped"]:
         out.append('<ul class="notes">' + "".join(
             f"<li>skipped {esc(s['file'])}: {esc(s['why'])}</li>" for s in rec["skipped"][:ROWS])
@@ -2495,10 +2525,12 @@ NEED_PILL = {"DECISION": ("decision", "p-warn"), "BLOCKED": ("blocked", "p-stop"
              "finished": ("finished", "p-idle"), "idle": ("idle", "p-idle")}
 
 
-def needs_html(rec, places):
+def needs_html(rec, places, where=None):
     """"Needs you": one plain sentence per entry - its pill, the project and task (a link to the
     task's card), what happened and since when, and the answer it waits for. `places` maps a
-    task's anchor to (project name, task, filter classes)."""
+    task's anchor to (project name, task, filter classes); `where` an anchor to the view it is
+    in, for a link into another view than Overview (go)."""
+    where = where or {}
     out = ['<h2 id="needs">Needs you</h2>']
     n = rec["needs"]
     if not n:
@@ -2508,13 +2540,15 @@ def needs_html(rec, places):
         for x in n[:ROWS]:
             word, pill = NEED_PILL.get(x["kind"], (x["kind"], "p-idle"))
             name, t, cls = places.get(x["href"], (None, None, ""))
-            where = (f'<b>{esc(name)}</b> — <a href="#{esc(x["href"])}">{esc(t["title"] or t["id"])}</a>'
-                     f' <span class="muted">{esc(t["id"])}</span>' if t is not None else f"<b>{esc(x['where'])}</b>")
+            to = where.get(x["href"])
+            at = (f'<b>{esc(name)}</b> — '
+                  + go(esc(t["title"] or t["id"]), x["href"], to if to != "overview" else None)
+                  + f' <span class="muted">{esc(t["id"])}</span>' if t is not None else f"<b>{esc(x['where'])}</b>")
             when = f" · since {ago(x['age'])} ago" if x["age"] is not None else (f" · since {x['at']}" if x["at"] else "")
             # a row of a task takes its filter classes; one of no task on the page (a lost
             # session of a task not shown) none, so no filter hides it
             rows.append(f'<div class="need{" t " + cls if cls else ""}"><span class="pill {pill}">{esc(word)}</span>'
-                        f'<div class="what">{where}<div class="why">{esc(x["what"] + when)}</div></div>'
+                        f'<div class="what">{at}<div class="why">{esc(x["what"] + when)}</div></div>'
                         f'<div class="act">{esc(x["answer"])}</div></div>')
         out.append('<div class="needs">' + "".join(rows) + "</div>" + more(min(len(n), ROWS), len(n), "entries"))
     out.append('<details class="tech" id="needs-tech"><summary>what counts</summary>'
@@ -2561,7 +2595,8 @@ def tree_html(t, items):
                             text(i.get("owner")) and f"owner {text(i.get('owner'))}",
                             pr and f"PR {pr}", text(i.get("sha")) and f"sha {text(i.get('sha'))}",
                             t["checks"].get(k)) if x]
-        out.append(f'<details class="item"{OPEN if node["open"] else ""}><summary><b>{esc(k)}</b> {esc(node["title"])}'
+        out.append(f'<details class="item" id="{esc(anchor("i", t["folder"], t["id"], k))}"'
+                   f'{OPEN if node["open"] else ""}><summary><b>{esc(k)}</b> {esc(node["title"])}'
                    f' <span class="{esc(STATUS_CSS.get(st_, ""))}">{esc(st_)}</span>'
                    + (f' <span class="muted">sub-items merged {esc(node["merged"])} of {esc(node["live"])}</span>'
                       if not node["leaf"] else "")
@@ -2843,7 +2878,7 @@ def tech_html(t):
                           for e in t["history"]]) + more(len(t["history"]), t["history_total"], "events"))
     else:
         out.append(nodata("no event"))
-    out.append('<details class="tech"><summary>plan source, log counts, stall rule</summary>'
+    out.append(f'<details class="tech" id="{esc(t["anchor"])}-src"><summary>plan source, log counts, stall rule</summary>'
                + "".join(tech) + "</details>")
     return out
 
@@ -2966,6 +3001,7 @@ body{margin:0;background:#0a0a0b;font:14px/1.45 system-ui,-apple-system,"Segoe U
 body:has(#th-dark:checked){background:#0a0a0b}body:has(#th-light:checked){background:#f7f7f8}
 .app{display:flex;min-height:100vh;background:var(--bg);color:var(--ink)}
 a{color:var(--link);text-decoration:none}a:hover{text-decoration:underline}
+label.go{color:var(--link);cursor:pointer}label.go:hover{text-decoration:underline}
 .side{flex:0 0 220px;position:sticky;top:0;height:100vh;overflow-y:auto;display:flex;
 flex-direction:column;gap:2px;padding:14px 10px;background:var(--side);border-right:1px solid var(--line)}
 .brand{display:flex;align-items:center;gap:9px;padding:4px 10px 16px;font-weight:600;font-size:15px}
@@ -2985,14 +3021,14 @@ background:var(--warn-bg);color:var(--warn)}
 .theme{display:flex;gap:2px;margin-bottom:10px;border:1px solid var(--line);border-radius:7px;padding:2px}
 .theme label{flex:1;text-align:center;padding:2px 6px;border-radius:5px;cursor:pointer}
 .theme label:hover{color:var(--ink)}
-#v-overview:checked~.app label[for=v-overview],#v-projects:checked~.app label[for=v-projects],
-#v-agents:checked~.app label[for=v-agents],#v-activity:checked~.app label[for=v-activity],
-#v-resources:checked~.app label[for=v-resources]{background:var(--sel);color:var(--ink);font-weight:600}
+#v-overview:checked~.app .nav[for=v-overview],#v-projects:checked~.app .nav[for=v-projects],
+#v-agents:checked~.app .nav[for=v-agents],#v-activity:checked~.app .nav[for=v-activity],
+#v-resources:checked~.app .nav[for=v-resources]{background:var(--sel);color:var(--ink);font-weight:600}
 #th-system:checked~.app label[for=th-system],#th-dark:checked~.app label[for=th-dark],
 #th-light:checked~.app label[for=th-light]{background:var(--sel);color:var(--ink);font-weight:600}
-#v-overview:focus-visible~.app label[for=v-overview],#v-projects:focus-visible~.app label[for=v-projects],
-#v-agents:focus-visible~.app label[for=v-agents],#v-activity:focus-visible~.app label[for=v-activity],
-#v-resources:focus-visible~.app label[for=v-resources],#th-system:focus-visible~.app label[for=th-system],
+#v-overview:focus-visible~.app .nav[for=v-overview],#v-projects:focus-visible~.app .nav[for=v-projects],
+#v-agents:focus-visible~.app .nav[for=v-agents],#v-activity:focus-visible~.app .nav[for=v-activity],
+#v-resources:focus-visible~.app .nav[for=v-resources],#th-system:focus-visible~.app label[for=th-system],
 #th-dark:focus-visible~.app label[for=th-dark],#th-light:focus-visible~.app label[for=th-light]
 {outline:2px solid var(--accent);outline-offset:1px}
 .main{flex:1;min-width:0;padding:22px 28px 48px}
@@ -3126,8 +3162,11 @@ overflow-x:auto;gap:2px;padding:6px 8px;border-right:0;border-bottom:1px solid v
 # and the <details> around the address's #target, as it does on every hashchange and on every
 # click on an in-page link (the same link twice changes no hash). Also kept across a swap: the
 # focused element when it has an id (the radios) and the sidebar's sideways scroll (the phone's
-# bar). Not kept: a <details> without an id (plan rows fold, session groups open again), the focus
-# on an element without an id, a table's sideways scroll - as across the old reload. It opens the
+# bar). Every <details> on the page has an id from its content (plan rows included), so each one
+# stays as the reader left it. A click on a label of class go (a link into another view) also
+# sets the address to its data-to, which opens the <details> around it and scrolls to it (the
+# same label again reveals it without a hash change), and Enter or Space on one clicks it. Not
+# kept: the focus on an element without an id, a table's sideways scroll. It opens the
 # event stream at the page's own address (the token taken from it, so the script's text, and its
 # hash in the policy, never change) with the watcher's generation the page was built at (the
 # <html> element's data-g); the stream is never reopened, so a reconnect sends that first
@@ -3152,8 +3191,12 @@ LIVE_JS = ('(function(){var d=document,k="lipok-dashboard",tk="lipok-theme",s=nu
            'if(b)b.scrollLeft=+s.x||0;if(e&&e.focus)e.focus({preventScroll:true})}'
            'if(s)put(s);else{theme();reveal()}'
            'addEventListener("hashchange",reveal);'
-           'd.addEventListener("click",function(e){var a=e.target&&e.target.closest?e.target.closest("a"):null;'
-           'if(a&&(a.getAttribute("href")||"").charAt(0)=="#")setTimeout(reveal,0)});'
+           'd.addEventListener("click",function(e){var t=e.target&&e.target.closest?e.target:null,'
+           'a=t?t.closest("a"):null,g=t?t.closest("label.go"):null;'
+           'if(g&&g.dataset.to){if(location.hash!="#"+g.dataset.to)location.hash=g.dataset.to;else setTimeout(reveal,0)}'
+           'else if(a&&(a.getAttribute("href")||"").charAt(0)=="#")setTimeout(reveal,0)});'
+           'd.addEventListener("keydown",function(e){var g=e.target;'
+           'if(g&&g.matches&&g.matches("label.go")&&(e.key=="Enter"||e.key==" ")){e.preventDefault();g.click()}});'
            'd.addEventListener("change",function(e){var x=e.target;'
            'if(x&&x.name=="theme")try{localStorage.setItem(tk,x.id)}catch(z){}});'
            'addEventListener("pagehide",function(){try{sessionStorage.setItem(k,JSON.stringify(keep()))}catch(e){}});'
@@ -3204,15 +3247,15 @@ def icon(paths):
     return f'<svg viewbox="0 0 24 24" aria-hidden="true">{paths}</svg>'
 
 
-def activity_html(rec):
+def activity_html(rec, where=None):
     """The Activity view's feed: rec["activity"] (activity_model) as it is, newest first - when,
-    project, task (a link to its card), event, agent and what."""
-    rows = rec["activity"]
+    project, task (a link to its card, in the view `where` gives: go), event, agent and what."""
+    where, rows = where or {}, rec["activity"]
     out = ['<h2 id="activity">Events</h2>']
     if not rows:
         return out + [nodata("no event in the tasks on the page")]
     return out + [table(["when", "project", "task", "event", "agent", "what"],
-                        [(r["ts"] or "-", r["project"], ("<a>", r["task"], r["href"]), r["event"] or "?",
+                        [(r["ts"] or "-", r["project"], ("<a>", r["task"], r["href"], where.get(r["href"])), r["event"] or "?",
                           r["agent"] or "-", r["what"]) for r in rows])]
 
 
@@ -3235,22 +3278,28 @@ def page(rec, live=False, gen=0):
                                  rec["task"] and f"task {rec['task']}") if x)
     ntasks = sum(len(p["tasks"]) for p in rec["projects"])
     names = [project_name(p) for p in rec["projects"]]
-    places, cards, other, done = {}, [], [], []
+    places, where, cards, other, done = {}, {}, [], [], []
     for i, p in enumerate(rec["projects"]):
         for t in p["tasks"]:
             cls = task_classes(p, t)
             places[t["anchor"]] = (names[i], t, cls)
-            for x in t["sessions"]:   # a lost session's entry links to the session, in its task
-                places.setdefault(x["anchor"], (names[i], t, cls))
+            # the view the task's card is in (a link from another view is a label: go)
+            where[t["anchor"]] = "projects"
             try:
                 if t["state"] == "Completed":
                     done.append(done_html(t, names[i], cls))
+                elif t["state"] in RUNNING_NOW:
+                    cards.append(card_html(t, names[i], cls))
+                    where[t["anchor"]] = "overview"
                 else:
-                    (cards if t["state"] in RUNNING_NOW else other).append(card_html(t, names[i], cls))
+                    other.append(card_html(t, names[i], cls))
             except Exception as e:   # a file of a shape no check foresaw: this task only
                 (done if t["state"] == "Completed" else other).append(
                     f'<div class="card t {cls}" id="{esc(t["anchor"])}"><b>{esc(names[i])} {esc(t["id"])}</b>'
                     + nodata(f"cannot be shown: {type(e).__name__}: {e}") + "</div>")
+            for x in t["sessions"]:   # a lost session's entry links to the session, in its task
+                places.setdefault(x["anchor"], (names[i], t, cls))
+                where.setdefault(x["anchor"], where[t["anchor"]])
     inputs, bars, fcss = filters(rec, names)
     sm = rec["summary"]
     nopen = sum(t["state"] != "Completed" for p in rec["projects"] for t in p["tasks"])
@@ -3271,7 +3320,7 @@ def page(rec, live=False, gen=0):
         ov.append('<ul class="notes">' + "".join(f"<li>{esc(n)}</li>" for n in rec["notes"][:ROWS])
                   + "</ul>" + more(min(len(rec["notes"]), ROWS), len(rec["notes"]), "notes"))
     try:
-        ov += needs_html(rec, places)
+        ov += needs_html(rec, places, where)
     except Exception as e:   # a file of a shape no check foresaw: this panel only
         ov.append('<h2 id="needs">Needs you</h2>' + nodata(f"cannot be shown: {type(e).__name__}: {e}"))
     if cards:
@@ -3289,12 +3338,12 @@ def page(rec, live=False, gen=0):
         pr.append(nodata("no other task: the running ones are on Overview"))
     ag = [head("Agents", f'{len(rec["sessions"])} sessions · stale after {rec["stale_min"]} minutes')]
     try:
-        ag += sessions_html(rec)
+        ag += sessions_html(rec, where)
     except Exception as e:   # a file of a shape no check foresaw: this panel only
         ag.append('<h2 id="sessions">Sessions</h2>' + nodata(f"cannot be shown: {type(e).__name__}: {e}"))
     ac = [head("Activity", "newest first, across the tasks on the page")]
     try:
-        ac += activity_html(rec)
+        ac += activity_html(rec, where)
     except Exception as e:   # a file of a shape no check foresaw: this panel only
         ac.append('<h2 id="activity">Events</h2>' + nodata(f"cannot be shown: {type(e).__name__}: {e}"))
     rs = [head("Resources", "this machine and the hub")]
@@ -3322,7 +3371,7 @@ def page(rec, live=False, gen=0):
                     for k, _, _ in VIEWS)
     note = (f'<div class="note">built {esc(rec["t"])} from {esc(rec["home"])}.'
             + (" It updates in place when a file it reads changes; the view, theme, filters, open"
-               " cards and the scroll position stay (open plan rows inside a card fold)." if live else " A static page: it does not refresh.")
+               " cards and plan rows and the scroll position stay." if live else " A static page: it does not refresh.")
             + " Read-only: nothing on it changes a task.</div>")
     return ("<!doctype html>\n<html lang=\"en\""
             + (f' data-g="{int(gen)}"' if live else "") + "><head><meta charset=\"utf-8\">"

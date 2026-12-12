@@ -26,10 +26,12 @@
 # going or a state added moves none), a stale lane outranked by a running one named on the pill,
 # nothing loaded from outside, a size bound; the shell: five views and three themes on radios, a
 # sidebar label per view with its icon, the CSS for the checked view and theme, the phone's bar,
-# empty sections left out; the served page's script never reloads (DR-002): it fetches the page
-# again and swaps #page and the filters' CSS in place, keeping the view, the theme, the filters,
-# the open cards and the scroll position (serve-swap: the same radios and <details> ids after a
-# change).
+# empty sections left out; every <details> with an id, and a link into another view a label for
+# that view's radio (anchors, views-links: no script needed); the served page's script never
+# reloads (DR-002): it fetches the page again and swaps #page and the filters' CSS in place,
+# keeping the view, the theme, the filters, every open or closed <details> and the scroll position
+# (serve-swap: the same radios and <details> ids after a change, and the script itself run in Node
+# against a small DOM - swap.cjs - with a plan row opened before the change and open after it).
 # --serve (serve.py below drives each server as its own child and kills it by its own handle on
 # every path): bound to 127.0.0.1; the token on every path (403), the Host header (400), GET and
 # HEAD only (405), the headers and the script's hash; the event stream's `changed` after a watched
@@ -103,8 +105,11 @@ USE="USAGE lipok_dashboard.py --html --out FILE [--repo OWNER/NAME] [--task t<n>
 #   lacks <page> <text>...   none is
 #   needs-lacks <page> <text>...  none is in the "Needs you" panel
 #   before <page> <a> <b>    a is first found before b
-#   anchors <page> [nolink]  every href="#x" has an element with id="x", and ids are unique
-#                            (nolink: the page may have no in-page link at all)
+#   anchors <page> [nolink]  every href="#x" and every data-to="x" has an element with id="x", and
+#                            ids are unique; an <a href="#x"> is in the view x is in, a <label
+#                            class="go" for="v-<k>" data-to="x"> in another view and x in view-<k>
+#                            (no script needed to reach it) (nolink: the page may have no in-page
+#                            link at all)
 #   noscript <page>          no "<script" in any case, and no attribute holds a raw quote break
 cat > "$T/chk.py" <<'PYEOF'
 import re, sys
@@ -126,10 +131,23 @@ elif check == "before":
 elif check == "anchors":
     ids = re.findall(r' id="([^"]*)"', page)
     assert len(ids) == len(set(ids)), "duplicate ids"
-    hrefs = re.findall(r' href="#([^"]*)"', page)
-    assert hrefs or args == ["nolink"], "no link"
-    missing = sorted(set(hrefs) - set(ids))
+    hrefs = [(m.start(), m[1]) for m in re.finditer(r' href="#([^"]*)"', page)]
+    gos = [(m.start(), m[1], m[2]) for m in re.finditer(r'<label class="go" for="v-([a-z]+)" data-to="([^"]*)" tabindex="0" role="link">', page)]
+    assert len(gos) == page.count('class="go"'), "a go label of another shape"
+    assert page.count("<details") == len(re.findall(r'<details[^>]* id="', page)), "a <details> without an id"
+    assert hrefs or gos or args == ["nolink"], "no link"
+    missing = sorted(({x for _, x in hrefs} | {x for _, _, x in gos}) - set(ids))
     assert not missing, missing[:5]
+    views = [(m.start(), page.index("</section>", m.start()), m[1])
+             for m in re.finditer(r'<section class="view" id="view-([a-z]+)">', page)]
+    def view(i):   # the view a position of the page is in (None outside every view)
+        return next((k for a, b, k in views if a < i < b), None)
+    def at(x):
+        return page.index(f' id="{x}"')
+    bad = [x for i, x in hrefs if view(i) != view(at(x))]
+    assert not bad, ("an <a> into another view", bad[:5])
+    bad = [(k, x) for i, k, x in gos if view(at(x)) != k or view(i) == k]
+    assert not bad, ("a label to the wrong view", bad[:5])
 elif check == "noscript":
     assert "<script" not in page.lower(), "a raw <script"
     tags = re.findall(r"<[a-z][^>]*>", page)
@@ -203,14 +221,14 @@ before=$(snap "$K/home")
 dp k1 0 "DASHBOARD $T/out/k1.html tasks=1 sessions=3" "$K/home" -- "${D[@]}" --html --out "$T/out/k1.html"
 t k1-home-unchanged 0 "" -- test "$before" = "$(snap "$K/home")"
 t k1-plan 0 "OK" -- "${C[@]}" has "$T/out/k1.html" "plan: plan.json</p>" '<div class="proj">acme-widgets · t1</div><div class="title">Widgets 2.0</div>' "<td>Parser</td>" "merged <b>1</b> of 4 (dropped 1)" "torn 1, glued 0, invalid 1, other_schema 3, blank 1" "<td>#41</td><td>def5678</td><td>K1</td>"
-t k1-tree 0 "OK" -- "${C[@]}" has "$T/out/k1.html" '<details class="item" open=""><summary><b>3</b> Docs — guide <span class="">pending</span> <span class="muted">sub-items merged 0 of 1</span> <span class="muted">chunk K2, lane 2</span></summary>' '<details class="item"><summary><b>3.1</b> API reference <span class="warn">decision</span></summary>'
-t k1-needs 0 "OK" -- "${C[@]}" has "$T/out/k1.html" '<span class="pill p-warn">decision</span><div class="what"><b>acme-widgets</b> — <a href="#task-acme.2d.widgets-t1">Widgets 2.0</a> <span class="muted">t1</span><div class="why">item 3.1 API reference · since' '<div class="why">manager local_mgr: no sign of life for more than 360 minutes · since'
+t k1-tree 0 "OK" -- "${C[@]}" has "$T/out/k1.html" '<details class="item" id="i-acme.2d.widgets-t1-3" open=""><summary><b>3</b> Docs — guide <span class="">pending</span> <span class="muted">sub-items merged 0 of 1</span> <span class="muted">chunk K2, lane 2</span></summary>' '<details class="item" id="i-acme.2d.widgets-t1-3.2e.1"><summary><b>3.1</b> API reference <span class="warn">decision</span></summary>'
+t k1-needs 0 "OK" -- "${C[@]}" has "$T/out/k1.html" '<span class="pill p-warn">decision</span><div class="what"><b>acme-widgets</b> — <label class="go" for="v-projects" data-to="task-acme.2d.widgets-t1" tabindex="0" role="link">Widgets 2.0</label> <span class="muted">t1</span><div class="why">item 3.1 API reference · since' '<div class="why">manager local_mgr: no sign of life for more than 360 minutes · since'
 t k1-item-history 0 "OK" -- "${C[@]}" lacks "$T/out/k1.html" '<td>item.dropped</td><td>local_mgr</td><td>id 3</td>'
 t k1-active 0 "OK" -- "${C[@]}" has "$T/out/k1.html" "<td>2</td><td>Renderer</td><td class=\"c1\">working</td>"
 t k1-attempts 0 "OK" -- "${C[@]}" has "$T/out/k1.html" "<td>report</td><td>K1</td><td>parser</td><td>2</td><td>REVIEWED</td><td>#41</td><td>feat/parser</td><td>abc1234</td><td>2026-12-01T10:30:00Z</td>" "<td>event</td><td>-</td><td>1</td><td>1</td><td>started</td>"
 t k1-attempts-order 0 "OK" -- "${C[@]}" before "$T/out/k1.html" "<td>report</td>" "<td>event</td>"
 t k1-header-only 0 "OK" -- "${C[@]}" lacks "$T/out/k1.html" "#99" "ignored, the first wins"
-t k1-sessions 0 "OK" -- "${C[@]}" has "$T/out/k1.html" '<a href="#s-acme.2d.widgets-t1-local_mgr">local_mgr</a>' '<li class="session" id="s-acme.2d.widgets-t1-local_mgr">' "li.session:target" "stale after 360 minutes" "skipped local_torn.json"
+t k1-sessions 0 "OK" -- "${C[@]}" has "$T/out/k1.html" '<label class="go" for="v-projects" data-to="s-acme.2d.widgets-t1-local_mgr" tabindex="0" role="link">local_mgr</label>' '<li class="session" id="s-acme.2d.widgets-t1-local_mgr">' "li.session:target" "stale after 360 minutes" "skipped local_torn.json"
 t k1-session-history 0 "OK" -- "${C[@]}" has "$T/out/k1.html" "— 20 events" "— 5 events" "<td>item.started</td><td>id 1, attempt 1</td>"
 t k1-history 0 "OK" -- "${C[@]}" has "$T/out/k1.html" "<td>session.seen</td><td>local_wk2</td><td>worker</td><td>sid local_wk2</td>"
 t k1-history-order 0 "OK" -- "${C[@]}" before "$T/out/k1.html" "<td>2026-12-01T12:30:00Z</td><td>session.seen</td><td>local_wk2" "<td>2026-12-01T09:00:00Z</td><td>task.created</td><td>local_mgr"
@@ -288,7 +306,7 @@ t hostile-unchanged 0 "" -- test "$before" = "$(snap "$X")"
 t hostile-noscript 0 "OK" -- "${C[@]}" noscript "$T/out/hostile.html"
 t hostile-escaped 0 "OK" -- "${C[@]}" has "$T/out/hostile.html" '<div class="title">&lt;script&gt;alert(1)&lt;/script&gt; &quot;q&quot; &amp; &#x27;a&#x27;</div>' "o&amp;x-r&#x27;y" "&lt;script&gt;item&lt;/script&gt;" "&lt;script&gt;s&lt;/script&gt;&quot;&#x27;&amp;" "&lt;/td&gt;&lt;script&gt;v&lt;/script&gt;" "h-&lt;script&gt;"
 t hostile-anchors 0 "OK" -- "${C[@]}" anchors "$T/out/hostile.html"
-t hostile-session-link 0 "OK" -- "${C[@]}" has "$T/out/hostile.html" '<a href="#s-o.26.x.2d.r.27.y-t1-local_h">local_h</a>'
+t hostile-session-link 0 "OK" -- "${C[@]}" has "$T/out/hostile.html" '<label class="go" for="v-projects" data-to="s-o.26.x.2d.r.27.y-t1-local_h" tabindex="0" role="link">local_h</label>'
 t hostile-views 0 "OK" -- "${C[@]}" has "$T/out/hostile.html" "gate failed &lt;/td&gt;&lt;script&gt;v&lt;/script&gt;" "<summary><b>1</b> &lt;script&gt;item&lt;/script&gt;" "<td>&lt;script&gt;m&lt;/script&gt;</td>" "chunk &lt;script&gt;c&lt;/script&gt;"
 
 # --- the views: needs you, session states, projects with active sessions first, the plan tree,
@@ -393,17 +411,17 @@ assert at == sorted(at), at
 assert '<h2 id=\"running\">' not in p and 'no task running' not in p and p.count('<section class=\"view\"') == 5, 'an empty section, or a view twice'
 print('OK')" "$T/out/views.html"
 t views-needs 0 "OK" -- "${C[@]}" has "$T/out/views.html" \
-  '<span class="pill p-warn">decision</span><div class="what"><b>z-busy</b> — <a href="#task-z.2d.busy-t1">Busy</a> <span class="muted">t1</span><div class="why">item 2 Waits on a decision · since 1d19h ago</div></div><div class="act">your decision</div>' \
-  '<span class="pill p-stop">blocked</span><div class="what"><b>z-busy</b> — <a href="#task-z.2d.busy-t1">Busy</a> <span class="muted">t1</span><div class="why">item 3 Blocked one · since' \
+  '<span class="pill p-warn">decision</span><div class="what"><b>z-busy</b> — <label class="go" for="v-projects" data-to="task-z.2d.busy-t1" tabindex="0" role="link">Busy</label> <span class="muted">t1</span><div class="why">item 2 Waits on a decision · since 1d19h ago</div></div><div class="act">your decision</div>' \
+  '<span class="pill p-stop">blocked</span><div class="what"><b>z-busy</b> — <label class="go" for="v-projects" data-to="task-z.2d.busy-t1" tabindex="0" role="link">Busy</label> <span class="muted">t1</span><div class="why">item 3 Blocked one · since' \
   '<div class="why">chunk K2, z/L2/K2/b#1 (report) · since' '<div class="why">lane 3, chunk K3 · since 2h00m ago' \
-  '<span class="pill p-idle">idle</span><div class="what"><b>a-quiet</b> — <a href="#task-a.2d.quiet-t1">Quiet</a> <span class="muted">t1</span><div class="why">0 of 1 done; no lane holds a chunk and no session of the task is active</div></div><div class="act">hand out the next chunk, or close the task?</div>' \
-  '<span class="pill p-warn">stalled</span><div class="what"><b>z-busy</b> — <a href="#task-z.2d.busy-t1">Busy</a> <span class="muted">t1</span><div class="why">lane 1, chunk K1: no progress line for 5h00m' '<div class="why">lane 4, chunk K4: a loop: z/L4/K4/d#5 is at attempt 5, past 4 · since' \
-  '<span class="pill p-stop">lost</span><div class="what"><b>z-busy</b> — <a href="#s-z.2d.busy-t1-local_w9">Busy</a> <span class="muted">t1</span><div class="why">worker local_w9, lane 9: no sign of life for more than 360 minutes'
+  '<span class="pill p-idle">idle</span><div class="what"><b>a-quiet</b> — <label class="go" for="v-projects" data-to="task-a.2d.quiet-t1" tabindex="0" role="link">Quiet</label> <span class="muted">t1</span><div class="why">0 of 1 done; no lane holds a chunk and no session of the task is active</div></div><div class="act">hand out the next chunk, or close the task?</div>' \
+  '<span class="pill p-warn">stalled</span><div class="what"><b>z-busy</b> — <label class="go" for="v-projects" data-to="task-z.2d.busy-t1" tabindex="0" role="link">Busy</label> <span class="muted">t1</span><div class="why">lane 1, chunk K1: no progress line for 5h00m' '<div class="why">lane 4, chunk K4: a loop: z/L4/K4/d#5 is at attempt 5, past 4 · since' \
+  '<span class="pill p-stop">lost</span><div class="what"><b>z-busy</b> — <label class="go" for="v-projects" data-to="s-z.2d.busy-t1-local_w9" tabindex="0" role="link">Busy</label> <span class="muted">t1</span><div class="why">worker local_w9, lane 9: no sign of life for more than 360 minutes'
 t views-needs-not 0 "OK" -- "${C[@]}" needs-lacks "$T/out/views.html" "z/L1/K1/old#1" "item 5: gate" "item 4: gate" "CI 1 passed" "item 1 Closed decision" "worker local_w2" "chunk K7" "chunk K4, z/L4/K4/d#5: CI" "chunk K1, z/L1/K1/a#2 (report)" "worker local_c" "lane 5, chunk K5" "lane 2, chunk K2"
 t views-needs-count 0 "OK" -- python -I -c "import re,sys; p=open(sys.argv[1],encoding='utf-8').read(); s=p[p.index('<h2 id=\"needs\">'):p.index('<summary>what counts</summary>')]; n=s.count('<div class=\"need '); assert n == 8, n; print('OK')" "$T/out/views.html"
 t views-ci-on-lane 0 "OK" -- "${C[@]}" has "$T/out/views.html" '<tr><td>1</td><td>K1</td><td>#7</td><td>item a, attempt 2, report WORKING, CI failed (1 passed, 2 failed)</td>'
-t views-sessions 0 "OK" -- "${C[@]}" has "$T/out/views.html" '<details class="group" open=""><summary>Active <b>2</b></summary>' "<summary>Paused (its lane&#x27;s state says paused: yes) <b>1</b></summary>" "<summary>Lost (stale past the threshold) <b>2</b></summary>" '<details class="group"><summary>Ended <b>1</b></summary>' '<b>local_w2</b> <span class="warn">stale</span> <span class="warn">paused</span>'
-t views-paused-group 0 "OK" -- "${C[@]}" before "$T/out/views.html" "<summary>Paused (its lane" '<a href="#s-z.2d.busy-t1-local_w2">local_w2</a>'
+t views-sessions 0 "OK" -- "${C[@]}" has "$T/out/views.html" '<details class="group" id="sessions-active" open=""><summary>Active <b>2</b></summary>' "<summary>Paused (its lane&#x27;s state says paused: yes) <b>1</b></summary>" "<summary>Lost (stale past the threshold) <b>2</b></summary>" '<details class="group" id="sessions-ended"><summary>Ended <b>1</b></summary>' '<b>local_w2</b> <span class="warn">stale</span> <span class="warn">paused</span>'
+t views-paused-group 0 "OK" -- "${C[@]}" before "$T/out/views.html" "<summary>Paused (its lane" '<label class="go" for="v-projects" data-to="s-z.2d.busy-t1-local_w2" tabindex="0" role="link">local_w2</label>'
 t views-projects-active-first 0 "OK" -- "${C[@]}" before "$T/out/views.html" '<label for="fp-z.2d.busy">z-busy' '<label for="fp-a.2d.quiet">a-quiet'
 # a filter's id is its project's folder or its state's name (fp-<anchor>, fs-<state_key>), never a
 # place, so a filter kept across an update names the same project when the page's order (active
@@ -437,7 +455,7 @@ r = m.build(sys.argv[2], time.time())
 assert sids(m.page(r)) == before and all(re.fullmatch(r'fs|fs-[a-z0-9]+(-[a-z0-9]+)*', x) for x in before), (before, sids(m.page(r)))
 assert m.state_key('Waiting for CI') == 'waiting-for-ci' and m.state_key('Ready to close') == 'ready-to-close'
 print('OK')" "$T/a b/lipok_dashboard.py" "$V"
-t views-tree 0 "OK" -- "${C[@]}" has "$T/out/views.html" '<details class="item" open=""><summary><b>1</b> Parent <span class="">pending</span> <span class="muted">sub-items merged 1 of 2</span></summary>' '<details class="item"><summary><b>1.2</b> Child working, renamed <span class="c1">working</span> <span class="muted">owner local_w1, PR #9 verified PASS' '<details class="item"><summary><b>4</b> Gate failed <span class="c1">working</span> <span class="muted">owner local_m, gate failed FAIL'
+t views-tree 0 "OK" -- "${C[@]}" has "$T/out/views.html" '<details class="item" id="i-z.2d.busy-t1-1" open=""><summary><b>1</b> Parent <span class="">pending</span> <span class="muted">sub-items merged 1 of 2</span></summary>' '<details class="item" id="i-z.2d.busy-t1-1.2e.2"><summary><b>1.2</b> Child working, renamed <span class="c1">working</span> <span class="muted">owner local_w1, PR #9 verified PASS' '<details class="item" id="i-z.2d.busy-t1-4"><summary><b>4</b> Gate failed <span class="c1">working</span> <span class="muted">owner local_m, gate failed FAIL'
 t views-tree-nested 0 "OK" -- python -I -c "
 import sys; p=open(sys.argv[1],encoding='utf-8').read()
 a, b, c = p.index('<summary><b>1</b> Parent'), p.index('<summary><b>1.2</b>'), p.index('<summary><b>2</b>')
@@ -447,6 +465,26 @@ print('OK')" "$T/out/views.html"
 t views-item-history 0 "OK" -- "${C[@]}" before "$T/out/views.html" "<td>item.edited</td><td>local_m</td><td>id 1.2, title Child working, renamed</td>" "<td>item.started</td><td>local_w1</td><td>id 1.2, attempt 1</td>"
 t views-roles 0 "OK" -- "${C[@]}" has "$T/out/views.html" '<td>manager</td><td>local_m</td><td class="ok">active</td><td>lane.paused lane 2</td><td>1m ago</td>' '<td>worker, lane 1</td><td>local_w1</td><td class="ok">active</td><td>chunk K1 WORKING; item z/L1/K1/a#2 WORKING</td><td>5h00m ago</td><td>#7 none</td><td>ci 1 passed, 2 failed; gate none; tests run 5, failed 0</td>' '<td>worker, lane 2</td><td>local_w2</td><td class="warn">paused</td>' '<td>executor</td><td>z/L2/K2/b#1</td><td>DECISION</td><td>report DECISION</td><td>9h00m ago</td>' '<td>executor</td><td>item 4 attempt 1</td><td class="c1">working</td><td>started</td>'
 t views-anchors 0 "OK" -- "${C[@]}" anchors "$T/out/views.html"
+# links between views (go): a link to an element in its own view is an <a>; one into another view
+# is a label for that view's radio with data-to, so the static page gets there with no script
+t views-links 0 "OK" -- python -I -c "
+import importlib.util, sys, time
+sys.dont_write_bytecode = True
+s = importlib.util.spec_from_file_location('d', sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+assert m.go('x', 'task-a') == '<a href=\"#task-a\">x</a>'
+assert m.go('x', 'task-a', 'projects') == '<label class=\"go\" for=\"v-projects\" data-to=\"task-a\" tabindex=\"0\" role=\"link\">x</label>'
+r = m.build(sys.argv[2], time.time())
+t = next(t for p in r['projects'] if p['folder'] == 'z-busy' for t in p['tasks'] if t['id'] == 't1')
+t['state'] = 'Running'   # its card on Overview, beside Needs you
+p = m.page(r)
+open(sys.argv[3], 'w', encoding='utf-8').write(p)
+ov = p[p.index('<section class=\"view\" id=\"view-overview\">'):p.index('<section class=\"view\" id=\"view-projects\">')]
+assert '<b>z-busy</b> — <a href=\"#task-z.2d.busy-t1\">Busy</a>' in ov and 'id=\"task-z.2d.busy-t1\"' in ov, 'same view: an <a>'
+assert '<b>a-quiet</b> — <label class=\"go\" for=\"v-projects\" data-to=\"task-a.2d.quiet-t1\" tabindex=\"0\" role=\"link\">Quiet</label>' in ov
+ac = p[p.index('<section class=\"view\" id=\"view-activity\">'):p.index('<section class=\"view\" id=\"view-resources\">')]
+assert '<label class=\"go\" for=\"v-overview\" data-to=\"task-z.2d.busy-t1\" tabindex=\"0\" role=\"link\">t1</label>' in ac and 'href=\"#' not in ac
+print('OK')" "$T/a b/lipok_dashboard.py" "$V" "$T/out/links.html"
+t views-links-anchors 0 "OK" -- "${C[@]}" anchors "$T/out/links.html"
 t views-rule-default 0 "OK" -- "${C[@]}" has "$T/out/views.html" "stall rule 3 h, 3 attempts (lipok.py&#x27;s defaults)"
 # the stall rule from the project's project.json (progress_window_h, max_attempts, as lipok.py reads
 # them): a 6 h window and 5 attempts take lane 1 (5 h quiet) and lane 4 (attempt 5 of 5 + 2 - 1) out
@@ -509,7 +547,7 @@ assert len(cards) == 2, len(cards)
 for sec in cards:
     m = sec.index('-tech\"><summary>Technical details</summary>')
     assert sec.index('<h3>Plan</h3>') < sec.index('<h3>Who is working</h3>') < m
-    i = sec.index('<details class=\"tech\"><summary>plan source, log counts, stall rule</summary>')
+    i = sec.index('-src\"><summary>plan source, log counts, stall rule</summary>')
     for line in ('stall rule ', 'plan: ', 'log: lines', 'applied '):
         assert line not in sec[:i], 'on top: ' + line
     assert m < sec.index('<h4>Plan</h4>') < sec.index('<h4>Roles</h4>') < sec.index('<h4>History</h4>') < i if '<h4>Plan</h4>' in sec else True
@@ -1575,7 +1613,7 @@ json.dump({'schema': 1, 'job': 'h-x', 'repo': 'o/r', 'job_name': sk, 'class': 'c
 dp secrets 0 "DASHBOARD $T/out/secrets.html tasks=1 sessions=2" "$S" -- "${D[@]}" --html --out "$T/out/secrets.html"
 t secrets-scan 0 "OK" -- python -I "$T/scan.py" "$T/out/secrets.html" "$GHP" "$PAT" "$SK" "$XOX" "$AKIA" "$BEARER" "$ENT" "$PEM" "hunter2hunter2" "TESTONLYnotakeybody" "${LOW[@]}" "hunter2hunter2hunter2" "lower-0000-not-a-key" "testonly0000notarealtoken" "only-lower-not-a-token" "a1a1a1a1a1a1a1a1"
 t secrets-shown-around 0 "OK" -- "${C[@]}" has "$T/out/secrets.html" "deploy [redacted]" "uses [redacted]" "low [redacted]" "<td>executor</td><td>t1/L1/K1/x#1</td>" "ci [redacted]; gate [redacted]" "sha abc1234, verdict [redacted]" '<b>[redacted]</b>'
-t secrets-session-anchor 0 "OK" -- python -I -c "import re,sys; p=open(sys.argv[1],encoding='utf-8').read(); a=re.findall(r'<a href=\"#(s-o.2d.r-t1-R[0-9a-f]{12})\">\[redacted\]</a>', p); assert a and 'id=\"%s\"' % a[0] in p, a; print('OK')" "$T/out/secrets.html"
+t secrets-session-anchor 0 "OK" -- python -I -c "import re,sys; p=open(sys.argv[1],encoding='utf-8').read(); a=re.findall(r'<label class=\"go\" for=\"v-projects\" data-to=\"(s-o.2d.r-t1-R[0-9a-f]{12})\" tabindex=\"0\" role=\"link\">\[redacted\]</label>', p); assert a and 'id=\"%s\"' % a[0] in p, a; print('OK')" "$T/out/secrets.html"
 t secrets-anchors 0 "OK" -- "${C[@]}" anchors "$T/out/secrets.html"
 # a redacted value's anchor is keyed (HMAC under a key drawn per process): no plain hash of the value
 # on the page (a guessed value could be checked against one), and another run gives another anchor
@@ -1856,6 +1894,140 @@ t alone-noscript 0 "OK" -- "${C[@]}" noscript "$T/out/alone.html"
 # serve.py <check> <lipok_dashboard.py> <home> <work dir>: prints "OK" or fails with the reason.
 # Every server is started by Popen, found by its --port-file (a bounded wait, no fixed port) and
 # killed by its own handle on every path; every read has a timeout.
+# swap.cjs <one.json> <two.json> <two.html> <script.js> <row id> <group id> <go data-to>: runs the served page's
+# own script (LIVE_JS, as the page carries it) in Node against a small DOM built from the first
+# page (one.json: {tree, fcss}, the parse serve.py makes with html.parser), plays the reader (opens a closed
+# plan row, closes an open session group, picks Projects, the light theme and a project filter,
+# scrolls), fires the event stream's `changed`, and serves the second page to the script's fetch
+# (DOMParser gets two.json's tree). It prints OK when the page was swapped in place - no reload,
+# no navigation, the same window - and the reader's state is back on the new elements; then a
+# label of class go (a link into another view) followed by Enter, and clicked again, reveals its target.
+cat > "$T/swap.cjs" <<'JSEOF'
+"use strict";
+const fs = require("fs"), vm = require("vm");
+const [oneF, twoF, twoHtmlF, jsF, row, grp, goTo] = process.argv.slice(2);
+const read = f => fs.readFileSync(f, "utf8");
+const twoHtml = read(twoHtmlF);
+function fail(m) { console.log("FAIL " + m); process.exit(1); }
+let active = null;
+class El {
+  constructor(n, doc) {
+    this.tagName = n.t.toUpperCase(); this.attrs = n.a; this.doc = doc; this.parentElement = null;
+    this.open = "open" in n.a; this._checked = "checked" in n.a; this.scrollLeft = 0;
+    this.children = n.c.map(c => { if (typeof c === "string") return c; const e = new El(c, doc); e.parentElement = this; return e; });
+  }
+  get id() { return this.attrs.id || ""; }
+  get type() { return this.attrs.type || ""; }
+  get name() { return this.attrs.name || ""; }
+  get dataset() { const o = {}; for (const k in this.attrs) if (k.startsWith("data-")) o[k.slice(5).replace(/-([a-z])/g, (_, x) => x.toUpperCase())] = this.attrs[k]; return o; }
+  get checked() { return this._checked; }
+  set checked(v) {
+    if (v && this.type === "radio") for (const e of this.doc.all()) if (e.type === "radio" && e.name === this.name) e._checked = false;
+    this._checked = !!v;
+  }
+  get textContent() { return this.children.map(c => typeof c === "string" ? c : c.textContent).join(""); }
+  set textContent(v) { this.children = [String(v)]; }
+  getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
+  *walk() { yield this; for (const c of this.children) if (typeof c !== "string") yield* c.walk(); }
+  matches(sel) {   // a compound selector: tag, .class, [attr], :checked
+    const m = /^([a-z]*)((?:\.[a-z-]+)*)((?:\[[a-z-]+\])*)(:checked)?$/.exec(sel);
+    if (!m) fail("selector the stub does not know: " + sel);
+    const cls = (this.attrs.class || "").split(/\s+/);
+    return (!m[1] || this.tagName === m[1].toUpperCase())
+      && m[2].split(".").filter(Boolean).every(c => cls.includes(c))
+      && (m[3].match(/[a-z-]+/g) || []).every(a => a in this.attrs) && (!m[4] || this.checked);
+  }
+  closest(sel) { for (let e = this; e; e = e.parentElement) if (e.matches(sel)) return e; return null; }
+  replaceWith(n) {
+    const p = this.parentElement, i = p.children.indexOf(this);
+    p.children[i] = n; n.parentElement = p; this.parentElement = null;
+  }
+  focus() { active = this; }
+  click() {   // as a browser: the click event, then a label's activation (its control checked)
+    document.listeners.click.forEach(f => f({ target: this }));
+    if (this.tagName === "LABEL" && this.attrs.for) { const c = document.getElementById(this.attrs.for); if (c) c.checked = true; }
+  }
+  scrollIntoView() { win.scrolledTo = this.id; }
+}
+class Doc {
+  constructor(tree) { this.documentElement = new El(tree, this); this.listeners = {}; }
+  *all() { yield* this.documentElement.walk(); }
+  getElementById(id) { for (const e of this.all()) if (e.id === id) return e; return null; }
+  querySelectorAll(sel) { return [...this.all()].filter(e => e.matches(sel)); }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+  get activeElement() { return active; }
+  adoptNode(n) { for (const e of n.walk()) e.doc = this; return n; }
+  addEventListener(k, f) { (this.listeners[k] = this.listeners[k] || []).push(f); }
+}
+const document = new Doc(JSON.parse(read(oneF)).tree);
+const store = () => { const m = new Map(); return { getItem: k => m.has(k) ? m.get(k) : null, setItem: (k, v) => m.set(k, String(v)) }; };
+const winL = {}, streams = [];
+let hash = "", fetches = 0, reloads = 0;
+const location = {
+  href: "http://127.0.0.1:1/?t=tok", search: "?t=tok",
+  get hash() { return hash; },
+  set hash(v) { const n = "#" + String(v).replace(/^#/, ""); if (n !== hash) { hash = n; setTimeout(() => (winL.hashchange || []).forEach(f => f({})), 0); } },
+  reload() { reloads++; }, assign() { reloads++; }, replace() { reloads++; },
+};
+const win = {
+  document, location, JSON, Promise, Error, decodeURIComponent, setTimeout,
+  scrollY: 0, scrolledTo: null, marker: "kept",
+  history: { scrollRestoration: "auto" }, sessionStorage: store(), localStorage: store(),
+  addEventListener(k, f) { (winL[k] = winL[k] || []).push(f); },
+  scrollTo(x, y) { win.scrollY = y; },
+  fetch(url, o) {
+    fetches++;
+    if (url !== location.href) fail("fetched " + url);
+    return Promise.resolve({ ok: true, status: 200, text: () => Promise.resolve(twoHtml) });
+  },
+  DOMParser: class { parseFromString(h) { if (h !== twoHtml) fail("parsed what was not fetched"); return new Doc(JSON.parse(read(twoF)).tree); } },
+  EventSource: class { constructor(u) { this.u = u; this.l = {}; streams.push(this); }
+                       addEventListener(k, f) { this.l[k] = f; } },
+};
+win.window = win;
+const ctx = vm.createContext(win);
+vm.runInContext(read(jsF), ctx);
+const $ = id => document.getElementById(id);
+const tick = () => new Promise(r => setTimeout(r, 20));
+(async () => {
+  if (streams.length !== 1 || !/^events\?t=tok&g=[0-9]+$/.test(streams[0].u)) fail("stream " + (streams[0] || {}).u);
+  if (!$(row) || $(row).tagName !== "DETAILS" || $(row).open) fail("no closed plan row " + row);
+  if (!$(grp) || $(grp).tagName !== "DETAILS" || !$(grp).open) fail("no open session group " + grp);
+  // the reader: a plan row opened, a group closed, Projects, the light theme, a filter, a scroll
+  $(row).open = true; $(grp).open = false;
+  $("v-projects").checked = true; $("th-light").checked = true; $("fp-acme.2d.widgets").checked = true;
+  win.scrollTo(0, 420);
+  const page = $("page");
+  if (!/Widgets 2\.0/.test(page.textContent) || /swapped in place/.test(page.textContent)) fail("first page");
+  $("fcss").textContent = "/* stale */";   // the filters' CSS must come from the new page
+  streams[0].l.changed({});
+  await tick();
+  if (fetches !== 1 || reloads !== 0 || win.marker !== "kept") fail(`fetches ${fetches} reloads ${reloads}`);
+  if ($("page") === page || !/Widgets swapped in place/.test($("page").textContent)) fail("#page not swapped");
+  if (!$(row).open) fail("the plan row folded");
+  if ($(grp).open) fail("the closed group opened again");
+  const on = document.querySelectorAll("input.f:checked").map(e => e.id).sort().join(" ");
+  if (on !== "fp-acme.2d.widgets fs th-light v-projects") fail("radios " + on);
+  if (win.scrollY !== 420) fail("scroll " + win.scrollY);
+  if ($("fcss").textContent !== JSON.parse(read(twoF)).fcss) fail("filter css not swapped");
+  // a link into another view: from Activity, a label of class go, followed by the keyboard
+  $("v-activity").checked = true;
+  const g = document.querySelectorAll("label.go").find(e => e.dataset.to === goTo && e.closest(".view").id === "view-activity");
+  if (!g) fail("no go label to " + goTo + " in Activity");
+  if ($(goTo).open) fail(goTo + " open before the key");
+  let stopped = 0;
+  document.listeners.keydown.forEach(f => f({ target: g, key: "Enter", preventDefault() { stopped++; } }));
+  await tick();
+  if (stopped !== 1 || hash !== "#" + goTo || !$(goTo).open || !$("v-projects").checked || win.scrolledTo !== goTo) fail("Enter on the go label did not reveal " + goTo);
+  // the same label again (no hash change): it reveals the target all the same
+  $("v-activity").checked = true; $(goTo).open = false; win.scrolledTo = null;
+  g.click();
+  await tick();
+  if (!$(goTo).open || !$("v-projects").checked || win.scrolledTo !== goTo) fail("the go label clicked again did not reveal " + goTo);
+  if (reloads !== 0 || fetches !== 1) fail("navigated");
+  console.log("OK");
+})().catch(e => fail(e && e.stack || e));
+JSEOF
 cat > "$T/serve.py" <<'PYEOF'
 import base64, contextlib, hashlib, http.client, importlib.util, io, json, os, pathlib, random, re, select
 import shutil, signal, socket, subprocess, sys, threading, time, types, urllib.parse
@@ -2259,6 +2431,60 @@ try:
             re.search(r'data-g="[0-9]+"', two).group(0), re.search(r'data-g="[0-9]+"', one).group(0))
         assert one[one.index("<script>"):] == two[two.index("<script>"):] and h["content-security-policy"] == h2["content-security-policy"]
         finish(p)
+        # the script itself, run (swap.cjs): a plan row the reader opened is open again after the
+        # update, and nothing reloads
+        row, task = "i-acme.2d.widgets-t1-3.2e.1", "task-acme.2d.widgets-t1"
+        assert re.search(r'<details class="item" id="%s">' % re.escape(row), one), "no closed plan row " + row
+        assert re.search(r'<details class="item" id="%s">' % re.escape(row), two), "the plan row's id changed"
+        grp = re.search(r'<details class="group" id="(sessions-[a-z]+)" open="">', one).group(1)   # open by default
+        from html.parser import HTMLParser
+        VOID = {"input", "meta", "br", "img", "hr", "link", "wbr", "col", "source"}
+
+        class Tree(HTMLParser):   # the page as {t, a, c} nodes, text as strings
+            def __init__(self):
+                super().__init__(convert_charrefs=True)
+                self.root, self.stack = None, []
+
+            def handle_starttag(self, tag, attrs):
+                n = {"t": tag, "a": {k: v or "" for k, v in attrs}, "c": []}
+                if self.stack:
+                    self.stack[-1]["c"].append(n)
+                elif self.root is None:
+                    self.root = n
+                if tag not in VOID:
+                    self.stack.append(n)
+
+            def handle_startendtag(self, tag, attrs):
+                self.handle_starttag(tag, attrs)
+                if tag not in VOID:
+                    self.stack.pop()
+
+            def handle_endtag(self, tag):
+                for i in range(len(self.stack) - 1, -1, -1):
+                    if self.stack[i]["t"] == tag:
+                        del self.stack[i:]
+                        return
+
+            def handle_data(self, d):
+                if self.stack:
+                    self.stack[-1]["c"].append(d)
+        for name, page in (("one", one), ("two", two)):
+            tp = Tree()
+            tp.feed(page)
+            assert tp.root and tp.root["t"] == "html", name
+            fcss = re.search(r'<style id="fcss">(.*?)</style>', page, re.S).group(1)
+            with open(os.path.join(WORK, "swap-%s.json" % name), "w", encoding="utf-8") as f:
+                json.dump({"tree": tp.root, "fcss": fcss}, f)
+        with open(os.path.join(WORK, "swap-two.html"), "w", encoding="utf-8", newline="") as f:
+            f.write(two)
+        with open(os.path.join(WORK, "swap-live.js"), "w", encoding="utf-8", newline="") as f:
+            f.write(re.search(r"<script>(.*?)</script>", one, re.S).group(1))
+        node = shutil.which("node")
+        assert node, "node is needed to run the page's script (swap.cjs)"
+        r = subprocess.run([node, os.path.join(os.path.dirname(os.path.abspath(__file__)), "swap.cjs"),
+                            *(os.path.join(WORK, x) for x in ("swap-one.json", "swap-two.json", "swap-two.html", "swap-live.js")),
+                            row, grp, task], capture_output=True, text=True, timeout=WAIT)
+        assert r.returncode == 0 and r.stdout.strip() == "OK", (r.returncode, r.stdout, r.stderr)
 
     elif check == "idle":   # page requests hold the idle stop off; a tab that only holds its stream does not
         p, url, port, tok = start(HOME, "--idle-sec", "2")
