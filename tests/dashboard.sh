@@ -485,6 +485,19 @@ ac = p[p.index('<section class=\"view\" id=\"view-activity\">'):p.index('<sectio
 assert '<label class=\"go\" for=\"v-overview\" data-to=\"task-z.2d.busy-t1\" tabindex=\"0\" role=\"link\">t1</label>' in ac and 'href=\"#' not in ac
 print('OK')" "$T/a b/lipok_dashboard.py" "$V" "$T/out/links.html"
 t views-links-anchors 0 "OK" -- "${C[@]}" anchors "$T/out/links.html"
+# a card that cannot be shown leaves its sessions' entries off the page: their links are plain text
+t views-cardfail 0 "OK" -- python -I -c "
+import importlib.util, sys, time
+sys.dont_write_bytecode = True
+s = importlib.util.spec_from_file_location('d', sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+def broken(*a):
+    raise ValueError('odd file')
+m.card_html = m.done_html = broken
+p = m.page(m.build(sys.argv[2], time.time()))
+open(sys.argv[3], 'w', encoding='utf-8').write(p)
+assert 'cannot be shown: ValueError: odd file' in p and '<td>local_mgr</td>' in p and 'data-to=\"s-' not in p
+print('OK')" "$T/a b/lipok_dashboard.py" "$K/home" "$T/out/cardfail.html"
+t views-cardfail-anchors 0 "OK" -- "${C[@]}" anchors "$T/out/cardfail.html"
 t views-rule-default 0 "OK" -- "${C[@]}" has "$T/out/views.html" "stall rule 3 h, 3 attempts (lipok.py&#x27;s defaults)"
 # the stall rule from the project's project.json (progress_window_h, max_attempts, as lipok.py reads
 # them): a 6 h window and 5 attempts take lane 1 (5 h quiet) and lane 4 (attempt 5 of 5 + 2 - 1) out
@@ -2016,6 +2029,8 @@ const tick = () => new Promise(r => setTimeout(r, 20));
   if (!g) fail("no go label to " + goTo + " in Activity");
   if ($(goTo).open) fail(goTo + " open before the key");
   let stopped = 0;
+  document.listeners.keydown.forEach(f => f({ target: g, key: " ", preventDefault() { stopped++; } }));   // Space: not a link's key
+  if (stopped || hash) fail("Space followed the label");
   document.listeners.keydown.forEach(f => f({ target: g, key: "Enter", preventDefault() { stopped++; } }));
   await tick();
   if (stopped !== 1 || hash !== "#" + goTo || !$(goTo).open || !$("v-projects").checked || win.scrolledTo !== goTo) fail("Enter on the go label did not reveal " + goTo);

@@ -2288,7 +2288,7 @@ def go(inner, target, view=None):
     with data-to="target" - the static page's pattern for a link into another view (VIEWS): a
     label checks that view's radio with no script, where an <a> would only change the address
     of a view that stays hidden. The served page's script also opens and scrolls to data-to, and
-    lets Enter or Space follow it (LIVE_JS); the label is in the tab order either way, but with no
+    lets Enter follow it, as a link (LIVE_JS); the label is in the tab order either way, but with no
     script a key does not follow it (a click does)."""
     if view is None:
         return f'<a href="#{esc(target)}">{inner}</a>'
@@ -3165,7 +3165,7 @@ overflow-x:auto;gap:2px;padding:6px 8px;border-right:0;border-bottom:1px solid v
 # bar). Every <details> on the page has an id from its content (plan rows included), so each one
 # stays as the reader left it. A click on a label of class go (a link into another view) also
 # sets the address to its data-to, which opens the <details> around it and scrolls to it (the
-# same label again reveals it without a hash change), and Enter or Space on one clicks it. Not
+# same label again reveals it without a hash change), and Enter on one clicks it, as on a link. Not
 # kept: the focus on an element without an id, a table's sideways scroll. It opens the
 # event stream at the page's own address (the token taken from it, so the script's text, and its
 # hash in the policy, never change) with the watcher's generation the page was built at (the
@@ -3196,7 +3196,7 @@ LIVE_JS = ('(function(){var d=document,k="lipok-dashboard",tk="lipok-theme",s=nu
            'if(g&&g.dataset.to){if(location.hash!="#"+g.dataset.to)location.hash=g.dataset.to;else setTimeout(reveal,0)}'
            'else if(a&&(a.getAttribute("href")||"").charAt(0)=="#")setTimeout(reveal,0)});'
            'd.addEventListener("keydown",function(e){var g=e.target;'
-           'if(g&&g.matches&&g.matches("label.go")&&(e.key=="Enter"||e.key==" ")){e.preventDefault();g.click()}});'
+           'if(g&&g.matches&&g.matches("label.go")&&e.key=="Enter"&&!e.repeat){e.preventDefault();g.click()}});'
            'd.addEventListener("change",function(e){var x=e.target;'
            'if(x&&x.name=="theme")try{localStorage.setItem(tk,x.id)}catch(z){}});'
            'addEventListener("pagehide",function(){try{sessionStorage.setItem(k,JSON.stringify(keep()))}catch(e){}});'
@@ -3285,6 +3285,7 @@ def page(rec, live=False, gen=0):
             places[t["anchor"]] = (names[i], t, cls)
             # the view the task's card is in (a link from another view is a label: go)
             where[t["anchor"]] = "projects"
+            shown = True
             try:
                 if t["state"] == "Completed":
                     done.append(done_html(t, names[i], cls))
@@ -3297,7 +3298,10 @@ def page(rec, live=False, gen=0):
                 (done if t["state"] == "Completed" else other).append(
                     f'<div class="card t {cls}" id="{esc(t["anchor"])}"><b>{esc(names[i])} {esc(t["id"])}</b>'
                     + nodata(f"cannot be shown: {type(e).__name__}: {e}") + "</div>")
-            for x in t["sessions"]:   # a lost session's entry links to the session, in its task
+                shown = False
+            # a lost session's entry links to the session, in its task's card (none when the card
+            # could not be shown: then the links are plain text)
+            for x in (t["sessions"] if shown else []):
                 places.setdefault(x["anchor"], (names[i], t, cls))
                 where.setdefault(x["anchor"], where[t["anchor"]])
     inputs, bars, fcss = filters(rec, names)
