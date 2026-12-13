@@ -1682,7 +1682,7 @@ elif check == "page":
         assert tv[k].startswith('<section class="view" id="view-%s"><div class="vh" id="%s">' % (t["anchor"], t["anchor"])), k
     assert page.count("<h3>Who is working</h3>") == page.count('<div class="ph"><b>Plan</b>') == len(state)
     # "Who is working" is t["agents"] (agents_model), node for node what the Agents view shows
-    # of the task: the same heads (grouped by role there, by worker here); t["who"] plays no part
+    # of the task: the same heads (grouped by role there, by worker here)
     i = page.index('<section class="view" id="view-agents">')
     agv = page[i:page.index("</section>", i)]
     for k, t in tasks.items():
@@ -1697,7 +1697,6 @@ elif check == "page":
     r2 = copy.deepcopy(rec)
     t9 = {t["id"]: t for p in r2["projects"] for t in p["tasks"]}["t9"]
     t9["agents"]["workers"][0].update(state="paused", why="its state.md says paused: yes")
-    t9["who"] = {"manager": [], "workers": [], "executors": [], "watchers": [], "watchers_why": None}
     p2 = m.page(r2)
     i = p2.index('<section class="view" id="view-%s">' % t9["anchor"])
     w9 = p2[i:p2.index("</section>", i)]
@@ -5274,6 +5273,24 @@ try:
             assert not os.path.exists(pf2)
         finally:
             hold.close()
+        # taken on every address (0.0.0.0, and [::] where the machine has IPv6): a bind on
+        # 127.0.0.1 alone would succeed there, and is refused all the same
+        for fam, addr in ((socket.AF_INET, "0.0.0.0"), (getattr(socket, "AF_INET6", None), "::")):
+            if fam is None:
+                continue
+            try:
+                hold = socket.socket(fam, socket.SOCK_STREAM)
+                hold.bind((addr, 0))
+            except OSError:   # no IPv6 here
+                continue
+            try:
+                hold.listen(1)
+                w = hold.getsockname()[1]
+                rc, out = again(pf2, "--port", str(w))
+                assert rc == 4 and out.startswith("REFUSED --port %d on 127.0.0.1 is taken: " % w) and out.count("\n") == 1, (addr, rc, out)
+                assert not os.path.exists(pf2)
+            finally:
+                hold.close()
         # freed: it starts there; stopped after requests (their connections closed by the server),
         # a restart on the same port starts at once
         p, url, port, tok = start(HOME, "--port", str(h), "--idle-sec", "1")

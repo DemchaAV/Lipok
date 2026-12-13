@@ -136,7 +136,7 @@ records count as not judged.)
             last_tick and its age, rss_bytes, cpu_s, notified, seq; None with watchers_why
             where they cannot be judged). rec["watchers_model"] is the Watchers panel's model
             (watchers_panel: every watcher on the page; a task view's "Who is working" renders
-            agents). The fields who and roles stay as they were
+            agents). The field roles stays as it was
   attempts  executor attempts: the report header of each chunks/<K>/reports/<slug>.md (STATUS,
             KEY <ck>/<slug>#<attempt>, PR, BRANCH, HEAD, TURN) first, then the item.started events
   lanes     lanes/<N>/state.md (key: value lines); chunks/<K>/plan.md with its marks counted
@@ -277,8 +277,9 @@ the page to one project (its folder name, matched exactly, case included); --tas
 task (in every project, or in --repo's).
 
 --serve: an HTTP server on 127.0.0.1 only, on a port the system picks (--port N: on port N, 1 to
-65535; when N is taken, `REFUSED --port N on 127.0.0.1 is taken: ...` and exit 4 - never another
-port), read-only, until the first
+65535; when N is taken - something answers on it at 127.0.0.1 or [::1], a listener on every
+address included - or cannot be used, `REFUSED --port N on 127.0.0.1 ...` and exit 4 - never
+another port), read-only, until the first
 of: Ctrl-C; --idle-min N minutes (default 30) with no request open and none ended in that time,
 an open event stream counting as an open request (an open tab is never idle, even with nothing
 changing; it is idle from its stream's end); --max-hours N hours since it started (default 12), whatever it serves; and every task the
@@ -4526,8 +4527,8 @@ details.item>summary{flex-wrap:wrap}details.item>summary .r{flex-basis:100%;padd
 # an id, every checked radio of class f (view, theme, filters; by id, which names a view, a
 # theme, a project or a state, never a place) and the scroll position. A change that comes while
 # a fetch runs makes one more fetch after it; a failed fetch leaves the page as it is. The theme
-# chosen is kept in localStorage (lipok-theme) for later visits to the same server (each --serve
-# run listens on a new port, a new origin, which starts again at System); without one the page
+# chosen is kept in localStorage (lipok-theme) for later visits to the same server (a --serve
+# run without --port listens on a new port, a new origin, which starts again at System); without one the page
 # follows the system's. The same state goes to sessionStorage on pagehide and comes back when
 # the page loads (a reload by hand, or going back to it); with nothing kept, it opens the view
 # and the <details> around the address's #target, as it does on every hashchange and on every
@@ -5065,6 +5066,7 @@ SAMPLE_ENV = "LIPOK_DASHBOARD_SAMPLE"        # "0": no machine samples
 SAMPLE_EVERY_ENV = "LIPOK_DASHBOARD_SAMPLE_S"   # test-only: the period in seconds
 TAB_PERIODS = 3         # a tab is open while its event stream is, or for this many periods after its last page request
 SAMPLE_OUTCOMES = ("written", "rate", "locked", "error")   # sample_once's results, counted
+TAKEN_SEC = 0.5        # how long --port N waits for something already on N to answer
 PROBE_SEC = 3.0         # how long a second --serve waits for the live server's answer
 
 # --- the server's cache: files read again only when they change -------------------------------
@@ -5861,24 +5863,53 @@ def live_url(port_file):
     m = URL_RE.fullmatch(text[:-1]) if text.endswith("\n") else None
     if m is None or not 0 < int(m.group(1)) < 65536:
         return None
-    return text[:-1] if answers(m.group(0)) else None
+    return text[:-1] if answers(m.group(0)) == 200 else None
 
 
 def answers(url, host=None):
-    """Whether the dashboard server of `url` (URL_RE's form) answers a HEAD of its event stream
-    with its token and Host `host` (else 127.0.0.1:<port>) within PROBE_SEC: no page, no tab."""
+    """How the dashboard server of `url` (URL_RE's form) answers a HEAD of its event stream with
+    its token and Host `host` (else 127.0.0.1:<port>) within PROBE_SEC - no page, no tab: 200
+    when it serves the stream, 400 when it refuses the Host, None for anything else (no answer in
+    time, or not a dashboard server)."""
     m = URL_RE.fullmatch(url)
     port = int(m.group(1))
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=PROBE_SEC)
     try:
         c.request("HEAD", f"/events?t={m.group(2)}", headers={"Host": host or f"127.0.0.1:{port}"})
         r = c.getresponse()
-        return (r.status == 200 and r.getheader("Server") == Handler.server_version
-                and r.getheader("Content-Type") == "text/event-stream")
+        if r.getheader("Server") != Handler.server_version:
+            return None
+        if r.status == 200 and r.getheader("Content-Type") == "text/event-stream":
+            return 200
+        return 400 if r.status == 400 else None
     except (OSError, http.client.HTTPException):
-        return False
+        return None
     finally:
         c.close()
+
+
+def listened(port):
+    """The loopback address (127.0.0.1:<port> or [::1]:<port>) where something accepts a
+    connection on `port` - a listener on 0.0.0.0 or [::] included, which a bind on 127.0.0.1 alone
+    would not notice -, else None. Each try waits at most TAKEN_SEC: a refused connection on
+    Windows takes about two seconds to be told, a listener answers at once."""
+    for fam, addr, shown in ((socket.AF_INET, "127.0.0.1", f"127.0.0.1:{port}"),
+                             (getattr(socket, "AF_INET6", None), "::1", f"[::1]:{port}")):
+        if fam is None:
+            continue
+        try:
+            s = socket.socket(fam, socket.SOCK_STREAM)
+        except OSError:   # no IPv6 on this machine
+            continue
+        try:
+            s.settimeout(TAKEN_SEC)
+            if s.connect_ex((addr, port)) == 0:
+                return shown
+        except OSError:
+            pass
+        finally:
+            s.close()
+    return None
 
 
 def serve(home, repo, task, hub, idle_sec, port_file, max_sec=MAX_HOURS * 3600, every=SAMPLE_EVERY_S,
@@ -5891,8 +5922,9 @@ def serve(home, repo, task, hub, idle_sec, port_file, max_sec=MAX_HOURS * 3600, 
     (live_url), nothing is started: its line `DASHBOARD SERVE <its URL>` and `DASHBOARD LIVE
     <port file>`, 0 - unless `port` is not the live server's port, or the live server refuses one
     of `hosts` as its Host header (answers): then `REFUSED ...` and 4, nothing started.
-    `port`: --port, 0 for a port the system picks; a fixed port that is taken (EADDRINUSE) is
-    `REFUSED ...` and 4, never another port. `hosts`: --allow-host's names (Server.accepted).
+    `port`: --port, 0 for a port the system picks; a fixed port that is taken (something answers
+    on it at a loopback address - listened -, or the bind says EADDRINUSE) or cannot be used
+    (EACCES: a reserved range on Windows) is `REFUSED ...` and 4, never another port. `hosts`: --allow-host's names (Server.accepted).
     `every`: the machine sample's period while a tab is open (Sampler), None for
     none. When <LIPOK_HOME> is not a folder there is no default port file and no sample (it is
     never made here), and when it cannot be written the server goes on without one (a `NOTE` on stderr: no
@@ -5915,9 +5947,14 @@ def serve(home, repo, task, hub, idle_sec, port_file, max_sec=MAX_HOURS * 3600, 
                   f" stop it first, or give --port {live_port}")
             return 4
         for h in hosts:
-            if not answers(found, h):
+            said = answers(found, h)
+            if said == 400:
                 print(f"REFUSED --allow-host {h}: the live server of {port_file} does not accept it;"
                       " stop it first")
+                return 4
+            if said != 200:
+                print(f"REFUSED --allow-host {h}: the live server of {port_file} did not answer within"
+                      f" {PROBE_SEC:g} s; try again")
                 return 4
         print(f"DASHBOARD SERVE {found}")
         print(f"DASHBOARD LIVE {port_file}", flush=True)
@@ -5926,12 +5963,19 @@ def serve(home, repo, task, hub, idle_sec, port_file, max_sec=MAX_HOURS * 3600, 
     if hub is None:
         hub, _ = load_module("lipok_hub")
     token = secrets.token_urlsafe(32)
+    taken = port and listened(port)
+    if taken:   # a listener on a wildcard address does not stop a bind on 127.0.0.1
+        print(f"REFUSED --port {port} on 127.0.0.1 is taken: something answers on {taken}")
+        return 4
     try:
         srv = Server(Handler, token, home, repo, task, hub, Cache(st) if st is not None else None, every,
                      port, hosts)
     except OSError as e:
         if port and e.errno == errno.EADDRINUSE:   # never another port
             print(f"REFUSED --port {port} on 127.0.0.1 is taken: {type(e).__name__}: {e}")
+            return 4
+        if port and e.errno == errno.EACCES:   # Windows: a reserved range (WinError 10013); POSIX: a low port
+            print(f"REFUSED --port {port} on 127.0.0.1 cannot be used: {type(e).__name__}: {e}")
             return 4
         print(f"ERROR cannot listen on 127.0.0.1{f':{port}' if port else ''}: {type(e).__name__}: {e}")
         return 1

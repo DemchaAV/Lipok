@@ -153,7 +153,9 @@ one of them was seen open). It only reads.
 
 The server listens on 127.0.0.1 only, and no option changes that. To open the dashboard on your
 phone, let [Tailscale](https://tailscale.com) on the same computer proxy to it: Tailscale on the
-computer and on the phone, both in your tailnet, with HTTPS certificates turned on for the tailnet.
+computer and on the phone, both in your tailnet, with MagicDNS and HTTPS certificates turned on
+for the tailnet. Use `tailscale serve` (your tailnet only), never `tailscale funnel`, which would
+put the page on the public internet with the token as its only guard.
 The commands are Tailscale's CLI syntax since version 1.52; `<machine>.<tailnet>.ts.net` stands
 for your computer's name in the tailnet (`tailscale serve status` prints it once serving).
 
@@ -169,17 +171,20 @@ same link with the tailnet name in front: `https://<machine>.<tailnet>.ts.net/?t
 token is new on every start of the server and is still required: without it every request is
 refused, the phone's included.
 
-- `--port N` (1 to 65535) is a fixed port. When N is taken the server refuses to start
-  (`REFUSED --port N on 127.0.0.1 is taken`, exit 4) and never picks another one: choose a free
-  port and point `tailscale serve` at it. A second `--serve` while the first lives reports the
+- `--port N` (1 to 65535) is a fixed port. When something already listens on N (on 127.0.0.1,
+  [::1] or every address), or N lies in a range the system reserves, the server refuses to start
+  (`REFUSED --port N on 127.0.0.1 ...`, exit 4) and never picks another one: choose a free port
+  and point `tailscale serve` at it. A second `--serve` while the first lives reports the
   live server's link, or refuses when the live one is on another port or does not accept one of
   its `--allow-host` names.
 - `--allow-host NAME` (repeatable) lets the Host header be NAME or NAME:<port> besides
   127.0.0.1 and localhost; any other name is refused. NAME is a bare host name: no scheme, path or
-  port.
+  port. Allow only names you control, such as your machine's tailnet name: a page on a name whose
+  DNS someone else controls could otherwise reach the server, with only the token in its way.
 - To stop: Ctrl-C (or the idle, lifetime and closed-tasks stops) ends the dashboard;
-  `tailscale serve --bg --https=443 off` ends the proxy (`tailscale serve reset` clears every Serve
-  rule of the machine).
+  the command that started the proxy with `off` at its end stops it:
+  `tailscale serve --bg --https=443 http://127.0.0.1:8765 off` (`tailscale serve reset` clears
+  every Serve rule of the machine).
 
 ### Only the human merges (unless the project's rules let the Manager)
 
