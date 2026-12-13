@@ -69,7 +69,7 @@ records count as not judged.)
   roles     the Manager (task.json manager), each lane's worker and the executors (the chunk
             reports, then active items started with no report): state, current action, time
             since it, PR and checks (a report's CI, GATE and TESTS lines; gate.* and pr.verified)
-  agents    the model's, not shown yet (agents_model, after the board and the machine): t["agents"]
+  agents    the model of the Agents view (agents_model, after the board and the machine): t["agents"]
             = {manager, workers, loose, watchers, watchers_why}, who works on the task as a tree:
             the Manager (task.json manager; None without one), a worker per lane (lanes/<N>/
             state.md; who None when it names none), each with its executors: the lane's current
@@ -172,7 +172,7 @@ records count as not judged.)
   activity  the model's feed (rec["activity"], activity_model), the Activity view's table: the newest
             ACTIVITY_ROWS events across the page's tasks, newest first by ts, merged from each
             task's last ACTIVITY_ROWS records, never the whole history; each {ts, project (the
-            folder), task, event, type (item, pr, gate, chunk, task, session, else other), role,
+            folder), task, event, type (item, plan, pr, gate, chunk, task, session, else other), role,
             session, agent (role, lane and the executor's attempt key, those present), what
             (event_row's), href (the task's anchor)}
   sessions  sessions/<id>.json through lipok_state.list_sessions; a session is ended, stale (its
@@ -218,7 +218,11 @@ CPU, memory, disk, Lipok's overhead - with the sample's age, "stale" past SAMPLE
 available where nothing records a figure; "Open tasks", a tile per open task with its state's
 pill), Projects (the filters; a block per project, the one with an active session first: its
 open tasks, each a row with its state, title, "Now:" and progress, and its completed ones folded
-under "History"), Agents (the sessions), Activity (the activity feed) and Resources ("Machine");
+under "History"), Agents (per open task the Manager, its workers and their executors, each with
+its state and what it waits for as pills of their own - "no data" where the files cannot tell,
+never shown as ended -, its current work, duration and last activity; the Unified Watcher
+apart; the sessions), Activity (the activity feed, newest first, with filters by project, task,
+agent and type on radio inputs and CSS) and Resources ("Machine");
 and one view per task, its own radio of name "view" (task_view_html): its title and state, lane
 chips with their PR links, "Now:", the whole plan tree (each item a <details>: mark, id, title,
 added during the run, deps not merged yet, PR link, sub-items merged of live, working time,
@@ -1924,7 +1928,7 @@ def event_row(r):
             "what": ", ".join(what)}
 
 
-FAMILIES = ("item", "pr", "gate", "chunk", "task", "session")   # an activity row's type; else other
+FAMILIES = ("item", "plan", "pr", "gate", "chunk", "task", "session")   # an activity row's type; else other
 ATTEMPT_KEY_RE = re.compile(r"item:(\S+#[0-9]+)")   # an item.started's key: the executor's attempt
 
 
@@ -1933,7 +1937,7 @@ def activity_model(st, projects, now):
     ts (a ts that is not a time, or one more than FUTURE_S ahead of `now`, last; equal ones in the
     page's task order, each task's newest first), from each task's last ACTIVITY_ROWS records (task_model's t["tail"], taken off here),
     never the whole history. Each row: {ts, project (the folder), task (the task whose log holds it), event, type (the event's
-    family: item, pr, gate, chunk, task, session, else other), role, session, agent (the record's
+    family: item, plan, pr, gate, chunk, task, session, else other), role, session, agent (the record's
     role, "lane <n>" and the executor's attempt key "<chunk key>/<slug>#<n>" of an item:<...> key,
     those present, space-separated; None when none is), what (event_row's), href (the task's
     anchor)}."""
@@ -3073,7 +3077,7 @@ def tech_html(t):
     return out
 
 
-def task_view_html(t, name, back):
+def task_view_html(t, name, back, fed=False):
     """A task's own view (page puts it in a <section class="view" id="view-<its anchor>"> shown by
     its own radio v-<its anchor> of name "view": VIEWS' pattern, so it works with no script, and a
     link to it is a label, go): a link back to its project on Projects (`back`, that block's id),
@@ -3081,7 +3085,10 @@ def task_view_html(t, name, back):
     PR a link); "Now:" and the rule that gave the state; the plan (its items by mark, the progress
     bar and the whole tree, tree_view_html) beside who is working (who_html), the durations
     (durations_html) and the recent events (the RECENT_ROWS newest, with a link "all events" to
-    the history when there are more); the executor attempts (attempts_html); the history, folded
+    the history when there are more, and "its events in Activity" when the Activity feed holds a
+    row of the task (`fed`): a label for its task filter, v-act-<its anchor>, which shows Activity
+    with that task's rows - the feed's newest ones, no script needed (activity_html)); the executor
+    attempts (attempts_html); the history, folded
     (the events after the recent ones: newest first, up to HISTORY_ROWS in all, long text folded;
     no event in both lists; no History block when every event fits in Recent events, a "no event"
     one when the task has none); its technical details, folded (tech_html). The
@@ -3120,7 +3127,10 @@ def task_view_html(t, name, back):
             f'<li><span class="mono">{esc(e["ts"][5:16].replace("T", " ") if e["ts"] and TS_RE.fullmatch(e["ts"]) else e["ts"] or "-")}</span><span>{esc(e["event"] or "?")}'
             f' <span class="muted">{long_text(e["what"], lambda e=e: text_id("re", t["folder"], t["id"], e["ts"], e["event"], e["what"]), ids)}</span></span></li>'
             for e in t["history"][:RECENT_ROWS]) + "</ul>"
-            + (f'<p class="small">{go("all events →", t["anchor"] + "-history")}</p>' if rest else "") + "</div>")
+            + ('<p class="small">' + " · ".join(x for x in (
+                rest and go("all events →", t["anchor"] + "-history"),
+                fed and go("its events in Activity →", "activity-top", "act-" + t["anchor"])) if x) + "</p>"
+               if rest or fed else "") + "</div>")
     out.append('<div class="cols"><div class="panel plan">' + "".join(plan) + "</div>"
                '<aside class="aside">' + "".join(side) + "</aside></div>")
     out.append('<div class="panel">' + "".join(attempts_html(t)) + "</div>")
@@ -3352,7 +3362,8 @@ def filters(rec, names):
 # The two palettes, one dict each (the approved mockup's): every colour the page's CSS names as a
 # var(--x). page_css writes them as the default (dark), the system's light scheme and the two
 # theme radios, so a colour is written once per theme. wait/close/done are the task states'
-# pills (STATE_PILL): waiting blue, ready to close violet, completed grey on the panel.
+# pills (STATE_PILL): waiting blue, ready to close violet, completed grey on the panel; res and mgr
+# two of an agent's waits (WAIT_PILL): resources cyan, the Manager's GO pink.
 PALETTES = {
     "dark": {"bg": "#0a0a0b", "panel": "#111114", "side": "#0c0c0e", "ink": "#ededef", "muted": "#8f8f99",
              "line": "#232329", "run": "#3fb950", "run-bg": "#0f2a17", "warn": "#e3b341", "warn-bg": "#3b2a0d",
@@ -3360,14 +3371,16 @@ PALETTES = {
              "wait": "#7aa7ff", "wait-bg": "#10223f", "close": "#c297ff", "close-bg": "#2a1f3d",
              "done": "#8f8f99", "done-bg": "#16161a", "bar": "#232329", "accent": "#5b8def", "hot": "#d29922",
              "link": "#7aa7ff", "head": "#16161a", "hl": "#2a2410", "hover": "#17171b", "sel": "#1f1f25",
-             "soft": "#0e0e11", "alert": "#14110a"},
+             "soft": "#0e0e11", "alert": "#14110a", "res": "#56d4dd", "res-bg": "#0b2a2d", "mgr": "#f778ba",
+             "mgr-bg": "#3a1428"},
     "light": {"bg": "#f7f7f8", "panel": "#ffffff", "side": "#fbfbfc", "ink": "#18181b", "muted": "#6b6b75",
               "line": "#e4e4e7", "run": "#1a7f37", "run-bg": "#dcf5e3", "warn": "#9a6700", "warn-bg": "#fff1cc",
               "stop": "#cf222e", "stop-bg": "#ffebe9", "idle": "#57606a", "idle-bg": "#eceef1",
               "wait": "#1f5fbf", "wait-bg": "#dde9fb", "close": "#8250df", "close-bg": "#f1e9ff",
               "done": "#6b6b75", "done-bg": "#f0f0f2", "bar": "#e4e4e7", "accent": "#3b6fd8", "hot": "#bf8700",
               "link": "#1f5fbf", "head": "#f4f4f5", "hl": "#fff4c2", "hover": "#f0f0f2", "sel": "#e9e9ee",
-              "soft": "#fafafb", "alert": "#fffaeb"},
+              "soft": "#fafafb", "alert": "#fffaeb", "res": "#0a7c86", "res-bg": "#d8f5f7", "mgr": "#bf3989",
+              "mgr-bg": "#ffe5f1"},
 }
 
 
@@ -3462,6 +3475,12 @@ h4{font-size:13px;margin:14px 0 6px}
 .p-stop{color:var(--stop);background:var(--stop-bg)}.p-idle{color:var(--idle);background:var(--idle-bg)}
 .p-wait{color:var(--wait);background:var(--wait-bg)}.p-close{color:var(--close);background:var(--close-bg)}
 .p-done{color:var(--done);background:var(--done-bg);box-shadow:inset 0 0 0 1px var(--line)}
+.p-nd{color:var(--muted);background:transparent;border:1px dashed var(--muted);padding:1px 7px}
+.p-task{color:var(--ink);background:var(--sel)}
+.w-ci{color:var(--wait);background:var(--wait-bg)}.w-res{color:var(--res);background:var(--res-bg)}
+.w-rev{color:var(--close);background:var(--close-bg)}.w-mgr{color:var(--mgr);background:var(--mgr-bg)}
+.w-blk{color:var(--stop);background:var(--stop-bg)}.w-dec{color:var(--warn);background:var(--warn-bg)}
+.w-stl{color:var(--warn);background:transparent;box-shadow:inset 0 0 0 1px var(--warn)}
 .sc{font-size:12px;font-weight:600;padding:0 6px;border-radius:99px;white-space:nowrap}
 .strip{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px}
 .mt{border:1px solid var(--line);background:var(--panel);border-radius:10px;padding:12px 16px;display:flex;
@@ -3536,6 +3555,17 @@ details.lt .full{white-space:pre-wrap;overflow-wrap:anywhere}
 .agent{border:1px solid var(--line);border-radius:10px;padding:8px 12px;margin-bottom:8px;font-size:13.5px;
 overflow-wrap:anywhere}
 .agent .r{color:var(--muted);font-size:12.5px}
+.agg{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(520px,100%),1fr));gap:12px;margin:6px 0 18px}
+.agg>.panel{margin:0}.agt{padding:12px 16px 8px}.agh{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;font-size:14.5px;
+font-weight:600;margin-bottom:6px}.agh .muted{font-weight:400;font-size:12px}.agh .pill{margin-left:auto}
+.an{border-left:2px solid var(--line);padding:5px 0 5px 12px;margin:6px 0;min-width:0}
+.an.ex{margin-left:14px;border-left-style:dashed}
+.ah{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;font-size:13.5px}.ah b{font-weight:600}
+.ah .mono{overflow-wrap:anywhere;white-space:normal}
+.ad{font-size:13px;overflow-wrap:anywhere;margin-top:2px}.am{font-size:12px;color:var(--muted);overflow-wrap:anywhere}
+.afl{margin-bottom:6px}.feed{padding:0;overflow:hidden}.feed table{font-size:13px}
+.feed th,.feed td{padding:6px 10px}.feed td:nth-child(5){color:var(--muted);font-size:12.5px}
+.feed td:last-child{overflow-wrap:anywhere;min-width:180px}
 details.tech{font-size:13px;color:var(--muted)}
 details.tech>summary{cursor:pointer;padding:2px 0}
 details.more{border:1px solid var(--line);border-radius:10px;padding:8px 16px 12px;color:var(--ink);background:var(--panel)}
@@ -3570,6 +3600,10 @@ overflow-x:auto;gap:2px;padding:6px 8px;border-right:0;border-bottom:1px solid v
 .summary{grid-template-columns:repeat(2,minmax(0,1fr))}.stat:last-child{grid-column:1/-1}
 .need{display:grid;grid-template-columns:auto minmax(0,1fr)}.need .act{grid-column:2;white-space:normal}
 .tiles{grid-template-columns:minmax(0,1fr)}.prow .mb{flex:1 1 100%}
+.an.ex{margin-left:6px}.agh .pill{margin-left:0}.agg{grid-template-columns:minmax(0,1fr)}
+.feed table,.feed tbody{display:block}.feed thead{display:none}
+.feed tr{display:flex;flex-wrap:wrap;align-items:center;gap:2px 8px;padding:8px 12px;border-bottom:1px solid var(--line)}
+.feed td{border:0;padding:0}.feed td:nth-child(5),.feed td:last-child{flex-basis:100%;min-width:0}
 .cols .plan,.aside{flex-basis:100%}.ib{padding-left:8px}details.item details.item{margin-left:12px}
 details.item>summary{flex-wrap:wrap}details.item>summary .r{flex-basis:100%;padding-left:24px;flex-wrap:wrap;white-space:normal}}
 """
@@ -3593,7 +3627,12 @@ details.item>summary{flex-wrap:wrap}details.item>summary .r{flex-basis:100%;padd
 # bar). Every <details> on the page has an id from its content (plan rows included), so each one
 # stays as the reader left it. A click on a label of class go (a link into another view) also
 # sets the address to its data-to, which opens the <details> around it and scrolls to it (the
-# same label again reveals it without a hash change), and Enter on one clicks it, as on a link. Not
+# same label again reveals it without a hash change), and Enter on one clicks it, as on a link.
+# A checked view radio that names its view in data-view (Activity's task filter) and is gone
+# after an update (its task has left the feed) falls back to that view's own radio, never to the
+# page's default view. Revealing a target leaves the view radio alone when the one checked already shows the target's
+# view (its own, or another that names it in data-view: Activity's task filter), so a label for
+# a filtered Activity keeps its filter. Not
 # kept: the focus on an element without an id, a table's sideways scroll. It opens the
 # event stream at the page's own address (the token taken from it, so the script's text, and its
 # hash in the policy, never change) with the watcher's generation the page was built at (the
@@ -3604,17 +3643,20 @@ LIVE_JS = ('(function(){var d=document,k="lipok-dashboard",tk="lipok-theme",s=nu
            'if("scrollRestoration" in history)history.scrollRestoration="manual";'
            'function theme(){var v=null,e;try{v=localStorage.getItem(tk)}catch(x){}'
            'e=v?d.getElementById(v):null;if(e&&e.name=="theme")e.checked=true}'
-           'function show(e){var v=e&&e.closest?e.closest(".view"):null,r=v?d.getElementById("v-"+v.id.slice(5)):null;'
+           'function show(e){var v=e&&e.closest?e.closest(".view"):null,k=v?v.id.slice(5):"",c=null,r;'
+           'd.querySelectorAll("input.f:checked").forEach(function(x){if(x.name=="view")c=x});'
+           'if(!v||c&&(c.dataset.view||c.id.slice(2))==k)return;r=d.getElementById("v-"+k);'
            'if(r&&r.type=="radio")r.checked=true}'
            'function reveal(){var e=null,t;try{e=location.hash?d.getElementById(decodeURIComponent(location.hash.slice(1))):null}catch(x){}t=e;'
            'show(t);for(;e;e=e.parentElement)if(e.tagName=="DETAILS")e.open=true;if(t)t.scrollIntoView()}'
-           'function keep(){var o=[],c=[];'
+           'function keep(){var o=[],c=[],w=null;'
            'd.querySelectorAll("details[id]").forEach(function(e){o.push([e.id,e.open])});'
-           'd.querySelectorAll("input.f:checked").forEach(function(e){c.push(e.id)});'
+           'd.querySelectorAll("input.f:checked").forEach(function(e){c.push(e.id);if(e.dataset.view)w=[e.id,"v-"+e.dataset.view]});'
            'var a=d.activeElement,b=d.querySelector(".side");'
-           'return{o:o,c:c,y:scrollY,f:a&&a.id||"",x:b?b.scrollLeft:0}}'
+           'return{o:o,c:c,w:w,y:scrollY,f:a&&a.id||"",x:b?b.scrollLeft:0}}'
            'function put(s){(s.o||[]).forEach(function(x){var e=d.getElementById(x[0]);if(e&&e.tagName=="DETAILS")e.open=!!x[1]});'
            '(s.c||[]).forEach(function(x){var e=d.getElementById(x);if(e&&e.type=="radio")e.checked=true});'
+           'if(s.w&&!d.getElementById(s.w[0])){var v=d.getElementById(s.w[1]);if(v&&v.type=="radio")v.checked=true}'
            'theme();scrollTo(0,+s.y||0);var b=d.querySelector(".side"),e=s.f?d.getElementById(s.f):null;'
            'if(b)b.scrollLeft=+s.x||0;if(e&&e.focus)e.focus({preventScroll:true})}'
            'if(s)put(s);else{theme();reveal()}'
@@ -3676,16 +3718,215 @@ def icon(paths):
     return f'<svg viewbox="0 0 24 24" aria-hidden="true">{paths}</svg>'
 
 
-def activity_html(rec, where=None):
-    """The Activity view's feed: rec["activity"] (activity_model) as it is, newest first - when,
-    project, task (a link to its own view, in the view `where` gives: go), event, agent and what."""
+def short_ts(v):
+    """A stamp as a list shows it: MM-DD HH:MM when it is lipok_state's stamp, else as it is ("-"
+    for none)."""
+    return v[5:16].replace("T", " ") if v and TS_RE.fullmatch(v) else v or "-"
+
+
+# The Activity view's type filter, in its bar's order: activity_model's families, then other.
+ACT_TYPES = ("task", "plan", "item", "chunk", "pr", "gate", "session", "other")
+# An event's pill on Activity, by what it says: an error red, a block red and a decision amber, a
+# plan change violet, a merge, a pass or a chunk done green, a PR on its way blue, a task's start
+# or close in the ink's colour; anything else grey.
+EVENT_PILL = {"gate.failed": "p-stop", "item.blocked": "p-stop", "item.decision": "p-warn",
+              "item.added": "p-close", "item.moved": "p-close", "item.edited": "p-close",
+              "item.dropped": "p-close", "item.merged": "p-run", "pr.merged": "p-run",
+              "gate.passed": "p-run", "chunk.done": "p-run", "pr.opened": "p-wait",
+              "pr.verified": "p-wait", "item.ready": "p-wait", "task.created": "p-task",
+              "task.closed": "p-task"}
+
+
+def event_pill(ev):
+    cls = "p-close" if ev.startswith("plan.") else EVENT_PILL.get(ev, "p-idle")
+    return f'<span class="pill {cls}">{esc(ev or "?")}</span>'
+
+
+def act_agent(r):
+    """An activity row's agent as the Agent filter groups it: its role and lane (the model's agent
+    without the executor's attempt key, which is one per attempt; "executor" when that key is all
+    it has), else "no agent"."""
+    a = r["agent"] or ""
+    return re.sub(r"(?:^| )\S+#[0-9]+$", "", a) or ("executor" if a else "no agent")
+
+
+def activity_html(rec, names, where=None):
+    """The Activity view: rec["activity"] (activity_model) as it is, newest first - when, project,
+    task (a link to its own view, in the view `where` gives: go), event (a pill by what it says:
+    EVENT_PILL), agent and what (long text folded) - under four filter bars, no script needed:
+    project, agent and type are radio groups of their own (ap, aa, ay: ids ap-<project_key>,
+    aa-<anchor of the agent group>, ay-<type>, "All" ap, aa, ay), each hiding the rows without
+    its class, so the three combine; the task filter is a radio of the view group (v-act-<the
+    task's anchor>, data-view="activity") that shows this view with only that task's rows, so one
+    label - the task view's "all events in Activity" - picks both the view and the task ("All"
+    is the view's own radio, v-activity). Only what the feed holds is offered, with its count.
+    Returns (HTML parts, the radios, their CSS); the radios go ahead of .app with the others."""
     where, rows = where or {}, rec["activity"]
     out = ['<h2 id="activity">Events</h2>']
     if not rows:
-        return out + [nodata("no event in the tasks on the page")]
-    return out + [table(["when", "project", "task", "event", "agent", "what"],
-                        [(r["ts"] or "-", r["project"], ("<a>", r["task"], r["href"], where.get(r["href"])), r["event"] or "?",
-                          r["agent"] or "-", r["what"]) for r in rows])]
+        return out + [nodata("no event in the tasks on the page")], "", ""
+    pk = {p["folder"]: (project_key(p), n) for p, n in zip(rec["projects"], names)}
+    order = {}   # a task's anchor -> (its place on the page, its label in the Task bar)
+    for p, n in zip(rec["projects"], names):
+        for t in p["tasks"]:
+            order[t["anchor"]] = (len(order), f'{n} {t["id"]}')
+    projects, tasks, agents, types = {}, {}, {}, {}
+    body, ids = [], Ids()
+    for r in rows:
+        k, n = pk.get(r["project"], (anchor(r["project"]), r["project"]))
+        projects.setdefault(k, [n, 0])[1] += 1
+        tasks.setdefault(r["href"], [order.get(r["href"], (len(order), f'{n} {r["task"]}'))[1], 0])[1] += 1
+        ag = act_agent(r)
+        agents.setdefault(anchor(ag), [ag, 0])[1] += 1
+        ty = state_key(r["type"] or "other") or "other"
+        types[ty] = types.get(ty, 0) + 1
+        task = (go(esc(r["task"]), r["href"], where[r["href"]]) if r["href"] in where else esc(r["task"]))
+        what = long_text(r["what"], lambda r=r: text_id("ac", r["project"], r["task"], r["ts"], r["event"], r["what"]), ids)
+        body.append(f'<tr class="ar ap-{esc(k)} at-{esc(r["href"])} aa-{esc(anchor(ag))} ay-{esc(ty)}">'
+                    f'<td class="mono">{esc(short_ts(r["ts"]))}</td><td>{esc(n)}</td><td>{task}</td>'
+                    f'<td>{event_pill(r["event"] or "")}</td><td>{esc(r["agent"] or "-")}</td><td>{what}</td></tr>')
+    tasks = sorted(tasks.items(), key=lambda kv: order.get(kv[0], (len(order),))[0])
+    agents = sorted(agents.items(), key=lambda kv: (kv[1][0] == "no agent", kv[1][0]))
+    types = [(y, types[y]) for y in ACT_TYPES if y in types] + sorted(
+        (y, c) for y, c in types.items() if y not in ACT_TYPES)
+    radios = (["ap"] + [f"ap-{k}" for k in projects] + ["aa"] + [f"aa-{k}" for k, _ in agents]
+              + ["ay"] + [f"ay-{y}" for y, _ in types])
+    inputs = "".join(f'<input class="f" type="radio" name="{x[:2]}" id="{esc(x)}"'
+                     + (' checked=""' if x in ("ap", "aa", "ay") else "") + ">" for x in radios)
+    inputs += "".join(f'<input class="f" type="radio" name="view" id="v-act-{esc(a)}" data-view="activity">'
+                      for a, _ in tasks)
+
+    def bar(label, all_id, opts):
+        return (f'<div class="filters afl"><span class="fl">{esc(label)}</span><label for="{esc(all_id)}">All</label>'
+                + "".join(f'<label for="{esc(i)}">{esc(n)} <span class="c">{esc(c)}</span></label>' for i, n, c in opts)
+                + "</div>")
+    bars = [bar("Project", "ap", [(f"ap-{k}", n, c) for k, (n, c) in projects.items()]),
+            bar("Task", "v-activity", [(f"v-act-{a}", n, c) for a, (n, c) in tasks]),
+            bar("Agent", "aa", [(f"aa-{k}", n, c) for k, (n, c) in agents]),
+            bar("Type", "ay", [(f"ay-{y}", y, c) for y, c in types])]
+    css = [f"#ap-{sel(k)}:checked~.app .ar:not(.ap-{sel(k)}){{display:none}}" for k in projects]
+    css += [f"#aa-{sel(k)}:checked~.app .ar:not(.aa-{sel(k)}){{display:none}}" for k, _ in agents]
+    css += [f"#ay-{y}:checked~.app .ar:not(.ay-{y}){{display:none}}" for y, _ in types]
+    css += [f"#v-act-{sel(a)}:checked~.app .ar:not(.at-{sel(a)}){{display:none}}" for a, _ in tasks]
+    marked = radios + ["v-activity"] + [f"v-act-{a}" for a, _ in tasks]
+    if tasks:
+        css += [",".join(f"#v-act-{sel(a)}:checked~.app #view-activity" for a, _ in tasks) + "{display:block}",
+                ",".join(f"#v-act-{sel(a)}:checked~.app .nav[for=v-activity]" for a, _ in tasks)
+                + "{background:var(--sel);color:var(--ink);font-weight:600}"]
+    # ids from anchor and state_key ([A-Za-z0-9_.-]): written into the quoted attribute as they are
+    css += [",".join(f'#{sel(x)}:checked~.app .afl label[for="{x}"]' for x in marked)
+            + "{background:var(--ink);color:var(--bg);border-color:var(--ink)}",
+            ",".join(f'#{sel(x)}:focus-visible~.app .afl label[for="{x}"]' for x in marked)
+            + "{outline:2px solid var(--accent);outline-offset:1px}"]
+    return (bars + out + ['<div class="panel feed"><div class="scroll"><table><thead><tr>'
+                          + "".join(f"<th>{h}</th>" for h in ("when", "project", "task", "event", "agent", "what"))
+                          + "</tr></thead><tbody>" + "".join(body) + "</tbody></table></div></div>"],
+            inputs, "\n".join(css))
+
+
+# The pill of an agent's state (AGENT_STATES), each its own: working green, waiting blue, idle
+# grey, paused amber, lost red, ended grey on the panel, and "no data" dashed - silence is never
+# drawn as ended.
+AGENT_PILL = {"working": "p-run", "waiting": "p-wait", "idle": "p-idle", "paused": "p-warn",
+              "lost": "p-stop", "ended": "p-done", "no data": "p-nd"}
+# What an agent waits for (WAIT_KINDS but none): each kind its own words and pill.
+WAIT_PILL = {"ci": ("waits for CI", "w-ci"), "resources": ("waits for resources", "w-res"),
+             "review": ("waits for review", "w-rev"), "manager": ("waits for the Manager", "w-mgr"),
+             "blocked": ("blocked", "w-blk"), "decision": ("waits for a decision", "w-dec"),
+             "stalled": ("stalled", "w-stl")}
+ROLE_NAME = {"manager": "Manager", "worker": "Worker", "executor": "Executor"}
+
+
+def agent_html(t, n, ids):
+    """One node of t["agents"] (agents_model): role (and lane), who, its state's pill and, when it
+    waits, the kind's pill (alone when the state is waiting); what it does, how long (duration_s, else since), its last activity,
+    and why - each "no data" where the model has none, never a guess."""
+    role = ROLE_NAME.get(n["role"], n["role"] or "?")
+    if n["role"] != "manager":
+        role += f" · lane {n['lane']}" if n["lane"] not in (None, "") else " · no lane"
+    wait = WAIT_PILL.get(n["waiting"])
+    # a waiting agent shows the kind it waits for (its state says no more); any other state keeps
+    # its own pill beside the kind (a lost worker whose lane still waits on CI)
+    head = (f'<div class="ah"><b>{esc(role)}</b><span class="mono">{esc(n["who"] or "no one named")}</span>'
+            + (f'<span class="pill {AGENT_PILL.get(n["state"], "p-nd")}">{esc(n["state"] or "no data")}</span>'
+               if n["state"] != "waiting" or not wait else "")
+            + (f'<span class="pill {wait[1]}">{esc(wait[0])}</span>' if wait else "") + "</div>")
+    for_ = (f"for {ago(n['duration_s'])}" if n["duration_s"] is not None else "duration no data")
+    since_ = f"since {short_ts(n['since'])}" if n["since"] else "since no data"
+    seen = (f"last activity {ago(n['last_activity_age'])} ago" if n["last_activity_age"] is not None
+            else f"last activity {n['last_activity']}" if n["last_activity"] else "last activity no data")
+    def lt(s, part):
+        return long_text(s, lambda: text_id("ag", t["folder"], t["id"], n["role"], n["who"], part, s), ids)
+    return (head + f'<div class="ad">{lt(n["doing"] or "no data", "d")}</div>'
+            f'<div class="am">{esc(for_)} · {esc(since_)} · {esc(seen)}</div>'
+            + (f'<div class="am">{lt(n["why"], "w")}</div>' if n["why"] else ""))
+
+
+def agents_html(rec, names, where=None):
+    """The Agents view's tree (agents_model): per open task of the page, by project, the Manager,
+    each worker with its executors under it, and executors on no lane (agent_html each); a task
+    with none of them left out, a completed task too (counted). Returns (HTML parts, the counts of
+    the nodes by state)."""
+    where, ids, out, counts, left = where or {}, Ids(), [], {}, 0
+    for p, name in zip(rec["projects"], names):
+        block = []
+        for t in p["tasks"]:
+            if t["state"] == "Completed":
+                left += 1
+                continue
+            a = t.get("agents") or {}
+            if not (a.get("manager") or a.get("workers") or a.get("loose")):
+                continue
+            title = esc(t["title"] or "(no title)")
+            link = go(title, t["anchor"], where[t["anchor"]]) if t["anchor"] in where else title
+            tree = []
+            if a.get("manager"):
+                tree.append('<div class="an">' + agent_html(t, a["manager"], ids) + "</div>")
+            for w in a.get("workers") or []:
+                tree.append('<div class="an">' + agent_html(t, w, ids)
+                            + "".join('<div class="an ex">' + agent_html(t, e, ids) + "</div>" for e in w["executors"])
+                            + "</div>")
+            tree += ['<div class="an ex">' + agent_html(t, e, ids) + "</div>" for e in a.get("loose") or []]
+            for x in [a.get("manager")] + (a.get("workers") or []) + [e for w in a.get("workers") or [] for e in w["executors"]] \
+                    + (a.get("loose") or []):
+                if x:
+                    counts[x["state"]] = counts.get(x["state"], 0) + 1
+            block.append(f'<div class="panel agt" id="ag-{esc(t["anchor"])}"><div class="agh">{link}'
+                         f' <span class="muted">{esc(name)} · {esc(t["id"])}</span>{pill(t["state"], stale_note(t))}</div>'
+                         + "".join(tree) + "</div>")
+        if block:
+            out.append(f'<div class="ngh">{esc(name)}</div><div class="agg">' + "".join(block) + "</div>")
+    if not out:
+        out.append(nodata("no open task names a Manager, a worker or an executor"))
+    if left:
+        out.append(f'<p class="muted small">{esc(left)} completed task{"s" if left > 1 else ""} left out</p>')
+    return ['<h2 id="agents-tree">Who works on what</h2>'] + out, counts
+
+
+WATCHER_PILL = {"live": "p-run", "dead": "p-stop", "broken": "p-warn"}   # unknown: grey
+
+
+def watcher_box_html(w):
+    """The Unified Watcher on the Agents view, apart from the tree: rec["watchers_model"]
+    (watchers_panel) - each watcher's task, session, state, last tick, RSS, CPU and
+    notifications, Not available where its record does not carry it."""
+    out = ['<h2 id="agents-watchers">Unified Watcher</h2>']
+    if w["rows"] is None:
+        return out + [nodata(f"{NA} ({w['why']})")]
+    if not w["rows"]:
+        return out + [nodata("no watcher in the registry")]
+    rows = []
+    for x in w["rows"]:
+        tick = NA if x["last_tick"] is None else (
+            f"{ago(x['age'])} ago" if x["age"] is not None else x["last_tick"])
+        rows.append((x["id"] or NA, " ".join(v for v in (x["project"], x["task"]) if v) or NA, x["session"] or NA,
+                     Raw(f'<span class="pill {WATCHER_PILL.get(x["state"], "p-idle")}">{esc(x["state"])}</span>'),
+                     tick, NA if x["rss_bytes"] is None else mb(x["rss_bytes"]),
+                     NA if x["cpu_s"] is None else f"{round(x['cpu_s'], 1)} s",
+                     NA if x["notified"] is None else x["notified"]))
+    return out + ['<div class="panel">' + table(["watcher", "task", "for session", "state", "last tick", "RSS", "CPU",
+                                                 "notifications (this run)"], rows)
+                  + more(len(w["rows"]), w["total"], "watchers") + "</div>"]
 
 
 # The summary tiles on Overview, in order: (summary_model's key, label).
@@ -3702,7 +3943,10 @@ def page(rec, live=False, gen=0):
     CSS, no script): Overview (the summary tiles, the filters, the notes, "Needs you" grouped by
     project and task, the machine strip, "Open tasks": a tile per open task), Projects (the
     filters, a block per project with its open tasks and its completed ones folded under
-    "History"), Agents (the sessions), Activity (the activity feed), Resources ("Machine"), and one
+    "History"), Agents (agents_html: per open task the Manager -> workers -> executors tree; the
+    Unified Watcher apart, watcher_box_html; the sessions), Activity (activity_html: the feed under
+    its project, task, agent and type filters, their radios ahead of .app and their CSS in
+    <style id="fcss">), Resources ("Machine"), and one
     view per task (task_view_html: its own radio v-<its anchor> of name "view", reached by a label
     from a tile, a row, a "Needs you" task, a session or an event; the Projects link stays marked
     while one is shown). A section with nothing to show is left out ("Needs you" says "nothing
@@ -3718,6 +3962,7 @@ def page(rec, live=False, gen=0):
     ntasks = sum(len(p["tasks"]) for p in rec["projects"])
     names = [project_name(p) for p in rec["projects"]]
     places, where, classes, failed, tiles, tviews, tiled = {}, {}, {}, {}, [], [], []
+    fed = {r["href"] for r in rec["activity"]}   # the tasks with a row in the Activity feed
     for i, p in enumerate(rec["projects"]):
         for t in p["tasks"]:
             cls = classes[t["anchor"]] = task_classes(p, t)
@@ -3725,7 +3970,7 @@ def page(rec, live=False, gen=0):
             # every link to a task goes to its own view (a label: go)
             where[t["anchor"]] = t["anchor"]
             try:
-                tviews.append((t["anchor"], task_view_html(t, names[i], f"repo-{project_key(p)}")))
+                tviews.append((t["anchor"], task_view_html(t, names[i], f"repo-{project_key(p)}", t["anchor"] in fed)))
                 if t["state"] != "Completed":
                     tiles.append(tile_html(t, names[i], cls))
                     tiled.append(cls)
@@ -3745,8 +3990,9 @@ def page(rec, live=False, gen=0):
     sm = rec["summary"]
     nopen = sum(t["state"] != "Completed" for p in rec["projects"] for t in p["tasks"])
 
-    def head(title, sub):
-        return f'<div class="vh"><h1>{esc(title)}</h1><div class="sub">{esc(sub)}</div></div>'
+    def head(title, sub, ident=None):
+        return (f'<div class="vh"' + (f' id="{esc(ident)}"' if ident else "")
+                + f'><h1>{esc(title)}</h1><div class="sub">{esc(sub)}</div></div>')
     count = f'{len(rec["projects"])} projects · {ntasks} tasks' + (f" · {filt}" if filt else "")
     ov = [head("Overview", f"{count} · {nopen} open"),
           '<div class="summary" id="summary">' + "".join(
@@ -3776,14 +4022,29 @@ def page(rec, live=False, gen=0):
         pr += projects_html(rec, names, classes, failed)
     else:
         pr.append(nodata("no project with a task"))
-    ag = [head("Agents", f'{len(rec["sessions"])} sessions · stale after {rec["stale_min"]} minutes')]
+    try:
+        tree, counts = agents_html(rec, names, where)
+    except Exception as e:   # a file of a shape no check foresaw: this panel only
+        tree, counts = ['<h2 id="agents-tree">Who works on what</h2>' + nodata(f"cannot be shown: {type(e).__name__}: {e}")], {}
+    wm = rec["watchers_model"]
+    live_w = sum(x["state"] == "live" for x in wm["rows"] or [])
+    ag = [head("Agents", " · ".join([f"{counts[k]} {k}" for k in AGENT_STATES if counts.get(k)]
+                                    + [f'{live_w} live watcher{"" if live_w == 1 else "s"}',
+                                       f'{len(rec["sessions"])} sessions'])), *tree]
+    try:
+        ag += watcher_box_html(wm)
+    except Exception as e:   # a record of a shape no check foresaw: this panel only
+        ag.append('<h2 id="agents-watchers">Unified Watcher</h2>' + nodata(f"cannot be shown: {type(e).__name__}: {e}"))
     try:
         ag += sessions_html(rec, where)
     except Exception as e:   # a file of a shape no check foresaw: this panel only
         ag.append('<h2 id="sessions">Sessions</h2>' + nodata(f"cannot be shown: {type(e).__name__}: {e}"))
-    ac = [head("Activity", "newest first, across the tasks on the page")]
+    ac = [head("Activity", f'newest first: the {ACTIVITY_ROWS} newest events across the tasks on the page,'
+                           f' from each task\'s last {ACTIVITY_ROWS} records', "activity-top")]
+    act_inputs = act_css = ""
     try:
-        ac += activity_html(rec, where)
+        parts, act_inputs, act_css = activity_html(rec, names, where)
+        ac += parts
     except Exception as e:   # a file of a shape no check foresaw: this panel only
         ac.append('<h2 id="activity">Events</h2>' + nodata(f"cannot be shown: {type(e).__name__}: {e}"))
     rs = [head("Resources", "this machine and the hub")]
@@ -3797,6 +4058,9 @@ def page(rec, live=False, gen=0):
     radios += "".join(f'<input class="f" type="radio" name="view" id="v-{k}"'
                       + (' checked=""' if k == "overview" else "") + ">" for k, _, _ in VIEWS)
     radios += "".join(f'<input class="f" type="radio" name="view" id="v-{esc(k)}">' for k, _ in tviews)
+    radios += act_inputs
+    if act_css:
+        fcss += "\n" + act_css
     # a task view shows by its own radio; the Projects link stays marked while it does
     fcss += "".join(f"\n#v-{sel(k)}:checked~.app #view-{sel(k)}{{display:block}}" for k, _ in tviews)
     if tviews:

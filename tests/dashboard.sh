@@ -19,7 +19,10 @@
 # the machine's figures, the summary counts, a PR waiting on the merge not counted running); the agents
 # (Manager, workers, executors: each waiting kind - ci, resources by a lock ticket or a hub queue entry,
 # review, blocked, decision, stalled - told apart, a silent worker or Manager "no data", never finished,
-# an executor's open attempt timed from the status events, the watchers apart); no secret, token or chat text on
+# an executor's open attempt timed from the status events, the watchers apart) and their view (a tree per
+# open task, each wait kind its own pill, "no data" its own, the Unified Watcher apart); the Activity
+# view (its filters by project, task, agent and type applied as the page's CSS for every choice, plan.*
+# its own type, each event's pill, the task view's label into Activity filtered to the task); no secret, token or chat text on
 # the static or the served page. The layout: the sections in the approved order, each task in
 # its section by state with a card (or a completed line) that opens into its plan tree and who is
 # working, PR links, the filters by project and state (ids from names, so a project coming or
@@ -109,7 +112,8 @@ USE="USAGE lipok_dashboard.py --html --out FILE [--repo OWNER/NAME] [--task t<n>
 #                            ids are unique; an <a href="#x"> is in the view x is in, a <label
 #                            class="go" for="v-<k>" data-to="x"> in another view and x in view-<k>
 #                            (no script needed to reach it); every view has its radio and every view
-#                            radio its view (a task's own view included) (nolink: the page may have
+#                            radio its view (a task's own view included; a radio with data-view, an
+#                            Activity task filter, the view it names) (nolink: the page may have
 #                            no in-page link at all)
 #   noscript <page>          no "<script" in any case, and no attribute holds a raw quote break
 #   filters <page>           the static page's filter CSS (fcss) applied to Overview and Projects
@@ -146,15 +150,18 @@ elif check == "anchors":
     assert not missing, missing[:5]
     views = [(m.start(), page.index("</section>", m.start()), m[1])
              for m in re.finditer(r'<section class="view" id="view-([A-Za-z0-9_.-]+)">', page)]
-    radios = set(re.findall(r'<input class="f" type="radio" name="view" id="v-([^"]+)"', page))
+    # a view radio with data-view shows that view (Activity's task filter): it has no view of its own
+    alias = dict(re.findall(r'<input class="f" type="radio" name="view" id="v-([^"]+)" data-view="([^"]+)">', page))
+    radios = set(re.findall(r'<input class="f" type="radio" name="view" id="v-([^"]+)"', page)) - set(alias)
     assert radios == {k for _, _, k in views}, ("a view without its radio, or a radio without its view", sorted(radios ^ {k for _, _, k in views})[:5])
+    assert set(alias.values()) <= radios, ("a data-view naming no view", alias)
     def view(i):   # the view a position of the page is in (None outside every view)
         return next((k for a, b, k in views if a < i < b), None)
     def at(x):
         return page.index(f' id="{x}"')
     bad = [x for i, x in hrefs if view(i) != view(at(x))]
     assert not bad, ("an <a> into another view", bad[:5])
-    bad = [(k, x) for i, k, x in gos if view(at(x)) != k or view(i) == k]
+    bad = [(k, x) for i, k, x in gos if view(at(x)) != alias.get(k, k) or view(i) == alias.get(k, k)]
     assert not bad, ("a label to the wrong view", bad[:5])
 elif check == "noscript":
     assert "<script" not in page.lower(), "a raw <script"
@@ -313,7 +320,7 @@ t k1-session-history 0 "OK" -- "${C[@]}" has "$T/out/k1.html" "— 20 events" "�
 # the task view's events: the RECENT_ROWS newest in Recent events, with a link "all events" to the
 # history, folded, which holds the rest (no event in both lists), newest first
 t k1-history 0 "OK" -- "${C[@]}" has "$T/out/k1.html" '<li><span class="mono">12-01 12:30</span><span>session.seen <span class="muted">sid local_wk2</span></span></li>' \
-  '<p class="small"><a href="#task-acme.2d.widgets-t1-history">all events →</a></p></div></aside>' \
+  '<p class="small"><a href="#task-acme.2d.widgets-t1-history">all events →</a> · <label class="go" for="v-act-task-acme.2d.widgets-t1" data-to="activity-top" tabindex="0" role="link">its events in Activity →</label></p></div></aside>' \
   '<details class="panel hist" id="task-acme.2d.widgets-t1-history"><summary><b>History</b> <span class="muted">29 events, newest first: the 8 newest in Recent events, the rest here</span></summary><div class="scroll">' \
   "<td>2026-12-01T11:45:00Z</td><td>item.decision</td><td>local_mgr</td><td>manager</td><td>id 3.1</td>"
 t k1-history-order 0 "OK" -- "${C[@]}" before "$T/out/k1.html" '<span class="mono">12-01 12:30</span><span>session.seen' "<td>2026-12-01T09:00:00Z</td><td>task.created</td><td>local_mgr"
@@ -1338,6 +1345,69 @@ elif check == "agents":   # who works on each task: Manager -> workers -> execut
     # the existing fields stay
     assert [(x["who"], x["state"]) for x in tasks["t9"]["who"]["executors"]] == [("t9/L1/K1/build#2", "WORKING")]
     assert any(r["role"] == "executor" for r in tasks["t9"]["roles"])
+    # the Agents view (agents_html): per open task its tree, each wait kind its own words and pill,
+    # "no data" its own dashed pill, never "ended" or "finished"; the Unified Watcher apart
+    page = m.page(rec)
+    open(os.path.join(ROOT, "board-agents.html"), "w", encoding="utf-8").write(page)
+    i = page.index('<section class="view" id="view-agents">')
+    ag = page[i:page.index("</section>", i)]
+    def block(tid):   # a task's block in the tree
+        j = ag.index('<div class="panel agt" id="ag-%s">' % tasks[tid]["anchor"])
+        k = ag.find('<div class="panel agt"', j + 1)
+        return ag[j:k if k > 0 else ag.index('<h2 id="agents-watchers">')]
+    def node(tid, head):   # a node's own lines: its head up to the next node
+        b = block(tid)
+        j = b.index(head)
+        k = b.find('<div class="an', j)
+        return b[j:k if k > 0 else len(b)]
+    want = {"t8": "ci", "t5": "resources", "t4": "review", "t57": "manager", "t3": "blocked", "t40": "decision", "t29": "stalled"}
+    assert set(want.values()) == set(m.WAIT_KINDS) - {"none"} == set(m.WAIT_PILL), m.WAIT_PILL
+    assert len({c for _, c in m.WAIT_PILL.values()}) == len({w for w, _ in m.WAIT_PILL.values()}) == 7, m.WAIT_PILL
+    for tid, kind in want.items():
+        words, cls = m.WAIT_PILL[kind]
+        n = node(tid, "<b>Worker · lane 1</b>")
+        assert '<span class="pill %s">%s</span>' % (cls, words) in n, (tid, n)
+        assert [c for c in re.findall(r'<span class="pill (w-[a-z]+)">', n)] == [cls], (tid, n)
+        assert '<span class="pill p-wait">waiting</span>' not in n, ("a waiting node shows its kind alone", tid, n)
+        assert ".%s{" % cls in page, cls
+    assert len({m.AGENT_PILL[k] for k in m.AGENT_STATES}) == len(m.AGENT_STATES), m.AGENT_PILL
+    # a silent worker and Manager: "no data", dashed, their activity "no data" - never ended or finished
+    n = node("t10", "<b>Worker · lane 1</b>")
+    assert '<span class="mono">local_w10</span><span class="pill p-nd">no data</span>' in n and "last activity no data" in n, n
+    n = node("t44", "<b>Manager</b>")
+    assert '<span class="pill p-nd">no data</span>' in n and "last activity no data" in n and "no session file for local_m44" in n, n
+    assert "finished" not in ag.lower() and m.AGENT_PILL["no data"] != m.AGENT_PILL["ended"]
+    assert ".p-nd{" in page and "dashed" in page[page.index(".p-nd{"):page.index("}", page.index(".p-nd{"))]
+    # the tree: the Manager, the worker, its executors inside it (attempt key, item, duration), and
+    # an executor of a lane with no state.md after it; durations and since as the model has them
+    b = block("t42")
+    assert b.index("<b>Manager</b>") < b.index("<b>Worker · lane 1</b>") < b.index('<div class="an ex"><div class="ah"><b>Executor · lane 1</b><span class="mono">%s</span>' % k42) \
+        < b.index('<b>Executor · lane 1</b><span class="mono">t42/L1/K1/other#1</span>') < b.index('<b>Executor · lane 9</b><span class="mono">item 3 attempt 1</span>'), b
+    assert m.short_ts(ts(2 * H)) == ts(2 * H)[5:16].replace("T", " ") and m.short_ts("x") == "x"
+    def depth(at):   # the <div>s open at a place of t42's block: an executor sits inside its worker's
+        return b[:at].count("<div") - b[:at].count("</div>")
+    w1 = b.rindex('<div class="an">', 0, b.index("<b>Worker · lane 1</b>"))
+    for e in (k42, "t42/L1/K1/other#1"):
+        x = b.index('<div class="an ex"><div class="ah"><b>Executor · lane 1</b><span class="mono">%s</span>' % e)
+        assert depth(x) == depth(w1) + 1 and b[w1:x].count("</div>") < b[w1:x].count("<div"), ("not inside its worker", e)
+    x = b.index('<div class="an ex"><div class="ah"><b>Executor · lane 9</b>')
+    assert depth(x) == depth(w1), "a loose executor inside a worker"
+    assert "for 1h30m · since %s" % m.short_ts(ts(2 * H)) in node("t42", '<span class="mono">%s</span>' % k42)
+    assert "for 2h00m · since %s · last activity " % m.short_ts(ts(2 * H)) in node("t40", "<b>Worker · lane 1</b>")
+    assert node("t40", "<b>Worker · lane 2</b>").count('<span class="pill p-idle">idle</span>') == 1
+    assert '<span class="pill p-warn">paused</span>' in node("t45", "<b>Worker · lane 1</b>")
+    assert '<span class="pill p-done">ended</span>' in node("t45", '<span class="mono">t45/L2/K2/m#1</span>')
+    assert '<span class="pill p-stop">lost</span>' in node("t6", "<b>Worker · lane 1</b>")
+    # a completed task has no block; each block links to its task's view
+    assert 'id="ag-%s"' % tasks["t1"]["anchor"] not in ag and 'id="ag-%s"' % tasks["t36"]["anchor"] not in ag
+    assert '<label class="go" for="v-%s" data-to="%s" tabindex="0" role="link">Task t9</label>' % ((tasks["t9"]["anchor"],) * 2) in block("t9")
+    # the Unified Watcher apart: after the tree, its own heading and table from watchers_model; no
+    # watcher inside a task's tree
+    wb = ag[ag.index('<h2 id="agents-watchers">Unified Watcher</h2>'):ag.index('<h2 id="sessions">')]
+    assert ag.index('<h2 id="agents-tree">') < ag.index('<h2 id="agents-watchers">') < ag.index('<h2 id="sessions">')
+    assert "<td>w-live</td><td>b/oard t9</td><td>local_m9</td><td><span class=\"pill p-run\">live</span></td><td>20s ago</td><td>20.0 MB</td><td>1.5 s</td><td>2</td>" in wb, wb
+    assert '<span class="pill p-stop">dead</span>' in wb and "w-live" not in block("t9") and "w-dead" not in ag[:ag.index('<h2 id="agents-watchers">')]
+    assert re.search(r'<div class="sub">[^<]*· 1 live watcher · [0-9]+ sessions</div>', ag), ag[:600]
     # where a watcher cannot be judged: no rows, the reason
     real = m.can_judge
     m.can_judge = lambda: False
@@ -1564,11 +1634,11 @@ elif check == "page":
             assert re.fullmatch(r"(?:(tile|prow|nt) )?t p-[A-Za-z0-9_.]+ s-[a-z0-9-]+", c), c
     # nothing from outside: no src, no url(), no @import, every link in the page or a PR on GitHub;
     # the page stays small (36 tasks, each with its own view: the tree, the history and the
-    # technical details, the activity feed)
+    # technical details, the activity feed and its filters, the Agents view's tree of every open task)
     assert not re.search(r"\bsrc=|url\(|@import", page), re.search(r"\bsrc=|url\(|@import", page)
     hrefs = re.findall(r' href="([^"]*)"', page)
     assert hrefs and all(h.startswith("#") or re.fullmatch(r"https://github\.com/b/oard/pull/[0-9]+", h) for h in hrefs), hrefs
-    assert len(page.encode("utf-8")) < 260 * 1024, len(page.encode("utf-8"))
+    assert len(page.encode("utf-8")) < 300 * 1024, len(page.encode("utf-8"))
 
 
 elif check == "needs-groups":   # "Needs you" by project and task; old entries fold per task
@@ -1752,6 +1822,181 @@ done
 t board-anchors 0 "OK" -- "${C[@]}" anchors "$T/board/board.html"
 t board-noscript 0 "OK" -- "${C[@]}" noscript "$T/board/board.html"
 t board-filter-groups 0 "OK" -- "${C[@]}" filters "$T/board/board.html"
+t board-agents-anchors 0 "OK" -- "${C[@]}" anchors "$T/board/board-agents.html"
+t board-agents-noscript 0 "OK" -- "${C[@]}" noscript "$T/board/board-agents.html"
+
+# --- the Activity view: one feed with filters by project, task, agent and type, no script needed;
+# each event's pill by what it says; plan.* its own type (plan), not "other"; the task view's
+# "all events in Activity" a label that shows Activity filtered to that task ---------------------
+# actview.py <check> <lipok_dashboard.py> <home> <page out>: prints "OK" or fails with the reason.
+#   feed      the model's types (plan.imported and plan.set: plan; lane.deployed: other) and the rows'
+#             pills; every row in the view, in the feed's order
+#   filters   the page's own filter CSS applied to the rows for every choice of each bar and every
+#             combination of the four: the rows shown are exactly the feed's rows whose project,
+#             task, agent group or type is the one chosen, and each label's count is theirs; the
+#             task choices are view radios that show Activity (and mark it in the sidebar)
+#   link      a task with feed rows: its view's "all events in Activity" is a label for its task
+#             filter (v-act-<anchor>), landing on Activity's head; a task with none: no such radio,
+#             the link to its history kept
+cat > "$T/actview.py" <<'PYEOF'
+import importlib.util, itertools, json, os, re, shutil, sys, time
+sys.dont_write_bytecode = True
+check, DASH, HOME, OUT = sys.argv[1:5]
+NOW = 1796000000
+H = 3600
+spec = importlib.util.spec_from_file_location("lipok_dashboard", DASH)
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+
+
+def ts(ago):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(NOW - ago))
+
+
+def task(folder, repo, tid, events, info=None):
+    d = os.path.join(HOME, "projects", folder, "tasks", tid)
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, "task.json"), "w", encoding="utf-8") as f:
+        json.dump(dict({"title": "Task %s %s" % (folder, tid), "status": "active", "repo": repo}, **(info or {})), f)
+    if events:
+        with open(os.path.join(d, "events.jsonl"), "w", encoding="utf-8", newline="\n") as f:
+            for i, e in enumerate(events):
+                f.write(json.dumps(dict({"schema": 1, "task": tid, "ts": ts(40 * H - i * 60), "role": "manager",
+                                         "session": "local_m"}, **e)) + "\n")
+
+
+shutil.rmtree(HOME, ignore_errors=True)
+W = {"role": "worker", "session": "local_w", "lane": 1}
+task("z-busy", "z/busy", "t1", [
+    {"event": "task.created", "title": "Busy"},
+    {"event": "plan.imported", "items": 2, "source": "PLAN.md"},
+    {"event": "item.added", "id": "1", "title": "One"}, {"event": "item.added", "id": "2", "title": "Two"},
+    {"event": "chunk.handed_out", "chunk": "K1", "lane": 1},
+    {"event": "lane.deployed", "lane": 2},
+    dict(W, event="item.started", id="1", attempt=1, key="item:t1/L1/K1/one#1"),
+    dict(W, event="gate.failed", id="1", verdict="FAIL", key="item:t1/L1/K1/one#1"),
+    dict(W, event="item.blocked", id="1"),
+    {"event": "item.answered", "id": "1", "lane": 1},
+    dict(W, event="pr.opened", id="1", pr=5),
+    {"event": "pr.merged", "id": "1", "pr": 5},
+    {"event": "item.decision", "id": "2", "role": None, "session": None},
+    {"event": "plan.set", "id": "2"}])
+task("z-busy", "z/busy", "t2", [{"event": "task.created", "title": "Closed"}, {"event": "task.closed"}],
+     {"status": "closed"})
+task("a-quiet", "a/quiet", "t1", [{"event": "task.created", "title": "Quiet"},
+                                  dict(W, event="session.seen", lane=3, session="local_w3")])
+# c/none's events are older than every other: the feed (cut at 18 rows here) leaves them out, so
+# the task has a history longer than its Recent events and no row in Activity
+task("c-none", "c/none", "t1", [])
+with open(os.path.join(HOME, "projects", "c-none", "tasks", "t1", "events.jsonl"), "w", encoding="utf-8", newline="\n") as f:
+    for i in range(12):
+        f.write(json.dumps({"schema": 1, "task": "t1", "ts": ts(400 * H - i * 60), "role": "manager", "session": "local_m",
+                            "event": "item.added", "id": str(i + 1), "title": "Old %d" % i}) + "\n")
+m.ACTIVITY_ROWS = 18
+rec = m.build(HOME, NOW)
+page = m.page(rec)
+with open(OUT, "w", encoding="utf-8") as f:
+    f.write(page)
+rows = rec["activity"]
+
+
+def view(k):
+    i = page.index('<section class="view" id="view-%s">' % k)
+    return page[i:page.index("</section>", i)]
+ac = view("activity")
+trs = re.findall(r'<tr class="(ar [^"]*)">(.*?)</tr>', ac)
+names = {p["folder"]: m.project_name(p) for p in rec["projects"]}
+
+if check == "feed":
+    ty = {r["event"]: r["type"] for r in rows}
+    assert ty["plan.imported"] == ty["plan.set"] == "plan" and ty["lane.deployed"] == "other", ty
+    assert ty["item.added"] == "item" and ty["task.closed"] == "task" and ty["gate.failed"] == "gate", ty
+    assert len(trs) == len(rows) == 18, (len(trs), len(rows))
+    for (cls, cells), r in zip(trs, rows):   # the feed's order, each row's own fields
+        assert '<span class="pill ' in cells and ">%s</span>" % r["event"] in cells, (cells, r)
+        assert "<td>%s</td>" % m.esc(r["agent"] or "-") in cells and "at-%s " % r["href"] in cls + " ", (cells, r)
+    pills = {ev: c for c, ev in re.findall(r'<span class="pill ([a-z-]+)">([a-z_.]+)</span>', ac)}
+    assert pills == {"plan.imported": "p-close", "plan.set": "p-close", "item.added": "p-close",
+                     "gate.failed": "p-stop", "item.blocked": "p-stop", "item.decision": "p-warn",
+                     "task.created": "p-task", "task.closed": "p-task", "pr.merged": "p-run",
+                     "pr.opened": "p-wait", "item.started": "p-idle", "item.answered": "p-idle",
+                     "chunk.handed_out": "p-idle", "lane.deployed": "p-idle", "session.seen": "p-idle"}, pills
+    assert all(".%s{" % c in page for c in set(pills.values())), "a pill without its CSS"
+    # the Type bar in ACT_TYPES' order, plan its own entry
+    # the Agent bar groups by role and lane: an executor's attempt key is no group of its own
+    groups = re.findall(r'<label for="aa-[^"]+">([^<]*) <span class="c">', ac)
+    assert groups == ["manager", "manager lane 1", "manager lane 2", "worker lane 1", "worker lane 3", "no agent"], groups
+    types = re.findall(r'<label for="ay-([a-z-]+)">', ac)
+    assert types == ["task", "plan", "item", "chunk", "pr", "gate", "session", "other"], types
+elif check == "filters":
+    fcss = re.search(r'<style id="fcss">(.*?)</style>', page, re.S).group(1)
+    rules = []
+    for line in fcss.split("\n"):
+        x = re.fullmatch(r"#([^\s:]+):checked~\.app \.ar:not\(\.([^)]+)\)\{display:none\}", line)
+        if x:
+            rules.append((x[1].replace("\\.", "."), x[2].replace("\\.", ".")))
+    bars = re.findall(r'<div class="filters afl"><span class="fl">([A-Za-z]+)</span>(.*?)</div>', ac)
+    assert [b for b, _ in bars] == ["Project", "Task", "Agent", "Type"], bars
+    opts = {}
+    for b, body in bars:
+        labs = re.findall(r'<label for="([^"]+)">([^<]*?)(?: <span class="c">([0-9]+)</span>)?</label>', body)
+        assert labs[0][1] == "All" and not labs[0][2], labs[0]
+        opts[b] = [(i, n, int(c)) for i, n, c in labs[1:]] + [(labs[0][0], None, len(rows))]
+    assert [i for i, _, _ in opts["Task"]][-1] == "v-activity" and [i for i, _, _ in opts["Project"]][-1] == "ap"
+    # the field each bar chooses by, from the model's row: what its label says
+    field = {"Project": lambda r: names[r["project"]], "Agent": m.act_agent, "Type": lambda r: r["type"]}
+    task_label = {t["anchor"]: "%s %s" % (m.project_name(p), t["id"]) for p in rec["projects"] for t in p["tasks"]}
+    field["Task"] = lambda r: task_label[r["href"]]
+    radios = re.findall(r'<input class="f" type="radio" name="([a-z]+)" id="([^"]+)"( checked="")?( data-view="activity")?>', page)
+    app = page.index('<div class="app">')
+    for b, os_ in opts.items():
+        for i, n, c in os_:
+            at = page.index(' id="%s"' % i)
+            assert at < app and page.count(' id="%s"' % i) == 1, i
+            if b == "Task" and n is not None:
+                assert ("view", i, "", " data-view=\"activity\"") in radios, i
+        assert len({i for i, _, _ in os_}) == len(os_)
+    checked = {i for _, i, c, _ in radios if c}
+    assert {"ap", "aa", "ay"} <= checked, checked
+    for i, n, c in opts["Task"][:-1]:
+        assert "#%s:checked~.app #view-activity" % m.sel(i) in fcss and "#%s:checked~.app .nav[for=v-activity]" % m.sel(i) in fcss, i
+    combos = 0
+    for choice in itertools.product(*opts.values()):
+        on = {i for i, _, _ in choice}
+        shown = [k for k, (cls, _) in enumerate(trs)
+                 if not any(rid in on and need not in cls.split() for rid, need in rules)]
+        want = [k for k, r in enumerate(rows)
+                if all(n is None or field[b](r) == n for b, (i, n, c) in zip(opts, choice))]
+        assert shown == want, (sorted(on), shown, want)
+        for j, (i, n, c) in enumerate(choice):   # alone, a choice shows as many rows as its label counts
+            if all(x[1] is None for k, x in enumerate(choice) if k != j):
+                assert len(shown) == c, (i, len(shown), c)
+        combos += 1
+    assert combos > 100 and rules, combos
+elif check == "link":
+    a = {(p["folder"], t["id"]): t["anchor"] for p in rec["projects"] for t in p["tasks"]}
+    for k in (("z-busy", "t1"), ("a-quiet", "t1")):
+        tv = view(a[k])
+        lab = '<label class="go" for="v-act-%s" data-to="activity-top" tabindex="0" role="link">its events in Activity →</label>' % a[k]
+        assert lab in tv and '<input class="f" type="radio" name="view" id="v-act-%s" data-view="activity">' % a[k] in page, k
+    assert '<div class="vh" id="activity-top"><h1>Activity</h1>' in ac
+    none = a[("c-none", "t1")]
+    assert "<h3>Recent events</h3>" in view(none), "c/none has a history"
+    assert "v-act-" + none not in page and "in Activity" not in view(none), "a task with no feed row"
+    assert '<p class="small"><a href="#%s-history">all events →</a></p>' % none in view(none), "its history link kept"
+    # a task with both: the history link, then the one into Activity
+    assert '<a href="#%s-history">all events →</a> · <label class="go" for="v-act-%s"' % ((a[("z-busy", "t1")],) * 2) in view(a[("z-busy", "t1")])
+    # the static page still has no script, and every link in it lands (chk.py anchors runs on it too)
+    assert "<script" not in page
+else:
+    raise SystemExit("unknown check " + check)
+print("OK")
+PYEOF
+mkdir -p "$T/act"
+for c in feed filters link; do
+  t "activity-$c" 0 "OK" -- python -I "$T/actview.py" "$c" "$T/a b/lipok_dashboard.py" "$T/act/home-$c" "$T/act/act-$c.html"
+done
+t activity-anchors 0 "OK" -- "${C[@]}" anchors "$T/act/act-link.html"
+t activity-noscript 0 "OK" -- "${C[@]}" noscript "$T/act/act-link.html"
 
 # --- no secret, token or chat content on the page: planted in report bodies and headers, briefs,
 # notes, lane and chunk states, events, session files, task.json, the ledger; scan.py looks with its
@@ -1851,8 +2096,10 @@ took=$(( $(date +%s) - start ))
 t big-time 0 "" -- test "$took" -le 30
 echo "big log: ${took}s"
 t big-capped 0 "OK" -- "${C[@]}" has "$T/out/big.html" "192 of 19992 events shown, 19800 more not shown" "50 of 3990 events shown, 3940 more not shown" "Executor attempts <span class=\"muted\">19950 on this task: chunk reports and item.started events (per task; an item's own attempt rows are in its plan row)</span>" "100 of 19950 shown: the reports, then the newest item.started, cut at ATTEMPT_ROWS = 100" "attempt rows of this item 399" "the last 10 of 399 rows shown; the model keeps an item's last ATTEMPT_ROWS = 100" "<td>399 started, last attempt 399</td>" "working <b>50</b>"
-# the event tables (history, sessions, items) and each item's attempt rows, each at its cap
-t big-rows 0 "OK" -- python -I -c "import re,sys; p=open(sys.argv[1],encoding='utf-8').read(); n=len(re.findall(r'<tr><td>[^<]*</td><td>item.started</td>', p)); assert n == 200 - 8 + 5 * 50 + 50 * 20, n; a=len(re.findall(r'<tr><td>[0-9]+</td><td>2026-12-01T00:00:00Z</td><td>[^<]*</td><td>[^<]*</td><td>[^<]*</td><td>(?:yes|no)</td></tr>', p)); assert a == 50 * 10, a; assert len(p) < 400 * 1024, len(p); print('OK')" "$T/out/big.html"
+# the event tables (history, sessions, items) and each item's attempt rows, each at its cap; the
+# page under 450 KB (with the Activity feed's ACTIVITY_ROWS rows and their filter classes, and the
+# Agents tree)
+t big-rows 0 "OK" -- python -I -c "import re,sys; p=open(sys.argv[1],encoding='utf-8').read(); n=len(re.findall(r'<tr><td>[^<]*</td><td>item.started</td>', p)); assert n == 200 - 8 + 5 * 50 + 50 * 20, n; a=len(re.findall(r'<tr><td>[0-9]+</td><td>2026-12-01T00:00:00Z</td><td>[^<]*</td><td>[^<]*</td><td>[^<]*</td><td>(?:yes|no)</td></tr>', p)); assert a == 50 * 10, a; assert len(p) < 450 * 1024, len(p); print('OK')" "$T/out/big.html"
 t big-no-plan 1 "" -- test -e "$BT/plan.json"
 
 # --- a task's own view: the plan tree with an added item and open deps, a merged item's PR link,
@@ -1903,7 +2150,7 @@ import re, sys; p = open(sys.argv[1], encoding='utf-8').read()
 assert 'hunter' not in p and 'x9Kq' not in p, 'a cut left part of a secret'
 assert '<span class=\"iid\">4</span><span class=\"it\">word word word word word word word word word word word word word word word word word word word word word word [redacted]… <span class=\"tag\">added during the run</span>' in p, 'the item title, redacted, then cut'
 lt = re.findall(r'<details class=\"lt\" id=\"([a-z]+)-o\.2d\.r-t1-[^\"]*-h[0-9a-f]{12}\"><summary>id 2, title word (?:word )+x?\[redacted\] ta…</summary><div class=\"full\">id 2, title [^<]*\[redacted\] tail', p)
-assert sorted(lt) == ['ie', 're'], lt   # in the item's events and Recent events (the history holds only the older ones)
+assert sorted(lt) == ['ac', 'ie', 're'], lt   # in the Activity feed, the item's events and Recent events (the history holds only the older ones)
 print('OK')" "$T/out/tview.html"
 t tview-anchors 0 "OK" -- "${C[@]}" anchors "$T/out/tview.html"
 t tview-noscript 0 "OK" -- "${C[@]}" noscript "$T/out/tview.html"
@@ -2163,7 +2410,9 @@ t alone-noscript 0 "OK" -- "${C[@]}" noscript "$T/out/alone.html"
 # (DOMParser gets two.json's tree). It prints OK when the page was swapped in place - no reload,
 # no navigation, the same window - and the reader's state is back on the new elements; then a
 # label of class go (a link into another view) followed by Enter, and clicked again, reveals its target;
-# then, with that task's own view shown and its history fold opened, one more update keeps both.
+# then, with that task's own view shown and its history fold opened, one more update keeps both;
+# then the task view's "all events in Activity" label shows Activity filtered to the task (its
+# filter a view radio the reveal leaves checked), and that filter and a type filter survive an update.
 cat > "$T/swap.cjs" <<'JSEOF'
 "use strict";
 const fs = require("fs"), vm = require("vm");
@@ -2269,7 +2518,7 @@ const tick = () => new Promise(r => setTimeout(r, 20));
   if (!$(row).open) fail("the plan row folded");
   if ($(grp).open) fail("the closed group opened again");
   const on = document.querySelectorAll("input.f:checked").map(e => e.id).sort().join(" ");
-  if (on !== "fp-acme.2d.widgets fs th-light v-projects") fail("radios " + on);
+  if (on !== "aa ap ay fp-acme.2d.widgets fs th-light v-projects") fail("radios " + on);
   if (win.scrollY !== 420) fail("scroll " + win.scrollY);
   if ($("fcss").textContent !== JSON.parse(read(twoF)).fcss) fail("filter css not swapped");
   // a link into another view: from Activity, a label of class go, followed by the keyboard
@@ -2301,6 +2550,30 @@ const tick = () => new Promise(r => setTimeout(r, 20));
   const v = document.querySelectorAll("input.f:checked").filter(e => e.name === "view").map(e => e.id).join(" ");
   if (v !== "v-" + goTo || !$("view-" + goTo)) fail("the task view after an update: " + v);
   if (!$(hd).open) fail("the task view's history fold closed by the update");
+  // the task view's "all events in Activity": one label checks Activity's task filter (a view
+  // radio with data-view) and lands on Activity's head; revealing it leaves that radio checked;
+  // a type filter chosen with it, and the task filter, stay through one more update
+  const vs = () => document.querySelectorAll("input.f:checked").filter(e => e.name === "view").map(e => e.id).join(" ");
+  const al = document.querySelectorAll("label.go").find(e => e.attrs.for === "v-act-" + goTo);
+  if (!al || al.closest(".view").id !== "view-" + goTo || al.dataset.to !== "activity-top") fail("no Activity label in the task view");
+  win.scrolledTo = null;
+  al.click();
+  await tick();
+  if (vs() !== "v-act-" + goTo || hash !== "#activity-top" || win.scrolledTo !== "activity-top") fail("the Activity label: " + vs() + " " + hash);
+  $("ay-item").checked = true;
+  const before = $("page");
+  streams[0].l.changed({});
+  await tick();
+  if (fetches !== 3 || reloads !== 0 || $("page") === before) fail(`third update: fetches ${fetches} reloads ${reloads}`);
+  if (vs() !== "v-act-" + goTo || !$("ay-item").checked || $("ay").checked) fail("the Activity filters after an update: " + vs());
+  // the task leaves the feed (its filter radio is gone from the new page): the reader stays on
+  // Activity, never thrown to the default view
+  $("v-act-" + goTo).attrs.id = "v-act-gone";
+  const kept = $("page");
+  streams[0].l.changed({});
+  await tick();
+  if (fetches !== 4 || $("page") === kept) fail("fourth update");
+  if (vs() !== "v-activity" || !$("ay-item").checked) fail("a filter whose task left the feed: " + vs());
   console.log("OK");
 })().catch(e => fail(e && e.stack || e));
 JSEOF
@@ -2569,7 +2842,9 @@ try:
                   'localStorage.setItem(tk,x.id)', 'localStorage.getItem(tk)', 'tk="lipok-theme"',
                   # a #target in another view shows that view, also when the same link is
                   # clicked again (no hashchange)
-                  'e.closest(".view")', 'd.getElementById("v-"+v.id.slice(5))',
+                  'e.closest(".view")', 'r=d.getElementById("v-"+k)',
+                  # but not when the view radio checked already shows it (Activity's task filter)
+                  'if(!v||c&&(c.dataset.view||c.id.slice(2))==k)return',
                   'd.addEventListener("click"', 'charAt(0)=="#")setTimeout(reveal,0)',
                   # the focus and the phone bar's sideways scroll
                   'f:a&&a.id||""', 'b.scrollLeft=+s.x||0', 'e.focus({preventScroll:true})',
@@ -3539,7 +3814,7 @@ try:
         # task.created of ts 59 is outside both tails and never shows
         assert got == [("t2", "13", "item.ready", "item"), ("t1", "12", "item.ready", "item"),
                        ("t2", "11", "session.seen", "session"), ("t1", "10", "session.seen", "session"),
-                       ("t2", "09", "plan.set", "other")], got
+                       ("t2", "09", "plan.set", "plan")], got
         x = rows[0]
         t2 = r["projects"][0]["tasks"][1]
         assert x["agent"] == "worker lane 3 t2/L3/K1/one#6" and x["role"] == "worker" and x["session"] == "local_w", x
