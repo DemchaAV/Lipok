@@ -136,7 +136,8 @@ records count as not judged.)
             lipok_watch.list_watchers (watcher_row: id, project, task, session, state, started,
             last_tick and its age, rss_bytes, cpu_s, notified, seq; None with watchers_why
             where they cannot be judged). rec["watchers_model"] is the Watchers panel's model
-            (watchers_panel: every watcher on the page). The fields who and roles stay as they were
+            (watchers_panel: every watcher on the page; a task view's "Who is working" renders
+            agents; t["who"] has no reader on the page any more). The fields who and roles stay as they were
   attempts  executor attempts: the report header of each chunks/<K>/reports/<slug>.md (STATUS,
             KEY <ck>/<slug>#<attempt>, PR, BRANCH, HEAD, TURN) first, then the item.started events
   lanes     lanes/<N>/state.md (key: value lines); chunks/<K>/plan.md with its marks counted
@@ -173,7 +174,7 @@ records count as not judged.)
   activity  the model's feed (rec["activity"], activity_model), the Activity view's table: the newest
             ACTIVITY_ROWS events across the page's tasks, newest first by ts, merged from each
             task's last ACTIVITY_ROWS records, never the whole history; each {ts, project (the
-            folder), task, event, type (item, plan, pr, gate, chunk, task, session, else other), role,
+            folder), task, event, type (item, plan, pr, gate, chunk, task, session, lane, watch, else other), role,
             session, agent (role, lane and the executor's attempt key, those present), what
             (event_row's), href (the task's anchor)}
   sessions  sessions/<id>.json through lipok_state.list_sessions; a session is ended, stale (its
@@ -235,7 +236,8 @@ under "History"), Agents (per open task the Manager, its workers and their execu
 its state and what it waits for as pills of their own - "no data" where the files cannot tell,
 never shown as ended -, its current work, duration and last activity; the Unified Watcher
 apart; the sessions), Activity (the activity feed, newest first, with filters by project, task,
-agent and type on radio inputs and CSS) and Resources (resources_html: the sample's state -
+agent and type on radio inputs and CSS; a choice of the filters on Overview, Projects or Activity
+that leaves the view nothing shows one "nothing matches this filter" line) and Resources (resources_html: the sample's state -
 live, stale with its age, or "awaiting telemetry" -, CPU, memory, disk and Lipok's overhead as
 large tiles, the CPU and memory charts in inline SVG for the periods the history covers, chosen
 by radio inputs pe-<period> and CSS, a stretch with no sample a shaded band where the line
@@ -247,7 +249,7 @@ and one view per task, its own radio of name "view" (task_view_html): its title 
 chips with their PR links, "Now:", the whole plan tree (each item a <details>: mark, id, title,
 added during the run, deps not merged yet, PR link, sub-items merged of live, working time,
 status; inside it the whole title when long, deps, chunk, lane, owner, sha, checks, its
-durations and attempt rows, its events), who is working, the task's durations, recent events,
+durations and attempt rows, its events), who is working (the Agents view's nodes of the task), the task's durations, recent events,
 the executor attempts (per task, labelled apart from an item's attempt rows, the ATTEMPT_ROWS cut
 said where it applies), the history, and its technical details, folded. The seven task states a
 reader tells apart - Running, Waiting (for CI, resources or the merge), Blocked, Stalled, Idle,
@@ -1982,7 +1984,7 @@ def event_row(r):
             "what": ", ".join(what)}
 
 
-FAMILIES = ("item", "plan", "pr", "gate", "chunk", "task", "session")   # an activity row's type; else other
+FAMILIES = ("item", "plan", "pr", "gate", "chunk", "task", "session", "lane", "watch")   # an activity row's type; else other
 ATTEMPT_KEY_RE = re.compile(r"item:(\S+#[0-9]+)")   # an item.started's key: the executor's attempt
 
 
@@ -1991,7 +1993,7 @@ def activity_model(st, projects, now):
     ts (a ts that is not a time, or one more than FUTURE_S ahead of `now`, last; equal ones in the
     page's task order, each task's newest first), from each task's last ACTIVITY_ROWS records (task_model's t["tail"], taken off here),
     never the whole history. Each row: {ts, project (the folder), task (the task whose log holds it), event, type (the event's
-    family: item, plan, pr, gate, chunk, task, session, else other), role, session, agent (the record's
+    family: item, plan, pr, gate, chunk, task, session, lane, watch, else other), role, session, agent (the record's
     role, "lane <n>" and the executor's attempt key "<chunk key>/<slug>#<n>" of an item:<...> key,
     those present, space-separated; None when none is), what (event_row's), href (the task's
     anchor)}."""
@@ -3005,10 +3007,11 @@ CPU_WARN = 75   # CPU percent from which its bar is drawn in the warning colour
 
 def mtile(label, hint, value, unit, sub, bar=None, extra="", warn=False):
     """A machine tile (Overview's strip, Resources' large tiles): its label and hint (HTML), the
-    value (HTML) and unit, a bar filled `bar` percent when that is a number (the warning colour
-    when `warn`), the sub line (HTML) and `extra` (HTML: Resources' per-period lines)."""
+    value (HTML) and unit, a bar filled `bar` percent when that is a number (bar_pct: as used_pct
+    says it; the warning colour when `warn`), the sub line (HTML) and `extra` (HTML: Resources'
+    per-period lines)."""
     hot = ' class="hot"' if warn else ""
-    b = (f'<div class="bar"><i{hot} style="width:{max(0, min(100, round(bar)))}%"></i></div>' if num(bar) else "")
+    b = (f'<div class="bar"><i{hot} style="width:{bar_pct(bar)}%"></i></div>' if num(bar) else "")
     return (f'<div class="mt"><div class="mh"><span>{esc(label)}</span><span>{hint}</span></div>'
             f'<div class="mv">{value}<span class="u">{esc(unit)}</span></div>{b}<div class="ms">{sub}</div>{extra}</div>')
 
@@ -3019,7 +3022,7 @@ def cpu_tile(s, hint, why, extra=""):
     cpu = sec(s, "cpu")
     if not num(cpu.get("percent")):
         return mtile("CPU", hint, f'<span class="na">{esc(NA)}</span>', "", f'<span class="muted">{esc(why)}</span>')
-    return mtile("CPU", hint, esc(round(cpu["percent"])), "%", "in use, all cores"
+    return mtile("CPU", hint, esc(used_pct(cpu["percent"])), "%", "in use, all cores"
                  + (f" ({esc(cpu['count'])})" if type(cpu.get("count")) is int else ""), cpu["percent"],
                  extra, cpu["percent"] >= CPU_WARN)
 
@@ -3031,7 +3034,7 @@ def mem_tile(s, hint, why, extra=""):
     if not (num(tot) and num(av) and tot > 0):
         return mtile("Memory", hint, f'<span class="na">{esc(NA)}</span>', "", f'<span class="muted">{esc(why)}</span>')
     return mtile("Memory", hint, esc(gb(tot - av)), f"/ {gb(tot)} GB",
-                 esc(f"{100 * (tot - av) / tot:.0f}% in use · {gb(av)} GB available"), 100 * (tot - av) / tot, extra)
+                 esc(f"{used_pct(100 * (tot - av) / tot)}% in use · {gb(av)} GB available"), 100 * (tot - av) / tot, extra)
 
 
 def sample_age(m, now):
@@ -3088,13 +3091,17 @@ def disk_tile(m):
     if "na" in d or not d["total"]:
         return mtile("Disk", "Lipok home", f'<span class="na">{esc(NA)}</span>', "",
                      f'<span class="muted">{esc(d.get("na", "no total"))}</span>')
-    used = 100 * (d["total"] - d["free"]) / d["total"]
+    used = 100 * (d["total"] - d["free"]) / d["total"]   # free > total (a quota, a racing read): 0, never below
     return mtile("Disk", "Lipok home", esc(used_pct(used)), "% used", esc(f"{gb(d['free'])} GB free of {gb(d['total'])} GB"), used)
 
 
 def used_pct(used):
-    """The Disk tile's used share as a whole percent: a disk with something used never reads 0 (a
-    nearly empty one is "<1", not the 0 an absent figure would read as), one not full never 100."""
+    """A tile's share (CPU, memory and disk in use) as a whole percent, held to 0-100: a share above
+    0 never reads 0 (a nearly idle CPU or empty disk is "<1", not the 0 an absent figure would
+    read as), one below 100 never 100 (">99")."""
+    if not math.isfinite(used):
+        return NA
+    used = max(0.0, min(100.0, used))
     if 0 < used < 1:
         return "<1"
     if 99 < used < 100:
@@ -3102,12 +3109,20 @@ def used_pct(used):
     return str(round(used))
 
 
+def bar_pct(used):
+    """A tile's bar width in percent, agreeing with used_pct: "<1" a 1 % sliver, ">99" 99 %, else
+    its whole percent - a bar is empty only at 0 and full only at 100."""
+    s = used_pct(used)
+    return 0 if s == NA else 1 if s == "<1" else 99 if s == ">99" else int(s)
+
+
 def gbs(v):
     return f"{v / 1024 ** 3:.1f}"
 
 
 def pct_s(v):
-    return f"{v:.0f}%"
+    """A CPU percent of a chart or a tile's per-period line, by used_pct's rule (never 0 above 0)."""
+    return f"{used_pct(v)}%"
 
 
 CHART_W, CHART_H = 600, 120
@@ -3354,7 +3369,7 @@ def drives_html(d):
             val, cls, note = NA, "muted", x["why"]
         else:
             low = bool(x["total"]) and x["free"] < x["total"] / 10
-            val, cls = f"{gbs(x['free'])} GB free of {gbs(x['total'])}", "bad" if low else ""
+            val, cls = f"{gbs(x['free'])} GB free of {gbs(x['total'])} GB", "bad" if low else ""
             note = "almost full" if low else ""
         tag = ' <span class="tag">Lipok home</span>' if x["home"] else ""
         rows.append(f'<div class="dk"><span class="mono">{esc(x["name"])}</span>{tag}<span class="muted">{esc(note)}</span>'
@@ -3620,11 +3635,6 @@ STATE_PILL = {"Running": "p-run", "Waiting for CI": "p-wait", "Waiting for resou
               "Waiting for review": "p-wait", "Idle": "p-idle", "Blocked": "p-stop", "Stale": "p-stop",
               "Stalled": "p-warn", "Ready to close": "p-close",
               "Completed": "p-done", "Unknown": "p-idle"}
-# The pill of a person's state on "Who is working" (a session's view, a report's STATUS, a
-# watcher's state); anything else grey.
-WHO_PILL = {"active": "p-run", "live": "p-run", "WORKING": "p-run", "paused": "p-warn",
-            "DECISION": "p-warn", "lost": "p-stop", "stale": "p-stop", "dead": "p-stop",
-            "BLOCKED": "p-stop"}
 # A plan item's mark in the tree: merged, in hand (handed out, working, ready), waiting on the
 # user (decision, blocked), dropped; anything else (pending) not started.
 MARK = {"merged": ("x", "✓"), "handed_out": ("w", "●"), "working": ("w", "●"), "ready": ("w", "●"),
@@ -3726,7 +3736,8 @@ def tree_view_html(t, items, ids):
     chunk, lane, owner, sha and last checks, its durations (item_durations_html) and its own events
     (ITEM_EVENTS, newest first, long text folded), folded too (a closed <details>, id the item's
     anchor and -ev). An item opens by itself when one of its
-    sub-items is not merged or dropped."""
+    sub-items is not merged or dropped; that default is its data-o ("1" open, "0" closed), so the
+    served page's swap keeps the reader's choice only while the default stays (LIVE_JS)."""
     by_id = {text(i.get("id")) or "?": i for i in items}
     out, depths = ['<div class="tree">'], []
     for node in t["tree"][:ITEM_ROWS]:
@@ -3747,7 +3758,7 @@ def tree_view_html(t, items, ids):
             right.append(f'<span class="muted">{esc(span_s(d["working_s"]))}</span>')
         right.append(f'<span class="{esc(STATUS_CSS.get(st_, ""))}">{esc(st_)}</span>')
         out.append(f'<details class="item{cls}" id="{esc(anchor("i", t["folder"], t["id"], k))}"'
-                   f'{OPEN if node["open"] else ""}><summary><span class="m {m}">{ch}</span>'
+                   f' data-o="{1 if node["open"] else 0}"{OPEN if node["open"] else ""}><summary><span class="m {m}">{ch}</span>'
                    f'<span class="iid">{esc(k)}</span><span class="it">'
                    + esc(title[:LONG_CUT].rstrip() + "…" if cut else title)
                    + (' <span class="tag">added during the run</span>' if node["added"] else "")
@@ -3848,39 +3859,37 @@ def history_html(t, ids, rows, place):
                  [(e["ts"], e["event"], e["session"] or "-", e["role"] or "-",
                    Raw(long_text(e["what"], lambda e=e: text_id(place, t["folder"], t["id"], e["ts"], e["event"], e["what"]), ids)))
                   for e in rows])
-def who_html(t):
-    """"Who is working": the Manager, the workers, the executors and the Unified Watcher, apart."""
-    w = t["who"]
+def who_html(t, ids):
+    """"Who is working" in a task's view: t["agents"] (agents_model), the nodes the Agents view
+    shows (agent_html: the same state, wait and words) - the Manager, the workers, their executors
+    and the executors on no lane, then the task's Unified Watcher records, apart. `ids` are the
+    task view's (its folded texts get ids of their own, never the Agents view's)."""
+    a = t.get("agents") or {}
+    workers = a.get("workers") or []
+    executors = [e for w in workers for e in w.get("executors") or []] + list(a.get("loose") or [])
 
-    def agent(head, who, state, line):
-        return (f'<div class="agent"><b>{esc(head)}</b> · {esc(who)}'
-                f' <span class="sc {WHO_PILL.get(state, "p-idle")}">{esc(state)}</span>'
-                f'<div class="r">{esc(line)}</div></div>')
-
-    def seen(x):
-        if x.get("age") is not None:
-            return f" · seen {ago(x['age'])} ago"
-        return f" · seen {x['seen']}" if x.get("seen") else ""
+    def nodes(xs):
+        return ['<div class="an">' + agent_html(t, x, ids, "tw") + "</div>" for x in xs[:ROWS]]
     out = ['<div class="who"><h3>Who is working</h3>', "<h4>Manager</h4>"]
-    out += [agent("Manager", x["who"], x["state"], x["why"] + seen(x)) for x in w["manager"][:ROWS]] or \
-        [nodata("task.json names no Manager")]
+    out += nodes([a["manager"]] if a.get("manager") else []) or [nodata("task.json names no Manager")]
     out.append("<h4>Workers</h4>")
-    out += [agent(f"Lane {x['lane']}", x["who"], x["state"], f"{x['doing']} · {x['why']}{seen(x)}")
-            for x in w["workers"][:ROWS]] or [nodata("no lane names a worker")]
+    out += nodes(workers) or [nodata("no lane names a worker")]
     out.append("<h4>Executors</h4>")
-    out += [agent(f"Lane {x['lane']}", x["who"], x["state"], x["why"] + seen(x))
-            for x in w["executors"][:ROWS]] or [nodata("no lane holds an item")]
+    out += nodes(executors) or [nodata("no lane holds an item")]
     out.append("<h4>Unified Watcher</h4>")
-    if w["watchers"] is None:
-        out.append(nodata(f"{NA} ({w['watchers_why']})"))
-    elif not w["watchers"]:
+    w = a.get("watchers")
+    if w is None:
+        out.append(nodata(f"{NA} ({a.get('watchers_why') or 'not read'})"))
+    elif not w:
         out.append(nodata("no watcher in the registry for this task"))
-    for x in (w["watchers"] or [])[:ROWS]:
-        out.append(agent("Watcher", x["who"], x["state"], " · ".join(v for v in (
-            x["session"] and f"for {x['session']}",
-            f"RSS {gb(x['rss_bytes'])} GB" if x["rss_bytes"] is not None else "RSS " + NA,
-            f"CPU {x['cpu_s']} s" if x["cpu_s"] is not None else "CPU " + NA,
-            f"last tick {x['last_tick']}" if x["last_tick"] else "") if v)))
+    for x in (w or [])[:ROWS]:
+        out.append(f'<div class="agent"><b>Watcher</b> · {esc(x["id"])}'
+                   f' <span class="sc {WATCHER_PILL.get(x["state"], "p-idle")}">{esc(x["state"])}</span>'
+                   '<div class="r">' + esc(" · ".join(v for v in (
+                       x["session"] and f"for {x['session']}",
+                       f"RSS {gb(x['rss_bytes'])} GB" if x["rss_bytes"] is not None else "RSS " + NA,
+                       f"CPU {x['cpu_s']} s" if x["cpu_s"] is not None else "CPU " + NA,
+                       f"last tick {x['last_tick']}" if x["last_tick"] else "") if v)) + "</div></div>")
     return out + ["</div>"]
 
 
@@ -4038,7 +4047,7 @@ def task_view_html(t, name, back, fed=False):
         plan.append(nodata("no plan items" if t["plan"] is not None else
                            "a task from before the state engine: its plan is in its chunks' marks"
                            " (Technical details, Chunks)"))
-    side = who_html(t) + ['<div class="box"><h3>Durations</h3>'] + durations_html(t) + ["</div>"]
+    side = who_html(t, ids) + ['<div class="box"><h3>Durations</h3>'] + durations_html(t) + ["</div>"]
     rest = t["history"][RECENT_ROWS:]
     if t["history"]:
         side.append('<div class="box"><h3>Recent events</h3><ul class="ev">' + "".join(
@@ -4046,18 +4055,20 @@ def task_view_html(t, name, back, fed=False):
             f' <span class="muted">{long_text(e["what"], lambda e=e: text_id("re", t["folder"], t["id"], e["ts"], e["event"], e["what"]), ids)}</span></span></li>'
             for e in t["history"][:RECENT_ROWS]) + "</ul>"
             + ('<p class="small">' + " · ".join(x for x in (
-                rest and go("all events →", t["anchor"] + "-history"),
+                rest and go("all events →", t["anchor"] + "-events"),
                 fed and go("its events in Activity →", "activity-top", "act-" + t["anchor"])) if x) + "</p>"
                if rest or fed else "") + "</div>")
     out.append('<div class="cols"><div class="panel plan">' + "".join(plan) + "</div>"
                '<aside class="aside">' + "".join(side) + "</aside></div>")
     out.append('<div class="panel">' + "".join(attempts_html(t)) + "</div>")
-    if rest:   # the events after Recent events' (no event twice); "all events" lands here
+    if rest:   # the events after Recent events' (no event twice); "all events" lands in the fold, on
+        # its rows: a link to an element inside a closed <details> opens it, with no script
+        # (measured in Chromium; the served page's script opens it anyway, reveal)
         out.append(f'<details class="panel hist" id="{esc(t["anchor"])}-history"><summary><b>History</b>'
                    f' <span class="muted">{esc(t["history_total"])} events, newest first: the {esc(RECENT_ROWS)} newest in'
-                   f' Recent events, the rest here</span></summary>'
+                   f' Recent events, the rest here</span></summary><div id="{esc(t["anchor"])}-events">'
                    + history_html(t, ids, rest, "h") + more(len(rest), t["history_total"] - RECENT_ROWS, "events")
-                   + "</details>")
+                   + "</div></details>")
     elif not t["history"]:
         out.append(f'<div class="panel"><h3 id="{esc(t["anchor"])}-history">History</h3>' + nodata("no event") + "</div>")
     out.append(f'<details class="tech more" id="{esc(t["anchor"])}-tech"><summary>Technical details</summary>'
@@ -4203,8 +4214,9 @@ def filters(rec, names):
     the first bar has the id). Ids and classes come from names, never from places: fp-<project_key>
     and fs-<state_key>, the "All" ones fp and fs, so a filter the served page keeps across an
     update names the same project or state after projects come and go or STATES grows. Only
-    anchor's and state_key's characters reach the CSS. Returns (inputs, bars, css): bars the
-    two bars' HTML."""
+    anchor's and state_key's characters reach the CSS. A choice that leaves a view (Overview,
+    Projects) no task shows its one "nothing matches this filter" line (nomatch_css). Returns
+    (inputs, bars, css): bars the two bars' HTML, each followed by that line."""
     states = {}
     for p in rec["projects"]:
         for t in p["tasks"]:
@@ -4220,11 +4232,12 @@ def filters(rec, names):
     bar += ['<span class="fl">State</span><label for="fs">All</label>']
     bar += [f'<label for="fs-{esc(state_key(s))}">{esc(s)} <span class="c">{esc(states[s])}</span></label>'
             for s in present]
-    bars = ('<div class="filters" id="filters">' + "".join(bar) + "</div>",
-            '<div class="filters">' + "".join(bar) + "</div>")
-    css = [f"#fp-{sel(k)}:checked~.app .t:not(.p-{sel(k)}){{display:none}}" for k in pids]
+    bars = ('<div class="filters" id="filters">' + "".join(bar) + "</div>" + NOMATCH,
+            '<div class="filters">' + "".join(bar) + "</div>" + NOMATCH)
+    hides = ([f"#fp-{sel(k)}:checked~.app .t:not(.p-{sel(k)})" for k in pids]
+             + [f"#fs-{state_key(s)}:checked~.app .t:not(.s-{state_key(s)})" for s in present])
+    css = [h + "{display:none}" for h in hides]
     css += [f"#fp-{sel(k)}:checked~.app .rp:not(.p-{sel(k)}){{display:none}}" for k in pids]
-    css += [f"#fs-{state_key(s)}:checked~.app .t:not(.s-{state_key(s)}){{display:none}}" for s in present]
     css += [f"#fp-{sel(k)}:checked~.app .fg:not(.fgp-{sel(k)}){{display:none}}" for k in pids]
     css += [f"#fs-{state_key(s)}:checked~.app .fg:not(.fgs-{state_key(s)}){{display:none}}" for s in present]
     # both chosen (the project radios come before the state ones): a block keeps only the pair
@@ -4234,7 +4247,25 @@ def filters(rec, names):
             + "{background:var(--ink);color:var(--bg);border-color:var(--ink)}",
             ",".join(f'#{sel(x)}:focus-visible~.app label[for="{x}"]' for x in ids)
             + "{outline:2px solid var(--accent);outline-offset:1px}"]
-    return "".join(inputs), bars, "\n".join(css)
+    chosen = [x for x in ids if x not in ("fp", "fs")]
+    css += [nomatch_css(v, "t", hides, chosen) for v in ("overview", "projects")]
+    return "".join(inputs), bars, "\n".join(x for x in css if x)
+
+
+# The one line a view shows when its filters, as chosen, leave it nothing (nomatch_css).
+NOMATCH = '<p class="nm nodata">nothing matches this filter</p>'
+
+
+def nomatch_css(view, row, hides, chosen):
+    """The rule that shows view-<view>'s NOMATCH line: while one of the `chosen` radios (a filter
+    other than "All") is checked and the view holds no .<row> element that none of `hides` (the
+    selectors whose rules hide a .<row>: the filters' own) matches - every row of the view hidden,
+    so nothing matches. One rule for every combination of the filters, through :has() and a :not()
+    of the hiding selectors, never one rule per combination. "" when nothing can hide a row."""
+    if not hides or not chosen:
+        return ""
+    return (":is(" + ",".join(f"#{sel(x)}" for x in chosen) + f"):checked~.app #view-{view}:not(:has(.{row}:not("
+            + ",".join(hides) + "))) .nm{display:block}")
 
 
 # The two palettes, one dict each (the approved mockup's): every colour the page's CSS names as a
@@ -4334,6 +4365,7 @@ input.f{position:absolute;opacity:0;pointer-events:none}
 .filters label{border:1px solid var(--line);background:var(--panel);border-radius:99px;padding:2px 10px;
 cursor:pointer;white-space:nowrap}
 .filters .c{opacity:.7}
+.nm{display:none;margin:8px 0}
 h2{font-size:14px;font-weight:600;margin:26px 0 10px;letter-spacing:.01em}
 .view>h2:first-of-type,.nsec>h2:first-child{margin-top:18px}
 h3{font-size:13px;color:var(--muted);margin:0 0 8px;font-weight:600}
@@ -4521,7 +4553,10 @@ details.item>summary{flex-wrap:wrap}details.item>summary .r{flex-basis:100%;padd
 # click on an in-page link (the same link twice changes no hash). Also kept across a swap: the
 # focused element when it has an id (the radios) and the sidebar's sideways scroll (the phone's
 # bar). Every <details> on the page has an id from its content (plan rows included), so each one
-# stays as the reader left it. A click on a label of class go (a link into another view) also
+# stays as the reader left it - unless the page sets its default from the data (data-o: a plan
+# row opens while a sub-item is open) and the new page's default differs from the one the reader
+# saw: then the new default is applied (a state kept before data-o existed has no default, so
+# those rows take the page's default once). A click on a label of class go (a link into another view) also
 # sets the address to its data-to, which opens the <details> around it and scrolls to it (the
 # same label again reveals it without a hash change), and Enter on one clicks it, as on a link.
 # A checked view radio that names its view in data-view (Activity's task filter) and is gone
@@ -4546,11 +4581,11 @@ LIVE_JS = ('(function(){var d=document,k="lipok-dashboard",tk="lipok-theme",s=nu
            'function reveal(){var e=null,t;try{e=location.hash?d.getElementById(decodeURIComponent(location.hash.slice(1))):null}catch(x){}t=e;'
            'show(t);for(;e;e=e.parentElement)if(e.tagName=="DETAILS")e.open=true;if(t)t.scrollIntoView()}'
            'function keep(){var o=[],c=[],w=null;'
-           'd.querySelectorAll("details[id]").forEach(function(e){o.push([e.id,e.open])});'
+           'd.querySelectorAll("details[id]").forEach(function(e){o.push([e.id,e.open,e.dataset.o||""])});'
            'd.querySelectorAll("input.f:checked").forEach(function(e){c.push(e.id);if(e.dataset.view)w=[e.id,"v-"+e.dataset.view]});'
            'var a=d.activeElement,b=d.querySelector(".side");'
            'return{o:o,c:c,w:w,y:scrollY,f:a&&a.id||"",x:b?b.scrollLeft:0}}'
-           'function put(s){(s.o||[]).forEach(function(x){var e=d.getElementById(x[0]);if(e&&e.tagName=="DETAILS")e.open=!!x[1]});'
+           'function put(s){(s.o||[]).forEach(function(x){var e=d.getElementById(x[0]);if(e&&e.tagName=="DETAILS"&&(x[2]||"")==(e.dataset.o||""))e.open=!!x[1]});'
            '(s.c||[]).forEach(function(x){var e=d.getElementById(x);if(e&&e.type=="radio")e.checked=true});'
            'if(s.w&&!d.getElementById(s.w[0])){var v=d.getElementById(s.w[1]);if(v&&v.type=="radio")v.checked=true}'
            'theme();scrollTo(0,+s.y||0);var b=d.querySelector(".side"),e=s.f?d.getElementById(s.f):null;'
@@ -4621,7 +4656,7 @@ def short_ts(v):
 
 
 # The Activity view's type filter, in its bar's order: activity_model's families, then other.
-ACT_TYPES = ("task", "plan", "item", "chunk", "pr", "gate", "session", "other")
+ACT_TYPES = ("task", "plan", "item", "chunk", "pr", "gate", "session", "lane", "watch", "other")
 # An event's pill on Activity, by what it says: an error red, a block red and a decision amber, a
 # plan change violet, a merge, a pass or a chunk done green, a PR on its way blue, a task's start
 # or close in the ink's colour; anything else grey.
@@ -4655,7 +4690,8 @@ def activity_html(rec, names, where=None):
     its class, so the three combine; the task filter is a radio of the view group (v-act-<the
     task's anchor>, data-view="activity") that shows this view with only that task's rows, so one
     label - the task view's "all events in Activity" - picks both the view and the task ("All"
-    is the view's own radio, v-activity). Only what the feed holds is offered, with its count.
+    is the view's own radio, v-activity). Only what the feed holds is offered, with its count. A
+    combination that leaves no row shows one "nothing matches this filter" line (nomatch_css).
     Returns (HTML parts, the radios, their CSS); the radios go ahead of .app with the others."""
     where, rows = where or {}, rec["activity"]
     out = ['<h2 id="activity">Events</h2>']
@@ -4700,10 +4736,13 @@ def activity_html(rec, names, where=None):
             bar("Task", "v-activity", [(f"v-act-{a}", n, c) for a, (n, c) in tasks]),
             bar("Agent", "aa", [(f"aa-{k}", n, c) for k, (n, c) in agents]),
             bar("Type", "ay", [(f"ay-{y}", y, c) for y, c in types])]
-    css = [f"#ap-{sel(k)}:checked~.app .ar:not(.ap-{sel(k)}){{display:none}}" for k in projects]
-    css += [f"#aa-{sel(k)}:checked~.app .ar:not(.aa-{sel(k)}){{display:none}}" for k, _ in agents]
-    css += [f"#ay-{y}:checked~.app .ar:not(.ay-{y}){{display:none}}" for y, _ in types]
-    css += [f"#v-act-{sel(a)}:checked~.app .ar:not(.at-{sel(a)}){{display:none}}" for a, _ in tasks]
+    hides = ([f"#ap-{sel(k)}:checked~.app .ar:not(.ap-{sel(k)})" for k in projects]
+             + [f"#aa-{sel(k)}:checked~.app .ar:not(.aa-{sel(k)})" for k, _ in agents]
+             + [f"#ay-{y}:checked~.app .ar:not(.ay-{y})" for y, _ in types]
+             + [f"#v-act-{sel(a)}:checked~.app .ar:not(.at-{sel(a)})" for a, _ in tasks])
+    css = [h + "{display:none}" for h in hides]
+    css.append(nomatch_css("activity", "ar", hides, [x for x in radios if x not in ("ap", "aa", "ay")]
+                           + [f"v-act-{a}" for a, _ in tasks]))
     marked = radios + ["v-activity"] + [f"v-act-{a}" for a, _ in tasks]
     if tasks:
         css += [",".join(f"#v-act-{sel(a)}:checked~.app #view-activity" for a, _ in tasks) + "{display:block}",
@@ -4714,7 +4753,7 @@ def activity_html(rec, names, where=None):
             + "{background:var(--ink);color:var(--bg);border-color:var(--ink)}",
             ",".join(f'#{sel(x)}:focus-visible~.app .afl label[for="{x}"]' for x in marked)
             + "{outline:2px solid var(--accent);outline-offset:1px}"]
-    return (bars + out + ['<div class="panel feed"><div class="scroll"><table><thead><tr>'
+    return (bars + [NOMATCH] + out + ['<div class="panel feed"><div class="scroll"><table><thead><tr>'
                           + "".join(f"<th>{h}</th>" for h in ("when", "project", "task", "event", "agent", "what"))
                           + "</tr></thead><tbody>" + "".join(body) + "</tbody></table></div></div>"],
             inputs, "\n".join(css))
@@ -4733,10 +4772,11 @@ WAIT_PILL = {"ci": ("waits for CI", "w-ci"), "resources": ("waits for resources"
 ROLE_NAME = {"manager": "Manager", "worker": "Worker", "executor": "Executor"}
 
 
-def agent_html(t, n, ids):
+def agent_html(t, n, ids, place="ag"):
     """One node of t["agents"] (agents_model): role (and lane), who, its state's pill and, when it
     waits, the kind's pill (alone when the state is waiting); what it does, how long (duration_s, else since), its last activity,
-    and why - each "no data" where the model has none, never a guess."""
+    and why - each "no data" where the model has none, never a guess. `place` starts the ids of
+    its folded texts (the Agents view "ag", a task view's "Who is working" "tw")."""
     role = ROLE_NAME.get(n["role"], n["role"] or "?")
     if n["role"] != "manager":
         role += f" · lane {n['lane']}" if n["lane"] not in (None, "") else " · no lane"
@@ -4752,7 +4792,7 @@ def agent_html(t, n, ids):
     seen = (f"last activity {ago(n['last_activity_age'])} ago" if n["last_activity_age"] is not None
             else f"last activity {n['last_activity']}" if n["last_activity"] else "last activity no data")
     def lt(s, part):
-        return long_text(s, lambda: text_id("ag", t["folder"], t["id"], n["role"], n["who"], part, s), ids)
+        return long_text(s, lambda: text_id(place, t["folder"], t["id"], n["role"], n["who"], part, s), ids)
     return (head + f'<div class="ad">{lt(n["doing"] or "no data", "d")}</div>'
             f'<div class="am">{esc(for_)} · {esc(since_)} · {esc(seen)}</div>'
             + (f'<div class="am">{lt(n["why"], "w")}</div>' if n["why"] else ""))
@@ -4761,8 +4801,9 @@ def agent_html(t, n, ids):
 def agents_html(rec, names, where=None):
     """The Agents view's tree (agents_model): per open task of the page, by project, the Manager,
     each worker with its executors under it, and executors on no lane (agent_html each); a task
-    with none of them left out, a completed task too (counted). Returns (HTML parts, the counts of
-    the nodes by state)."""
+    with none of them left out, a completed task too (counted). A worker record without its
+    executors list is shown with none, never a reason to drop the tree. Returns (HTML parts, the
+    counts of the nodes by state: a state outside AGENT_STATES counted as "other")."""
     where, ids, out, counts, left = where or {}, Ids(), [], {}, 0
     for p, name in zip(rec["projects"], names):
         block = []
@@ -4780,13 +4821,14 @@ def agents_html(rec, names, where=None):
                 tree.append('<div class="an">' + agent_html(t, a["manager"], ids) + "</div>")
             for w in a.get("workers") or []:
                 tree.append('<div class="an">' + agent_html(t, w, ids)
-                            + "".join('<div class="an ex">' + agent_html(t, e, ids) + "</div>" for e in w["executors"])
+                            + "".join('<div class="an ex">' + agent_html(t, e, ids) + "</div>" for e in w.get("executors") or [])
                             + "</div>")
             tree += ['<div class="an ex">' + agent_html(t, e, ids) + "</div>" for e in a.get("loose") or []]
-            for x in [a.get("manager")] + (a.get("workers") or []) + [e for w in a.get("workers") or [] for e in w["executors"]] \
+            for x in [a.get("manager")] + (a.get("workers") or []) + [e for w in a.get("workers") or [] for e in w.get("executors") or []] \
                     + (a.get("loose") or []):
                 if x:
-                    counts[x["state"]] = counts.get(x["state"], 0) + 1
+                    k = x.get("state") if x.get("state") in AGENT_STATES else "other"
+                    counts[k] = counts.get(k, 0) + 1
             block.append(f'<div class="panel agt" id="ag-{esc(t["anchor"])}"><div class="agh">{link}'
                          f' <span class="muted">{esc(name)} · {esc(t["id"])}</span>{pill(t["state"], stale_note(t))}</div>'
                          + "".join(tree) + "</div>")
@@ -4859,7 +4901,14 @@ def page(rec, live=False, gen=0):
     ntasks = sum(len(p["tasks"]) for p in rec["projects"])
     names = [project_name(p) for p in rec["projects"]]
     places, where, classes, failed, tiles, tviews, tiled = {}, {}, {}, {}, [], [], []
-    fed = {r["href"] for r in rec["activity"]}   # the tasks with a row in the Activity feed
+    # Activity before the task views: a task view's "its events in Activity" checks that view's
+    # task filter, so a feed that cannot be shown takes those labels with it (fed empty), never
+    # leaving a label to a radio the page lacks
+    try:
+        act = activity_html(rec, names, {t["anchor"]: t["anchor"] for p in rec["projects"] for t in p["tasks"]})
+        fed = {r["href"] for r in rec["activity"]}   # the tasks with a row in the Activity feed
+    except Exception as e:   # a file of a shape no check foresaw: this panel only
+        act, fed = e, set()
     for i, p in enumerate(rec["projects"]):
         for t in p["tasks"]:
             cls = classes[t["anchor"]] = task_classes(p, t)
@@ -4867,17 +4916,24 @@ def page(rec, live=False, gen=0):
             # every link to a task goes to its own view (a label: go)
             where[t["anchor"]] = t["anchor"]
             try:
-                tviews.append((t["anchor"], task_view_html(t, names[i], f"repo-{project_key(p)}", t["anchor"] in fed)))
-                if t["state"] != "Completed":
-                    tiles.append(tile_html(t, names[i], cls))
-                    tiled.append(cls)
+                tview = task_view_html(t, names[i], f"repo-{project_key(p)}", t["anchor"] in fed)
+                tile = tile_html(t, names[i], cls) if t["state"] != "Completed" else None
             except Exception as e:   # a file of a shape no check foresaw: this task only
+                why = f"cannot be shown: {type(e).__name__}: {e}"
                 failed[t["anchor"]] = (f'<div class="prow t {cls}" id="{esc(t["anchor"])}"><b>{esc(names[i])} {esc(t["id"])}</b>'
-                                       + nodata(f"cannot be shown: {type(e).__name__}: {e}") + "</div>")
+                                       + nodata(why) + "</div>")
                 where[t["anchor"]] = "projects"
-                if tviews and tviews[-1][0] == t["anchor"]:
-                    tviews.pop()
+                if t["state"] != "Completed":   # its Overview tile stays, saying so, a label to its row on Projects
+                    tiles.append(f'<div class="tile t {cls}">' + go(
+                        f'<span class="tt"><span class="proj">{esc(names[i])} · {esc(t["id"])}</span></span>'
+                        f'<span class="nw nodata">{esc(why)}</span>',
+                        t["anchor"], "projects") + "</div>")
+                    tiled.append(cls)
                 continue
+            tviews.append((t["anchor"], tview))
+            if tile:
+                tiles.append(tile)
+                tiled.append(cls)
             # a lost session's entry links to the session, in its task's technical details (none
             # when the view could not be built: then the links are plain text)
             for x in t["sessions"]:
@@ -4925,7 +4981,7 @@ def page(rec, live=False, gen=0):
         tree, counts = ['<h2 id="agents-tree">Who works on what</h2>' + nodata(f"cannot be shown: {type(e).__name__}: {e}")], {}
     wm = rec["watchers_model"]
     live_w = sum(x["state"] == "live" for x in wm["rows"] or [])
-    ag = [head("Agents", " · ".join([f"{counts[k]} {k}" for k in AGENT_STATES if counts.get(k)]
+    ag = [head("Agents", " · ".join([f"{counts[k]} {k}" for k in AGENT_STATES + ("other",) if counts.get(k)]
                                     + [f'{live_w} live watcher{"" if live_w == 1 else "s"}',
                                        f'{len(rec["sessions"])} sessions'])), *tree]
     try:
@@ -4939,11 +4995,16 @@ def page(rec, live=False, gen=0):
     ac = [head("Activity", f'newest first: the {ACTIVITY_ROWS} newest events across the tasks on the page,'
                            f' from each task\'s last {ACTIVITY_ROWS} records', "activity-top")]
     act_inputs = act_css = ""
-    try:
-        parts, act_inputs, act_css = activity_html(rec, names, where)
+    if failed and not isinstance(act, Exception):   # its links to a task with no view go to the task's row on Projects
+        try:
+            act = activity_html(rec, names, where)
+        except Exception as e:   # as above: this panel only (the task views' labels into it stay: rare and harmless)
+            act = e
+    if isinstance(act, Exception):
+        ac.append('<h2 id="activity">Events</h2>' + nodata(f"cannot be shown: {type(act).__name__}: {act}"))
+    else:
+        parts, act_inputs, act_css = act
         ac += parts
-    except Exception as e:   # a file of a shape no check foresaw: this panel only
-        ac.append('<h2 id="activity">Events</h2>' + nodata(f"cannot be shown: {type(e).__name__}: {e}"))
     rs = [head("Resources", "this machine and the hub")]
     try:
         rs += resources_html(rec["machine"], rec["now"])
