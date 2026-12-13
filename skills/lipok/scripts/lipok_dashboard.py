@@ -277,7 +277,9 @@ Options: one of --html and --serve. --html and --out FILE go together; --repo OW
 the page to one project (its folder name, matched exactly, case included); --task t<n> to that
 task (in every project, or in --repo's).
 
---serve: an HTTP server on 127.0.0.1 only, on a port the system picks, read-only, until the first
+--serve: an HTTP server on 127.0.0.1 only, on a port the system picks (--port N: on port N, 1 to
+65535; when N is taken, `REFUSED --port N on 127.0.0.1 is taken: ...` and exit 4 - never another
+port), read-only, until the first
 of: Ctrl-C; --idle-min N minutes (default 30) with no request open and none ended in that time,
 an open event stream counting as an open request (an open tab is never idle, even with nothing
 changing; it is idle from its stream's end); --max-hours N hours since it started (default 12), whatever it serves; and every task the
@@ -298,7 +300,14 @@ other is still removed only by its own server); the hub's sampler lock keeps the
 per period anyway. The token is random
 (secrets.token_urlsafe) and is the session's secret: every request needs it as t=<token> (else
 403), and nothing logs a request. The Host header must be 127.0.0.1:<port> or localhost:<port>
-(else 400: a DNS-rebinding guard); only GET and HEAD are answered (else 405). `/` is the page,
+(else 400: a DNS-rebinding guard), or a name given by --allow-host NAME (repeatable; a host name:
+letters, digits, '-' and '.', no scheme, path, port or space, else a usage error; matched in lower
+case), alone or as NAME:<port> - for a proxy on the same machine that keeps the name it was asked
+for, such as `tailscale serve` (README, "Phone through Tailscale"); the token is still required,
+and the server still binds 127.0.0.1 only. A second --serve that finds the live server of its port
+file reports it only when that server is on its --port (when given) and accepts each of its
+--allow-host names; else `REFUSED ...`, exit 4, and nothing is started.
+Only GET and HEAD are answered (else 405). `/` is the page,
 built fresh on each request, with one inline script (allowed by its hash in the
 Content-Security-Policy, the only script it allows) that opens `/events` and, on `changed`,
 fetches `/` again and swaps the page's content in place - never a reload, which blinks (LIVE_JS) -
@@ -354,6 +363,7 @@ import base64
 import bisect
 import contextlib
 import copy
+import errno
 import hashlib
 import hmac
 import html
@@ -388,6 +398,10 @@ HEAD_BYTES = 16384      # bytes read from the head of a report or a lane state
 SAMPLE_TAIL = 1 << 20   # bytes read from the end of the newest samples file
 TASK_RE = re.compile(r"t[1-9][0-9]*")
 REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+# --allow-host NAME: a host name as a browser sends it in Host - dot-separated labels of letters,
+# digits and inner hyphens, at most 253 characters; no scheme, path, port or space
+HOST_RE = re.compile(r"(?=.{1,253}\Z)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+                     r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*")
 SAMPLES_NAME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}\.jsonl")
 MARK_RE = re.compile(r"^[ \t]*[-*][ \t]+\[([ ~>xX])\]", re.M)
 KV_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*):[ \t]*(.*?)[ \t]*$")
@@ -5542,11 +5556,14 @@ class Server(http.server.ThreadingHTTPServer):
     stream is open and raises `gen` on a change; every stream waits on `cond` for it. A change of
     the machine samples alone raises it at most once per sample period (`every`, else
     SAMPLE_EVERY_S): a sampler at 15 s, the watcher's 5 minutes or a `hub sample` never wake the
-    page more often; a change of anything else at once (taking a waiting samples change with it)."""
+    page more often; a change of anything else at once (taking a waiting samples change with it).
+    `port`: 0 for a port the system picks, else that port or OSError (never another one);
+    `hosts`: the extra names the Host header may carry (--allow-host), each alone and with
+    :<port>, beside 127.0.0.1:<port> and localhost:<port> (`accepted`)."""
     daemon_threads = True
     allow_reuse_address = False   # port 0 is a fresh port; SO_REUSEADDR on Windows lets others share it
 
-    def __init__(self, handler, token, home, repo, task, hub, cache=None, every=None):
+    def __init__(self, handler, token, home, repo, task, hub, cache=None, every=None, port=0, hosts=()):
         self.token = token.encode("ascii")
         self.home, self.repo, self.task, self.hub, self.cache = home, repo, task, hub, cache
         self.watcher = Watcher(home, repo, task, cache)
@@ -5565,7 +5582,14 @@ class Server(http.server.ThreadingHTTPServer):
         self.last = time.monotonic()
         self.tab_at = -math.inf     # monotonic time of the last page request or stream's end
         self.sampler = Sampler(self, hub, home, every)
-        super().__init__(("127.0.0.1", 0), handler)
+        # a fixed port on POSIX: SO_REUSEADDR lets a restart bind it while the last run's closed
+        # connections are in TIME_WAIT (a second listener is still refused there); never on
+        # Windows, where it would let two sockets share the port
+        self.allow_reuse_address = bool(port) and os.name != "nt"
+        super().__init__(("127.0.0.1", port), handler)
+        p = self.server_address[1]
+        self.accepted = frozenset([f"127.0.0.1:{p}", f"localhost:{p}",
+                                   *(h for n in hosts for h in (n, f"{n}:{p}"))])
 
     def server_bind(self):
         # HTTPServer.server_bind asks the resolver for the host's name (socket.getfqdn), which
@@ -5644,8 +5668,9 @@ class Server(http.server.ThreadingHTTPServer):
 
 class Handler(http.server.BaseHTTPRequestHandler):
     """Every request this handler answers is checked in this order: the Host header is exactly
-    127.0.0.1:<port> or localhost:<port> (a page of another site that a DNS name rebound to
-    127.0.0.1 sends its own name; else 400), the query holds t=<the token> once (compared in
+    127.0.0.1:<port> or localhost:<port>, or an --allow-host NAME alone or as NAME:<port>
+    (Server.accepted: a page of another site that a DNS name rebound to 127.0.0.1 sends its own
+    name; else 400), the query holds t=<the token> once (compared in
     constant time; else 403), the method is GET or HEAD (else 405), the path is / or /events
     (else 404). Every response it sends carries no-store, no-referrer, nosniff and a
     Content-Security-Policy. (A request http.server refuses before that - a malformed or
@@ -5685,9 +5710,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def gate(self):
         """The request's path when Host and token pass; else the error is sent and None comes
         back."""
-        port = self.server.server_address[1]
         hosts = self.headers.get_all("Host") or []
-        if len(hosts) != 1 or hosts[0] not in (f"127.0.0.1:{port}", f"localhost:{port}"):
+        if len(hosts) != 1 or hosts[0] not in self.server.accepted:
             self.respond(400, b"bad host\n")
             return None
         u = urllib.parse.urlsplit(self.path)
@@ -5876,28 +5900,39 @@ def live_url(port_file):
     m = URL_RE.fullmatch(text[:-1]) if text.endswith("\n") else None
     if m is None or not 0 < int(m.group(1)) < 65536:
         return None
+    return text[:-1] if answers(m.group(0)) else None
+
+
+def answers(url, host=None):
+    """Whether the dashboard server of `url` (URL_RE's form) answers a HEAD of its event stream
+    with its token and Host `host` (else 127.0.0.1:<port>) within PROBE_SEC: no page, no tab."""
+    m = URL_RE.fullmatch(url)
     port = int(m.group(1))
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=PROBE_SEC)
     try:
-        c.request("HEAD", f"/events?t={m.group(2)}", headers={"Host": f"127.0.0.1:{port}"})
+        c.request("HEAD", f"/events?t={m.group(2)}", headers={"Host": host or f"127.0.0.1:{port}"})
         r = c.getresponse()
-        ok = (r.status == 200 and r.getheader("Server") == Handler.server_version
-              and r.getheader("Content-Type") == "text/event-stream")
+        return (r.status == 200 and r.getheader("Server") == Handler.server_version
+                and r.getheader("Content-Type") == "text/event-stream")
     except (OSError, http.client.HTTPException):
-        ok = False
+        return False
     finally:
         c.close()
-    return text[:-1] if ok else None
 
 
-def serve(home, repo, task, hub, idle_sec, port_file, max_sec=MAX_HOURS * 3600, every=SAMPLE_EVERY_S):
+def serve(home, repo, task, hub, idle_sec, port_file, max_sec=MAX_HOURS * 3600, every=SAMPLE_EVERY_S,
+          *, port=0, hosts=()):
     """Serve the live page until Ctrl-C, `idle_sec` seconds with no request open (an open event
     stream is one) and none ended in that time, `max_sec` seconds since it started, or every task
     it shows closed (until, Closure); the last line is `DASHBOARD STOPPED
     interrupt|idle|lifetime|closed`, and the port file - `port_file`, else default_port_file -,
     when it still holds this server's URL, is removed. When the port file names a live server
     (live_url), nothing is started: its line `DASHBOARD SERVE <its URL>` and `DASHBOARD LIVE
-    <port file>`, 0. `every`: the machine sample's period while a tab is open (Sampler), None for
+    <port file>`, 0 - unless `port` is not the live server's port, or the live server refuses one
+    of `hosts` as its Host header (answers): then `REFUSED ...` and 4, nothing started.
+    `port`: --port, 0 for a port the system picks; a fixed port that is taken (EADDRINUSE) is
+    `REFUSED ...` and 4, never another port. `hosts`: --allow-host's names (Server.accepted).
+    `every`: the machine sample's period while a tab is open (Sampler), None for
     none. When <LIPOK_HOME> is not a folder there is no default port file and no sample (it is
     never made here), and when it cannot be written the server goes on without one (a `NOTE` on stderr: no
     one-server check for it). 0; 1 when it cannot listen or cannot write a --port-file (then the
@@ -5913,6 +5948,16 @@ def serve(home, repo, task, hub, idle_sec, port_file, max_sec=MAX_HOURS * 3600, 
         every = None
     found = live_url(port_file) if port_file is not None else None
     if found is not None:
+        live_port = int(URL_RE.fullmatch(found).group(1))
+        if port and port != live_port:
+            print(f"REFUSED --port {port}: the live server of {port_file} listens on port {live_port};"
+                  f" stop it first, or give --port {live_port}")
+            return 4
+        for h in hosts:
+            if not answers(found, h):
+                print(f"REFUSED --allow-host {h}: the live server of {port_file} does not accept it;"
+                      " stop it first")
+                return 4
         print(f"DASHBOARD SERVE {found}")
         print(f"DASHBOARD LIVE {port_file}", flush=True)
         return 0
@@ -5921,9 +5966,13 @@ def serve(home, repo, task, hub, idle_sec, port_file, max_sec=MAX_HOURS * 3600, 
         hub, _ = load_module("lipok_hub")
     token = secrets.token_urlsafe(32)
     try:
-        srv = Server(Handler, token, home, repo, task, hub, Cache(st) if st is not None else None, every)
+        srv = Server(Handler, token, home, repo, task, hub, Cache(st) if st is not None else None, every,
+                     port, hosts)
     except OSError as e:
-        print(f"ERROR cannot listen on 127.0.0.1: {type(e).__name__}: {e}")
+        if port and e.errno == errno.EADDRINUSE:   # never another port
+            print(f"REFUSED --port {port} on 127.0.0.1 is taken: {type(e).__name__}: {e}")
+            return 4
+        print(f"ERROR cannot listen on 127.0.0.1{f':{port}' if port else ''}: {type(e).__name__}: {e}")
         return 1
     url = f"http://127.0.0.1:{srv.server_address[1]}/?t={token}"
     threads = [threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": WAKE_SEC},
@@ -5988,13 +6037,17 @@ def serve(home, repo, task, hub, idle_sec, port_file, max_sec=MAX_HOURS * 3600, 
 # --- command line ----------------------------------------------------------------------------
 
 USE = ("lipok_dashboard.py --html --out FILE [--repo OWNER/NAME] [--task t<n>]"
-       " | --serve [--idle-min N] [--max-hours N] [--port-file FILE] [--repo OWNER/NAME] [--task t<n>]")
+       " | --serve [--idle-min N] [--max-hours N] [--port-file FILE] [--port N] [--allow-host NAME]..."
+       " [--repo OWNER/NAME] [--task t<n>]")
 VALUED = ("--out", "--repo", "--task", "--idle-min", "--idle-sec", "--max-hours", "--max-sec",
-          "--port-file")
+          "--port-file", "--port")
+REPEATED = ("--allow-host",)   # valued, and may be given more than once
+SERVE_ONLY = ("--idle-min", "--idle-sec", "--max-hours", "--max-sec", "--port-file", "--port",
+              "--allow-host")
 
 
 def parse(argv):
-    o = {"--html": False, "--serve": False, **{k: None for k in VALUED}}
+    o = {"--html": False, "--serve": False, **{k: None for k in VALUED}, **{k: [] for k in REPEATED}}
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -6003,8 +6056,8 @@ def parse(argv):
             if o[a]:
                 raise Usage(f"{a} given twice")
             o[a] = True
-        elif name in VALUED:
-            if o[name] is not None:
+        elif name in VALUED or name in REPEATED:
+            if name in VALUED and o[name] is not None:
                 raise Usage(f"{name} given twice")
             if not eq:
                 i += 1
@@ -6013,7 +6066,10 @@ def parse(argv):
                 val = argv[i]
             if not val:
                 raise Usage(f"{name} needs a value")
-            o[name] = val
+            if name in REPEATED:
+                o[name].append(val)
+            else:
+                o[name] = val
         else:
             raise Usage(f"unknown argument {a!r}")
         i += 1
@@ -6024,8 +6080,8 @@ def parse(argv):
     if o["--html"]:
         if o["--out"] is None:
             raise Usage("--html and --out FILE go together, and are required")
-        for k in ("--idle-min", "--idle-sec", "--max-hours", "--max-sec", "--port-file"):
-            if o[k] is not None:
+        for k in SERVE_ONLY:
+            if o[k]:   # None, or an empty list: not given
                 raise Usage(f"{k} goes with --serve")
     else:
         if o["--out"] is not None:
@@ -6038,6 +6094,18 @@ def parse(argv):
                 if not re.fullmatch(r"[1-9][0-9]{0,5}", o[k]):
                     raise Usage(f"{k} must be a whole number from 1, not {o[k]!r}")
                 o[k] = int(o[k])
+        if o["--port"] is not None:
+            if not re.fullmatch(r"[1-9][0-9]{0,4}", o["--port"]) or int(o["--port"]) > 65535:
+                raise Usage(f"--port must be a whole number from 1 to 65535, not {o['--port']!r}")
+            o["--port"] = int(o["--port"])
+        hosts = []
+        for h in o["--allow-host"]:
+            if not HOST_RE.fullmatch(h):
+                raise Usage("--allow-host must be a host name (letters, digits, '-' and '.';"
+                            f" no scheme, path, port or space), not {h!r}")
+            if h.lower() not in hosts:   # a browser sends the name in lower case
+                hosts.append(h.lower())
+        o["--allow-host"] = hosts
     if o["--repo"] is not None and not REPO_RE.fullmatch(o["--repo"]):
         raise Usage(f"--repo must be OWNER/NAME, not {o['--repo']!r}")
     if o["--task"] is not None and not TASK_RE.fullmatch(o["--task"]):
@@ -6113,7 +6181,8 @@ def main(argv, hub=None):
             print(f"USAGE {e}\nUSAGE {USE}")
             return 2
         return serve(home, o["--repo"], o["--task"], hub, idle,
-                     out if o["--port-file"] else None, life, every)
+                     out if o["--port-file"] else None, life, every,
+                     port=o["--port"] or 0, hosts=tuple(o["--allow-host"]))
     rec = build(home, time.time(), o["--repo"], o["--task"], hub)
     ntasks = sum(len(p["tasks"]) for p in rec["projects"])
     for n in rec["notes"]:

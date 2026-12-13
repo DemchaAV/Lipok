@@ -47,7 +47,8 @@
 # against a small DOM - swap.cjs - with a plan row opened before the change and open after it).
 # --serve (serve.py below drives each server as its own child and kills it by its own handle on
 # every path): bound to 127.0.0.1; the token on every path (403), the Host header (400), GET and
-# HEAD only (405), the headers and the script's hash; the event stream's `changed` after a watched
+# HEAD only (405), --port N (on N, a taken N refused with exit 4, a second --serve on another
+# --port refused) and --allow-host NAME (NAME and NAME:<port> pass, with the token only), the headers and the script's hash; the event stream's `changed` after a watched
 # file changes and none for an unwatched one, a watcher record coming or going but not its
 # rewrite; the stops: idle (held off by page requests, not by an open stream), lifetime
 # (--max-sec), every task shown closed (Closure), their order on a pinned clock (until), Ctrl-C;
@@ -111,7 +112,7 @@ cp "$SRC/lipok_hub.py" "$T/nohub/lipok_hub.py"   # the hub without the dashboard
 D=(python -I "$T/a b/lipok_dashboard.py")
 HD=(python -I "$T/a b/lipok_hub.py" dashboard)
 LD=(python -I "$T/a b/lipok.py" hub dashboard)
-USE="USAGE lipok_dashboard.py --html --out FILE [--repo OWNER/NAME] [--task t<n>] | --serve [--idle-min N] [--max-hours N] [--port-file FILE] [--repo OWNER/NAME] [--task t<n>]"
+USE="USAGE lipok_dashboard.py --html --out FILE [--repo OWNER/NAME] [--task t<n>] | --serve [--idle-min N] [--max-hours N] [--port-file FILE] [--port N] [--allow-host NAME]... [--repo OWNER/NAME] [--task t<n>]"
 
 # chk.py <check> <page> [args]: prints "OK" or fails with the reason.
 #   has <page> <text>...     every text is in the page
@@ -316,6 +317,21 @@ t usage-max-both-said 0 "USAGE --max-hours and --max-sec exclude each other" -- 
 t usage-html-max 2 "$USE" -- "${D[@]}" --html --out "$T/out/x.html" --max-hours 5
 t usage-html-max-said 0 "USAGE --max-sec goes with --serve" -- sh -c '"$@" | head -1' _ "${D[@]}" --html --out "$T/out/x.html" --max-sec 5
 t usage-port-empty 2 "$USE" -- "${D[@]}" --serve --port-file=
+# --port N (1 to 65535, once, --serve only) and --allow-host NAME (a host name, --serve only)
+for v in 0 65536 99999 08 -1 x 1.5 " 80"; do
+  t "usage-fixed-port-$v" 2 "$USE" -- "${D[@]}" --serve --max-sec 1 --port "$v"   # (--max-sec: a broken check still ends)
+done
+t usage-fixed-port-said 0 "USAGE --port must be a whole number from 1 to 65535, not '65536'" -- sh -c '"$@" | head -1' _ "${D[@]}" --serve --port=65536
+t usage-fixed-port-empty 2 "$USE" -- "${D[@]}" --serve --port=
+t usage-fixed-port-twice 2 "$USE" -- "${D[@]}" --serve --port 8000 --port 8000
+t usage-fixed-port-html 0 "USAGE --port goes with --serve" -- sh -c '"$@" | head -1' _ "${D[@]}" --html --out "$T/out/x.html" --port 8000
+for v in "http://pc.example" "pc.example:443" "pc.example/x" "pc example" "-pc.example" "pc-.example" "pc..example" "pc.example." "[::1]" "pc_x.example" "$(printf 'a%.0s' $(seq 64)).example" "pc.example?t=1"; do
+  t "usage-allow-host-$v" 2 "$USE" -- "${D[@]}" --serve --max-sec 1 --allow-host "$v"
+done
+t usage-allow-host-said 0 "USAGE --allow-host must be a host name (letters, digits, '-' and '.'; no scheme, path, port or space), not 'pc.example:443'" -- sh -c '"$@" | head -1' _ "${D[@]}" --serve --allow-host pc.example --allow-host=pc.example:443
+t usage-allow-host-empty 2 "$USE" -- "${D[@]}" --serve --allow-host=
+t usage-allow-host-missing 2 "$USE" -- "${D[@]}" --serve --allow-host
+t usage-allow-host-html 0 "USAGE --allow-host goes with --serve" -- sh -c '"$@" | head -1' _ "${D[@]}" --html --out "$T/out/x.html" --allow-host pc.example
 t usage-html-only 2 "$USE" -- "${D[@]}" --html
 t usage-out-only 2 "$USE" -- "${D[@]}" --out "$T/out/x.html"
 t usage-out-empty 2 "$USE" -- "${D[@]}" --html --out=
@@ -3533,6 +3549,50 @@ def refused(port):
     return False
 
 
+def free_port():
+    """A port nothing listens on now (the system's pick, released at once)."""
+    s = socket.socket()
+    try:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+    finally:
+        s.close()
+
+
+def again(pf, *args, home=None):
+    """(exit code, output) of a second --serve on port file `pf`, which must end by itself."""
+    r = subprocess.run([PY, "-I", DASH, "--serve", "--port-file", pf, *args],
+                       env=dict(os.environ, LIPOK_HOME=home or HOME, LIPOK_DASHBOARD_SAMPLE="0"),
+                       stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=WAIT)
+    return r.returncode, r.stdout.decode("utf-8", "replace").replace("\r\n", "\n")
+
+
+def only_loopback(port):
+    """No other address of this machine reaches `port` (its IPv4 addresses, as the resolver
+    names them; in a thread: the resolver has no timeout of its own)."""
+    others = set()
+    def resolve():
+        try:
+            for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+                others.add(info[4][0])
+        except OSError:
+            pass
+    th = threading.Thread(target=resolve, daemon=True)
+    th.start()
+    th.join(5)
+    others = set(others) if not th.is_alive() else set()
+    for a in sorted(x for x in others if not x.startswith("127.")):
+        s = socket.socket()
+        s.settimeout(3)
+        try:
+            s.connect((a, port))
+            raise AssertionError("reached on " + a)
+        except OSError:
+            pass
+        finally:
+            s.close()
+
+
 def files(home):
     """relative path -> sha256 of every file under home (folders by name), sorted."""
     out = []
@@ -3622,27 +3682,7 @@ try:
         assert req(port, "GET", "/?t=" + tok)[0] == 200
         if os.name != "nt":   # the port file holds the token: owner-only
             assert os.stat(last_pf).st_mode & 0o777 == 0o600, oct(os.stat(last_pf).st_mode)
-        others = set()
-        def resolve():   # in a thread: the resolver has no timeout of its own
-            try:
-                for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
-                    others.add(info[4][0])
-            except OSError:
-                pass
-        th = threading.Thread(target=resolve, daemon=True)
-        th.start()
-        th.join(5)
-        others = set(others) if not th.is_alive() else set()
-        for a in sorted(x for x in others if not x.startswith("127.")):   # this machine's other addresses
-            s = socket.socket()
-            s.settimeout(3)
-            try:
-                s.connect((a, port))
-                raise AssertionError("reached on " + a)
-            except OSError:
-                pass
-            finally:
-                s.close()
+        only_loopback(port)   # this machine's other addresses
         out = finish(p)
         assert out.split("\n")[0] == "DASHBOARD SERVE " + url, out
         assert out.count(tok) == 1, "the token is printed once only: " + out
@@ -3973,7 +4013,7 @@ try:
         assert m.parse(["--serve", "--max-sec=5"])["--max-sec"] == 5
         assert m.serve.__defaults__ == (12 * 3600, 15.0), m.serve.__defaults__
         seen = []
-        m.serve = lambda *a: seen.append(a) or 0
+        m.serve = lambda *a, **k: seen.append(a + (k,)) or 0
         os.environ["LIPOK_HOME"] = HOME
         os.environ.pop("LIPOK_DASHBOARD_SAMPLE", None)
         os.environ.pop("LIPOK_DASHBOARD_SAMPLE_S", None)
@@ -3981,6 +4021,11 @@ try:
             assert m.main(["d", "--serve"]) == 0 and m.main(["d", "--serve", "--max-hours", "3", "--idle-min", "2"]) == 0
             assert m.main(["d", "--serve", "--max-sec", "7", "--idle-sec", "4"]) == 0
         assert [(a[4], a[6], a[7]) for a in seen] == [(1800, 43200, 15.0), (120, 10800, 15.0), (4, 7, 15.0)], seen
+        assert [a[8] for a in seen] == [{"port": 0, "hosts": ()}] * 3, seen   # no --port: the system's pick
+        with contextlib.redirect_stdout(io.StringIO()):
+            assert m.main(["d", "--serve", "--port", "8765", "--allow-host", "PC.example", "--allow-host=b.example",
+                           "--allow-host", "pc.example"]) == 0
+        assert seen[-1][8] == {"port": 8765, "hosts": ("pc.example", "b.example")}, seen[-1]
         # the sampler's period from the environment: LIPOK_DASHBOARD_SAMPLE=0 none, the test-only
         # LIPOK_DASHBOARD_SAMPLE_S its period; anything else a usage error (2), nothing started
         del seen[:]
@@ -5206,6 +5251,109 @@ try:
                 i = next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), min(len(a), len(b)))
                 raise AssertionError("%s differs at line %d: %r != %r" % (mode, i, a[i:i + 1], b[i:i + 1]))
         assert "file projects/acme-widgets/tasks/t1/events.jsonl" in want and "rc 0 EVENTS" in want, want
+    elif check == "port":   # --port N: on N; a taken N is refused, never another port
+        n = free_port()
+        p, url, port, tok = start(HOME, "--port", str(n), "--idle-sec", "60")
+        assert port == n and re.fullmatch(r"http://127\.0\.0\.1:%d/\?t=[A-Za-z0-9_-]{40,}" % n, url), (n, url)
+        assert req(port, "GET", "/?t=" + tok)[0] == 200
+        pf = last_pf
+        only_loopback(n)
+        # a second --serve of the same port file: on the same --port it reports the live server;
+        # on another --port it is refused and starts nothing; without --port it reports it
+        rc, out = again(pf, "--port", str(n))
+        assert rc == 0 and out.split("\n") == ["DASHBOARD SERVE " + url, "DASHBOARD LIVE " + str(pathlib.Path(os.path.abspath(pf))), ""], (rc, out)
+        rc, out = again(pf)
+        assert rc == 0 and out.split("\n")[0] == "DASHBOARD SERVE " + url, (rc, out)
+        o = n + 1 if n < 65535 else n - 1
+        rc, out = again(pf, "--port", str(o))
+        assert rc == 4 and out == "REFUSED --port %d: the live server of %s listens on port %d; stop it first, or give --port %d\n" % (
+            o, pathlib.Path(os.path.abspath(pf)), n, n), (rc, out)
+        assert open(pf, encoding="utf-8").read() == url + "\n" and p.poll() is None, "the live server was touched"
+        # the same port from another port file: taken by the live server
+        pf2 = os.path.join(WORK, "port-taken.txt")
+        rc, out = again(pf2, "--port", str(n))
+        assert rc == 4 and out.startswith("REFUSED --port %d on 127.0.0.1 is taken: " % n) and out.count("\n") == 1, (rc, out)
+        assert not os.path.exists(pf2), "a refused server wrote a port file"
+        assert req(port, "GET", "/?t=" + tok)[0] == 200
+        finish(p)
+        # taken by something that is no dashboard: a socket this check opens and closes
+        hold = socket.socket()
+        try:
+            hold.bind(("127.0.0.1", 0))
+            hold.listen(1)
+            h = hold.getsockname()[1]
+            rc, out = again(pf2, "--port", str(h))
+            assert rc == 4 and out.startswith("REFUSED --port %d on 127.0.0.1 is taken: " % h) and out.count("\n") == 1, (rc, out)
+            assert not os.path.exists(pf2)
+        finally:
+            hold.close()
+        # freed: it starts there; stopped after requests (their connections closed by the server),
+        # a restart on the same port starts at once
+        p, url, port, tok = start(HOME, "--port", str(h), "--idle-sec", "1")
+        assert port == h
+        for _ in range(3):
+            assert req(port, "GET", "/?t=" + tok)[0] == 200
+        p.wait(WAIT)
+        assert finish(p, kill=False).strip().endswith("DASHBOARD STOPPED idle")
+        p, url2, port2, tok2 = start(HOME, "--port", str(h), "--idle-sec", "60")
+        assert port2 == h and tok2 != tok and req(port2, "GET", "/?t=" + tok2)[0] == 200
+        finish(p)
+        # the socket itself: 127.0.0.1 and the port asked for
+        m = load()
+        n = free_port()
+        srv = m.Server(m.Handler, "x", HOME, None, None, None, port=n)
+        try:
+            assert srv.socket.getsockname()[:2] == ("127.0.0.1", n), srv.socket.getsockname()
+        finally:
+            srv.server_close()
+
+    elif check == "allowhost":   # --allow-host NAME: NAME and NAME:<port> pass the Host check; the token still needed
+        p, url, port, tok = start(HOME, "--allow-host", "PC.tailnet-1.ts.net", "--allow-host", "phone.example",
+                                  "--port", str(free_port()), "--idle-sec", "60")
+        assert re.fullmatch(r"http://127\.0\.0\.1:%d/\?t=[A-Za-z0-9_-]{40,}" % port, url), url
+        q = "/?t=" + tok
+        other = port + 1 if port < 65535 else port - 1
+        for host in ("pc.tailnet-1.ts.net", "pc.tailnet-1.ts.net:%d" % port, "phone.example", "phone.example:%d" % port,
+                     "127.0.0.1:%d" % port, "localhost:%d" % port):
+            assert req(port, "GET", q, host=host)[0] == 200, host
+            st_, h, b = req(port, "HEAD", "/events" + q[1:], host=host)
+            assert st_ == 200 and h["content-type"] == "text/event-stream", (host, st_)
+            for bad in ("/", "/?t=", "/?t=wrong", "/?t=" + tok[:-1], "/events", "/?t=%s&t=%s" % (tok, tok)):
+                assert req(port, "GET", bad, host=host)[0] == 403, (host, bad)
+            assert req(port, "POST", q, host=host)[0] == 405, host
+        for host in ("other.ts.net", "evil.example:%d" % port, "pc.tailnet-1.ts.net:%d" % other, "pc.tailnet-1.ts.net:443",
+                     "PC.tailnet-1.ts.net", "x.pc.tailnet-1.ts.net", "pc.tailnet-1.ts.net.", "tailnet-1.ts.net",
+                     "phone.example.evil", "https://phone.example", "phone.example:", "127.0.0.1", "localhost", ""):
+            assert req(port, "GET", q, host=host)[0] == 400, host
+        assert req(port, "GET", q, host=False)[0] == 400, "no Host"
+        assert req(port, "GET", q, host="phone.example", extra=[("Host", "phone.example")])[0] == 400, "two Host headers"
+        only_loopback(port)
+        # a second --serve of the same port file reports the live server only when it accepts every name asked for
+        pf = last_pf
+        for args in ((), ("--allow-host", "phone.example"), ("--allow-host", "PHONE.example", "--allow-host", "pc.tailnet-1.ts.net")):
+            rc, out = again(pf, *args)
+            assert rc == 0 and out.split("\n")[0] == "DASHBOARD SERVE " + url, (args, rc, out)
+        rc, out = again(pf, "--allow-host", "phone.example", "--allow-host", "else.example")
+        assert rc == 4 and out == "REFUSED --allow-host else.example: the live server of %s does not accept it; stop it first\n" % (
+            pathlib.Path(os.path.abspath(pf)),), (rc, out)
+        assert p.poll() is None and open(pf, encoding="utf-8").read() == url + "\n"
+        out = finish(p)
+        assert out.count(tok) == 1, "nothing logs a request: " + out
+        # without --allow-host a name is refused, as before
+        p, url, port, tok = start(HOME)
+        assert req(port, "GET", "/?t=" + tok, host="phone.example")[0] == 400
+        assert req(port, "GET", "/?t=" + tok, host="phone.example:%d" % port)[0] == 400
+        finish(p)
+        # the socket and the accepted set, in process
+        m = load()
+        srv = m.Server(m.Handler, "x", HOME, None, None, None, hosts=("a.example", "b"))
+        try:
+            n = srv.server_address[1]
+            assert srv.socket.getsockname()[0] == "127.0.0.1", srv.socket.getsockname()
+            assert srv.accepted == {"127.0.0.1:%d" % n, "localhost:%d" % n, "a.example", "a.example:%d" % n, "b", "b:%d" % n}, srv.accepted
+        finally:
+            srv.server_close()
+
     else:
         raise SystemExit("unknown check " + check)
 finally:
@@ -5231,6 +5379,8 @@ t serve-closed 0 "OK" -- "${SV[@]}" closed "$SD" "$SH/closed/home" "$SH/work"
 t serve-closure 0 "OK" -- "${SV[@]}" closure "$SD" "$SH/home" "$SH/work"
 t serve-until 0 "OK" -- "${SV[@]}" until "$SD" "$SH/home" "$SH/work"
 t serve-one 0 "OK" -- "${SV[@]}" one "$SD" "$SH/home" "$SH/work"
+t serve-port 0 "OK" -- "${SV[@]}" port "$SD" "$SH/home" "$SH/work"
+t serve-allowhost 0 "OK" -- "${SV[@]}" allowhost "$SD" "$SH/home" "$SH/work"
 t serve-sampler 0 "OK" -- "${SV[@]}" sampler "$SD" "$SH/home" "$SH/work"
 t serve-nospawn 0 "OK" -- "${SV[@]}" nospawn "$SD" "$SH/home" "$SH/work"
 mkdir -p "$SH/sample" "$SH/samplewake"; cp -R "$FX" "$SH/sample/home"; cp -R "$FX" "$SH/samplewake/home"
