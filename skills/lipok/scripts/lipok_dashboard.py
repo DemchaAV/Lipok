@@ -5,8 +5,9 @@
 ...) with the same arguments.
 
 It reads <LIPOK_HOME> (the environment variable, else ~/.lipok) and writes one static HTML page
-(--html), or serves it (--serve, below); it starts no process and never changes or creates a
-file under <LIPOK_HOME>. (A process that a lock or watcher record names is judged by its
+(--html), or serves it (--serve, below); it starts no process and changes or creates no file
+under <LIPOK_HOME> but, with --serve, its default port file and, while a tab is open, the machine
+samples lipok_hub.sample_once writes (below). (A process that a lock or watcher record names is judged by its
 identity only on Windows and on Linux with /proc, where that starts nothing; elsewhere those
 records count as not judged.)
   projects  projects/<owner>-<repo>/, each with its tasks
@@ -197,8 +198,9 @@ records count as not judged.)
             notification's number), only as the record carries them, else Not available.
             The Resources view's record, machine["resources"] (resources_model): the series of
             CPU percent and memory in use per period (PERIODS: 1h, 3h, 24h, 7d; series_model,
-            period_model), read with lipok_hub.read_series at most CHART_POINTS points each -
-            never re-implemented here - clipped at the page's clock, its gaps kept as read_series
+            period_model), at most CHART_POINTS points each as lipok_hub.read_series gives them
+            (thinned and with its gaps by read_series' own rules, from the samples read_series
+            read: SeriesRows, below), clipped at the page's clock, its gaps kept as read_series
             marks them; a period is offered only when its window holds two points or more and
             starts within COVER of the period (the history covers it), with average, current and
             peak; the newest sample's categories block (categories_model: per category its
@@ -275,13 +277,23 @@ task (in every project, or in --repo's).
 
 --serve: an HTTP server on 127.0.0.1 only, on a port the system picks, read-only, until the first
 of: Ctrl-C; --idle-min N minutes (default 30) with no request open and none ended in that time,
-the event stream not counted (an open tab that only holds its stream, with nothing changing, is
-idle); --max-hours N hours since it started (default 12), whatever it serves; and every task the
+an open event stream counting as an open request (an open tab is never idle, even with nothing
+changing; it is idle from its stream's end); --max-hours N hours since it started (default 12), whatever it serves; and every task the
 page shows closed (task.json status "closed", looked at about every CLOSED_SEC, each task.json
 read again only when it changes) once one of them was seen open - a page of tasks that were all
 closed when it started stops only by the other rules, and an empty one shows no task to close.
 It prints `DASHBOARD SERVE http://127.0.0.1:<port>/?t=<token>` once it listens, and writes the
-same line's URL to --port-file FILE when given (atomically, as --out). The token is random
+same line's URL to its port file (atomically, as --out): --port-file FILE when given, else
+<LIPOK_HOME>/dashboard/serve[-<owner>+<name>][@t<n>].url (default_port_file: one per --repo and
+--task - on a file system that folds case, --repo A/B and a/b share one -; its folder made
+owner-only, 0700 on POSIX, and removed on stop when empty). One server per port file: a --serve whose port
+file names a server that answers (live_url: a HEAD of its event stream with its token, within
+PROBE_SEC; no page is built, and no tab counts) starts nothing and prints that server's
+`DASHBOARD SERVE <URL>` and `DASHBOARD LIVE <port file>`, exit 0; a port file naming nothing that
+answers (a server killed hard, another program on the port) or holding no URL line is stale and
+written over. Two started at the same moment can both start (the last port file written wins; the
+other is still removed only by its own server); the hub's sampler lock keeps their samples to one
+per period anyway. The token is random
 (secrets.token_urlsafe) and is the session's secret: every request needs it as t=<token> (else
 403), and nothing logs a request. The Host header must be 127.0.0.1:<port> or localhost:<port>
 (else 400: a DNS-rebinding guard); only GET and HEAD are answered (else 405). `/` is the page,
@@ -295,10 +307,29 @@ poll for the tasks with recent changes or an open session, once a minute for the
 stream sends `changed` when they differ, and a keep-alive comment every KEEPALIVE_SEC. The page is
 rebuilt from a cache (Cache) that reads a file again only when it changed, and of a task log only
 the bytes appended since the last read; it walks and replays only the records appended since
-(LogAgg, and lipok_state's _State, the replay's own step, kept per log and task). The page updates on file changes, and once when an alert of the "Needs
+(LogAgg, and lipok_state's _State, the replay's own step, kept per log and task), and the
+charts' samples (SeriesRows: a day file of hub/samples read again only when it changed, from
+where it was when only the newest grew). The page updates on file changes, and once when an alert of the "Needs
 you" panel comes due or folds with no file changing (a session turning lost, a lane turning
 stalled, a task with entries turning quiet for longer than NEEDS_STALE_H: the
-page's build gives that time, "wake"); other ages on it ("seen ... ago") move on the next update. Responses carry
+page's build gives that time, "wake"); other ages on it ("seen ... ago") move on the next update.
+A change of the newest two day files of hub/samples alone wakes the page at most once per sample
+period (Server.look; a change of anything else at once).
+
+While a tab is open the server samples the machine (Sampler, DR-001): one background thread calls
+lipok_hub.sample_once(<LIPOK_HOME>, min_interval_s=14) at once and every SAMPLE_EVERY_S (15)
+seconds - in this process, no child process -, so the Resources view has its history; the hub's
+machine-wide sampler lock and the 14 s floor keep it to one sample per period whoever else samples
+(the Unified Watcher's every 5 minutes, `hub sample`, a second server), and an outcome ("written",
+"rate", "locked", "error") is counted, never raised. A tab is open while its event stream is, and
+for TAB_PERIODS (3) periods after a page request or a stream's end (a reload, a dropped stream);
+when none is, the thread ends (it looks before each call and at least once a second between
+them), and the next tab starts it again; the server's stop joins it. A HEAD request is no tab.
+LIPOK_DASHBOARD_SAMPLE=0 turns it off (tests, constrained machines; 1, empty or unset: on);
+LIPOK_DASHBOARD_SAMPLE_S=<seconds> (test-only) replaces the period, the floor staying 14/15 of
+it; any other value of either is a usage error (2). Without lipok_hub.py there is no sample.
+Closing the dashboard, or killing it, stops only its own sampling: agents and the watcher go on.
+Responses carry
 Cache-Control: no-store and Referrer-Policy: no-referrer. The port file is created owner-only
 (0600 on POSIX) and removed on stop. Agents never talk to the server, and tasks run the same with
 it running, stopped or killed. --idle-sec N (for tests) is the idle limit in seconds instead of
@@ -306,20 +337,23 @@ it running, stopped or killed. --idle-sec N (for tests) is the idle limit in sec
 looks at the names in <LIPOK_HOME>/watchers/ (a watcher started or gone updates the page; a
 record's own periodic rewrite does not).
 
-Exit codes (Lipok's): 0 done, 1 the page could not be written (--serve: cannot listen, or the port
-file cannot be written), 2 usage, 4 refused (--out or --port-file is a folder, or inside
+Exit codes (Lipok's): 0 done (--serve: also when a live server was found), 1 the page could not be
+written (--serve: cannot listen, or the port file cannot be written), 2 usage (also a bad
+LIPOK_DASHBOARD_SAMPLE or LIPOK_DASHBOARD_SAMPLE_S with --serve), 4 refused (--out or --port-file is a folder, or inside
 <LIPOK_HOME>). The page is written to a temporary file beside FILE and moved over it, so FILE is
 never left half written. Last line: `DASHBOARD <FILE> tasks=<n> sessions=<m>` (the tasks and the
 session files on the page); --serve's `DASHBOARD STOPPED interrupt` (Ctrl-C),
-`DASHBOARD STOPPED idle`, `DASHBOARD STOPPED lifetime` (--max-hours) or `DASHBOARD STOPPED
-closed` (every task it shows closed).
+`DASHBOARD STOPPED idle`, `DASHBOARD STOPPED lifetime` (--max-hours), `DASHBOARD STOPPED
+closed` (every task it shows closed) or `DASHBOARD LIVE <port file>` (a live server found).
 """
 import base64
+import bisect
 import contextlib
 import copy
 import hashlib
 import hmac
 import html
+import http.client
 import http.server
 import importlib.util
 import json
@@ -2119,8 +2153,8 @@ def last_of(ts, vals):
 
 
 def period_model(hub, home, now, key, span, start=None):
-    """One period of the CPU and memory charts, from lipok_hub.read_series (never re-implemented
-    here): CPU percent thinned by its maximum (a peak stays visible), memory in use as
+    """One period of the CPU and memory charts, from `hub`.read_series (series_model's SeriesView:
+    read_series' result from the samples it keeps): CPU percent thinned by its maximum (a peak stays visible), memory in use as
     physical_total - physical_available thinned by the minimum available. Points stamped after
     `now` are dropped (the chart ends at now); a sample stamped more than FUTURE_S ahead makes
     the period unavailable, since read_series spreads its buckets up to the newest sample and
@@ -2193,7 +2227,189 @@ def period_model(hub, home, now, key, span, start=None):
     return out
 
 
-def series_model(home, now, hub, notes, memo=None):
+SERIES_FIELDS = ("cpu.percent", "memory.physical_total", "memory.physical_available")   # what the charts read
+RAW_POINTS = 10 ** 9    # read_series' points for a read that is not thinned (every sample a point)
+ROWS_MARGIN_S = 300     # SeriesRows keeps this much before its window: a build whose clock is a little behind another's reads nothing
+
+
+def utc_day(t):
+    """The UTC date of epoch seconds `t` as YYYY-MM-DD, the day file a sample stamped then is in;
+    None out of range."""
+    try:
+        return datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%d")
+    except (OverflowError, OSError, ValueError):
+        return None
+
+
+class SeriesRows:
+    """The samples the charts read (SERIES_FIELDS), kept between builds per day file of
+    hub/samples: every sample from `since` on, read through lipok_hub.read_series unthinned
+    (RAW_POINTS), with each day file's (size, mtime, inode) when it was read. refresh() reads only
+    what changed: nothing while no day file from the window's first day on changed; when only the
+    newest files grew (today's, as a sampler appends; yesterday's too, for a sample stamped before
+    midnight and written after it) or a new one came, from where it was - read_series from the
+    newest sample kept less lipok_hub.SERIES_SLACK_S, the samples from there replaced by what it
+    gives; anything else (a file shrunk, replaced, gone from the window, an older one grown, the
+    window starting before what is kept, a day file that could not be read) the whole window
+    again. It keeps ROWS_MARGIN_S before the window, so builds running at once with clocks a
+    moment apart do not read the whole window in turn; a tail read starts from the newest sample
+    kept or the clock, the earlier (a sample stamped ahead, then the clock set back, loses
+    nothing). series() is read_series' result
+    for a window inside it, thinned and with its gaps by read_series' own rules (the same values
+    as lipok_hub.read_series on the same files: tests/dashboard.sh checks it; its `skipped` is
+    0, the damaged lines are not kept, and its notes are the last whole read's and the tail
+    reads' since), so a week of samples
+    is read once, then each sample once. The served page keeps one (Cache.rows); a static page
+    reads its window once per build. `full_reads`, `tail_reads` and `read_s` count (for tests and
+    measurements)."""
+
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.home = None
+        self.keys = {}       # day file name -> stat_key when it was read
+        self.t = []          # the samples' times, ascending
+        self.v = []          # their SERIES_FIELDS values (a tuple each)
+        self.since = None    # every sample from this time on is kept
+        self.notes = []      # the last whole read's notes, then the last tail read's
+        self.tail_notes = []
+        self.full_reads = self.tail_reads = 0
+        self.read_s = 0.0
+
+    @staticmethod
+    def day_keys(home, first):
+        """{day file name: stat_key} of hub/samples' day files dated `first` or later."""
+        folder = pathlib.Path(home) / "hub" / "samples"
+        try:
+            names = [n for n in os.listdir(folder) if SAMPLES_NAME.fullmatch(n) and n[:10] >= first]
+        except OSError:
+            return {}
+        return {n: stat_key(folder / n) for n in names}
+
+    def read(self, hub, home, since, now):
+        t0 = time.perf_counter()
+        r = hub.read_series(home, since, list(SERIES_FIELDS), RAW_POINTS, "last", now)
+        self.read_s += time.perf_counter() - t0
+        return r["t"], list(zip(*(r["values"][f] for f in SERIES_FIELDS))), r["notes"]
+
+    def refresh(self, hub, home, since, now):
+        """Keep every sample from `since` (less ROWS_MARGIN_S) on, reading only what changed
+        (above)."""
+        slack = getattr(hub, "SERIES_SLACK_S", 120)
+        low = since - ROWS_MARGIN_S
+        first = utc_day(low - slack)
+        if first is None:
+            raise ValueError(f"since out of range: {since!r}")
+        keys = self.day_keys(home, first)
+        whole = self.home != str(home) or self.since is None or since < self.since
+        changed, bad = [], []
+        if not whole:
+            for n, k in keys.items():
+                old = self.keys.get(n)
+                if old == k:
+                    continue
+                if old is not None and (k is None or k[0] < old[0] or k[2] != old[2]):
+                    whole = True   # shrunk, replaced or unreadable: what was read no longer holds
+                    break
+                changed.append(n)
+            if any(n[:10] >= first and n not in keys for n in self.keys):
+                whole = True       # a file of the window gone
+        if not whole and changed:
+            frm = (min(self.t[-1], now) if self.t else low) - slack
+            day = utc_day(frm - slack)
+            if not self.t or day is None or min(changed) < day:
+                whole = True       # an older file changed: its samples lie before what a tail read reads
+            else:
+                t, v, notes = self.read(hub, home, max(frm, low), now)
+                cut = bisect.bisect_left(self.t, max(frm, low))
+                self.t, self.v = self.t[:cut] + t, self.v[:cut] + v
+                self.tail_notes = list(dict.fromkeys(self.tail_notes + notes))[-20:]
+                self.tail_reads += 1
+                bad = notes
+        if whole:
+            self.t, self.v, self.notes = self.read(hub, home, low, now)
+            self.tail_notes = []
+            bad = self.notes
+            self.home, self.since = str(home), low
+            self.full_reads += 1
+        self.keys = keys
+        if whole or changed:   # a file that could not be read is read again next time
+            for n in bad:
+                m = re.match(r"hub/samples/(\S+) cannot be read", n)
+                if m:
+                    self.keys.pop(m.group(1), None)
+        if low > self.since:   # what left the window and its margin: dropped
+            cut = bisect.bisect_left(self.t, low)
+            self.t, self.v, self.since = self.t[cut:], self.v[cut:], low
+
+    def series(self, hub, since, fields, points, agg, now):
+        """lipok_hub.read_series(home, since, fields, points, agg, now) from the samples kept:
+        its window, thinning and gaps by its own rules and constants."""
+        gap_min = getattr(hub, "SERIES_GAP_MIN_S", 60)
+        gap_lone = getattr(hub, "SERIES_GAP_S", 900)
+        idx = [SERIES_FIELDS.index(f) for f in fields]
+        cut = bisect.bisect_left(self.t, since)
+        ts = self.t[cut:]
+        rows = [[v[j] for j in idx] for v in self.v[cut:]]
+        edges = [since] + ts + ([now] if now > (ts[-1] if ts else since) else [])
+        steps = [b - a for a, b in zip(ts, ts[1:])]
+        gaps = []
+        for i, (a, b) in enumerate(zip(edges, edges[1:])):
+            k = i - 1
+            near = [steps[j] for j in (k - 1, k + 1) if 0 <= j < len(steps)]
+            if not (0 <= k < len(steps)):
+                near = steps[:1] if i == 0 else steps[-1:]
+            limit = max(gap_min, 3 * max(near)) if near else gap_lone
+            if b - a > limit:
+                gaps.append([a, b])
+        if len(ts) <= points:
+            buckets = [[(t, r)] for t, r in zip(ts, rows)]
+        else:
+            width = (ts[-1] - ts[0]) / points
+            buckets = [[] for _ in range(points)]
+            for t, r in zip(ts, rows):
+                buckets[min(points - 1, int((t - ts[0]) / width)) if width > 0 else 0].append((t, r))
+            buckets = [b for b in buckets if b]
+        out_t, values = [], {f: [] for f in fields}
+        for b in buckets:
+            out_t.append(b[-1][0])
+            for x, f in enumerate(fields):
+                vs = [r[x] for _, r in b if r[x] is not None]
+                values[f].append(None if not vs else max(vs) if agg == "max" else
+                                 min(vs) if agg == "min" else vs[-1])
+        return {"since": since, "until": now, "t": out_t, "values": values, "gaps": gaps,
+                "agg": agg, "samples": len(ts), "skipped": 0,
+                "notes": list(dict.fromkeys(self.notes + self.tail_notes))}
+
+
+class SeriesView:
+    """lipok_hub as period_model sees it, its read_series answered from a SeriesRows for one
+    build: the first call refreshes the rows for the window `since`..`now` (the longest period),
+    and a read inside the rows' window, of SERIES_FIELDS, comes from them; any other read goes to
+    lipok_hub.read_series itself. Every other name is lipok_hub's."""
+
+    def __init__(self, hub, rows, home, since, now):
+        self._hub, self._rows, self._home, self._since, self._now = hub, rows, str(home), since, now
+        self._ready = False
+
+    def __getattr__(self, name):
+        return getattr(self._hub, name)
+
+    def read_series(self, home, since, fields, points, agg="max", now=None):
+        rows = self._rows
+        with rows.lock:
+            if not self._ready:
+                rows.refresh(self._hub, self._home, self._since, self._now)
+                self._ready = True
+            if (str(home) == rows.home and isinstance(since, (int, float)) and not isinstance(since, bool)
+                    and rows.since is not None and since >= rows.since and isinstance(now, (int, float))
+                    and isinstance(fields, list) and fields and all(f in SERIES_FIELDS for f in fields)
+                    and isinstance(points, int) and not isinstance(points, bool) and points >= 1
+                    and agg in ("max", "min", "last")):
+                return rows.series(self._hub, float(since), list(dict.fromkeys(fields)), points, agg, now)
+        return self._hub.read_series(home, since, fields, points, agg, now)
+
+
+def series_model(home, now, hub, notes, memo=None, rows=None):
     """The charts' periods (PERIODS, period_model each), the longest read first: its first sample
     is where the history begins for the shorter ones (period_model's start); with fewer than two
     samples in it, read in this build, the shorter ones are not read. {"periods": [...],
@@ -2201,14 +2417,19 @@ def series_model(home, now, hub, notes, memo=None):
     read}. `memo` (the served page's Cache.series; None for a static page) keeps each period's
     last result and gives it again for as long as one of its buckets lasts (its span /
     CHART_POINTS: 30 s for 1h, 84 min for 7d): read_series reads every line of the window, so a
-    week of samples is read once per bucket, not on every update; a chart then ends at most a
-    bucket before the clock (the page judges "current" against the clock itself)."""
+    week of samples is thinned once per bucket, not on every update; a chart then ends at most a
+    bucket before the clock (the page judges "current" against the clock itself). The samples
+    themselves come from `rows` (SeriesRows, through a SeriesView: the served page's Cache.rows;
+    a new one for a static page), so every period of a build reads its window's files once
+    between them, and the served page reads a day file again only when it changed, from where it
+    was."""
     read = getattr(hub, "read_series", None)
     if hub is None or not callable(read):
         return {"periods": [], "default": None,
                 "why": "lipok_hub.py cannot be loaded" if hub is None else "lipok_hub.py has no read_series"}
     if not (home / "hub" / "samples").is_dir():
         return {"periods": [], "default": None, "why": "no hub sample yet"}
+    hub = SeriesView(hub, rows if rows is not None else SeriesRows(), home, now - PERIODS[-1][1], now)
     out, start = {}, None
     for key, span in reversed(PERIODS):
         hit = memo.get((str(home), key)) if memo is not None else None
@@ -2420,13 +2641,13 @@ def drives_model(home, notes):
     return {"rows": rows} if rows else {"na": "no drive found"}
 
 
-def resources_model(home, now, hub, machine, notes, memo=None):
-    """The Resources view's record: series (series_model, with `memo`), categories
+def resources_model(home, now, hub, machine, notes, memo=None, rows=None):
+    """The Resources view's record: series (series_model, with `memo` and `rows`), categories
     (categories_model of the newest sample), builds (builds_model), drives (drives_model), each
     degrading on its own."""
     out = {}
     s = None if machine.get("empty", True) else machine.get("sample")
-    for k, f in (("series", lambda: series_model(home, now, hub, notes, memo)),
+    for k, f in (("series", lambda: series_model(home, now, hub, notes, memo, rows)),
                  ("categories", lambda: categories_model(s)),
                  ("builds", lambda: builds_model(home, now, notes, hub)),
                  ("drives", lambda: drives_model(home, notes))):
@@ -2555,7 +2776,8 @@ def build(home, now, repo=None, task=None, hub=None, cache=None):
     except Exception as e:   # a record of a shape no check foresaw: this panel only
         notes.append(f"the watcher records cannot be shown: {type(e).__name__}: {e}")
         machine["watchers"] = {"rows": None, "why": f"cannot be read ({type(e).__name__})"}
-    machine["resources"] = resources_model(home, now, hub, machine, notes, getattr(cache, "series", None))
+    machine["resources"] = resources_model(home, now, hub, machine, notes, getattr(cache, "series", None),
+                                         getattr(cache, "rows", None))
     # the newest machine sample turning stale (Resources: "awaiting telemetry") with no file changing
     at = parse_ts(None, machine["sample"].get("t")) if not machine["empty"] and isinstance(machine.get("sample"), dict) else None
     if at is not None:
@@ -4792,6 +5014,13 @@ CLOSED_SEC = 2.0        # how often the main thread looks whether every task on 
 REQUEST_TIMEOUT = 30    # seconds a connection may take to send its request, or to take a write
 HOT_SEC = 3600          # a task with a file changed this recently is looked at on every poll
 COLD_EVERY = 60         # every other task on every COLD_EVERY-th poll (about once a minute)
+SAMPLE_EVERY_S = 15.0   # the machine sample (lipok_hub.sample_once) while a tab is open, this often
+SAMPLE_FLOOR = 14 / 15  # sample_once's min_interval_s, as a share of the period (14 s of 15)
+SAMPLE_ENV = "LIPOK_DASHBOARD_SAMPLE"        # "0": no machine samples
+SAMPLE_EVERY_ENV = "LIPOK_DASHBOARD_SAMPLE_S"   # test-only: the period in seconds
+TAB_PERIODS = 3         # a tab is open while its event stream is, or for this many periods after its last page request
+SAMPLE_OUTCOMES = ("written", "rate", "locked", "error")   # sample_once's results, counted
+PROBE_SEC = 3.0         # how long a second --serve waits for the live server's answer
 
 # --- the server's cache: files read again only when they change -------------------------------
 
@@ -4847,6 +5076,7 @@ class Cache:
         self.records_walked = 0     # records LogAgg walked for the pages (for tests)
         self.records_replayed = 0   # records replayed into a plan (for tests)
         self.series = {}     # (home, period) -> (now, period_model's result): series_model's memo
+        self.rows = SeriesRows()   # the samples the charts read, per day file: series_model's
 
     def __getattr__(self, name):
         return getattr(self.st, name)
@@ -5023,6 +5253,7 @@ class Watcher:
         self.open_tasks = set()
         self.tick = 0
         self.stats = 0
+        self.samples_only = False
 
     def entries(self, folder, out):
         """Add the entries of `folder` to `out`; the names of its sub-folders."""
@@ -5067,7 +5298,8 @@ class Watcher:
                 for r in records if r.get("ended") is None and isinstance(r.get("task"), str)}
 
     def poll(self, now=None):
-        """True when a watched entry changed since the last poll (the first poll only looks)."""
+        """True when a watched entry changed since the last poll (the first poll only looks);
+        `samples_only` then says whether the machine samples' day files were all that changed."""
         now = time.time() if now is None else now
         self.tick += 1
         old = self.parts or {}
@@ -5091,6 +5323,7 @@ class Watcher:
             days = sorted(n for n in os.listdir(self.home / "hub" / "samples") if SAMPLES_NAME.fullmatch(n))
         except OSError:
             days = []
+        samples = []
         for n in days[-2:]:
             p = os.path.join(self.home / "hub" / "samples", n)
             self.stats += 1
@@ -5098,7 +5331,7 @@ class Watcher:
                 s = os.stat(p)
             except OSError:
                 continue
-            top.append((p, s.st_size, s.st_mtime_ns))
+            samples.append((p, s.st_size, s.st_mtime_ns))
         want = self.repo.replace("/", "-") if self.repo is not None else None
         for folder in self.entries(self.home / "projects", top):
             if want is not None and folder != want:
@@ -5119,23 +5352,131 @@ class Watcher:
                        or now - self.newest.get(k, 0) < HOT_SEC)
                 parts[k] = self.task_entries(tdir / tid) if hot else old[k]
         parts[""] = tuple(sorted(top))
+        parts["samples"] = tuple(samples)
         if old.get("") != parts[""]:
             self.open_tasks = self.find_open()
         changed = self.parts is not None and parts != self.parts
+        self.samples_only = changed and {k for k in set(parts) | set(old) if parts.get(k) != old.get(k)} == {"samples"}
         self.parts = parts
         return changed
+
+
+def sample_period(env=None):
+    """The served page's machine sample period in seconds (SAMPLE_EVERY_S, or the test-only
+    LIPOK_DASHBOARD_SAMPLE_S), or None when LIPOK_DASHBOARD_SAMPLE=0 turns sampling off. A value
+    of either that is not one of those is a Usage error."""
+    env = os.environ if env is None else env
+    raw = env.get(SAMPLE_ENV)
+    if raw not in (None, "", "0", "1"):
+        raise Usage(f"{SAMPLE_ENV} must be 0 (off) or 1 (on), not {raw!r}")
+    if raw == "0":
+        return None
+    raw = env.get(SAMPLE_EVERY_ENV)
+    if raw is None:
+        return SAMPLE_EVERY_S
+    try:
+        v = float(raw)
+    except ValueError:
+        v = None
+    if v is None or not 0.1 <= v < 86400:
+        raise Usage(f"{SAMPLE_EVERY_ENV} must be a number of seconds from 0.1 (below a day), not {raw!r}")
+    return v
+
+
+class Sampler:
+    """The served page's machine sample: one thread at a time that calls
+    lipok_hub.sample_once(home, min_interval_s=every x SAMPLE_FLOOR) - 14 s of the default 15 -
+    at once, then a period after the start of each call, while a tab is open (srv.tab_open), and
+    ends when none is: looked at before each call and at least every second between them. want(),
+    on every sign of a tab, starts it again when it has ended. sample_once starts no process and
+    never waits (another sampler at it: "locked"; a sample written within the floor, by the
+    watcher or `hub sample` too: "rate"); every outcome is counted in `stats` (SAMPLE_OUTCOMES,
+    "error" for a failure of any kind, with its text in last_error), never raised. A written
+    sample changes the newest day file, which the watch thread sees (Server.look: at most one
+    page wake per period). stop() joins the thread."""
+
+    def __init__(self, srv, hub, home, every):
+        self.srv, self.hub, self.home, self.every = srv, hub, home, every
+        self.lock = threading.Lock()
+        self.thread = None
+        self.stats = {**{k: 0 for k in SAMPLE_OUTCOMES}, "threads": 0, "last": None, "last_error": None}
+        take = getattr(hub, "sample_once", None)
+        self.take_fn = take if every is not None and callable(take) else None
+
+    def want(self):
+        """A tab's sign: start the thread when it is not running (and sampling is on)."""
+        if self.take_fn is None:
+            return
+        with self.lock:
+            if self.thread is None and not self.srv.stopping.is_set():
+                self.thread = threading.Thread(target=self.run, name="lipok-dashboard-sampler", daemon=True)
+                self.stats["threads"] += 1
+                self.thread.start()
+
+    def running(self):
+        with self.lock:
+            return self.thread is not None
+
+    def run(self):
+        due = time.monotonic()
+        while True:
+            with self.lock:   # under want()'s lock: a tab seen after this look starts a new thread
+                if self.srv.stopping.is_set() or not self.srv.tab_open():
+                    self.thread = None
+                    return
+            now = time.monotonic()
+            if now >= due:
+                due = now + self.every
+                self.take()
+            else:
+                self.srv.stopping.wait(min(due - now, 1.0))
+
+    def take(self):
+        """One sample_once; its outcome counted."""
+        error = None
+        try:
+            got = self.take_fn(self.home, min_interval_s=self.every * SAMPLE_FLOOR)
+            status = "written" if isinstance(got, dict) and got.get("written") is True else \
+                got.get("skip") if isinstance(got, dict) else None
+            if status == "error":
+                error = str(got.get("error"))
+            elif status not in SAMPLE_OUTCOMES:
+                status, error = "error", f"unexpected result {got!r}"
+        except Exception as e:   # the hub failing: counted, the server goes on
+            status, error = "error", f"{type(e).__name__}: {e}"
+        with self.lock:
+            self.stats[status] += 1
+            self.stats["last"] = status
+            if error is not None:
+                self.stats["last_error"] = error[:300]
+        return status
+
+    def stop(self, timeout=30):
+        """Wait for the thread to end (the server's `stopping` set first); True when it did."""
+        with self.lock:
+            th = self.thread
+        if th is not None:
+            th.join(timeout)
+            return not th.is_alive()
+        return True
 
 
 class Server(http.server.ThreadingHTTPServer):
     """127.0.0.1 only, one thread per connection (daemon threads: an open event stream never
     keeps the process alive). enter() and leave() bracket every GET or HEAD request past the Host
-    and token checks but the event stream (a page, or a 404); idle_for() is how long none has been
-    open (0 while one is): a tab that only holds its stream is idle. One watcher thread polls while
-    an event stream is open and raises `gen` on a change; every stream waits on `cond` for it."""
+    and token checks (a page, an event stream, or a 404); idle_for() is how long none has been
+    open (0 while one is): an open event stream holds it at 0, so a tab is never idle. A tab is
+    open (tab_open) while an event stream is, and for TAB_PERIODS sample periods after a page
+    request or a stream's end (a reload, a phone that drops the stream for a moment); each such
+    request starts the Sampler when it is not running. One watcher thread polls while an event
+    stream is open and raises `gen` on a change; every stream waits on `cond` for it. A change of
+    the machine samples alone raises it at most once per sample period (`every`, else
+    SAMPLE_EVERY_S): a sampler at 15 s, the watcher's 5 minutes or a `hub sample` never wake the
+    page more often; a change of anything else at once (taking a waiting samples change with it)."""
     daemon_threads = True
     allow_reuse_address = False   # port 0 is a fresh port; SO_REUSEADDR on Windows lets others share it
 
-    def __init__(self, handler, token, home, repo, task, hub, cache=None):
+    def __init__(self, handler, token, home, repo, task, hub, cache=None, every=None):
         self.token = token.encode("ascii")
         self.home, self.repo, self.task, self.hub, self.cache = home, repo, task, hub, cache
         self.watcher = Watcher(home, repo, task, cache)
@@ -5143,11 +5484,17 @@ class Server(http.server.ThreadingHTTPServer):
         self.cond = threading.Condition()
         self.gen = 0
         self.wake = None       # the earliest "wake" of a page served since the last change
-        self.streams = 0
+        self.period = every if every is not None else SAMPLE_EVERY_S
+        self.grace = TAB_PERIODS * self.period
+        self.samples_due = False    # a samples change not sent yet (the period since the last wake not over)
+        self.woke = -math.inf       # monotonic time of the last raise of `gen`, or page built
         self.stopping = threading.Event()
         self.lock = threading.Lock()
-        self.active = 0
+        self.active = 0        # requests open: pages and event streams
+        self.streams = 0       # event streams open
         self.last = time.monotonic()
+        self.tab_at = -math.inf     # monotonic time of the last page request or stream's end
+        self.sampler = Sampler(self, hub, home, every)
         super().__init__(("127.0.0.1", 0), handler)
 
     def server_bind(self):
@@ -5161,32 +5508,52 @@ class Server(http.server.ThreadingHTTPServer):
         if not isinstance(sys.exc_info()[1], OSError):
             super().handle_error(request, client_address)
 
-    def enter(self):
+    def enter(self, tab=False, stream=False):
+        """A request past the gate begins; `tab` for the page and the event stream (a tab's sign)."""
         with self.lock:
             self.active += 1
+            self.streams += stream
+            if tab:
+                self.tab_at = time.monotonic()
+        if tab:
+            self.sampler.want()
 
-    def leave(self):
+    def leave(self, tab=False, stream=False):
         with self.lock:
             self.active -= 1
+            self.streams -= stream
             self.last = time.monotonic()
+            if tab:
+                self.tab_at = self.last
 
     def idle_for(self):
         with self.lock:
             return 0.0 if self.active else time.monotonic() - self.last
 
+    def tab_open(self):
+        with self.lock:
+            return self.streams > 0 or time.monotonic() - self.tab_at < self.grace
+
     def look(self):
-        """One watcher poll now (the first one only looks); a change raises `gen`. The
-        generation after it: what the page about to be built, or a stream about to start,
-        has seen."""
+        """One watcher poll now (the first one only looks); a change raises `gen` (a change of
+        the samples alone at most once per period since the last raise: until then it waits in
+        samples_due, and the watch thread's next poll after the period sends it). The generation
+        after it: what the page about to be built, or a stream about to start, has seen."""
         with self.wlock:
             changed = self.watcher.poll()
+            now = time.monotonic()
             with self.cond:
+                if changed and self.watcher.samples_only:
+                    self.samples_due, changed = True, False
+                if self.samples_due and now - self.woke >= self.period:
+                    changed = True
                 if self.wake is not None and time.time() >= self.wake:   # an alert is due
                     changed = True
                 if changed:   # the reloaded page sets the next one
                     self.wake = None
                     self.gen += 1
                     self.cond.notify_all()
+                    self.samples_due, self.woke = False, now
                 return self.gen
 
     def watch(self):
@@ -5194,7 +5561,7 @@ class Server(http.server.ThreadingHTTPServer):
         (the last look is kept: every page request and every new stream looks first, so a change
         made between building a page and opening its stream is still sent)."""
         while not self.stopping.wait(POLL_SEC):
-            with self.cond:
+            with self.lock:
                 listening = self.streams > 0
             if listening:
                 self.look()
@@ -5272,12 +5639,17 @@ class Handler(http.server.BaseHTTPRequestHandler):
         if path is None:
             return
         srv = self.server
-        if path == "/events":   # not a request for the idle clock: an open tab holds it for ever
+        if path == "/events":   # an open stream is an open tab: never idle, the sampler runs
             self.respond(200, ctype="text/event-stream")
-            if self.command == "GET":
-                self.stream()
+            if self.command == "GET":   # (a HEAD - a second --serve's probe - is no tab)
+                srv.enter(tab=True, stream=True)
+                try:
+                    self.stream()
+                finally:
+                    srv.leave(tab=True, stream=True)
             return
-        srv.enter()
+        page = path == "/" and self.command == "GET"   # a HEAD is no tab
+        srv.enter(tab=page)
         try:
             if path == "/":
                 try:
@@ -5295,14 +5667,12 @@ class Handler(http.server.BaseHTTPRequestHandler):
             else:
                 self.respond(404, b"not found\n")
         finally:
-            srv.leave()
+            srv.leave(tab=page)
 
     def stream(self):
         """The event stream: `changed` each time the watcher sees a change, a keep-alive comment
         on a quiet stream; it ends when the client goes or the server stops."""
         srv = self.server
-        with srv.cond:
-            srv.streams += 1
         try:
             gen = srv.look()
             given = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("g", [])
@@ -5327,9 +5697,6 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 quiet = time.monotonic()
         except OSError:   # the client went away (reset, aborted, broken pipe, a write timeout)
             pass
-        finally:
-            with srv.cond:
-                srv.streams -= 1
 
     def gone(self):
         """True when the client has closed its end: the socket reads as end of file (a client
@@ -5416,20 +5783,68 @@ def until(srv, closure, idle_sec, max_sec):
         time.sleep(WAKE_SEC)
 
 
-def serve(home, repo, task, hub, idle_sec, port_file, max_sec=MAX_HOURS * 3600):
-    """Serve the live page until Ctrl-C, `idle_sec` seconds with no accepted request but the event
-    stream open or ended, `max_sec` seconds since it started, or every task it shows closed
-    (until, Closure); the last line is `DASHBOARD STOPPED interrupt|idle|lifetime|closed`, and the
-    port file, when it still holds this server's URL, is removed. 0; 1 when it cannot listen or
-    cannot write the port file (then the last line is the ERROR, and nothing was served).
-    lipok_state and lipok_hub are loaded here, before any request (without lipok_state there is no
-    cache, and each page reads as --html)."""
+def default_port_file(home, repo=None, task=None):
+    """Where --serve without --port-file keeps its URL, so a second --serve of the same page
+    finds it: <LIPOK_HOME>/dashboard/serve[-<owner>+<name>][@t<n>].url (--repo's and --task's,
+    each its own file)."""
+    name = "serve" + (f"-{repo.replace('/', '+')}" if repo else "") + (f"@{task}" if task else "")
+    return pathlib.Path(home) / "dashboard" / f"{name}.url"
+
+
+URL_RE = re.compile(r"http://127\.0\.0\.1:([0-9]{1,5})/\?t=([A-Za-z0-9_-]{16,128})")
+
+
+def live_url(port_file):
+    """The URL in `port_file` when a dashboard server answers it, else None (no file, not one
+    URL line of this form, or nothing - or something else - answering there: a stale file). The
+    probe is a HEAD of the event stream with the file's token, within PROBE_SEC: it builds no
+    page, is no tab and starts nothing."""
+    try:
+        text = pathlib.Path(port_file).read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return None
+    m = URL_RE.fullmatch(text[:-1]) if text.endswith("\n") else None
+    if m is None or not 0 < int(m.group(1)) < 65536:
+        return None
+    port = int(m.group(1))
+    c = http.client.HTTPConnection("127.0.0.1", port, timeout=PROBE_SEC)
+    try:
+        c.request("HEAD", f"/events?t={m.group(2)}", headers={"Host": f"127.0.0.1:{port}"})
+        r = c.getresponse()
+        ok = (r.status == 200 and r.getheader("Server") == Handler.server_version
+              and r.getheader("Content-Type") == "text/event-stream")
+    except (OSError, http.client.HTTPException):
+        ok = False
+    finally:
+        c.close()
+    return text[:-1] if ok else None
+
+
+def serve(home, repo, task, hub, idle_sec, port_file, max_sec=MAX_HOURS * 3600, every=SAMPLE_EVERY_S):
+    """Serve the live page until Ctrl-C, `idle_sec` seconds with no request open (an open event
+    stream is one) and none ended in that time, `max_sec` seconds since it started, or every task
+    it shows closed (until, Closure); the last line is `DASHBOARD STOPPED
+    interrupt|idle|lifetime|closed`, and the port file - `port_file`, else default_port_file -,
+    when it still holds this server's URL, is removed. When the port file names a live server
+    (live_url), nothing is started: its line `DASHBOARD SERVE <its URL>` and `DASHBOARD LIVE
+    <port file>`, 0. `every`: the machine sample's period while a tab is open (Sampler), None for
+    none. 0; 1 when it cannot listen or cannot write the port file (then the last line is the
+    ERROR, and nothing was served). lipok_state and lipok_hub are loaded here, before any request
+    (without lipok_state there is no cache, and each page reads as --html; without lipok_hub, no
+    sample). The sampler and the watch thread are joined before the last line."""
+    own = port_file is None   # the default's folder is made here; --port-file's must exist
+    port_file = pathlib.Path(port_file) if not own else default_port_file(home, repo, task)
+    found = live_url(port_file)
+    if found is not None:
+        print(f"DASHBOARD SERVE {found}")
+        print(f"DASHBOARD LIVE {port_file}", flush=True)
+        return 0
     st, _ = load_module("lipok_state")
     if hub is None:
         hub, _ = load_module("lipok_hub")
     token = secrets.token_urlsafe(32)
     try:
-        srv = Server(Handler, token, home, repo, task, hub, Cache(st) if st is not None else None)
+        srv = Server(Handler, token, home, repo, task, hub, Cache(st) if st is not None else None, every)
     except OSError as e:
         print(f"ERROR cannot listen on 127.0.0.1: {type(e).__name__}: {e}")
         return 1
@@ -5439,13 +5854,14 @@ def serve(home, repo, task, hub, idle_sec, port_file, max_sec=MAX_HOURS * 3600):
                threading.Thread(target=srv.watch, daemon=True)]
     started, written, reason = False, False, "interrupt"
     try:
-        if port_file is not None:
-            try:
-                write_page(port_file, url + "\n", private=True)
-                written = True
-            except OSError as e:
-                print(f"ERROR cannot write {port_file}: {type(e).__name__}: {e}")
-                return 1
+        try:
+            if own:
+                port_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            write_page(port_file, url + "\n", private=True)
+            written = True
+        except OSError as e:
+            print(f"ERROR cannot write {port_file}: {type(e).__name__}: {e}")
+            return 1
         threads[0].start()
         started = True
         threads[1].start()
@@ -5458,12 +5874,20 @@ def serve(home, repo, task, hub, idle_sec, port_file, max_sec=MAX_HOURS * 3600):
         if started:
             srv.shutdown()
         srv.server_close()
+        if started:
+            threads[1].join(POLL_SEC * 4)
+        srv.sampler.stop()
         if written:
             try:
                 if port_file.read_text(encoding="utf-8") == url + "\n":
                     port_file.unlink()
             except OSError:   # gone already, or replaced: not ours to remove
                 pass
+            if own:
+                try:   # the default's folder, when no other server's file is in it
+                    port_file.parent.rmdir()
+                except OSError:
+                    pass
     print(f"DASHBOARD STOPPED {reason}", flush=True)
     return 0
 
@@ -5590,8 +6014,13 @@ def main(argv, hub=None):
     if o["--serve"]:
         idle = o["--idle-sec"] if o["--idle-sec"] is not None else 60 * (o["--idle-min"] or IDLE_MIN)
         life = o["--max-sec"] if o["--max-sec"] is not None else 3600 * (o["--max-hours"] or MAX_HOURS)
+        try:
+            every = sample_period()
+        except Usage as e:
+            print(f"USAGE {e}\nUSAGE {USE}")
+            return 2
         return serve(home, o["--repo"], o["--task"], hub, idle,
-                     out if o["--port-file"] else None, life)
+                     out if o["--port-file"] else None, life, every)
     rec = build(home, time.time(), o["--repo"], o["--task"], hub)
     ntasks = sum(len(p["tasks"]) for p in rec["projects"])
     for n in rec["notes"]:
