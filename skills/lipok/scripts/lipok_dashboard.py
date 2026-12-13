@@ -3440,7 +3440,7 @@ input.f{position:absolute;opacity:0;pointer-events:none}
 cursor:pointer;white-space:nowrap}
 .filters .c{opacity:.7}
 h2{font-size:14px;font-weight:600;margin:26px 0 10px;letter-spacing:.01em}
-.view>h2:first-of-type{margin-top:18px}
+.view>h2:first-of-type,.nsec>h2:first-child{margin-top:18px}
 h3{font-size:13px;color:var(--muted);margin:0 0 8px;font-weight:600}
 h3#watchers{margin-top:16px}
 h4{font-size:13px;margin:14px 0 6px}
