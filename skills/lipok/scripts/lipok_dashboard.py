@@ -16,10 +16,9 @@ records count as not judged.)
             the records read_events gives for events.jsonl; otherwise the log is replayed in
             memory (replay), and plan.json is never written. A task with neither file (one from
             before the state engine) shows only its lanes and chunks
-  summary   at the top: tasks running, agents working, PRs in progress, ready to merge, need
-            you (summary_model; the lines of needs_groups, below); the model also counts the
-            tasks waiting for review and those ready to close (waiting_review, ready_to_close),
-            which the page does not show yet
+  summary   at the top (summary_model, SUMMARY): tasks running (a PR waiting on the merge not
+            counted), waiting review, ready to close, agents working, PRs in progress, ready to
+            merge, need you (the lines of needs_groups, below)
   needs     first on the page, "Needs you", each with the answer it waits for: plan items in
             decision or blocked; a chunk whose
             lane-state.md, or the report of its current key, says DECISION or BLOCKED; a lane
@@ -31,12 +30,13 @@ records count as not judged.)
             and MAX_ATTEMPTS); a lost session; a finished task (every live plan leaf merged, no lane
             holding a chunk, the task open); an idle one (items left, no lane holding a chunk, no session of the task
             active). A CI failure or a failed gate is the worker's to fix and shows on its lane.
-            A closed task adds nothing; with nothing, "nothing needs you". The page lists the
-            entries flat (needs); the model also groups them by project and task (needs_groups:
+            A closed task adds nothing; with nothing, "nothing needs you". The page shows the
+            entries grouped by project and task (needs_groups:
             [{folder, tasks: [{id, title, href, entries, collapsed}]}], a lost session under its
             task), where a task quiet for longer than NEEDS_STALE_H hours folds all its entries into
-            one "abandoned task? close it or resume it" line with the count and how long it has been
-            quiet. Quiet is per task (t["activity"]: the newest of its own last log event (none when
+            one line with the count and how long it has been quiet (the page: an "abandoned" pill,
+            the count and kinds folded, the quiet time, the answer, and the folded entries in a
+            <details>). Quiet is per task (t["activity"]: the newest of its own last log event (none when
             lipok_state.py cannot be loaded), its lanes' progress-line, last-line and wait-since,
             its chunks' lane-state turn and its sessions' last_seen, ended ones included, a stamp
             more than FUTURE_S ahead left out; for a task not on the page, its sessions'): in a task
@@ -211,25 +211,38 @@ phone's width up.
 
 The layout (page): a sidebar with a link per view (inline icons), the theme switch and when the
 page was built; one view shown at a time, chosen by radio inputs and CSS (no script): Overview
-(the summary counts; filters by project and by task state, also radio inputs and CSS, their ids
-from the project's folder and the state's name; "Needs you", one sentence per entry with its
-answer; "Running now", a card per task in Running or a Waiting state), Projects (the filters;
-"Other open tasks": project, title, state - with "n lanes stale" when a stale lane is
-outranked -, progress "n of m", "Now:", a chip per lane holding a chunk with its PR as a link;
-"Completed", one line per closed task), Agents (the sessions), Activity (the activity feed) and
-Resources ("Machine"). A section with nothing to show is left out. Every card and completed line
-is a <details> that opens into its plan tree and who is working, and below them the task's
-technical details, folded. The page uses the whole window's width; under 760 px the sidebar is a
+(the summary tiles; filters by project and by task state, also radio inputs and CSS, their ids
+from the project's folder and the state's name; "Needs you" by project and task, one line per
+entry with its pill and answer, a quiet task's one "abandoned" line; a short machine strip -
+CPU, memory, disk, Lipok's overhead - with the sample's age, "stale" past SAMPLE_STALE_S and Not
+available where nothing records a figure; "Open tasks", a tile per open task with its state's
+pill), Projects (the filters; a block per project, the one with an active session first: its
+open tasks, each a row with its state, title, "Now:" and progress, and its completed ones folded
+under "History"), Agents (the sessions), Activity (the activity feed) and Resources ("Machine");
+and one view per task, its own radio of name "view" (task_view_html): its title and state, lane
+chips with their PR links, "Now:", the whole plan tree (each item a <details>: mark, id, title,
+added during the run, deps not merged yet, PR link, sub-items merged of live, working time,
+status; inside it the whole title when long, deps, chunk, lane, owner, sha, checks, its
+durations and attempt rows, its events), who is working, the task's durations, recent events,
+the executor attempts (per task, labelled apart from an item's attempt rows, the ATTEMPT_ROWS cut
+said where it applies), the history, and its technical details, folded. The seven task states a
+reader tells apart - Running, Waiting (for CI, resources or the merge), Blocked, Stalled, Idle,
+Ready to close, Completed - each have their own pill colour (STATE_PILL). A section with nothing to
+show is left out. An event's text from a file longer than LONG_TEXT is folded in a <details>
+(long_text); an item's title that long is cut in its plan row's summary and shown whole in the
+row's body, redacted before the cut either way. The page uses the whole window's width; under 760 px the sidebar is a
 bar across the top.
 
-Every <details> has an id from what it shows, never from its place: a task's card its anchor, a
-plan row anchor("i", folder, task, item id), the others a fixed name or the card's anchor with a
-suffix, so the served page can put each one's open state back after an update. Navigation is by
-the view radios only, so it works with no script: a link inside a view to an element in the same
-view is an <a href="#id">; a link to an element in another view is a <label class="go"
-for="v-<view>" data-to="<id>"> (go), which checks that view's radio - an <a> would change the
-address and leave the view hidden. The served page's script also opens and scrolls to data-to.
-A later view (a task's own view, say) is one more radio of name "view", and links to it labels.
+Every <details> has an id from what it shows, never from its place: a plan row anchor("i",
+folder, task, item id), a project's history hist-<project>, a folded text text_id's (its place,
+task and an HMAC of the text), the others a fixed name or the task's anchor with a suffix, so the
+served page can put each one's open state back after an update. Navigation is by the view radios
+only, so it works with no script: a link inside a view to an element in the same view is an <a
+href="#id">; a link to an element in another view is a <label class="go" for="v-<view>"
+data-to="<id>"> (go), which checks that view's radio - an <a> would change the address and leave
+the view hidden. A task's view is the radio v-<the task's anchor>, its head the element with the
+task's anchor as its id: a tile, a row, a "Needs you" task, a session and an event link there by a
+label. The served page's script also opens and scrolls to data-to.
 
 render(home, now, repo=None, task=None, hub=None, live=False) returns the page as a string
 (build, then page); live is the served page.
@@ -2296,11 +2309,17 @@ def go(inner, target, view=None):
             f"{inner}</label>")
 
 
+class Raw(str):
+    """HTML the page made itself (escaped already): a table cell that takes it as it is."""
+
+
 def table(headers, rows):
     """A table; a cell given as (value, css class) gets that class; ("<a>", text, anchor) a link
     within the page, ("<a>", text, anchor, view) one into another view (go), ("<url>", text,
-    url) a link to the url."""
+    url) a link to the url; a Raw one its HTML as it is."""
     def cell(c):
+        if isinstance(c, Raw):
+            return f"<td>{c}</td>"
         if isinstance(c, tuple) and len(c) == 4:
             return f"<td>{go(esc(c[1]), c[2], c[3])}</td>" if c[2] else f"<td>{esc(c[1])}</td>"
         if isinstance(c, tuple) and len(c) == 3:
@@ -2489,8 +2508,8 @@ SESSION_GROUPS = (("active", "Active"), ("paused", "Paused (its lane's state say
 
 def sessions_html(rec, where=None):
     """The Agents view's sessions, by group (SESSION_GROUPS); a session's link goes to its entry
-    in its task's card, in the view `where` (anchor -> view key) gives; a session with no entry
-    on the page (none, or past its card's ROWS) is plain text."""
+    in its task's view (the technical details), the view `where` (anchor -> view key) gives; a
+    session with no entry on the page (none, or past its task's ROWS) is plain text."""
     where = where or {}
     out = ['<h2 id="sessions">Sessions</h2>',
            f'<p class="muted">stale after {esc(rec["stale_min"])} minutes without a sign of life;'
@@ -2522,35 +2541,78 @@ def sessions_html(rec, where=None):
 # idle grey).
 NEED_PILL = {"DECISION": ("decision", "p-warn"), "BLOCKED": ("blocked", "p-stop"),
              "stall": ("stalled", "p-warn"), "lost session": ("lost", "p-stop"),
-             "finished": ("finished", "p-idle"), "idle": ("idle", "p-idle")}
+             "finished": ("finished", "p-idle"), "idle": ("idle", "p-idle"),
+             "abandoned": ("abandoned", "p-stop")}
 
 
-def needs_html(rec, places, where=None):
-    """"Needs you": one plain sentence per entry - its pill, the project and task (a link to the
-    task's card), what happened and since when, and the answer it waits for. `places` maps a
-    task's anchor to (project name, task, filter classes); `where` an anchor to the view it is
-    in, for a link into another view than Overview (go)."""
-    where = where or {}
+def since_text(x):
+    """" · since <how long> ago" of a "Needs you" entry, or its stamp when its age is unknown."""
+    return f" · since {ago(x['age'])} ago" if x["age"] is not None else (f" · since {x['at']}" if x["at"] else "")
+
+
+def need_html(x, where, task_href):
+    """One "Needs you" entry: its pill, what happened and since when, and the answer it waits
+    for; a lost session's entry also links to the session (its href, when it is not the task's)."""
+    word, pill_ = NEED_PILL.get(x["kind"], (x["kind"], "p-idle"))
+    when = since_text(x)
+    href = x.get("href")
+    to = (" · " + go("the session", href, where[href] if where.get(href) != "overview" else None)
+          if href and href != task_href and href in where else "")
+    return (f'<div class="need"><span class="pill {pill_}">{esc(word)}</span>'
+            f'<div class="what"><div class="why">{esc(x["what"] + when)}{to}</div></div>'
+            f'<div class="act">{esc(x["answer"])}</div></div>')
+
+
+def folded_html(x, key):
+    """A task's one "abandoned" line (needs_groups' collapsed): the pill, how many entries it
+    folds, of which kinds, how long the task has been quiet, the answer; the folded entries in a
+    <details> below it (id fold-<the task's key>)."""
+    c = x["collapsed"]
+    kinds = ", ".join(NEED_PILL.get(k, (k, ""))[0] for k in c["kinds"])
+    line = (f'{c["count"]} {"entry" if c["count"] == 1 else "entries"} folded ({kinds}): nothing on the task for'
+            f' {ago(c["age"])}, more than {NEEDS_STALE_H} h' + (f" (last {c['at']})" if c["at"] else ""))
+    rows = "".join(f"<li>{esc(NEED_PILL.get(n['kind'], (n['kind'], ''))[0])}: {esc(n['what'] + since_text(n))}</li>"
+                   for n in c["entries"][:ROWS])
+    return (f'<div class="need fold"><span class="pill p-stop">abandoned</span>'
+            f'<div class="what"><div class="why">{esc(line)}</div>'
+            f'<details class="tech" id="fold-{esc(key)}"><summary>the folded entries</summary>'
+            f'<ul class="notes">{rows}</ul>{more(min(len(c["entries"]), ROWS), len(c["entries"]), "entries")}</details></div>'
+            f'<div class="act">{esc(c["answer"])}</div></div>')
+
+
+def needs_html(rec, places, where=None, names=None):
+    """"Needs you", grouped by project and task (rec["needs_groups"]): a project's name, then each
+    of its tasks - its title (a link to the task's own view), id and how many lines it has - with
+    its entries (need_html), or its one "abandoned" line when it is quiet past NEEDS_STALE_H
+    (folded_html). `places` maps a task's anchor to (project name, task, filter classes): a task's
+    block takes its filter classes (one of no task on the page none, so no filter hides it);
+    `where` an anchor to the view it is in (go); `names` a project's folder to its name."""
+    where, names = where or {}, names or {}
     out = ['<h2 id="needs">Needs you</h2>']
-    n = rec["needs"]
-    if not n:
+    groups = rec["needs_groups"]
+    if not groups:
         out.append('<p class="ok">nothing needs you</p>')
     else:
-        rows = []
-        for x in n[:ROWS]:
-            word, pill = NEED_PILL.get(x["kind"], (x["kind"], "p-idle"))
-            name, t, cls = places.get(x["href"], (None, None, ""))
-            to = where.get(x["href"])
-            at = (f'<b>{esc(name)}</b> — '
-                  + go(esc(t["title"] or t["id"]), x["href"], to if to != "overview" else None)
-                  + f' <span class="muted">{esc(t["id"])}</span>' if t is not None else f"<b>{esc(x['where'])}</b>")
-            when = f" · since {ago(x['age'])} ago" if x["age"] is not None else (f" · since {x['at']}" if x["at"] else "")
-            # a row of a task takes its filter classes; one of no task on the page (a lost
-            # session of a task not shown) none, so no filter hides it
-            rows.append(f'<div class="need{" t " + cls if cls else ""}"><span class="pill {pill}">{esc(word)}</span>'
-                        f'<div class="what">{at}<div class="why">{esc(x["what"] + when)}</div></div>'
-                        f'<div class="act">{esc(x["answer"])}</div></div>')
-        out.append('<div class="needs">' + "".join(rows) + "</div>" + more(min(len(n), ROWS), len(n), "entries"))
+        blocks = []
+        for g in groups:
+            tasks = []
+            for x in g["tasks"]:
+                name, t, cls = places.get(x["href"], (None, None, "")) if x["href"] else (None, None, "")
+                n = len(x["entries"]) + (x["collapsed"] is not None)
+                if t is not None:
+                    to = where.get(x["href"])
+                    head = (go(esc(t["title"] or t["id"]), x["href"], to if to != "overview" else None)
+                            + f' <span class="muted">{esc(t["id"])}</span>')
+                else:
+                    head = f'<b>{esc(x["id"])}</b> <span class="muted">not on the page</span>'
+                body = (folded_html(x, anchor("n", g["folder"], x["id"])) if x["collapsed"] is not None
+                        else "".join(need_html(e, where, x["href"]) for e in x["entries"]))
+                tasks.append(f'<div class="nt{" t " + cls if cls else ""}"><div class="nth">{head}'
+                             f'<span class="muted">{esc(n)} {"line" if n == 1 else "lines"}</span></div>{body}</div>')
+            rp = f' rp p-{anchor(g["folder"])}' if g["folder"] in names else ""   # the project filter hides it
+            blocks.append(f'<div class="ng{rp}"><div class="ngh">{esc(names.get(g["folder"], g["folder"]))}</div>'
+                          + "".join(tasks) + "</div>")
+        out.append('<div class="needs">' + "".join(blocks) + "</div>")
     out.append('<details class="tech" id="needs-tech"><summary>what counts</summary>'
                f'<p class="muted">DECISION and BLOCKED (plan items, lane and chunk states, current'
                f" reports), stall (lipok.py stall-check's rule: no progress line for the window, or an item past the"
@@ -2558,7 +2620,10 @@ def needs_html(rec, places, where=None):
                f" {esc(STALL_H)} h and {esc(MAX_ATTEMPTS)}), lost session (stale past"
                f" {esc(rec['stale_min'])} minutes), finished (every item merged, the task open), idle"
                f" (items left, no lane holds a chunk, no session of the task active); closed tasks left"
-               f" out. A CI failure or a failed gate is the worker's to fix: it shows on its lane</p></details>")
+               f" out. A CI failure or a failed gate is the worker's to fix: it shows on its lane."
+               f" Grouped by project and task; a task with nothing on it (no event, lane line, chunk turn"
+               f" or session sign of life) for more than {esc(NEEDS_STALE_H)} h folds all its entries into"
+               f" one abandoned line, which counts once in need you</p></details>")
     return out
 
 
@@ -2573,58 +2638,59 @@ def roles_html(t):
 
 
 OPEN = ' open=""'
+LONG_TEXT = 160         # a text from a file longer than this is folded (long_text)
+LONG_CUT = 120          # the characters of a folded text its summary shows
+SAMPLE_STALE_S = 600    # a machine sample older than this is marked stale on the Overview strip
+RECENT_ROWS = 8         # events in a task view's "Recent events"
+ITEM_ATTEMPT_ROWS = 10  # an item's attempt rows shown in its plan row (the newest; the model keeps ATTEMPT_ROWS)
 
 
-def tree_html(t, items):
-    """The plan as nested <details>, from the board's tree (tree_model): an item's summary holds
-    its id, title, status, its sub-items' progress (merged of the live ones below it, at any
-    depth), chunk, lane, owner, PR, sha, last checks and whether it was added during the run;
-    its body its deps (those not merged yet named) and its own events (ITEM_EVENTS, newest
-    first), then its sub-items. An item opens by itself when one of its sub-items is not merged
-    or dropped. At most ITEM_ROWS items, in tree order."""
-    by_id = {text(i.get("id")) or "?": i for i in items}
-    out, depths = ['<div class="tree">'], []
-    for node in t["tree"][:ITEM_ROWS]:
-        while depths and depths[-1] >= node["depth"]:
-            depths.pop()
-            out.append("</details>")
-        i, k, st_ = by_id.get(node["id"], {}), node["id"], node["status"]
-        pr = f"#{node['pr']}" if node["pr"] is not None else None
-        bits = [x for x in (text(i.get("chunk")) and f"chunk {text(i.get('chunk'))}",
-                            text(i.get("lane")) and f"lane {text(i.get('lane'))}",
-                            text(i.get("owner")) and f"owner {text(i.get('owner'))}",
-                            pr and f"PR {pr}", text(i.get("sha")) and f"sha {text(i.get('sha'))}",
-                            t["checks"].get(k)) if x]
-        out.append(f'<details class="item" id="{esc(anchor("i", t["folder"], t["id"], k))}"'
-                   f'{OPEN if node["open"] else ""}><summary><b>{esc(k)}</b> {esc(node["title"])}'
-                   f' <span class="{esc(STATUS_CSS.get(st_, ""))}">{esc(st_)}</span>'
-                   + (f' <span class="muted">sub-items merged {esc(node["merged"])} of {esc(node["live"])}</span>'
-                      if not node["leaf"] else "")
-                   + (f' <span class="muted">{esc(", ".join(bits))}</span>' if bits else "")
-                   + (' <span class="muted">added during the run</span>' if node["added"] else "") + "</summary>")
-        if node["deps"]:
-            out.append(f'<p class="muted">deps {esc(", ".join(node["deps"]))}'
-                       + (f'; not merged yet: {esc(", ".join(node["open_deps"]))}' if node["open_deps"] else "")
-                       + "</p>")
-        total, evs = t["item_events"].get(k, (0, []))
-        if evs:
-            out.append(table(["when", "event", "session", "what"],
-                             [(e["ts"], e["event"], e["session"] or "-", e["what"]) for e in evs])
-                       + more(len(evs), total, "events"))
-        depths.append(node["depth"])
-    return out + ["</details>"] * len(depths) + ["</div>"]
+def text_id(*parts):
+    """A <details> id from what it shows (`parts`, the last the text itself): the place and task
+    parts through anchor, the text as h<12 hex of its HMAC-SHA256 under ANCHOR_KEY> - the same
+    text gives the same id within one process (the served page's updates), and neither the text
+    nor a plain hash of it reaches the page."""
+    *head, body = parts
+    h = hmac.new(ANCHOR_KEY, str(body).encode("utf-8", "replace"), hashlib.sha256).hexdigest()[:12]
+    return anchor(*head, "h" + h)
+
+
+class Ids:
+    """The ids long_text gives on one page: a second text with the same id gets -2, -3 ... (two
+    equal events in one table), in the order the page shows them."""
+    def __init__(self):
+        self.seen = {}
+
+    def __call__(self, ident):
+        n = self.seen.get(ident, 0) + 1
+        self.seen[ident] = n
+        return ident if n == 1 else f"{ident}-{n}"
+
+
+def long_text(s, ident, ids):
+    """A text from a file as HTML: escaped as it is when it has at most LONG_TEXT characters, else
+    folded - a <details class="lt"> (id `ident()`, made unique on the page by `ids`; built only
+    for a folded text) whose summary shows its first LONG_CUT characters and whose body the whole. The text is redacted before it
+    is cut, so a cut never leaves part of a secret that the whole would have hidden."""
+    s = "" if s is None else redact(str(s).encode("utf-8", "replace").decode("utf-8"))
+    if len(s) <= LONG_TEXT:
+        return esc(s)
+    return (f'<details class="lt" id="{esc(ids(ident()))}"><summary>{esc(s[:LONG_CUT].rstrip())}…</summary>'
+            f'<div class="full">{esc(s)}</div></details>')
 
 
 STATE_CSS = {"Running": "ok", "Waiting for CI": "c1", "Waiting for resources": "c1",
              "Waiting for review": "c1", "Idle": "muted", "Blocked": "bad", "Stale": "warn",
              "Stalled": "bad", "Ready to close": "c1",
              "Completed": "ok", "Unknown": "muted"}
-# The pill of a task or lane state, in the mockup's colours: running green, waiting amber,
-# blocked, stalled and stale red, ready to close amber (it waits on the user), the rest grey.
-STATE_PILL = {"Running": "p-run", "Waiting for CI": "p-warn", "Waiting for resources": "p-warn",
-              "Waiting for review": "p-warn", "Idle": "p-idle", "Blocked": "p-stop", "Stale": "p-stop",
-              "Stalled": "p-stop", "Ready to close": "p-warn",
-              "Completed": "p-idle", "Unknown": "p-idle"}
+# The pill of a task or lane state, the seven the user tells apart each in its own colour: Running
+# green, Waiting (for CI, resources or the merge) blue, Blocked red, Stalled amber, Idle grey,
+# Ready to close violet (it waits on the user), Completed grey on the panel; a stale lane red, an
+# unknown one grey.
+STATE_PILL = {"Running": "p-run", "Waiting for CI": "p-wait", "Waiting for resources": "p-wait",
+              "Waiting for review": "p-wait", "Idle": "p-idle", "Blocked": "p-stop", "Stale": "p-stop",
+              "Stalled": "p-warn", "Ready to close": "p-close",
+              "Completed": "p-done", "Unknown": "p-idle"}
 # The pill of a person's state on "Who is working" (a session's view, a report's STATUS, a
 # watcher's state); anything else grey.
 WHO_PILL = {"active": "p-run", "live": "p-run", "WORKING": "p-run", "paused": "p-warn",
@@ -2634,9 +2700,6 @@ WHO_PILL = {"active": "p-run", "live": "p-run", "WORKING": "p-run", "paused": "p
 # user (decision, blocked), dropped; anything else (pending) not started.
 MARK = {"merged": ("x", "✓"), "handed_out": ("w", "●"), "working": ("w", "●"), "ready": ("w", "●"),
         "decision": ("s", "!"), "blocked": ("s", "!"), "dropped": ("o", "–")}
-# the task states shown under "Running now" (in flight, and a PR waiting on the merge); other
-# open tasks below it
-RUNNING_NOW = IN_FLIGHT + ("Waiting for review",)
 
 
 def link(url, label):
@@ -2647,10 +2710,12 @@ def link(url, label):
 def project_name(p):
     """A project as the page names it: the repository's name (OWNER/NAME's NAME) a task.json of
     it gives, else its folder."""
-    for t in p["tasks"]:
-        if t["repo"] and REPO_RE.fullmatch(t["repo"]):
-            return t["repo"].split("/", 1)[1]
-    return p["folder"]
+    return project_repo(p).split("/", 1)[1] if project_repo(p) else p["folder"]
+
+
+def project_repo(p):
+    """The OWNER/NAME a task.json of the project gives, else None."""
+    return next((t["repo"] for t in p["tasks"] if t["repo"] and REPO_RE.fullmatch(t["repo"])), None)
 
 
 def pill(state, extra=""):
@@ -2666,12 +2731,21 @@ def stale_note(t):
     return f" · {n} lane{'s' if n > 1 else ''} stale"
 
 
+def pct(done, total):
+    return max(0, min(100, round(100 * done / total))) if total else 0
+
+
 def progress_html(pg):
     if pg is None:
         return f'<div class="prog"><span class="pt">progress {esc(NA)}</span></div>'
-    w = round(100 * pg["done"] / pg["total"]) if pg["total"] else 0
-    return (f'<div class="prog"><div class="bar"><i style="width:{max(0, min(100, w))}%"></i></div>'
+    return (f'<div class="prog"><div class="bar"><i style="width:{pct(pg["done"], pg["total"])}%"></i></div>'
             f'<span class="pt">{esc(pg["done"])} of {esc(pg["total"])}</span></div>')
+
+
+def minibar(done, total, label):
+    """A small bar of spans (it goes inside a label or a summary): done of total, `label` beside it."""
+    return (f'<span class="mb"><span class="bar"><i style="width:{pct(done, total)}%"></i></span>'
+            f'<span class="pt">{esc(label)}</span></span>')
 
 
 def chip_html(c):
@@ -2686,32 +2760,162 @@ def chip_html(c):
     return '<span class="lane">' + " · ".join(bits) + "</span>"
 
 
-def tree_list_html(t):
-    """The plan tree of a card: every item (at most ITEM_ROWS, in tree order) indented by its
-    depth, with its mark, id and title, "added during the run", the deps not merged yet, its PR (a
-    link) and, for an item with sub-items, how many of them are merged, and its status."""
-    nodes = t["tree"]
-    if not nodes:
-        return [nodata("no plan items" if t["plan"] is not None else
-                       "a task from before the state engine: its plan is in its chunks' marks")]
-    rows = []
-    for n in nodes[:ITEM_ROWS]:
-        m, ch = MARK.get(n["status"], ("o", "○"))
-        cls = " cur" if n["status"] in ("handed_out", "working", "ready", "decision", "blocked") else \
-            " drop" if n["status"] == "dropped" else ""
-        right = ([link(n["pr_url"], f"#{n['pr']}") if n["pr_url"] else esc(f"#{n['pr']}")]
-                 if n["pr"] is not None else [])
-        if not n["leaf"]:
-            right.append(f'{esc(n["merged"])} of {esc(n["live"])}')
-        right.append(esc(n["status"] or "?"))
-        rows.append(f'<li class="d{min(n["depth"], 8)}{cls}"><span class="m {m}">{ch}</span>'
-                    f'<span class="it"><span class="muted">{esc(n["id"])}</span> {esc(n["title"])}'
-                    + (' <span class="tag">added during the run</span>' if n["added"] else "")
-                    + (f' <span class="dep">after {esc(", ".join(n["open_deps"]))}</span>' if n["open_deps"] else "")
-                    + f'</span><span class="pr">{" · ".join(right)}</span></li>')
-    return ['<ul class="tree">' + "".join(rows) + "</ul>", more(min(len(nodes), ITEM_ROWS), len(nodes), "items")]
+def span_s(v):
+    """Seconds as the page writes a duration (ago's units), or "-" when not a number."""
+    return ago(v) if num(v) else "-"
 
 
+def item_durations_html(d):
+    """A plan item's durations (its node's "durations", durations_model's): working, waiting for
+    the merge, and its attempt rows - per item, each start or resume of an executor on it, oldest
+    first: the last ITEM_ATTEMPT_ROWS shown, of the last ATTEMPT_ROWS the model keeps of
+    attempts_total, the cut said."""
+    if not d["attempts_total"] and not d["working_s"] and not d["waiting_merge_s"] and not d["waiting_open"]:
+        return '<p class="muted small">no executor attempt of this item in the log</p>'
+    line = (f'working {span_s(d["working_s"])}' + (" (an attempt runs)" if d["open"] else "")
+            + (f' · waiting for the merge {span_s(d["waiting_merge_s"])}' + (" (it waits)" if d["waiting_open"] else "")
+               if d["waiting_merge_s"] or d["waiting_open"] else "")
+            + f' · attempt rows of this item {d["attempts_total"]}')
+    rows = [(a["attempt"] if a["attempt"] is not None else "?", a["started"] or "-",
+             "running" if a["open"] else (a["ended"] or "-"), a["end_event"] or ("-" if not a["open"] else "running"),
+             span_s(a["working_s"]), "yes" if a["resumed"] else "no") for a in d["attempts"][-ITEM_ATTEMPT_ROWS:]]
+    cut = (f'<p class="muted small">the last {esc(len(rows))} of {esc(d["attempts_total"])} rows shown'
+           + (f"; the model keeps an item's last ATTEMPT_ROWS = {ATTEMPT_ROWS}" if d["attempts_total"] > ATTEMPT_ROWS else "")
+           + "</p>" if d["attempts_total"] > len(rows) else "")
+    return (f'<p class="muted small">{esc(line)} <span class="muted">(a row: an executor started on the item,'
+            " or resumed after a block or a decision)</span></p>"
+            + (table(["attempt", "started", "ended", "ended by", "working", "resumed"], rows) if rows else "") + cut)
+
+
+def tree_view_html(t, items, ids):
+    """A task view's plan: every item (at most ITEM_ROWS, in tree order) a <details class="item">
+    (id anchor("i", folder, task, item id)) nested in its parent's. Its summary: its mark, id and
+    title (the first LONG_CUT characters of a title longer than LONG_TEXT; the whole in its body),
+    "added during the run", the deps not merged yet, its PR (a link), for an item with sub-items
+    how many of them are merged (of the live ones below it, at any depth) with a bar, its working
+    time and its status. Its body: the whole title when cut, its deps (those not merged yet named),
+    chunk, lane, owner, sha and last checks, its durations (item_durations_html) and its own events
+    (ITEM_EVENTS, newest first, long text folded). An item opens by itself when one of its
+    sub-items is not merged or dropped."""
+    by_id = {text(i.get("id")) or "?": i for i in items}
+    out, depths = ['<div class="tree">'], []
+    for node in t["tree"][:ITEM_ROWS]:
+        while depths and depths[-1] >= node["depth"]:
+            depths.pop()
+            out.append("</div></details>")
+        i, k, st_ = by_id.get(node["id"], {}), node["id"], node["status"] or "?"
+        m, ch = MARK.get(node["status"], ("o", "○"))
+        title = redact(text(node["title"]) or "")   # before the cut: a cut never leaves part of a secret
+        cut = len(title) > LONG_TEXT
+        cls = " cur" if node["status"] in ACTIVE else " drop" if node["status"] == "dropped" else ""
+        d = node["durations"]
+        right = ([link(node["pr_url"], f"#{node['pr']}") if node["pr_url"] else esc(f"#{node['pr']}")]
+                 if node["pr"] is not None else [])
+        if not node["leaf"]:
+            right.append(minibar(node["merged"], node["live"], f'{node["merged"]} of {node["live"]}'))
+        if d is not None and d["working_s"]:
+            right.append(f'<span class="muted">{esc(span_s(d["working_s"]))}</span>')
+        right.append(f'<span class="{esc(STATUS_CSS.get(st_, ""))}">{esc(st_)}</span>')
+        out.append(f'<details class="item{cls}" id="{esc(anchor("i", t["folder"], t["id"], k))}"'
+                   f'{OPEN if node["open"] else ""}><summary><span class="m {m}">{ch}</span>'
+                   f'<span class="iid">{esc(k)}</span><span class="it">'
+                   + esc(title[:LONG_CUT].rstrip() + "…" if cut else title)
+                   + (' <span class="tag">added during the run</span>' if node["added"] else "")
+                   + (f' <span class="dep">after {esc(", ".join(node["open_deps"]))}</span>' if node["open_deps"] else "")
+                   + f'</span><span class="r">{" · ".join(right)}</span></summary><div class="ib">')
+        if cut:
+            out.append(f'<p class="full">{esc(title)}</p>')
+        if node["deps"]:
+            out.append(f'<p class="muted small">deps {esc(", ".join(node["deps"]))}'
+                       + (f'; not merged yet: {esc(", ".join(node["open_deps"]))}' if node["open_deps"] else "; all merged")
+                       + "</p>")
+        bits = [x for x in (text(i.get("chunk")) and f"chunk {text(i.get('chunk'))}",
+                            text(i.get("lane")) and f"lane {text(i.get('lane'))}",
+                            text(i.get("owner")) and f"owner {text(i.get('owner'))}",
+                            text(i.get("sha")) and f"sha {text(i.get('sha'))}",
+                            t["checks"].get(k)) if x]
+        if bits:
+            out.append(f'<p class="muted small">{esc(" · ".join(bits))}</p>')
+        if d is not None:
+            out.append(item_durations_html(d))
+        total, evs = t["item_events"].get(k, (0, []))
+        if evs:
+            out.append(table(["when", "event", "session", "what"],
+                             [(e["ts"], e["event"], e["session"] or "-",
+                               Raw(long_text(e["what"], lambda e=e: text_id("ie", t["folder"], t["id"], k, e["ts"], e["event"], e["what"]), ids)))
+                              for e in evs]) + more(len(evs), total, "events"))
+        elif d is None and not bits and not node["deps"] and not cut:
+            out.append('<p class="muted small">no event of this item in the log</p>')
+        depths.append(node["depth"])
+    return out + ["</div></details>"] * len(depths) + ["</div>"]
+
+
+def plan_counts(nodes):
+    """The plan's items by mark: merged, active (handed out, working, ready, blocked, decision),
+    pending (anything else), dropped."""
+    c = {"merged": 0, "active": 0, "pending": 0, "dropped": 0}
+    for n in nodes:
+        c["merged" if n["status"] == "merged" else "active" if n["status"] in ACTIVE
+          else "dropped" if n["status"] == "dropped" else "pending"] += 1
+    return c
+
+
+def durations_html(t):
+    """The task's durations (t["durations"], durations_model's): its first and last record with a
+    time, the working time of its executors' attempts and the time its PRs waited for the merge
+    (each its items' sums), the status events left out for their time; and the durations of items
+    the log names that are not in the plan."""
+    d = t.get("durations")
+    if d is None:
+        return [nodata("no record of the task in the log has a time")]
+    def edge(e):
+        return f'{e["ts"]} ({e["event"] or "?"})' if e else "-"
+    a, b = (parse_ts(None, e["ts"]) if e else None for e in (d["first_event"], d["last_event"]))
+    out = ['<div class="kv">'
+           f'<span>first event</span><b>{esc(edge(d["first_event"]))}</b>'
+           f'<span>last event</span><b>{esc(edge(d["last_event"]))}</b>'
+           + (f'<span>span</span><b>{esc(span_s(b - a))}</b>' if a is not None and b is not None and b >= a else "")
+           + f'<span>executors working</span><b>{esc(span_s(d["working_s"]))}</b>'
+           f'<span>PRs waiting for the merge</span><b>{esc(span_s(d["waiting_merge_s"]))}</b></div>']
+    if d["bad_ts"]:
+        out.append(f'<p class="muted small">{esc(d["bad_ts"])} status events with no usable time left out</p>')
+    known = {n["id"] for n in t["tree"]}
+    loose = sorted((k, v) for k, v in (t.get("item_durations") or {}).items() if k not in known)
+    if loose:
+        out.append('<p class="muted small">items the log names that are not in the plan: '
+                   + esc(", ".join(f"{k} working {span_s(v['working_s'])}" for k, v in loose[:ROWS])) + "</p>")
+    return out
+
+
+def attempts_html(t):
+    """The task's executor attempts (t["attempts"]): per task, each chunk report's header first,
+    then the item.started events, newest first - not the plan items' attempt rows (those are per
+    item, in the tree); attempts_total counts the reports and the item.started events, and the
+    rows shown are cut at ATTEMPT_ROWS."""
+    total, rows = t["attempts_total"], t["attempts"]
+    repo = t["repo"] if t["repo"] and REPO_RE.fullmatch(t["repo"]) else None
+    head = (f'<h3 id="{esc(t["anchor"])}-attempts">Executor attempts <span class="muted">{esc(total)} on this task:'
+            " chunk reports and item.started events (per task; an item's own attempt rows are in its plan row)</span></h3>")
+    if not rows:
+        return [head, nodata("no chunk report and no item.started event")]
+    cut = (f'<p class="muted small">{esc(len(rows))} of {esc(total)} shown: the reports, then the newest'
+           f" item.started, cut at ATTEMPT_ROWS = {ATTEMPT_ROWS}</p>" if total > len(rows) else "")
+    return [head, table(["source", "chunk", "item", "attempt", "status", "PR", "branch", "head",
+                         "when", "session", "checks"],
+                        [(a["source"], a["chunk"] or "-", a["item"], a["attempt"] or "?",
+                          a["status"] or "?",
+                          ("<url>", f"#{a['pr']}", pr_url(repo, a["pr"])) if a["pr"] else "-", a["branch"] or "-",
+                          a["head"] or "-", a["when"] or "-", a["session"] or "-",
+                          report_checks(a) or "-") for a in rows]) + cut]
+
+
+def history_html(t, ids, rows, place):
+    """Events of the task (event_row's), as a table: when, event, session, role, what (long text
+    folded; `place` the ids' prefix)."""
+    return table(["when", "event", "session", "role", "what"],
+                 [(e["ts"], e["event"], e["session"] or "-", e["role"] or "-",
+                   Raw(long_text(e["what"], lambda e=e: text_id(place, t["folder"], t["id"], e["ts"], e["event"], e["what"]), ids)))
+                  for e in rows])
 def who_html(t):
     """"Who is working": the Manager, the workers, the executors and the Unified Watcher, apart."""
     w = t["who"]
@@ -2749,11 +2953,11 @@ def who_html(t):
 
 
 def tech_html(t):
-    """A task's technical details, folded at the end of its card: its status line, state and the
-    rule that gave it, progress, the lanes with the rule of each, the plan's counts, the plan as
-    nested <details> with each item's events, roles, active and merged items, executor attempts,
-    lanes and chunks, the task's sessions and their events, the history; last, folded again, where
-    the plan came from, the log's counts and the stall rule."""
+    """A task's technical details, folded at the end of its view: its status line, state and the
+    rule that gave it, progress, the lanes with the rule of each, the plan's counts per status,
+    roles, active and merged items, lanes and chunks, the task's sessions and their events; last,
+    folded again, where the plan came from, the log's counts and the stall rule. (The plan tree,
+    the executor attempts and the history are the view's own.)"""
     out = [f'<p class="muted">status {esc(t["status"] or "-")}, created {esc(t["created"] or "-")}'
            + (f', repo {esc(t["repo"])}' if t["repo"] else "") + "</p>",
            f'<p class="board"><b>state</b> <span class="{esc(STATE_CSS.get(t["state"], ""))}">{esc(t["state"])}</span>'
@@ -2794,12 +2998,6 @@ def tech_html(t):
         if isinstance(p.get("applied"), int):
             tech.append(f'<p class="muted">events {esc(p.get("events"))}: applied {esc(p.get("applied"))},'
                         f' ignored {esc(p.get("ignored"))}, unknown {esc(p.get("unknown"))}</p>')
-        out.append("<h4>Plan</h4>")
-        if items:
-            out += tree_html(t, items)
-            out.append(more(min(len(items), ITEM_ROWS), len(items), "items"))
-        else:
-            out.append(nodata("no items"))
     out.append("<h4>Roles</h4>")
     out += roles_html(t)
     if p is not None:
@@ -2827,17 +3025,6 @@ def tech_html(t):
                            text(i.get("sha")) or "?", text(i.get("chunk")) or "-",
                            text(i.get("lane")) or "-") for i in done[:ROWS]])
                    + more(min(len(done), ROWS), len(done), "items") if done else nodata("none merged yet"))
-    out.append("<h4>Executor attempts</h4>")
-    if t["attempts"]:
-        out.append(table(["source", "chunk", "item", "attempt", "status", "PR", "branch", "head",
-                          "when", "session", "checks"],
-                         [(a["source"], a["chunk"] or "-", a["item"], a["attempt"] or "?",
-                           a["status"] or "?", f"#{a['pr']}" if a["pr"] else "-", a["branch"] or "-",
-                           a["head"] or "-", a["when"] or "-", a["session"] or "-",
-                           report_checks(a) or "-")
-                          for a in t["attempts"]]) + more(len(t["attempts"]), t["attempts_total"], "attempts"))
-    else:
-        out.append(nodata("no chunk report and no item.started event"))
     if t["lanes"]:
         out.append("<h4>Lanes</h4>")
         out.append(table(["lane", *LANE_KEYS], [(ln["lane"], *(ln[k] or "-" for k in LANE_KEYS))
@@ -2871,48 +3058,186 @@ def tech_html(t):
         out.append("</ul>" + more(len(t["sessions"]), t["sessions_total"], "sessions"))
     else:
         out.append(nodata("no session file names this task and the log names none"))
-    out.append("<h4>History</h4>")
-    if t["history"]:
-        out.append(table(["when", "event", "session", "role", "what"],
-                         [(e["ts"], e["event"], e["session"] or "-", e["role"] or "-", e["what"])
-                          for e in t["history"]]) + more(len(t["history"]), t["history_total"], "events"))
-    else:
-        out.append(nodata("no event"))
     out.append(f'<details class="tech" id="{esc(t["anchor"])}-src"><summary>plan source, log counts, stall rule</summary>'
                + "".join(tech) + "</details>")
     return out
 
 
-def card_body(t):
-    """What a task opens into: its plan tree and who is working side by side, then its technical
-    details, folded."""
-    return ('<div class="body"><div class="plan"><h3>Plan</h3>' + "".join(tree_list_html(t)) + "</div>"
-            + "".join(who_html(t)) + "</div>"
-            + f'<details class="tech more" id="{esc(t["anchor"])}-tech"><summary>Technical details</summary>'
-            + "".join(tech_html(t)) + "</details>")
-
-
-def card_html(t, name, cls):
-    """A task's card (a <details>, closed): project and task, title, state, progress "n of m",
-    "Now:", a chip per lane holding a chunk; it opens into card_body."""
+def task_view_html(t, name, back):
+    """A task's own view (page puts it in a <section class="view" id="view-<its anchor>"> shown by
+    its own radio v-<its anchor> of name "view": VIEWS' pattern, so it works with no script, and a
+    link to it is a label, go): a link back to its project on Projects (`back`, that block's id),
+    its title and state, repository, id, progress and dates; a chip per lane holding a chunk (its
+    PR a link); "Now:" and the rule that gave the state; the plan (its items by mark, the progress
+    bar and the whole tree, tree_view_html) beside who is working (who_html), the durations
+    (durations_html) and the recent events; the executor attempts (attempts_html); the history
+    (newest first, HISTORY_ROWS, long text folded); its technical details, folded (tech_html). The
+    element with the task's anchor as its id is the view's head: every link to the task lands
+    there."""
+    ids = Ids()
+    pg = t["progress"]
+    sub = " · ".join(x for x in (t["repo"] or name, t["id"],
+                                 pg and f"{pg['done']} of {pg['total']} items merged",
+                                 t["created"] and f"created {t['created']}",
+                                 t["status"] == "closed" and t["closed"] and f"closed {t['closed']}") if x)
     held = [c for c in t["chips"] if c["held"]]
-    return (f'<details class="card t {cls}" id="{esc(t["anchor"])}"><summary><div class="top"><div>'
-            f'<div class="proj">{esc(name)} · {esc(t["id"])}</div>'
-            f'<div class="title">{esc(t["title"] or "(no title)")}</div>'
-            f"</div>{pill(t['state'], stale_note(t))}</div>" + progress_html(t["progress"])
-            + f'<div class="now"><span class="k">Now:</span> {esc(t["now"])}</div>'
-            + ('<div class="lanes">' + "".join(chip_html(c) for c in held[:ROWS]) + "</div>" if held else "")
-            + '<div class="open-hint">Open for the plan ▸</div></summary>' + card_body(t) + "</details>")
+    out = [f'<div class="vh" id="{esc(t["anchor"])}">' + go("← Projects", back, "projects")
+           + f'<div class="th"><h1>{esc(t["title"] or "(no title)")}</h1>{pill(t["state"], stale_note(t))}</div>'
+           f'<div class="sub">{esc(sub)}</div></div>']
+    if held:
+        out.append('<div class="lanes">' + "".join(chip_html(c) for c in held[:ROWS]) + "</div>")
+    out.append(f'<div class="now"><span class="k">Now:</span> {esc(t["now"])}'
+               f' <span class="muted">· {esc(t["why"])}</span></div>')
+    items = [i for i in (t["plan"] or {}).get("items", []) if isinstance(i, dict)]
+    c = plan_counts(t["tree"])
+    plan = [f'<div class="ph"><b>Plan</b><span class="muted">✓ merged {c["merged"]} · ● active {c["active"]}'
+            f' · ○ pending {c["pending"]}' + (f' · – dropped {c["dropped"]}' if c["dropped"] else "") + "</span></div>",
+            progress_html(pg)]
+    if t["tree"]:
+        plan += tree_view_html(t, items, ids)
+        plan.append(more(min(len(t["tree"]), ITEM_ROWS), len(t["tree"]), "items"))
+    else:
+        plan.append(nodata("no plan items" if t["plan"] is not None else
+                           "a task from before the state engine: its plan is in its chunks' marks"
+                           " (Technical details, Chunks)"))
+    side = who_html(t) + ['<div class="box"><h3>Durations</h3>'] + durations_html(t) + ["</div>"]
+    if t["history"]:
+        side.append('<div class="box"><h3>Recent events</h3><ul class="ev">' + "".join(
+            f'<li><span class="mono">{esc((e["ts"] or "-")[5:16].replace("T", " "))}</span><span>{esc(e["event"] or "?")}'
+            f' <span class="muted">{long_text(e["what"], lambda e=e: text_id("re", t["folder"], t["id"], e["ts"], e["event"], e["what"]), ids)}</span></span></li>'
+            for e in t["history"][:RECENT_ROWS]) + "</ul></div>")
+    out.append('<div class="cols"><div class="panel plan">' + "".join(plan) + "</div>"
+               '<aside class="aside">' + "".join(side) + "</aside></div>")
+    out.append('<div class="panel">' + "".join(attempts_html(t)) + "</div>")
+    out.append(f'<div class="panel"><h3 id="{esc(t["anchor"])}-history">History'
+               f' <span class="muted">{esc(t["history_total"])} events, newest first</span></h3>'
+               + (history_html(t, ids, t["history"], "h") + more(len(t["history"]), t["history_total"], "events")
+                  if t["history"] else nodata("no event")) + "</div>")
+    out.append(f'<details class="tech more" id="{esc(t["anchor"])}-tech"><summary>Technical details</summary>'
+               + "".join(tech_html(t)) + "</details>")
+    return "".join(out)
 
 
-def done_html(t, name, cls):
-    """A completed task in one line (a <details>: it opens into card_body too)."""
-    pg, closed = t["progress"], t["closed"]
-    when = closed[:10] if TS_RE.fullmatch(closed or "") else (closed or "(date not recorded)")
-    tail = ", ".join(x for x in (pg and f"{pg['done']} of {pg['total']}", f"closed {when}") if x)
-    return (f'<details class="done t {cls}" id="{esc(t["anchor"])}"><summary><span><b>{esc(name)}</b> —'
-            f' {esc(t["title"] or "(no title)")} <span class="muted">{esc(t["id"])}</span></span>'
-            f'<span class="muted">{esc(tail)}</span></summary>' + card_body(t) + "</details>")
+def tile_html(t, name, cls):
+    """An open task on Overview: a label into its view (go) holding its project and id, state,
+    title, progress and "Now:"; it takes the task's filter classes."""
+    pg = t["progress"]
+    inner = (f'<span class="tt"><span class="proj">{esc(name)} · {esc(t["id"])}</span>{pill(t["state"], stale_note(t))}</span>'
+             f'<span class="title">{esc(t["title"] or "(no title)")}</span>'
+             + (minibar(pg["done"], pg["total"], f'{pg["done"]}/{pg["total"]}') if pg else
+                f'<span class="pt">progress {esc(NA)}</span>')
+             + f'<span class="nw">{esc(t["now"])}</span>')
+    return f'<div class="tile t {cls}">' + go(inner, t["anchor"], t["anchor"]) + "</div>"
+
+
+def row_html(t, name, cls):
+    """An open task in its project on Projects: a label into its view (go) holding its state, title,
+    id, "Now:" and progress; it takes the task's filter classes."""
+    pg = t["progress"]
+    inner = (pill(t["state"], stale_note(t))
+             + f'<span class="rt"><span class="title">{esc(t["title"] or "(no title)")}</span>'
+             f'<span class="muted">{esc(t["id"])} · {esc(t["now"])}</span></span>'
+             + (minibar(pg["done"], pg["total"], f'{pg["done"]}/{pg["total"]}') if pg else
+                f'<span class="pt">progress {esc(NA)}</span>'))
+    return f'<div class="prow t {cls}">' + go(inner, t["anchor"], t["anchor"]) + "</div>"
+
+
+def history_rows_html(done, classes):
+    """A project's completed tasks, newest number first: a table row each (its filter classes), the
+    task a label into its view, items merged and when it closed."""
+    rows = []
+    for t in done:
+        pg, closed = t["progress"], t["closed"]
+        when = closed[:10] if TS_RE.fullmatch(closed or "") else (closed or "(date not recorded)")
+        items = f"{pg['done']}/{pg['total']}" if pg else "-"
+        rows.append(f'<tr class="t {classes[t["anchor"]]}"><td>{go(esc(t["title"] or "(no title)"), t["anchor"], t["anchor"])}</td>'
+                    f'<td>{esc(t["id"])}</td><td>{esc(items)}</td>'
+                    f"<td>{esc(when)}</td></tr>")
+    return ('<div class="scroll"><table><thead><tr><th>task</th><th>id</th><th>items</th><th>closed</th></tr></thead>'
+            "<tbody>" + "".join(rows) + "</tbody></table></div>")
+
+
+def projects_html(rec, names, classes, failed):
+    """The Projects view's body: per project (the record's order: one with an active session
+    first), a block (id repo-<project_key>, class rp p-<project_key>: the project filter hides it
+    whole) with its name, repository and counts, its open tasks (row_html; a task whose view could
+    not be built says so in its row) and its completed ones folded under "History" (a <details>,
+    id hist-<project_key>), newest first."""
+    out = []
+    for p, name in zip(rec["projects"], names):
+        key = project_key(p)
+        opened = [t for t in p["tasks"] if t["state"] != "Completed"]
+        done = [t for t in reversed(p["tasks"]) if t["state"] == "Completed"]
+        repo = project_repo(p)
+        blk = [f'<div class="repo rp p-{esc(key)}" id="repo-{esc(key)}"><div class="rh"><b>{esc(name)}</b>'
+               f' <span class="muted">{esc(repo or p["folder"])} · {len(opened)} open · {len(done)} completed</span></div>']
+        if opened:
+            blk.append('<div class="rows">' + "".join(
+                failed.get(t["anchor"]) or row_html(t, name, classes[t["anchor"]]) for t in opened) + "</div>")
+        if done:
+            blk.append(f'<details class="hist" id="hist-{esc(key)}"><summary><b>History</b>'
+                       f' <span class="muted">{len(done)} completed</span></summary>'
+                       + history_rows_html([t for t in done if t["anchor"] not in failed], classes)
+                       + "".join(failed[t["anchor"]] for t in done if t["anchor"] in failed) + "</details>")
+        out.append("".join(blk) + "</div>")
+    return out
+
+
+def strip_html(m, now):
+    """Overview's short machine strip from what the page already has (machine_model): CPU and
+    memory from the hub's newest sample (its age beside them, "stale" when older than
+    SAMPLE_STALE_S), the disk under LIPOK_HOME, and Lipok's own overhead (the live watchers' RSS);
+    a figure nothing records says Not available and why - never 0. The full view is Resources."""
+    s = None if m["empty"] else m["sample"]
+    f = m["figures"]
+    why = "no hub data" if m["empty"] else "no hub sample" if s is None else "not in the hub sample"
+    at = parse_ts(None, s.get("t")) if s else None
+    age = now - at if at is not None else None
+    stale = age is not None and age > SAMPLE_STALE_S
+    hint = (f"sample {ago(age)} ago" if age is not None else "sample time unknown") if s else why
+    tag = ' <span class="pill p-warn">stale</span>' if stale or (s and age is None) else ""
+
+    def tile(label, hint_, value, unit, sub, bar=None):
+        b = (f'<div class="bar"><i style="width:{max(0, min(100, round(bar)))}%"></i></div>' if num(bar) else "")
+        return (f'<div class="mt"><div class="mh"><span>{esc(label)}</span><span>{hint_}</span></div>'
+                f'<div class="mv">{value}<span class="u">{esc(unit)}</span></div>{b}<div class="ms">{sub}</div></div>')
+
+    def none(reason):
+        return f'<span class="na">{esc(NA)}</span>', "", f'<span class="muted">{esc(reason)}</span>'
+    cpu, mem = sec(s, "cpu"), sec(s, "memory")
+    tiles = []
+    if num(cpu.get("percent")):
+        tiles.append(tile("CPU", esc(hint) + tag, esc(round(cpu["percent"])), "%", "in use, all cores", cpu["percent"]))
+    else:
+        tiles.append(tile("CPU", esc(hint) + tag, *none(why)))
+    tot, av = mem.get("physical_total"), mem.get("physical_available")
+    if num(tot) and num(av) and tot > 0:
+        tiles.append(tile("Memory", esc(hint) + tag, esc(gb(tot - av)), f"/ {gb(tot)} GB",
+                          esc(f"{100 * (tot - av) / tot:.0f}% in use · {gb(av)} GB available"), 100 * (tot - av) / tot))
+    else:
+        tiles.append(tile("Memory", esc(hint) + tag, *none(why)))
+    d = f["disk"]
+    if "na" in d or not d["total"]:
+        tiles.append(tile("Disk", "Lipok home", *none(d.get("na", "no total"))))
+    else:
+        used = 100 * (d["total"] - d["free"]) / d["total"]
+        tiles.append(tile("Disk", "Lipok home", esc(round(used)), "% used",
+                          esc(f"{gb(d['free'])} GB free of {gb(d['total'])} GB"), used))
+    lip = f["lipok"]
+    if "na" in lip:
+        tiles.append(tile("Lipok overhead", "watchers", *none(lip["na"])))
+    elif not lip["watchers"]:
+        tiles.append(tile("Lipok overhead", "watchers", '<span class="na">no live watcher</span>', "",
+                          '<span class="muted">nothing of Lipok\'s measures itself right now</span>'))
+    elif lip["rss_bytes"] is None:
+        tiles.append(tile("Lipok overhead", "watchers", f'<span class="na">{esc(NA)}</span>', "",
+                          esc(f"{lip['watchers']} live watchers; none records its RSS")))
+    else:
+        tiles.append(tile("Lipok overhead", "watchers", esc(f"{lip['rss_bytes'] / 1024 ** 2:.0f}"), "MB",
+                          esc(f"{lip['watchers']} live watchers"
+                              + (f" · CPU {lip['cpu_s']} s" if lip["cpu_s"] is not None else ""))))
+    return ['<div class="sh"><h2 id="strip">Machine</h2>' + go("Resources →", "machine", "resources") + "</div>",
+            '<div class="strip">' + "".join(tiles) + "</div>"]
 
 
 def state_key(state):
@@ -2930,8 +3255,8 @@ def project_key(p):
 
 
 def task_classes(p, t):
-    """The filter classes of a task's elements (its card or completed line, its "Needs you"
-    rows): p-<project_key> and s-<state_key>."""
+    """The filter classes of a task's elements (its tile, its row or history row, its "Needs you"
+    block): p-<project_key> and s-<state_key>."""
     st_ = t["state"] if t["state"] in STATES else "Unknown"
     return f"p-{project_key(p)} s-{state_key(st_)}"
 
@@ -2944,8 +3269,10 @@ def sel(x):
 
 def filters(rec, names):
     """The filters by project and by task state: radio inputs ahead of the page (no script: the
-    page's CSS hides every .t element without the chosen class: only a card, a completed line and
-    a "Needs you" row carry the class t), their labels in a bar (shown on Overview and Projects;
+    page's CSS hides every .t element without the chosen class: only an Overview tile, a Projects
+    row, a completed task's history row and a "Needs you" task carry the class t; the project
+    filter also hides a whole project block, .rp: its Projects block and its "Needs you" group;
+    the state filter leaves a project's block and header in place, its rows hidden), their labels in a bar (shown on Overview and Projects;
     the first bar has the id). Ids and classes come from names, never from places: fp-<project_key>
     and fs-<state_key>, the "All" ones fp and fs, so a filter the served page keeps across an
     update names the same project or state after projects come and go or STATES grows. Only
@@ -2969,6 +3296,7 @@ def filters(rec, names):
     bars = ('<div class="filters" id="filters">' + "".join(bar) + "</div>",
             '<div class="filters">' + "".join(bar) + "</div>")
     css = [f"#fp-{sel(k)}:checked~.app .t:not(.p-{sel(k)}){{display:none}}" for k in pids]
+    css += [f"#fp-{sel(k)}:checked~.app .rp:not(.p-{sel(k)}){{display:none}}" for k in pids]
     css += [f"#fs-{state_key(s)}:checked~.app .t:not(.s-{state_key(s)}){{display:none}}" for s in present]
     css += [",".join(f'#{sel(x)}:checked~.app label[for="{x}"]' for x in ids)
             + "{background:var(--ink);color:var(--bg);border-color:var(--ink)}",
@@ -2977,28 +3305,59 @@ def filters(rec, names):
     return "".join(inputs), bars, "\n".join(css)
 
 
-CSS = """
-.app{--bg:#0a0a0b;--panel:#111114;--side:#0c0c0e;--ink:#ededef;--muted:#8f8f99;--line:#232329;
---run:#3fb950;--run-bg:#0f2a17;--warn:#e3b341;--warn-bg:#3b2a0d;--stop:#f85149;--stop-bg:#3d1716;
---idle:#a1a1aa;--idle-bg:#1c1c21;--bar:#232329;--accent:#5b8def;--hot:#d29922;--link:#7aa7ff;
---head:#16161a;--hl:#2a2410;--hover:#17171b;--sel:#1f1f25;color-scheme:dark}
-@media (prefers-color-scheme: light){.app{--bg:#f7f7f8;--panel:#ffffff;--side:#fbfbfc;--ink:#18181b;
---muted:#6b6b75;--line:#e4e4e7;--run:#1a7f37;--run-bg:#dcf5e3;--warn:#9a6700;--warn-bg:#fff1cc;
---stop:#cf222e;--stop-bg:#ffebe9;--idle:#57606a;--idle-bg:#eceef1;--bar:#e4e4e7;--accent:#3b6fd8;
---hot:#bf8700;--link:#1f5fbf;--head:#f4f4f5;--hl:#fff4c2;--hover:#f0f0f2;--sel:#e9e9ee;color-scheme:light}}
-#th-dark:checked~.app{--bg:#0a0a0b;--panel:#111114;--side:#0c0c0e;--ink:#ededef;--muted:#8f8f99;
---line:#232329;--run:#3fb950;--run-bg:#0f2a17;--warn:#e3b341;--warn-bg:#3b2a0d;--stop:#f85149;
---stop-bg:#3d1716;--idle:#a1a1aa;--idle-bg:#1c1c21;--bar:#232329;--accent:#5b8def;--hot:#d29922;
---link:#7aa7ff;--head:#16161a;--hl:#2a2410;--hover:#17171b;--sel:#1f1f25;color-scheme:dark}
-#th-light:checked~.app{--bg:#f7f7f8;--panel:#ffffff;--side:#fbfbfc;--ink:#18181b;--muted:#6b6b75;
---line:#e4e4e7;--run:#1a7f37;--run-bg:#dcf5e3;--warn:#9a6700;--warn-bg:#fff1cc;--stop:#cf222e;
---stop-bg:#ffebe9;--idle:#57606a;--idle-bg:#eceef1;--bar:#e4e4e7;--accent:#3b6fd8;--hot:#bf8700;
---link:#1f5fbf;--head:#f4f4f5;--hl:#fff4c2;--hover:#f0f0f2;--sel:#e9e9ee;color-scheme:light}
+# The two palettes, one dict each (the approved mockup's): every colour the page's CSS names as a
+# var(--x). page_css writes them as the default (dark), the system's light scheme and the two
+# theme radios, so a colour is written once per theme. wait/close/done are the task states'
+# pills (STATE_PILL): waiting blue, ready to close violet, completed grey on the panel.
+PALETTES = {
+    "dark": {"bg": "#0a0a0b", "panel": "#111114", "side": "#0c0c0e", "ink": "#ededef", "muted": "#8f8f99",
+             "line": "#232329", "run": "#3fb950", "run-bg": "#0f2a17", "warn": "#e3b341", "warn-bg": "#3b2a0d",
+             "stop": "#f85149", "stop-bg": "#3d1716", "idle": "#a1a1aa", "idle-bg": "#1c1c21",
+             "wait": "#7aa7ff", "wait-bg": "#10223f", "close": "#c297ff", "close-bg": "#2a1f3d",
+             "done": "#8f8f99", "done-bg": "#16161a", "bar": "#232329", "accent": "#5b8def", "hot": "#d29922",
+             "link": "#7aa7ff", "head": "#16161a", "hl": "#2a2410", "hover": "#17171b", "sel": "#1f1f25",
+             "soft": "#0e0e11", "alert": "#14110a"},
+    "light": {"bg": "#f7f7f8", "panel": "#ffffff", "side": "#fbfbfc", "ink": "#18181b", "muted": "#6b6b75",
+              "line": "#e4e4e7", "run": "#1a7f37", "run-bg": "#dcf5e3", "warn": "#9a6700", "warn-bg": "#fff1cc",
+              "stop": "#cf222e", "stop-bg": "#ffebe9", "idle": "#57606a", "idle-bg": "#eceef1",
+              "wait": "#1f5fbf", "wait-bg": "#dde9fb", "close": "#8250df", "close-bg": "#f1e9ff",
+              "done": "#6b6b75", "done-bg": "#f0f0f2", "bar": "#e4e4e7", "accent": "#3b6fd8", "hot": "#bf8700",
+              "link": "#1f5fbf", "head": "#f4f4f5", "hl": "#fff4c2", "hover": "#f0f0f2", "sel": "#e9e9ee",
+              "soft": "#fafafb", "alert": "#fffaeb"},
+}
+
+
+def palette(name):
+    """A theme's custom properties as one CSS declaration block's body."""
+    return "".join(f"--{k}:{v};" for k, v in PALETTES[name].items()) + f"color-scheme:{name}"
+
+
+def page_css():
+    """The page's CSS: the palettes (dark by default, light under the system's light scheme, each
+    theme radio its own), the rules that show the checked view and mark the checked theme and view
+    in the sidebar (from VIEWS and THEMES), then the rest (CSS_REST)."""
+    views = [k for k, _, _ in VIEWS]
+    themes = [k for k, _ in THEMES]
+    on = "{background:var(--sel);color:var(--ink);font-weight:600}"
+    focus = "{outline:2px solid var(--accent);outline-offset:1px}"
+    return ("\n.app{" + palette("dark") + "}\n"
+            "@media (prefers-color-scheme: light){.app{" + palette("light") + "}}\n"
+            + "".join(f"#th-{k}:checked~.app{{{palette(k)}}}\n" for k in themes if k in PALETTES)
+            + "body{margin:0;background:" + PALETTES["dark"]["bg"] + ";font:14px/1.45 system-ui,-apple-system,"
+            '"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif}\n'
+            "@media (prefers-color-scheme: light){body{background:" + PALETTES["light"]["bg"] + "}}\n"
+            + "".join(f"body:has(#th-{k}:checked){{background:{PALETTES[k]['bg']}}}" for k in themes if k in PALETTES)
+            + "\n.view{display:none}\n"
+            + ",".join(f"#v-{k}:checked~.app #view-{k}" for k in views) + "{display:block}\n"
+            + ",".join(f"#v-{k}:checked~.app .nav[for=v-{k}]" for k in views) + ",\n"
+            + ",".join(f"#th-{k}:checked~.app label[for=th-{k}]" for k in themes) + on + "\n"
+            + ",".join(f"#v-{k}:focus-visible~.app .nav[for=v-{k}]" for k in views) + ",\n"
+            + ",".join(f"#th-{k}:focus-visible~.app label[for=th-{k}]" for k in themes) + focus
+            + CSS_REST)
+
+
+CSS_REST = """
 *{box-sizing:border-box}
-body{margin:0;background:#0a0a0b;font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,
-"Helvetica Neue",Arial,sans-serif}
-@media (prefers-color-scheme: light){body{background:#f7f7f8}}
-body:has(#th-dark:checked){background:#0a0a0b}body:has(#th-light:checked){background:#f7f7f8}
 .app{display:flex;min-height:100vh;background:var(--bg);color:var(--ink)}
 a{color:var(--link);text-decoration:none}a:hover{text-decoration:underline}
 label.go{color:var(--link);cursor:pointer}label.go:hover{text-decoration:underline}
@@ -3021,27 +3380,13 @@ background:var(--warn-bg);color:var(--warn)}
 .theme{display:flex;gap:2px;margin-bottom:10px;border:1px solid var(--line);border-radius:7px;padding:2px}
 .theme label{flex:1;text-align:center;padding:2px 6px;border-radius:5px;cursor:pointer}
 .theme label:hover{color:var(--ink)}
-#v-overview:checked~.app .nav[for=v-overview],#v-projects:checked~.app .nav[for=v-projects],
-#v-agents:checked~.app .nav[for=v-agents],#v-activity:checked~.app .nav[for=v-activity],
-#v-resources:checked~.app .nav[for=v-resources]{background:var(--sel);color:var(--ink);font-weight:600}
-#th-system:checked~.app label[for=th-system],#th-dark:checked~.app label[for=th-dark],
-#th-light:checked~.app label[for=th-light]{background:var(--sel);color:var(--ink);font-weight:600}
-#v-overview:focus-visible~.app .nav[for=v-overview],#v-projects:focus-visible~.app .nav[for=v-projects],
-#v-agents:focus-visible~.app .nav[for=v-agents],#v-activity:focus-visible~.app .nav[for=v-activity],
-#v-resources:focus-visible~.app .nav[for=v-resources],#th-system:focus-visible~.app label[for=th-system],
-#th-dark:focus-visible~.app label[for=th-dark],#th-light:focus-visible~.app label[for=th-light]
-{outline:2px solid var(--accent);outline-offset:1px}
 .main{flex:1;min-width:0;padding:22px 28px 48px}
-.view{display:none}
-#v-overview:checked~.app #view-overview,#v-projects:checked~.app #view-projects,
-#v-agents:checked~.app #view-agents,#v-activity:checked~.app #view-activity,
-#v-resources:checked~.app #view-resources{display:block}
 .vh{margin-bottom:18px}.vh h1{margin:0;font-size:22px;font-weight:600;letter-spacing:-.01em}
 .vh .sub{font-size:13px;color:var(--muted);margin-top:3px}
-.summary{display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:1px;margin:0 0 16px;
+.summary{display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:1px;margin:0 0 16px;
 background:var(--line);border:1px solid var(--line);border-radius:10px;overflow:hidden}
-.stat{background:var(--panel);padding:13px 16px}
-.stat .n{font-size:26px;font-weight:600;line-height:1.15;font-variant-numeric:tabular-nums}
+.stat{background:var(--panel);padding:13px 16px;display:flex;flex-direction:column-reverse;justify-content:flex-end}
+.stat .n{font-size:26px;font-weight:600;line-height:1.15;margin-top:4px;font-variant-numeric:tabular-nums}
 .stat .l{color:var(--muted);font-size:12px}
 .stat.alert .n{color:var(--warn)}
 input.f{position:absolute;opacity:0;pointer-events:none}
@@ -3055,57 +3400,101 @@ h2{font-size:14px;font-weight:600;margin:26px 0 10px;letter-spacing:.01em}
 h3{font-size:13px;color:var(--muted);margin:0 0 8px;font-weight:600}
 h3#watchers{margin-top:16px}
 h4{font-size:13px;margin:14px 0 6px}
-.needs{background:var(--panel);border:1px solid var(--line);border-radius:10px;overflow:hidden}
-.need{display:flex;gap:12px;align-items:flex-start;padding:12px 14px;border-top:1px solid var(--line)}
-.need:first-child{border-top:0}
-.need .what{flex:1;min-width:0}.need .what b{font-weight:600}
+.sh{display:flex;align-items:baseline;justify-content:space-between;gap:10px;margin:26px 0 10px}
+.sh h2{margin:0}.sh label.go{font-size:13px}
+.needs{border:1px solid var(--warn-bg);background:var(--alert);border-radius:10px;overflow:hidden}
+.ng+.ng{border-top:1px solid var(--line)}
+.ngh{padding:10px 14px 0;font-size:12px;font-weight:600;color:var(--muted);text-transform:uppercase;letter-spacing:.04em}
+.nt{padding:8px 14px 4px}.nt+.nt{border-top:1px dashed var(--line)}
+.nth{display:flex;gap:10px;align-items:baseline;font-size:14px;font-weight:600}
+.nth .muted{font-weight:400;font-size:12px}
+.nth .muted:last-child{margin-left:auto}
+.need{display:flex;gap:12px;align-items:flex-start;padding:7px 0}
+.need .what{flex:1;min-width:0}
 .need .why{color:var(--muted);font-size:13px;overflow-wrap:anywhere}
-.need .act{font-size:13px;color:var(--muted)}
+.need .act{font-size:13px;color:var(--ink);white-space:nowrap}
 .pill{display:inline-block;font-size:12px;font-weight:600;padding:2px 8px;border-radius:99px;white-space:nowrap}
 .p-run{color:var(--run);background:var(--run-bg)}.p-warn{color:var(--warn);background:var(--warn-bg)}
 .p-stop{color:var(--stop);background:var(--stop-bg)}.p-idle{color:var(--idle);background:var(--idle-bg)}
+.p-wait{color:var(--wait);background:var(--wait-bg)}.p-close{color:var(--close);background:var(--close-bg)}
+.p-done{color:var(--done);background:var(--done-bg);box-shadow:inset 0 0 0 1px var(--line)}
 .sc{font-size:12px;font-weight:600;padding:0 6px;border-radius:99px;white-space:nowrap}
-.cards{display:grid;grid-template-columns:repeat(auto-fill,minmax(320px,1fr));gap:12px}
-details.card{background:var(--panel);border:1px solid var(--line);border-radius:12px;min-width:0}
-details.card[open]{grid-column:1/-1}
-details.card>summary,details.done>summary{list-style:none;cursor:pointer}
-details.card>summary{padding:14px 16px}
-details.card>summary::-webkit-details-marker,details.done>summary::-webkit-details-marker{display:none}
-details.card:target,details.done:target{outline:2px solid var(--accent)}
-.top{display:flex;justify-content:space-between;gap:10px;align-items:flex-start}
-.proj{font-size:13px;color:var(--muted)}.title{font-weight:620;font-size:16px;margin-top:1px;overflow-wrap:anywhere}
-.prog{display:flex;align-items:center;gap:10px;margin:12px 0 8px}
+.strip{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:12px}
+.mt{border:1px solid var(--line);background:var(--panel);border-radius:10px;padding:12px 16px;display:flex;
+flex-direction:column;gap:6px;min-width:0}
+.mh{display:flex;justify-content:space-between;gap:8px;font-size:12px;color:var(--muted)}
+.mv{font-size:28px;font-weight:600;letter-spacing:-.02em;line-height:1.1;font-variant-numeric:tabular-nums}
+.mv .u{font-size:14px;color:var(--muted);font-weight:500;margin-left:4px}
+.mv .na{font-size:16px;color:var(--muted);font-weight:500}
+.ms{font-size:12px;color:var(--muted);overflow-wrap:anywhere}
+.tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px}
+.tile>label.go,.prow>label.go{color:var(--ink);text-decoration:none}
+.tile>label.go{display:flex;flex-direction:column;gap:9px;height:100%;border:1px solid var(--line);
+background:var(--panel);border-radius:10px;padding:13px 16px}
+.tile>label.go:hover,.prow>label.go:hover{border-color:var(--accent)}
+.tt{display:flex;justify-content:space-between;gap:8px;align-items:center}
+.proj{font-size:12px;color:var(--muted)}
+.title{font-weight:600;font-size:14.5px;line-height:1.35;overflow-wrap:anywhere}
+.nw{font-size:12.5px;color:var(--muted);overflow-wrap:anywhere}
+.mb{display:flex;align-items:center;gap:10px;min-width:0}.mb .bar{height:5px;min-width:60px}
+.pt{font-size:12px;color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums}
+.repo{border:1px solid var(--line);border-radius:10px;background:var(--panel);margin:0 0 14px;overflow:hidden}
+.rh{padding:11px 16px;border-bottom:1px solid var(--line);font-size:14px}
+.prow+.prow{border-top:1px solid var(--line)}
+.prow>label.go{display:flex;flex-wrap:wrap;align-items:center;gap:8px 16px;padding:11px 16px;border:1px solid transparent}
+.prow .rt{flex:1 1 260px;min-width:0;display:flex;flex-direction:column}.prow .rt .muted{font-size:12px}
+.prow .mb{flex:0 0 170px}.prow>div{padding:11px 16px}
+details.hist{background:var(--soft);border-top:1px solid var(--line)}
+details.hist>summary{padding:10px 16px;cursor:pointer;font-size:13.5px}
+details.hist table{font-size:13px}details.hist .muted{font-weight:400}
+.prog{display:flex;align-items:center;gap:10px;margin:10px 0 8px}
 .bar{flex:1;height:8px;background:var(--bar);border-radius:99px;overflow:hidden}
 .bar i{display:block;height:100%;background:var(--accent);border-radius:99px}.bar i.hot{background:var(--warn)}
-.prog .pt{font-size:13px;color:var(--muted);white-space:nowrap;font-variant-numeric:tabular-nums}
-.now{font-size:13.5px;overflow-wrap:anywhere}.now .k{color:var(--muted)}
-.lanes{display:flex;gap:6px;flex-wrap:wrap;margin-top:10px}
-.lane{font-size:12.5px;border:1px solid var(--line);border-radius:8px;padding:3px 8px;color:var(--muted);
-overflow-wrap:anywhere}
+.now{font-size:13.5px;overflow-wrap:anywhere;margin:6px 0 16px}.now .k{color:var(--muted)}
+.lanes{display:flex;gap:6px;flex-wrap:wrap;margin:10px 0 6px}
+.lane{font-size:12.5px;border:1px solid var(--line);background:var(--panel);border-radius:8px;padding:4px 9px;
+color:var(--muted);overflow-wrap:anywhere}
 .lane b{color:var(--ink);font-weight:600}
-.open-hint{font-size:12.5px;color:var(--muted);margin-top:10px}
-details[open]>summary .open-hint{display:none}
-.body{border-top:1px solid var(--line);padding:14px 16px 16px;display:grid;grid-template-columns:1.4fr 1fr;gap:20px}
-.body>div{min-width:0}
-ul.tree{list-style:none;margin:0;padding:0}
-ul.tree li{display:flex;gap:10px;padding:5px 0;border-bottom:1px dashed var(--line);font-size:14px}
-ul.tree li:last-child{border-bottom:0}
-ul.tree .d1{padding-left:18px}ul.tree .d2{padding-left:36px}ul.tree .d3{padding-left:54px}
-ul.tree .d4{padding-left:72px}ul.tree .d5{padding-left:90px}ul.tree .d6{padding-left:108px}
-ul.tree .d7{padding-left:126px}ul.tree .d8{padding-left:144px}
-.m{width:20px;text-align:center;flex:none}
-.m.x{color:var(--run)}.m.w{color:var(--warn)}.m.s{color:var(--stop);font-weight:700}.m.o{color:var(--muted)}
-ul.tree .it{min-width:0;overflow-wrap:anywhere}
-ul.tree .pr{margin-left:auto;color:var(--muted);font-size:12.5px;white-space:nowrap}
-ul.tree li.cur{font-weight:600}ul.tree li.drop .it{text-decoration:line-through;color:var(--muted)}
+.vh .th{display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin-top:8px}
+.vh label.go{font-size:13px}
+.cols{display:flex;flex-wrap:wrap;gap:16px;align-items:flex-start}
+.panel{border:1px solid var(--line);border-radius:10px;background:var(--panel);padding:12px 16px;min-width:0;margin:0 0 16px}
+.cols .plan{flex:1 1 620px}.aside{flex:1 1 300px;min-width:0;display:flex;flex-direction:column;gap:12px}
+.ph{display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;font-size:13px}
+.box{border:1px solid var(--line);border-radius:10px;background:var(--panel);padding:12px 14px}
+.aside .who{border:1px solid var(--line);border-radius:10px;background:var(--panel);padding:12px 14px}
+ul.ev{list-style:none;margin:0;padding:0;font-size:13px}ul.ev li{display:flex;gap:10px;padding:3px 0}
+ul.ev li>span:last-child{min-width:0;overflow-wrap:anywhere}
+.mono{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;color:var(--muted);white-space:nowrap}
+.kv{display:grid;grid-template-columns:auto minmax(0,1fr);gap:3px 12px;font-size:13px}.kv span{color:var(--muted)}
+.kv b{font-weight:500;overflow-wrap:anywhere}
+div.tree{margin-top:4px}
+details.item{border-top:1px solid var(--line)}div.tree>details.item:first-child{border-top:0}
+details.item details.item{margin-left:22px}
+details.item>summary{display:flex;align-items:baseline;gap:8px;padding:6px 0;cursor:pointer;font-size:13.5px;list-style:none}
+details.item>summary::-webkit-details-marker{display:none}
+details.item>summary .iid{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;
+color:var(--muted);flex:none}
+details.item>summary .it{flex:1;min-width:0;overflow-wrap:anywhere}
+details.item>summary .r{display:flex;align-items:center;gap:6px;color:var(--muted);font-size:12px;white-space:nowrap}
+details.item>summary .mb .bar{min-width:50px;width:60px;flex:none}
+details.item.cur>summary .it{font-weight:600}details.item.drop>summary .it{text-decoration:line-through;color:var(--muted)}
+details.item:target>summary{background:var(--hl)}
+.ib{padding:0 0 8px 28px}.ib .full{margin:4px 0;overflow-wrap:anywhere}
+.m{width:16px;text-align:center;flex:none}
+.m.x{color:var(--run)}.m.w{color:var(--accent)}.m.s{color:var(--stop);font-weight:700}.m.o{color:var(--muted)}
 .tag,.dep{font-size:12px;font-weight:400;color:var(--muted);border:1px solid var(--line);border-radius:6px;padding:0 5px}
+.tag{color:var(--close);border-color:var(--close-bg)}
+details.lt>summary{cursor:pointer;color:inherit}details.lt[open]>summary{font-size:0}details.lt[open]>summary::after{content:"show less";font-size:12px;color:var(--muted)}
+details.lt .full{white-space:pre-wrap;overflow-wrap:anywhere}
+.who h3{color:var(--ink)}
 .who h4{color:var(--muted);font-weight:600;margin:10px 0 6px}.who h4:first-of-type{margin-top:0}
 .agent{border:1px solid var(--line);border-radius:10px;padding:8px 12px;margin-bottom:8px;font-size:13.5px;
 overflow-wrap:anywhere}
 .agent .r{color:var(--muted);font-size:12.5px}
 details.tech{font-size:13px;color:var(--muted)}
 details.tech>summary{cursor:pointer;padding:2px 0}
-details.more{border-top:1px solid var(--line);padding:8px 16px 12px;color:var(--ink)}
+details.more{border:1px solid var(--line);border-radius:10px;padding:8px 16px 12px;color:var(--ink);background:var(--panel)}
 details.more>summary{color:var(--muted)}
 .machine{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px;
 display:flex;gap:14px 28px;flex-wrap:wrap;align-items:flex-start}
@@ -3113,11 +3502,6 @@ display:flex;gap:14px 28px;flex-wrap:wrap;align-items:flex-start}
 .gauge .l{font-size:13px;color:var(--muted);display:flex;justify-content:space-between;gap:10px}
 .gauge .l span:last-child{color:var(--ink);text-align:right}
 .gauge .bar{margin-top:4px}
-.done-list{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:6px 14px}
-details.done{border-top:1px solid var(--line)}details.done:first-child{border-top:0}
-details.done>summary{display:flex;justify-content:space-between;gap:10px;padding:7px 0;font-size:14px}
-details.done>summary>span:last-child{color:var(--muted);font-size:13px;white-space:nowrap}
-details.done>.body,details.done>details.more{padding-left:0;padding-right:0}
 .note{margin-top:28px;font-size:12.5px;color:var(--muted);border-top:1px solid var(--line);padding-top:12px;
 overflow-wrap:anywhere}
 .muted,.nodata{color:var(--muted)}.small{font-size:12.5px;margin:6px 0}.nodata{font-style:italic;font-size:13px}
@@ -3131,19 +3515,19 @@ ul.sessions{list-style:none;padding:0;margin:0}
 li.session{padding:6px 8px;border-left:3px solid transparent;margin:4px 0}
 li.session:target{background:var(--hl);border-left-color:var(--link)}
 ul.notes{color:var(--muted);margin:4px 0;padding-left:20px;font-size:13px}
-details.item{margin:2px 0}details.item details.item{margin-left:18px}
-details.item>summary,details.group>summary{cursor:pointer;padding:2px 0}
-details.item>table,details.item>p,details.item>.scroll{margin-left:18px}
+details.group>summary{cursor:pointer;padding:2px 0}
 @media (max-width:760px){.app{flex-direction:column}
 .side{position:sticky;top:0;z-index:2;height:auto;flex:none;flex-direction:row;align-items:center;
 overflow-x:auto;gap:2px;padding:6px 8px;border-right:0;border-bottom:1px solid var(--line)}
 .brand{padding:0 8px 0 2px}.brand b{display:none}
 .nav{padding:6px 9px}.badge{margin-left:2px}
 .foot{margin:0 0 0 auto;padding:0 2px 0 8px}.foot .upd{display:none}.theme{margin:0}
-.main{padding:16px 14px 40px}
+.main{padding:16px 12px 40px}
 .summary{grid-template-columns:repeat(2,minmax(0,1fr))}.stat:last-child{grid-column:1/-1}
-.body{grid-template-columns:1fr}.need{display:grid;grid-template-columns:auto minmax(0,1fr)}
-.need .act{grid-column:2}.cards{grid-template-columns:minmax(0,1fr)}}
+.need{display:grid;grid-template-columns:auto minmax(0,1fr)}.need .act{grid-column:2;white-space:normal}
+.tiles{grid-template-columns:minmax(0,1fr)}.prow .mb{flex:1 1 100%}
+.cols .plan,.aside{flex-basis:100%}.ib{padding-left:8px}details.item details.item{margin-left:12px}
+details.item>summary{flex-wrap:wrap}details.item>summary .r{flex-basis:100%;padding-left:24px;flex-wrap:wrap;white-space:normal}}
 """
 
 
@@ -3241,6 +3625,7 @@ VIEWS = (
 )
 # The themes, in the switch's order: system (the default: the system's colour scheme), dark, light.
 THEMES = (("system", "System"), ("dark", "Dark"), ("light", "Light"))
+CSS = page_css()
 
 
 def icon(paths):
@@ -3249,7 +3634,7 @@ def icon(paths):
 
 def activity_html(rec, where=None):
     """The Activity view's feed: rec["activity"] (activity_model) as it is, newest first - when,
-    project, task (a link to its card, in the view `where` gives: go), event, agent and what."""
+    project, task (a link to its own view, in the view `where` gives: go), event, agent and what."""
     where, rows = where or {}, rec["activity"]
     out = ['<h2 id="activity">Events</h2>']
     if not rows:
@@ -3259,51 +3644,58 @@ def activity_html(rec, where=None):
                           r["agent"] or "-", r["what"]) for r in rows])]
 
 
+# The summary tiles on Overview, in order: (summary_model's key, label).
+SUMMARY = (("tasks_running", "tasks running"), ("waiting_review", "waiting review"),
+           ("ready_to_close", "ready to close"), ("agents_working", "agents working"),
+           ("prs_in_progress", "PRs in progress"), ("ready_to_merge", "ready to merge"),
+           ("need_you", "need you"))
+
+
 def page(rec, live=False, gen=0):
     """The HTML page of a build() record, in the approved layout: a sidebar (Lipok, live or
     static, a link per view with its icon - Overview with the need-you count -, the theme switch
     and when the page was built) beside the views, one shown at a time (VIEWS; radio inputs and
-    CSS, no script): Overview (the summary counts, the filters, the notes, "Needs you", "Running
-    now": the cards of the tasks in RUNNING_NOW), Projects (the filters, "Other open tasks": the
-    other open tasks' cards, "Completed": one line per closed task), Agents (the sessions),
-    Activity (the activity feed), Resources ("Machine"). A section with nothing to show is left
-    out ("Needs you" says "nothing needs you": that is its answer); a view with nothing says so
-    in one line. Every card and line opens into its plan tree, who is working and its technical
-    details. The theme (THEMES: system, the default, dark or light) is a radio too. Width: the
-    whole window, small margins; under 760 px the sidebar is a bar across the top. Everything
-    but the head is inside #page, and the filters' CSS is in <style id="fcss">: what the served
-    page's script swaps on an update. `live` (the served page) adds that script (LIVE_JS), its
-    policy, and `gen` (the watcher's generation it was built at) as the <html> element's data-g."""
+    CSS, no script): Overview (the summary tiles, the filters, the notes, "Needs you" grouped by
+    project and task, the machine strip, "Open tasks": a tile per open task), Projects (the
+    filters, a block per project with its open tasks and its completed ones folded under
+    "History"), Agents (the sessions), Activity (the activity feed), Resources ("Machine"), and one
+    view per task (task_view_html: its own radio v-<its anchor> of name "view", reached by a label
+    from a tile, a row, a "Needs you" task, a session or an event; the Projects link stays marked
+    while one is shown). A section with nothing to show is left out ("Needs you" says "nothing
+    needs you": that is its answer); a view with nothing says so in one line. The theme (THEMES:
+    system, the default, dark or light) is a radio too. Width: the whole window, small margins;
+    under 760 px the sidebar is a bar across the top. Everything but the head is inside #page, and
+    the CSS made from the page's data (filters, task views) is in <style id="fcss">: what the
+    served page's script swaps on an update. `live` (the served page) adds that script (LIVE_JS),
+    its policy, and `gen` (the watcher's generation it was built at) as the <html> element's
+    data-g."""
     filt = ", ".join(x for x in (rec["repo"] and f"repo {rec['repo']}",
                                  rec["task"] and f"task {rec['task']}") if x)
     ntasks = sum(len(p["tasks"]) for p in rec["projects"])
     names = [project_name(p) for p in rec["projects"]]
-    places, where, cards, other, done = {}, {}, [], [], []
+    places, where, classes, failed, tiles, tviews = {}, {}, {}, {}, [], []
     for i, p in enumerate(rec["projects"]):
         for t in p["tasks"]:
-            cls = task_classes(p, t)
+            cls = classes[t["anchor"]] = task_classes(p, t)
             places[t["anchor"]] = (names[i], t, cls)
-            # the view the task's card is in (a link from another view is a label: go)
-            where[t["anchor"]] = "projects"
-            shown = True
+            # every link to a task goes to its own view (a label: go)
+            where[t["anchor"]] = t["anchor"]
             try:
-                if t["state"] == "Completed":
-                    done.append(done_html(t, names[i], cls))
-                elif t["state"] in RUNNING_NOW:
-                    cards.append(card_html(t, names[i], cls))
-                    where[t["anchor"]] = "overview"
-                else:
-                    other.append(card_html(t, names[i], cls))
+                tviews.append((t["anchor"], task_view_html(t, names[i], f"repo-{project_key(p)}")))
+                if t["state"] != "Completed":
+                    tiles.append(tile_html(t, names[i], cls))
             except Exception as e:   # a file of a shape no check foresaw: this task only
-                (done if t["state"] == "Completed" else other).append(
-                    f'<div class="card t {cls}" id="{esc(t["anchor"])}"><b>{esc(names[i])} {esc(t["id"])}</b>'
-                    + nodata(f"cannot be shown: {type(e).__name__}: {e}") + "</div>")
-                shown = False
-            # a lost session's entry links to the session, in its task's card (none when the card
-            # could not be shown: then the links are plain text)
-            for x in (t["sessions"] if shown else []):
+                failed[t["anchor"]] = (f'<div class="prow t {cls}" id="{esc(t["anchor"])}"><b>{esc(names[i])} {esc(t["id"])}</b>'
+                                       + nodata(f"cannot be shown: {type(e).__name__}: {e}") + "</div>")
+                where[t["anchor"]] = "projects"
+                if tviews and tviews[-1][0] == t["anchor"]:
+                    tviews.pop()
+                continue
+            # a lost session's entry links to the session, in its task's technical details (none
+            # when the view could not be built: then the links are plain text)
+            for x in t["sessions"]:
                 places.setdefault(x["anchor"], (names[i], t, cls))
-                where.setdefault(x["anchor"], where[t["anchor"]])
+                where.setdefault(x["anchor"], t["anchor"])
     inputs, bars, fcss = filters(rec, names)
     sm = rec["summary"]
     nopen = sum(t["state"] != "Completed" for p in rec["projects"] for t in p["tasks"])
@@ -3314,32 +3706,30 @@ def page(rec, live=False, gen=0):
     ov = [head("Overview", f"{count} · {nopen} open"),
           '<div class="summary" id="summary">' + "".join(
               f'<div class="stat{" alert" if k == "need_you" and sm[k] else ""}"><div class="n">{esc(sm[k])}</div>'
-              f'<div class="l">{esc(label)}</div></div>' for k, label in (
-                  ("tasks_running", "tasks running"), ("agents_working", "agents working"),
-                  ("prs_in_progress", "PRs in progress"), ("ready_to_merge", "ready to merge"),
-                  ("need_you", "need you"))) + "</div>"]
+              f'<div class="l">{esc(label)}</div></div>' for k, label in SUMMARY) + "</div>"]
     if rec["projects"]:
         ov.append(bars[0])
     if rec["notes"]:
         ov.append('<ul class="notes">' + "".join(f"<li>{esc(n)}</li>" for n in rec["notes"][:ROWS])
                   + "</ul>" + more(min(len(rec["notes"]), ROWS), len(rec["notes"]), "notes"))
     try:
-        ov += needs_html(rec, places, where)
+        ov += needs_html(rec, places, where, {p["folder"]: n for p, n in zip(rec["projects"], names)})
     except Exception as e:   # a file of a shape no check foresaw: this panel only
         ov.append('<h2 id="needs">Needs you</h2>' + nodata(f"cannot be shown: {type(e).__name__}: {e}"))
-    if cards:
-        ov.append('<h2 id="running">Running now</h2><div class="cards">' + "".join(cards) + "</div>")
-    pr = [head("Projects", count)]
+    try:
+        ov += strip_html(rec["machine"], rec["now"])
+    except Exception as e:   # a file of a shape no check foresaw: this panel only
+        ov.append('<h2 id="strip">Machine</h2>' + nodata(f"cannot be shown: {type(e).__name__}: {e}"))
+    if tiles:
+        ov.append('<div class="sh"><h2 id="open">Open tasks</h2>' + go("All projects →", "projects-top", "projects")
+                  + '</div><div class="tiles">' + "".join(tiles) + "</div>")
+    pr = [head("Projects", f"{count} · open tasks first, completed ones folded per project").replace(
+        '<div class="vh">', '<div class="vh" id="projects-top">', 1)]
     if rec["projects"]:
         pr.append(bars[1])
-    if other:
-        pr.append('<h2 id="open">Other open tasks</h2><div class="cards">' + "".join(other) + "</div>")
-    if done:
-        pr.append('<h2 id="completed">Completed</h2><div class="done-list">' + "".join(done) + "</div>")
-    if not rec["projects"]:
+        pr += projects_html(rec, names, classes, failed)
+    else:
         pr.append(nodata("no project with a task"))
-    elif not other and not done:
-        pr.append(nodata("no other task: the running ones are on Overview"))
     ag = [head("Agents", f'{len(rec["sessions"])} sessions · stale after {rec["stale_min"]} minutes')]
     try:
         ag += sessions_html(rec, where)
@@ -3360,6 +3750,12 @@ def page(rec, live=False, gen=0):
                      + (' checked=""' if k == "system" else "") + ">" for k, _ in THEMES)
     radios += "".join(f'<input class="f" type="radio" name="view" id="v-{k}"'
                       + (' checked=""' if k == "overview" else "") + ">" for k, _, _ in VIEWS)
+    radios += "".join(f'<input class="f" type="radio" name="view" id="v-{esc(k)}">' for k, _ in tviews)
+    # a task view shows by its own radio; the Projects link stays marked while it does
+    fcss += "".join(f"\n#v-{sel(k)}:checked~.app #view-{sel(k)}{{display:block}}" for k, _ in tviews)
+    if tviews:
+        fcss += ("\n" + ",".join(f"#v-{sel(k)}:checked~.app .nav[for=v-projects]" for k, _ in tviews)
+                 + "{background:var(--sel);color:var(--ink);font-weight:600}")
     nav = ['<nav class="side" aria-label="Views"><div class="brand"><span class="logo">L</span><b>Lipok</b>'
            + ('<span class="live"><i></i>live</span>' if live else '<span class="live off"><i></i>static</span>')
            + "</div>"]
@@ -3373,9 +3769,10 @@ def page(rec, live=False, gen=0):
                + ("updated " if live else "built ") + f'{esc(rec["t"][11:16])} UTC</div></div></nav>')
     views = "".join(f'<section class="view" id="view-{k}">' + "\n".join(body[k]) + "</section>"
                     for k, _, _ in VIEWS)
+    views += "".join(f'<section class="view" id="view-{esc(k)}">{v}</section>' for k, v in tviews)
     note = (f'<div class="note">built {esc(rec["t"])} from {esc(rec["home"])}.'
             + (" It updates in place when a file it reads changes; the view, theme, filters, open"
-               " cards and plan rows and the scroll position stay." if live else " A static page: it does not refresh.")
+               " plan rows and details and the scroll position stay." if live else " A static page: it does not refresh.")
             + " Read-only: nothing on it changes a task.</div>")
     return ("<!doctype html>\n<html lang=\"en\""
             + (f' data-g="{int(gen)}"' if live else "") + "><head><meta charset=\"utf-8\">"
