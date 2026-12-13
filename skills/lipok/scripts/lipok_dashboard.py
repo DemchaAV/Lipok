@@ -194,7 +194,18 @@ records count as not judged.)
             --task; a broken record, which names no task, only without them) - its id, project
             and task, state (live, dead, unknown, broken), started, last tick and its age, RSS,
             CPU, notifications (its counters' batches: this run's) and seq (the next
-            notification's number), only as the record carries them, else Not available
+            notification's number), only as the record carries them, else Not available.
+            The Resources view's record, machine["resources"] (resources_model): the series of
+            CPU percent and memory in use per period (PERIODS: 1h, 3h, 24h, 7d; series_model,
+            period_model), read with lipok_hub.read_series at most CHART_POINTS points each -
+            never re-implemented here - clipped at the page's clock, its gaps kept as read_series
+            marks them; a period is offered only when its window holds two points or more and
+            starts within COVER of the period (the history covers it), with average, current and
+            peak; the newest sample's categories block (categories_model: per category its
+            processes, private working set, commit and CPU only where measured, "lipok" =
+            watchers + dashboard + hub); the hub's builds by project (builds_model: running and
+            queued now, the runs of the last BUILDS_WINDOW_S from hub/history); and the free space
+            of each local fixed drive (drives_model, list_drives: no process, no network drive)
 A log's torn, glued, invalid and other-schema lines are counted on the page and never stop it;
 a file that cannot be read is named in the page's notes. Of a report only its header's STATUS,
 KEY, TURN, PR, BRANCH/HEAD, CI, GATE and TESTS are shown, of a lane state the fields named above:
@@ -222,7 +233,14 @@ under "History"), Agents (per open task the Manager, its workers and their execu
 its state and what it waits for as pills of their own - "no data" where the files cannot tell,
 never shown as ended -, its current work, duration and last activity; the Unified Watcher
 apart; the sessions), Activity (the activity feed, newest first, with filters by project, task,
-agent and type on radio inputs and CSS) and Resources ("Machine");
+agent and type on radio inputs and CSS) and Resources (resources_html: the sample's state -
+live, stale with its age, or "awaiting telemetry" -, CPU, memory, disk and Lipok's overhead as
+large tiles, the CPU and memory charts in inline SVG for the periods the history covers, chosen
+by radio inputs pe-<period> and CSS, a stretch with no sample a shaded band where the line
+breaks, never interpolated or drawn as 0; machine total against Lipok's overhead and the
+processes by category, CPU "not measured" where the sample has none and "partial" where it
+covers fewer processes; builds by project; memory detail; free space per drive; the build queue
+and the limits; the watchers and the hub's jobs folded; a part with nothing to show left out);
 and one view per task, its own radio of name "view" (task_view_html): its title and state, lane
 chips with their PR links, "Now:", the whole plan tree (each item a <details>: mark, id, title,
 added during the run, deps not merged yet, PR link, sub-items merged of live, working time,
@@ -2070,6 +2088,357 @@ def machine_figures(home, hub, view, watchers, watchers_why, notes):
     return f
 
 
+# --- the Resources view's model: series, categories, builds by project, drives ---------------
+
+PERIODS = (("1h", 3600), ("3h", 3 * 3600), ("24h", 24 * 3600), ("7d", 7 * 24 * 3600))
+PERIOD_PREFER = ("3h", "1h", "24h", "7d")   # the period shown first, of the offered ones
+CHART_POINTS = 120      # read_series' points per chart: the page's size stays bounded
+COVER = 0.1             # a period is offered when its first sample is this share of it, at most, after its start
+CATEGORIES = ("claude-code", "claude-desktop", "java-gradle", "docker", "wsl", "lipok-watchers",
+              "lipok-dashboard", "lipok-hub", "hub-builds", "other")   # lipok_hub.CATEGORIES
+CATEGORY_LABEL = {"claude-code": "Claude Code", "claude-desktop": "Claude desktop app",
+                  "java-gradle": "Java / Gradle (all JVMs)", "docker": "Docker", "wsl": "WSL",
+                  "lipok-watchers": "Lipok watchers", "lipok-dashboard": "Lipok dashboard",
+                  "lipok-hub": "Lipok hub", "hub-builds": "Hub builds", "other": "Other"}
+BUILDS_WINDOW_S = 24 * 3600   # the hub's finished builds counted per project
+HISTORY_TAIL = 1 << 20  # bytes read from the end of each of the hub's two newest history files
+DRIVES_MAX = 26         # drives listed
+
+
+def stat_of(vals, pick):
+    """max / mean / last of the numbers in `vals` (None in it skipped), None when it has none."""
+    v = [x for x in vals if num(x)]
+    if not v:
+        return None
+    return max(v) if pick == "peak" else v[-1] if pick == "last" else sum(v) / len(v)
+
+
+def last_of(ts, vals):
+    """(t, value) of the newest number in `vals` (stamps `ts`), or (None, None)."""
+    return next(((t, v) for t, v in zip(reversed(ts), reversed(vals)) if num(v)), (None, None))
+
+
+def period_model(hub, home, now, key, span, start=None):
+    """One period of the CPU and memory charts, from lipok_hub.read_series (never re-implemented
+    here): CPU percent thinned by its maximum (a peak stays visible), memory in use as
+    physical_total - physical_available thinned by the minimum available. Points stamped after
+    `now` are dropped (the chart ends at now); a sample stamped more than FUTURE_S ahead makes
+    the period unavailable, since read_series spreads its buckets up to the newest sample and
+    the window's own points would collapse into a few. The gaps are read_series' own (computed
+    on the samples, never interpolated; the same for both reads, which read the same lines),
+    cut to the window. Offered when the window holds two points or more and the history covers
+    it: its first sample - `start` when a longer read saw one earlier (series_model), else the
+    end of the gap from the window's start when read_series marks one (exact), else the first
+    point - is at most COVER of the period after the start; a stretch with no sample across the
+    start is then a gap, not where the history begins. The peak from the thinned points (a
+    bucket's max or min keeps the extreme); the average and the current value from the samples
+    themselves when read_series did not thin them, else from a third read thinned by the last
+    value (a bucket's own sample, not its extreme: the mean of those), the current one with its
+    own sample's time (last_at; when thinned, from the newest bucket read again unthinned). "few" marks a window with fewer than two samples,
+    "first" is its first sample."""
+    since = now - span
+    cpu = hub.read_series(home, since, ["cpu.percent"], CHART_POINTS, "max", now)
+    mem = hub.read_series(home, since, ["memory.physical_total", "memory.physical_available"],
+                          CHART_POINTS, "min", now)
+
+    def clip(r, fields):
+        keep = [i for i, x in enumerate(r["t"]) if x <= now]
+        return [r["t"][i] for i in keep], {f: [r["values"][f][i] for i in keep] for f in fields}
+
+    def used(v):
+        return [a - b if num(a) and num(b) else None
+                for a, b in zip(v["memory.physical_total"], v["memory.physical_available"])]
+    ct, cv = clip(cpu, ["cpu.percent"])
+    mt, mv = clip(mem, ["memory.physical_total", "memory.physical_available"])
+    pts = ct   # both reads thin the same samples: the same stamps
+    out = {"key": key, "span": span, "since": since, "offered": False, "why": None,
+           "notes": list(dict.fromkeys(cpu["notes"] + mem["notes"]))}
+    ahead = max(cpu["t"], default=now) - now
+    if ahead > FUTURE_S:
+        out["why"] = f"a sample is stamped {ago(ahead)} ahead of the clock"
+        return out
+    if len(pts) < 2:
+        out.update(few=True, why=f"{'no sample' if not pts else 'one sample'} in the last {key}")
+        return out
+    out["first"] = next((b for a, b in cpu["gaps"] if a == since), pts[0])
+    first = out["first"] if start is None else min(start, out["first"])
+    if first - since > span * COVER:
+        out["why"] = f"history starts {ago(now - first)} ago"
+        return out
+    gaps = [[max(a, since), min(b, now)] for a, b in cpu["gaps"] if min(b, now) > max(a, since)]
+    mu = used(mv)
+    lt, lc, lm = ct, cv["cpu.percent"], mu   # each bucket's own sample: the mean and the current value
+    if max(cpu["samples"], mem["samples"]) > CHART_POINTS:
+        last = hub.read_series(home, since, ["cpu.percent", "memory.physical_total", "memory.physical_available"],
+                               CHART_POINTS, "last", now)
+        lt, lv = clip(last, ["cpu.percent", "memory.physical_total", "memory.physical_available"])
+        lc, lm = lv["cpu.percent"], used(lv)
+    total = stat_of(mv["memory.physical_total"], "last")
+    (cat, cl), (mat, ml) = last_of(lt, lc), last_of(lt, lm)
+    if lt is not ct:   # thinned: a point's time is its bucket's last sample, not its value's; read the newest bucket unthinned
+        newest = max((x for x in (cat, mat) if x is not None), default=None)
+        if newest is not None:
+            edge = newest - span / CHART_POINTS - FUTURE_S
+            near = hub.read_series(home, edge, ["cpu.percent", "memory.physical_total", "memory.physical_available"],
+                                   10 ** 6, "last", now)
+            nt, nv = clip(near, ["cpu.percent", "memory.physical_total", "memory.physical_available"])
+            got = last_of(nt, nv["cpu.percent"]), last_of(nt, used(nv))
+            # a value older than that read: the thinned one, its time at most the read's start (never newer than it is)
+            (cat, cl), (mat, ml) = [g if g[0] is not None else ((min(t, edge), v) if t is not None else (t, v))
+                                    for g, (t, v) in zip(got, ((cat, cl), (mat, ml)))]
+    out.update(offered=True, gaps=sorted(gaps), samples=max(cpu["samples"], mem["samples"]), total=total,
+               cpu={"t": ct, "v": cv["cpu.percent"], "avg": stat_of(lc, "mean"), "peak": stat_of(cv["cpu.percent"], "peak"),
+                    "last": cl, "last_at": cat},
+               mem={"t": mt, "v": mu, "avg": stat_of(lm, "mean"), "peak": stat_of(mu, "peak"), "last": ml, "last_at": mat})
+    return out
+
+
+def series_model(home, now, hub, notes, memo=None):
+    """The charts' periods (PERIODS, period_model each), the longest read first: its first sample
+    is where the history begins for the shorter ones (period_model's start); with fewer than two
+    samples in it, read in this build, the shorter ones are not read. {"periods": [...],
+    "default": the first of PERIOD_PREFER offered, or None, "why": None or why no series could be
+    read}. `memo` (the served page's Cache.series; None for a static page) keeps each period's
+    last result and gives it again for as long as one of its buckets lasts (its span /
+    CHART_POINTS: 30 s for 1h, 84 min for 7d): read_series reads every line of the window, so a
+    week of samples is read once per bucket, not on every update; a chart then ends at most a
+    bucket before the clock (the page judges "current" against the clock itself)."""
+    read = getattr(hub, "read_series", None)
+    if hub is None or not callable(read):
+        return {"periods": [], "default": None,
+                "why": "lipok_hub.py cannot be loaded" if hub is None else "lipok_hub.py has no read_series"}
+    if not (home / "hub" / "samples").is_dir():
+        return {"periods": [], "default": None, "why": "no hub sample yet"}
+    out, start = {}, None
+    for key, span in reversed(PERIODS):
+        hit = memo.get((str(home), key)) if memo is not None else None
+        fresh = False
+        try:
+            if hit is not None and 0 <= now - hit[0] < span / CHART_POINTS:
+                out[key] = hit[1]
+            else:
+                out[key] = period_model(hub, home, now, key, span, start)
+                fresh = True
+                if memo is not None:
+                    memo[(str(home), key)] = (now, out[key])
+        except Exception as e:   # a reader that fails: this period only
+            notes.append(f"the {key} series cannot be read: {type(e).__name__}: {e}")
+            out[key] = {"key": key, "span": span, "offered": False, "why": f"cannot be read ({type(e).__name__})", "notes": []}
+        for n in out[key]["notes"]:
+            if n not in notes:
+                notes.append(n)
+        if out[key].get("first") is not None:
+            start = out[key]["first"] if start is None else min(start, out[key]["first"])
+        if key == PERIODS[-1][0] and fresh and out[key].get("few"):
+            for k, s in PERIODS[:-1]:   # a shorter window holds no more samples than this one
+                out[k] = {"key": k, "span": s, "offered": False, "why": f"fewer than two samples in the last {k}", "notes": []}
+            break
+    periods = [out[k] for k, _ in PERIODS]
+    offered = {p["key"] for p in periods if p["offered"]}
+    return {"periods": periods, "default": next((k for k in PERIOD_PREFER if k in offered), None), "why": None}
+
+
+def categories_model(sample):
+    """The newest sample's categories block (lipok_hub's take_sample(categories=True)) as rows:
+    [{key, label, count, mem (private working set, else working set), commit, cpu, cpu_rows}],
+    "lipok" (watchers + dashboard + hub) apart. cpu is None where the block has none - not
+    measured, never 0 - and partial when it covers fewer processes than the category has.
+    {"rows", "lipok", "count", "notes"} or {"na": why}."""
+    if not isinstance(sample, dict):
+        return {"na": "no hub sample"}
+    c = sample.get("categories")
+    if not isinstance(c, dict):
+        return {"na": "the newest sample has no categories (hub sample --categories)"}
+    if c.get("available") is False:
+        return {"na": f"not available: {text(c.get('reason')) or 'no reason given'}"}
+
+    def row(k):
+        g = c.get(k)
+        if not isinstance(g, dict):
+            return None
+        mem = next((g[x] for x in ("private_ws", "ws") if num(g.get(x))), None)
+        return {"key": k, "label": CATEGORY_LABEL.get(k, k), "count": g.get("count") if type(g.get("count")) is int else None,
+                "mem": mem, "commit": g.get("commit") if num(g.get("commit")) else None,
+                "cpu": g.get("cpu") if num(g.get("cpu")) else None,
+                "cpu_rows": g.get("cpu_rows") if type(g.get("cpu_rows")) is int else None}
+    # the known categories in their order, then any other the block carries (a category the hub
+    # gained later is shown, not dropped while Machine total counts its processes)
+    more = sorted(k for k, g in c.items() if k not in CATEGORIES and k != "lipok" and isinstance(g, dict)
+                  and type(g.get("count")) is int)
+    rows = [r for r in (row(k) for k in CATEGORIES + tuple(more)) if r is not None]
+    return {"rows": rows, "lipok": row("lipok"), "count": c.get("count") if type(c.get("count")) is int else None,
+            "notes": [text(n) for n in c.get("notes", ()) if isinstance(n, str)][:ROWS]
+            if isinstance(c.get("notes"), list) else []}
+
+
+def tail_lines(path, limit, notes, what):
+    """The whole lines in the last `limit` bytes of `path` (the first, maybe cut, dropped when the
+    read did not start at 0); [] with a note when it cannot be read."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - limit))
+            data = f.read()
+    except OSError as e:
+        notes.append(f"{what}: cannot be read ({type(e).__name__})")
+        return []
+    lines = data.split(b"\n")
+    return lines[1:] if size > limit else lines
+
+
+def builds_model(home, now, notes, hub_mod=None):
+    """The hub's builds by project: each repo's running jobs (the ledger's entries that are not
+    reservations, with the peak working set they recorded so far), its waiters in the hub queue,
+    and the runs that ended in the last BUILDS_WINDOW_S (the history's two newest month files,
+    their last HISTORY_TAIL bytes): runs, failed (a verdict other than PASS), build time
+    (duration_s), CPU time (cpu_s; a recovered line's 0, written for a run whose owner died,
+    is its fallback, not a reading, and is not counted - nor its duration's 0) and the highest peak_ws, each None where no run recorded
+    it. A reservation ("reservation": true, or lipok_hub.is_reservation), in the ledger or the
+    queue, is no build. [] without a hub folder."""
+    hub = home / "hub"
+    if not hub.is_dir():
+        return []
+    by = {}
+
+    def entry(repo):
+        r = repo if isinstance(repo, str) and repo else "(no repo)"
+        return by.setdefault(r, {"repo": r, "running": 0, "running_ws": None, "queued": 0, "runs": 0, "failed": 0,
+                                 "build_s": None, "cpu_s": None, "peak_ws": None})
+
+    def add(e, k, v, how=lambda a, b: a + b):
+        if num(v):
+            e[k] = v if e[k] is None else how(e[k], v)
+    judge = getattr(hub_mod, "is_reservation", None)
+
+    def reserved(rec):
+        return rec.get("reservation") is True or (callable(judge) and judge(rec) is True)
+    for p in sorted((hub / "ledger").glob("*.json")):
+        rec, _ = read_json(p)
+        if not isinstance(rec, dict) or reserved(rec):
+            continue
+        e = entry(rec.get("repo"))
+        e["running"] += 1
+        add(e, "running_ws", rec.get("peak_ws"))
+    for p in sorted((hub / "queue").glob("*.json")):
+        rec, _ = read_json(p)
+        if isinstance(rec, dict) and not reserved(rec):
+            entry(rec.get("repo"))["queued"] += 1
+    names = sorted(n for n in listdir(hub / "history", notes) if re.fullmatch(r"[0-9]{4}-[0-9]{2}\.jsonl", n))
+    for n in names[-2:]:
+        for line in tail_lines(hub / "history" / n, HISTORY_TAIL, notes, f"hub/history/{n}"):
+            try:
+                rec = json.loads(line.decode("utf-8"))
+            except (ValueError, RecursionError):
+                continue
+            if not isinstance(rec, dict):
+                continue
+            at = parse_ts(None, rec.get("ended"))
+            if at is None or not now - BUILDS_WINDOW_S <= at <= now + FUTURE_S:
+                continue
+            e = entry(rec.get("repo"))
+            e["runs"] += 1
+            e["failed"] += rec.get("verdict") != "PASS"
+            for k, f in (("build_s", "duration_s"), ("cpu_s", "cpu_s")):
+                if not (rec.get("recovered") and rec.get(f) == 0):   # a recovered line's 0 is its fallback, no reading
+                    add(e, k, rec.get(f))
+            add(e, "peak_ws", rec.get("peak_ws"), max)
+    return [by[k] for k in sorted(by)]
+
+
+def list_drives(home):
+    """The local fixed drives to show free space for, as (name, path): on Windows each drive
+    letter GetDriveTypeW calls fixed (no network or removable drive, so no read can hang); on
+    Linux the mount points of /proc/mounts whose source is a /dev/ device (loop and optical
+    devices aside) and that are folders (a file bind-mounted into a container is not a drive),
+    their octal escapes decoded, one per device; elsewhere the disk under `home` alone. Starts
+    no process."""
+    if sys.platform == "win32":
+        import ctypes
+        k32 = ctypes.windll.kernel32
+        mask = k32.GetLogicalDrives()
+        out = []
+        for i in range(26):
+            if mask >> i & 1:
+                root = f"{chr(65 + i)}:\\"
+                if k32.GetDriveTypeW(ctypes.c_wchar_p(root)) == 3:   # DRIVE_FIXED
+                    out.append((root[:2], root))
+        return out
+    out, seen = [], set()
+    try:
+        with open("/proc/mounts", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                part = line.split()
+                if len(part) < 2 or not part[0].startswith("/dev/") or part[0].startswith(("/dev/loop", "/dev/sr")):
+                    continue
+                mnt = re.sub(r"\\([0-7]{3})", lambda g: chr(int(g.group(1), 8)), part[1])
+                try:
+                    st = os.stat(mnt)
+                except OSError:
+                    continue
+                if not stat.S_ISDIR(st.st_mode):
+                    continue
+                dev = st.st_dev
+                if dev not in seen:
+                    seen.add(dev)
+                    out.append((mnt, mnt))
+    except OSError:
+        pass
+    if not out:
+        p = home
+        while not p.exists() and p.parent != p:
+            p = p.parent
+        out.append((str(p), str(p)))
+    return out
+
+
+def drives_model(home, notes):
+    """Free and total bytes per drive (list_drives), the one under `home` marked: [{name, free,
+    total, home}] (free and total None, with why, where the drive cannot be read), or {"na": why}."""
+    try:
+        drives = list_drives(home)[:DRIVES_MAX]
+    except Exception as e:   # an OS call of a shape no check foresaw: the drives only
+        return {"na": f"the drives cannot be listed ({type(e).__name__})"}
+    p = home
+    while not p.exists() and p.parent != p:
+        p = p.parent
+    try:
+        here = os.stat(p).st_dev
+    except OSError:
+        here = None
+    rows = []
+    for name, path in drives:
+        try:
+            mine = here is not None and os.stat(path).st_dev == here
+        except OSError:
+            mine = False
+        try:
+            du = shutil.disk_usage(path)
+            rows.append({"name": name, "free": du.free, "total": du.total, "home": mine, "why": None})
+        except OSError as e:
+            rows.append({"name": name, "free": None, "total": None, "home": mine, "why": f"cannot be read ({type(e).__name__})"})
+    return {"rows": rows} if rows else {"na": "no drive found"}
+
+
+def resources_model(home, now, hub, machine, notes, memo=None):
+    """The Resources view's record: series (series_model, with `memo`), categories
+    (categories_model of the newest sample), builds (builds_model), drives (drives_model), each
+    degrading on its own."""
+    out = {}
+    s = None if machine.get("empty", True) else machine.get("sample")
+    for k, f in (("series", lambda: series_model(home, now, hub, notes, memo)),
+                 ("categories", lambda: categories_model(s)),
+                 ("builds", lambda: builds_model(home, now, notes, hub)),
+                 ("drives", lambda: drives_model(home, notes))):
+        try:
+            out[k] = f()
+        except Exception as e:   # a file of a shape no check foresaw: this part only
+            notes.append(f"Resources' {k} cannot be read: {type(e).__name__}: {e}")
+            out[k] = {"na": f"cannot be read ({type(e).__name__})"} if k != "series" else \
+                {"periods": [], "default": None, "why": f"cannot be read ({type(e).__name__})"}
+    return out
+
+
 def build(home, now, repo=None, task=None, hub=None, cache=None):
     """The page's record: {t, home, filters, notes, sessions, skipped, stale_min, needs,
     needs_groups, activity, wake,
@@ -2186,6 +2555,11 @@ def build(home, now, repo=None, task=None, hub=None, cache=None):
     except Exception as e:   # a record of a shape no check foresaw: this panel only
         notes.append(f"the watcher records cannot be shown: {type(e).__name__}: {e}")
         machine["watchers"] = {"rows": None, "why": f"cannot be read ({type(e).__name__})"}
+    machine["resources"] = resources_model(home, now, hub, machine, notes, getattr(cache, "series", None))
+    # the newest machine sample turning stale (Resources: "awaiting telemetry") with no file changing
+    at = parse_ts(None, machine["sample"].get("t")) if not machine["empty"] and isinstance(machine.get("sample"), dict) else None
+    if at is not None:
+        turns.append(at + SAMPLE_STALE_S + 1)
     # who works on each task (agents_model): after the board (its chips)
     for t in tasks:
         try:
@@ -2365,65 +2739,10 @@ def sec(rec, key):
     return v if isinstance(v, dict) and v.get("available") is not False else {}
 
 
-def gauge(label, value, pct=None, warn=False, gid=None):
-    """One figure of the Machine panel: a label, its value (HTML, already escaped) and, when `pct`
-    is a number, a bar filled that far (0-100)."""
-    bar = ""
-    if num(pct):
-        w = max(0, min(100, round(pct)))
-        hot = ' class="hot"' if warn else ""
-        bar = f'<div class="bar"><i{hot} style="width:{w}%"></i></div>'
-    ident = f' id="{gid}"' if gid else ""
-    return (f'<div class="gauge"{ident}><div class="l"><span>{esc(label)}</span>'
-            f"<span>{value}</span></div>{bar}</div>")
-
-
-def na(fig):
-    return f'<b>{esc(NA)}</b> <span class="muted">({esc(fig["na"])})</span>'
-
-
 def num(v):
     """A number the page can draw: an int or float, not a bool, finite (a hub sample read by
     json may hold NaN or Infinity)."""
     return isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)
-
-
-def figures_html(m):
-    """The Machine panel's gauges, each Not available with its reason where nothing records it:
-    memory in use and CPU (the hub's newest sample), heavy jobs (the hub's builds), Lipok's own
-    overhead (the live watchers' self-measured RSS and CPU), Docker and WSL (the hub's jobs of
-    that backend; their own use is not recorded) and the free disk under LIPOK_HOME."""
-    f, s = m["figures"], None if m["empty"] else m["sample"]
-    mem, cpu = sec(s, "memory"), sec(s, "cpu")
-    tot, av = mem.get("physical_total"), mem.get("physical_available")
-    nosample = {"na": "no hub data" if m["empty"] else "no hub sample" if s is None else "not in the hub sample"}
-    out = [gauge("Memory in use", f"{esc(gb(tot - av))} of {esc(gb(tot))} GB", 100 * (tot - av) / tot)
-           if num(tot) and num(av) and tot > 0 else gauge("Memory in use", na(nosample)),
-           gauge("CPU", f"{esc(round(cpu['percent'], 1))}%", cpu["percent"], cpu["percent"] >= 75)
-           if num(cpu.get("percent")) else gauge("CPU", na(nosample))]
-    b = f["builds"]
-    out.append(gauge("Heavy jobs (tests, builds)", na(b) if "na" in b else
-                     f"{esc(b['running'])} running · {esc(b['queued'])} queued"
-                     + (f" · {esc(b['reserved'])} reserved" if b["reserved"] else "")))
-    lip = f["lipok"]
-    out.append(gauge("Lipok overhead", na(lip) if "na" in lip else
-                     f"{esc(lip['watchers'])} live watchers · RSS "
-                     + esc(f"{gb(lip['rss_bytes'])} GB" if lip["rss_bytes"] is not None else NA) + " · CPU "
-                     + esc(f"{lip['cpu_s']} s" if lip["cpu_s"] is not None else NA)))
-    for k, name in (("docker", "Docker"), ("wsl", "WSL")):
-        x = f[k]
-        out.append(gauge(name, na(x) if "na" in x else
-                         f"{esc(x['jobs'])} hub jobs"
-                         + (f" · limits {esc(gb(x['memory_limit_bytes']))} GB" if x["memory_limit_bytes"] is not None else "")
-                         + f" · own use {esc(NA)}"))
-    d = f["disk"]
-    out.append(gauge("Disk in use", na(d), gid="disk") if "na" in d else
-               gauge("Disk in use", f"{esc(gb(d['total'] - d['free']))} of {esc(gb(d['total']))} GB"
-                     f" ({esc(gb(d['free']))} GB free)",
-                     100 * (d["total"] - d["free"]) / d["total"] if d["total"] else None,
-                     bool(d["total"]) and d["free"] < d["total"] / 10, gid="disk"))
-    when = f'<p class="muted small">hub sample {esc(text(s.get("t")))}</p>' if s else ""
-    return '<div class="machine" id="figures">' + "".join(out) + "</div>" + when
 
 
 def mb(v):
@@ -2457,19 +2776,395 @@ def watchers_html(w):
                   + more(len(w["rows"]), w["total"], "watchers")]
 
 
-def machine_html(m):
-    """The Machine section: the gauges (figures_html), the watchers (watchers_html), then the
-    hub's running jobs, reservations and queue folded under "Hub jobs and queue"."""
-    out = ['<h2 id="machine">Machine</h2>', figures_html(m)]
+CPU_WARN = 75   # CPU percent from which its bar is drawn in the warning colour
+
+
+def mtile(label, hint, value, unit, sub, bar=None, extra="", warn=False):
+    """A machine tile (Overview's strip, Resources' large tiles): its label and hint (HTML), the
+    value (HTML) and unit, a bar filled `bar` percent when that is a number (the warning colour
+    when `warn`), the sub line (HTML) and `extra` (HTML: Resources' per-period lines)."""
+    hot = ' class="hot"' if warn else ""
+    b = (f'<div class="bar"><i{hot} style="width:{max(0, min(100, round(bar)))}%"></i></div>' if num(bar) else "")
+    return (f'<div class="mt"><div class="mh"><span>{esc(label)}</span><span>{hint}</span></div>'
+            f'<div class="mv">{value}<span class="u">{esc(unit)}</span></div>{b}<div class="ms">{sub}</div>{extra}</div>')
+
+
+def cpu_tile(s, hint, why, extra=""):
+    """The CPU tile of the sample `s` (Overview's strip and Resources: the same figure), hint HTML;
+    Not available and `why` when the sample has no CPU percent."""
+    cpu = sec(s, "cpu")
+    if not num(cpu.get("percent")):
+        return mtile("CPU", hint, f'<span class="na">{esc(NA)}</span>', "", f'<span class="muted">{esc(why)}</span>')
+    return mtile("CPU", hint, esc(round(cpu["percent"])), "%", "in use, all cores"
+                 + (f" ({esc(cpu['count'])})" if type(cpu.get("count")) is int else ""), cpu["percent"],
+                 extra, cpu["percent"] >= CPU_WARN)
+
+
+def mem_tile(s, hint, why, extra=""):
+    """The memory tile of the sample `s` (physical memory in use against the total), as cpu_tile."""
+    mem = sec(s, "memory")
+    tot, av = mem.get("physical_total"), mem.get("physical_available")
+    if not (num(tot) and num(av) and tot > 0):
+        return mtile("Memory", hint, f'<span class="na">{esc(NA)}</span>', "", f'<span class="muted">{esc(why)}</span>')
+    return mtile("Memory", hint, esc(gb(tot - av)), f"/ {gb(tot)} GB",
+                 esc(f"{100 * (tot - av) / tot:.0f}% in use · {gb(av)} GB available"), 100 * (tot - av) / tot, extra)
+
+
+def sample_age(m, now):
+    """(sample, age in seconds or None, stale, why there is none) of the machine model's newest
+    sample: stale past SAMPLE_STALE_S, or when its time cannot be read."""
+    s = None if m["empty"] else m["sample"]
+    why = "no hub data" if m["empty"] else "no hub sample" if s is None else None
+    at = parse_ts(None, s.get("t")) if s else None
+    age = now - at if at is not None else None
+    return s, age, bool(s) and (age is None or not -FUTURE_S <= age <= SAMPLE_STALE_S), why
+
+
+def sample_hint(age):
+    """A sample's age as the tiles say it: "sample 2m ago", "sample time unknown", or how far
+    ahead of the clock it is stamped (more than FUTURE_S: stale, never "0s ago")."""
+    if age is None:
+        return "sample time unknown"
+    return f"sample stamped {ago(-age)} ahead of the clock" if age < -FUTURE_S else f"sample {ago(age)} ago"
+
+
+def lipok_tile(m, tag=""):
+    """Lipok's own overhead as a tile, the same on Overview and Resources: the newest sample's
+    categories block "lipok" (watchers + dashboard + hub: its private working set, its process
+    count and its CPU where measured) when the sample has it, else the live watchers' own RSS
+    and CPU (machine_figures); never 0 for what nothing records."""
+    cat = (m.get("resources") or {}).get("categories") or {}
+    g = cat.get("lipok") if "na" not in cat else None
+    if g is not None and g["count"] is not None:
+        cpu = ("CPU not measured" if g["cpu"] is None else f"CPU {g['cpu']:.1f}%"
+               + (f" (partial: {g['cpu_rows']} of {g['count']} processes)" if g["cpu_rows"] is not None and g["cpu_rows"] < g["count"] else ""))
+        if not g["count"]:
+            return mtile("Lipok overhead", "watchers + dashboard + hub" + tag, '<span class="na">no process</span>', "",
+                         '<span class="muted">no Lipok process in the newest sample</span>')
+        if g["mem"] is None:
+            return mtile("Lipok overhead", "watchers + dashboard + hub" + tag, f'<span class="na">{esc(NA)}</span>', "",
+                         esc(f"{g['count']} processes; their memory not in the sample · {cpu}"))
+        return mtile("Lipok overhead", "watchers + dashboard + hub" + tag, esc(f"{g['mem'] / 1024 ** 2:.0f}"), "MB",
+                     esc(f"{g['count']} processes · {cpu}"))
+    lip = m["figures"]["lipok"]
+    if "na" in lip:
+        return mtile("Lipok overhead", "watchers", f'<span class="na">{esc(NA)}</span>', "", f'<span class="muted">{esc(lip["na"])}</span>')
+    if not lip["watchers"]:
+        return mtile("Lipok overhead", "watchers", '<span class="na">no live watcher</span>', "",
+                     '<span class="muted">nothing of Lipok\'s measures itself right now</span>')
+    if lip["rss_bytes"] is None:
+        return mtile("Lipok overhead", "watchers", f'<span class="na">{esc(NA)}</span>', "",
+                     esc(f"{lip['watchers']} live watchers; none records its RSS"))
+    return mtile("Lipok overhead", "watchers", esc(f"{lip['rss_bytes'] / 1024 ** 2:.0f}"), "MB",
+                 esc(f"{lip['watchers']} live watchers" + (f" · CPU {lip['cpu_s']} s" if lip["cpu_s"] is not None else "")))
+
+
+def disk_tile(m):
+    d = m["figures"]["disk"]
+    if "na" in d or not d["total"]:
+        return mtile("Disk", "Lipok home", f'<span class="na">{esc(NA)}</span>', "",
+                     f'<span class="muted">{esc(d.get("na", "no total"))}</span>')
+    used = 100 * (d["total"] - d["free"]) / d["total"]
+    return mtile("Disk", "Lipok home", esc(used_pct(used)), "% used", esc(f"{gb(d['free'])} GB free of {gb(d['total'])} GB"), used)
+
+
+def used_pct(used):
+    """The Disk tile's used share as a whole percent: a disk with something used never reads 0 (a
+    nearly empty one is "<1", not the 0 an absent figure would read as), one not full never 100."""
+    if 0 < used < 1:
+        return "<1"
+    if 99 < used < 100:
+        return ">99"
+    return str(round(used))
+
+
+def gbs(v):
+    return f"{v / 1024 ** 3:.1f}"
+
+
+def pct_s(v):
+    return f"{v:.0f}%"
+
+
+CHART_W, CHART_H = 600, 120
+
+
+def chart_svg(p, part, top, label):
+    """One period's chart (inline SVG, no script) of p[part] ("cpu" or "mem"): its line and the
+    area under it, x from the period's start to now, y from 0 to `top`. A stretch with no sample
+    (one of p["gaps"], read_series' own) is a shaded band with its times in a <title>, and the
+    line breaks across it - as it does at a point with no value: never interpolated, never
+    drawn as 0."""
+    since, span, s = p["since"], p["span"], p[part]
+
+    def x(t):
+        return max(0.0, min(CHART_W, (t - since) / span * CHART_W))
+
+    def y(v):
+        return CHART_H - max(0.0, min(1.0, v / top)) * (CHART_H - 4) if top else CHART_H
+    segs, cur, prev = [], [], None
+    for t, v in zip(s["t"], s["v"]):
+        cut = prev is not None and any(a < t and b > prev for a, b in p["gaps"])
+        if not num(v) or cut:
+            if cur:
+                segs.append(cur)
+            cur = []
+        if num(v):
+            cur.append((x(t), y(v)))
+        prev = t
+    if cur:
+        segs.append(cur)
+    out = [f'<svg class="chart" viewbox="0 0 {CHART_W} {CHART_H}" preserveaspectratio="none" role="img"'
+           f' aria-label="{esc(label)}">']
+    for a, b in p["gaps"]:
+        x0, x1 = x(a), x(b)
+        out.append(f'<rect class="gap" x="{x0:.1f}" y="0" width="{max(x1 - x0, 1):.1f}" height="{CHART_H}">'
+                   f'<title>no samples {esc(short_time(a))} - {esc(short_time(b))} ({esc(ago(b - a))})</title></rect>')
+    for seg in segs:
+        line = "M" + " L".join(f"{a:.1f},{b:.1f}" for a, b in seg)
+        if len(seg) == 1:
+            line += " h1"
+        out.append(f'<path class="area" d="{line} L{seg[-1][0]:.1f},{CHART_H} L{seg[0][0]:.1f},{CHART_H} Z"/>'
+                   f'<path class="line" d="{line}"/>')
+    return "".join(out) + "</svg>"
+
+
+def short_time(t):
+    return datetime.fromtimestamp(t, timezone.utc).strftime("%m-%d %H:%M UTC")
+
+
+def chart_panel(series, part, title, fmt, top_of, now):
+    """A chart panel: per offered period (its block shown by the period's radio, .pc-<key>) the
+    average, current and peak, the chart and its time axis; "no samples" stretches counted. The
+    newest value is "current" when its own sample is at most SAMPLE_STALE_S older than `now`
+    (the page's clock, not the window's end: a memo may give an older window), else "latest"
+    with its age."""
+    blocks = []
+    for p in series["periods"]:
+        if not p["offered"]:
+            continue
+        s = p[part]
+        top = top_of(p)
+        late = now - s["last_at"] if s.get("last_at") is not None else None
+        cur = "current" if late is not None and late <= SAMPLE_STALE_S else (
+            f"latest ({ago(late)} ago)" if late is not None else "latest")
+        stats = " · ".join(f'{esc(k)} <b>{esc(fmt(s[v]) if num(s[v]) else NA)}</b>'
+                           for k, v in (("average", "avg"), (cur, "last"), ("peak", "peak")))
+        gaps = (f' · <span class="gapk"></span> no samples: {len(p["gaps"])} stretch{"" if len(p["gaps"]) == 1 else "es"}'
+                if p["gaps"] else "")
+        blocks.append(f'<div class="pc pc-{p["key"]}"><div class="cs">{stats}{gaps}</div>'
+                      + chart_svg(p, part, top, f"{title} over the last {p['key']}")
+                      + f'<div class="ax"><span>-{esc(p["key"])}</span><span>{esc(fmt(top) if num(top) else "")} at the top</span>'
+                        f'<span>now</span></div></div>')
+    return f'<div class="panel cp" id="chart-{part}"><div class="ph"><b>{esc(title)}</b></div>' + "".join(blocks) + "</div>"
+
+
+def resources_html(m, now):
+    """The Resources view (after the mockup): the sample's state (live, stale with its age, or
+    "awaiting telemetry"), the large tiles (CPU, memory, disk, Lipok's overhead; per offered
+    period their average and peak), the period switch (radios pe-<key>, only the periods the
+    history covers; series_model), the CPU and memory charts, machine total against Lipok's own
+    overhead and the processes by category (the sample's categories block), the hub's builds by
+    project, memory detail (commit, pagefile, paging), free space per drive, the build queue and
+    the limits, then the watchers and the hub's jobs folded. A part with nothing to show is left
+    out; a figure nothing records says so - never 0."""
+    r = m.get("resources") or {}
+    series = r.get("series") or {"periods": [], "default": None, "why": "not read"}
+    s, age, stale, why = sample_age(m, now)
+    if s is None:
+        state = ('<span class="pill p-idle">awaiting telemetry</span>'
+                 f'<span class="muted">{esc(why)}: no machine sample has been written yet</span>')
+    elif stale:
+        state = ('<span class="pill p-warn">stale</span><span class="muted">'
+                 + esc(f"the newest sample's time cannot be read ({text(s.get('t'))})" if age is None else
+                       f"the newest sample ({text(s.get('t'))}) is stamped {ago(-age)} ahead of the clock" if age < 0 else
+                       f"the newest sample is {ago(age)} old ({text(s.get('t'))}); awaiting telemetry - the figures are from then")
+                 + "</span>")
+    else:
+        state = f'<span class="pill p-run">live</span><span class="muted">{esc(sample_hint(age))}</span>'
+    out = [f'<div class="rstate" id="machine">{state}</div>']
+    hint = esc(sample_hint(age)) if s else esc(why)
+    tag = ' <span class="pill p-warn">stale</span>' if stale else ""
+    offered = [p for p in series["periods"] if p["offered"]]
+
+    def per(part, fmt):
+        return "".join('<div class="ms pc pc-%s">%s</div>' % (p["key"], esc("average %s · peak %s over %s" % (
+                       fmt(p[part]["avg"]), fmt(p[part]["peak"]), p["key"])))
+                       for p in offered if num(p[part]["avg"]) and num(p[part]["peak"]))
+    nowhy = why or "not in the hub sample"
+    tiles = [cpu_tile(s, hint + tag, nowhy, per("cpu", pct_s)),
+             mem_tile(s, hint + tag, nowhy, per("mem", lambda v: f"{gbs(v)} GB"))]
+    tiles.append(disk_tile(m))
+    tiles.append(lipok_tile(m, tag))
+    out.append('<div class="strip big" id="rtiles">' + "".join(tiles) + "</div>")
+    # the period switch and the charts: only periods the history covers
+    left = [p for p in series["periods"] if not p["offered"]]
+    if offered:
+        out.append('<div class="per" id="periods"><span class="fl">Period</span>'
+                   + "".join(f'<label for="pe-{p["key"]}">{esc(p["key"])}</label>' for p in offered)
+                   + ('<span class="muted">not offered: %s</span>' % esc("; ".join("%s (%s)" % (p["key"], p["why"]) for p in left))
+                      if left else "")
+                   + "</div>")
+        out.append('<div class="charts">'
+                   + chart_panel(series, "cpu", "CPU", pct_s, lambda p: 100, now)
+                   + chart_panel(series, "mem", "Memory in use", lambda v: f"{gbs(v)} GB",
+                                 lambda p: p["total"] if num(p["total"]) and p["total"] > 0 else p["mem"]["peak"], now)
+                   + "</div>")
+    elif s is not None or series.get("why") not in (None, "no hub sample yet"):
+        reason = series.get("why") or "; ".join("%s: %s" % (p["key"], p["why"]) for p in series["periods"])
+        out.append(f'<p class="muted small" id="periods">No chart: the history covers no period ({esc(reason)}).</p>')
+    out += categories_html(m, s, stale)
+    out += builds_html(r.get("builds"))
+    out.append('<div class="cols rcols">' + detail_html(s) + drives_html(r.get("drives")) + "</div>")
+    out += queue_html(m)
     if "watchers" in m:
-        out += watchers_html(m["watchers"])
+        w = watchers_html(m["watchers"])
+        out.append('<details class="tech" id="machine-watchers"><summary>Watchers</summary>' + "\n".join(w) + "</details>")
+    out += machine_tech_html(m)
+    return out
+
+
+def categories_html(m, s, stale):
+    """Machine total against Lipok's own overhead, and the processes by category (the sample's
+    categories block): processes, memory (private working set), commit and CPU - "not measured"
+    where the block has no CPU, "partial" where it covers fewer processes than the category has."""
+    cat = (m.get("resources") or {}).get("categories")
+    if s is None or not cat:
+        return []
+    head = ['<h2 id="categories">Machine and Lipok</h2>']
+    if stale:
+        head.append(f'<p class="small"><span class="pill p-warn">stale</span> <span class="muted">from the sample at {esc(text(s.get("t")))}</span></p>')
+    if "na" in cat:
+        return head + [nodata(f"Processes by category: {NA} ({cat['na']})")]
+    mem, cpu, com = sec(s, "memory"), sec(s, "cpu"), sec(s, "commit")
+    tot, av = mem.get("physical_total"), mem.get("physical_available")
+    in_use = tot - av if num(tot) and num(av) else None
+
+    def mb_(v):
+        return f"{v / 1024 ** 2:.0f} MB" if num(v) else NA
+
+    def cpu_cell(g):
+        if g["cpu"] is None:
+            return ("not measured", "muted")
+        if g["cpu_rows"] is not None and g["count"] is not None and g["cpu_rows"] < g["count"]:
+            return (f"{g['cpu']:.1f}% (partial: {g['cpu_rows']} of {g['count']} processes)", "warn")
+        return (f"{g['cpu']:.1f}%", "")
+    rows = [(g["label"], g["count"] if g["count"] is not None else NA, mb_(g["mem"]), mb_(g["commit"]), cpu_cell(g))
+            for g in cat["rows"] if g["count"]]
+    empty = [g["label"] for g in cat["rows"] if g["count"] == 0]
+    lip = cat.get("lipok")
+    if lip is not None:
+        rows.append((Raw("<b>Lipok overhead</b>"),
+                     lip["count"] if lip["count"] is not None else NA, mb_(lip["mem"]), mb_(lip["commit"]), cpu_cell(lip)))
+    rows.append((Raw("<b>Machine total</b>"),
+                 cat["count"] if cat["count"] is not None else NA,
+                 mb_(in_use), mb_(com.get("total")),
+                 (f"{cpu['percent']:.1f}%", "") if num(cpu.get("percent")) else ("not measured", "muted")))
+    share = []
+    if lip is not None and num(lip["mem"]) and num(in_use) and in_use > 0:
+        share.append(f"memory {lip['mem'] / in_use:.1%} of what is in use")
+    if lip is not None and lip["cpu"] is not None and num(cpu.get("percent")):
+        share.append(f"CPU {lip['cpu']:.1f}% of {cpu['percent']:.1f}%")
+    out = head + ['<div class="panel" id="cat-table">'
+                  + (f'<p class="small">Lipok\'s share of the machine: {esc(" · ".join(share))}</p>' if share else "")
+                  + table(["processes by category", "processes", "memory (private WS)", "commit", "CPU"], rows)
+                  + '<p class="muted small">Lipok overhead: its watchers, dashboard and hub. Machine total: memory is the'
+                    ' physical memory in use, commit the system\'s commit charge, CPU all cores.'
+                  + (f' No process in: {esc(", ".join(empty))}.' if empty else "") + "</p>"
+                  + "".join(f'<p class="muted small">{esc(n)}</p>' for n in cat.get("notes", []))
+                  + "</div>"]
+    return out
+
+
+def builds_html(builds):
+    """The hub's builds by project (builds_model): left out when there is none."""
+    if not builds or not isinstance(builds, list):
+        return [] if not isinstance(builds, dict) else [nodata(f"Builds by project: {NA} ({builds['na']})")]
+    nr = "not recorded"
+
+    def dur(v):
+        return ago(v) if num(v) else nr
+    rows = [(b["repo"], b["running"], b["queued"], b["runs"], (b["failed"], "bad") if b["failed"] else 0,
+             dur(b["build_s"]), f"{b['cpu_s']:.0f} s" if num(b["cpu_s"]) else nr,
+             f"{gbs(b['peak_ws'])} GB" if num(b["peak_ws"]) else nr,
+             f"{gbs(b['running_ws'])} GB" if num(b["running_ws"]) else (nr if b["running"] else "-"))
+            for b in builds]
+    return ['<h2 id="builds">Builds by project</h2>', '<div class="panel" id="builds-table">'
+            + table(["project", "running", "queued", "runs (24h)", "failed (24h)", "build time (24h)",
+                     "CPU time (24h)", "peak WS (24h)", "running WS so far"], rows) + "</div>"]
+
+
+def detail_html(s):
+    """Memory detail from the newest sample: commit against its limit, its peak since boot, the
+    pagefile and paging; left out without a sample."""
+    if s is None:
+        return ""
+    com, pf, pg = sec(s, "commit"), sec(s, "pagefile"), sec(s, "paging")
+    kv = []
+    lim, tot = com.get("limit"), com.get("total")
+    if num(tot):
+        kv.append(("Commit", f"{gb(tot)} of {gb(lim)} GB" + (f" ({tot / lim:.0%})" if num(lim) and lim > 0 else "")
+                   if num(lim) else f"{gb(tot)} GB (limit {NA})"))
+    if num(com.get("peak")):
+        kv.append(("Commit peak since boot", f"{gb(com['peak'])} GB"))
+    if num(pf.get("used")) and num(pf.get("total")):
+        kv.append(("Pagefile", f"{gb(pf['used'])} of {gb(pf['total'])} GB"))
+    if num(pg.get("pages_per_s")):
+        kv.append(("Paging", f"{pg['pages_per_s']} pages/s"))
+    if not kv:
+        kv.append(("Commit", f"{NA} (not in the sample)"))
+    return ('<div class="box" id="memdetail"><b>Memory detail</b><div class="kv">'
+            + "".join(f"<span>{esc(k)}</span><b>{esc(v)}</b>" for k, v in kv) + "</div></div>")
+
+
+def drives_html(d):
+    """Free space per drive (drives_model), the one under LIPOK_HOME marked; a drive with less than
+    a tenth free marked low."""
+    if not isinstance(d, dict):
+        return ""
+    if "na" in d:
+        return '<div class="box" id="disks"><b>Disks · free</b>' + nodata(f"{NA} ({d['na']})") + "</div>"
+    rows = []
+    for x in d["rows"]:
+        if x["free"] is None:
+            val, cls, note = NA, "muted", x["why"]
+        else:
+            low = bool(x["total"]) and x["free"] < x["total"] / 10
+            val, cls = f"{gbs(x['free'])} GB free of {gbs(x['total'])}", "bad" if low else ""
+            note = "almost full" if low else ""
+        tag = ' <span class="tag">Lipok home</span>' if x["home"] else ""
+        rows.append(f'<div class="dk"><span class="mono">{esc(x["name"])}</span>{tag}<span class="muted">{esc(note)}</span>'
+                    f'<span class="{cls}">{esc(val)}</span></div>')
+    return '<div class="box" id="disks"><b>Disks · free</b>' + "".join(rows) + "</div>"
+
+
+def queue_html(m):
+    """The build queue and the limits, one line: the hub's running, queued and reserved builds and
+    its Docker and WSL jobs with their memory limits (machine_figures); left out without hub data."""
+    f = m["figures"]
+    b = f["builds"]
+    if "na" in b:
+        return []
+    parts = ([f"{b['running']} running", f"{b['queued']} queued"] + ([f"{b['reserved']} reserved"] if b["reserved"] else [])
+             if b["running"] or b["queued"] or b["reserved"] else ["nothing running or queued"])
+    lim = []
+    for k, name in (("docker", "Docker"), ("wsl", "WSL")):
+        x = f[k]
+        if "na" not in x and x["jobs"]:
+            lim.append(f"{name}: {x['jobs']} hub job{'s' if x['jobs'] != 1 else ''}, limits "
+                       + (f"{gb(x['memory_limit_bytes'])} GB" if x["memory_limit_bytes"] is not None else NA)
+                       + f", own use {NA}")
+    return ['<div class="panel small" id="queue"><b>Build queue</b> '
+            + esc(" · ".join(parts)) + (" · " + esc(" · ".join(lim)) if lim else " · no Docker or WSL job") + "</div>"]
+
+
+def machine_tech_html(m):
+    """The hub's running jobs, reservations and queue, folded under "Hub jobs and queue"."""
     if m["empty"]:
-        return out + [nodata(f"no hub data: {m['why']}")]
+        return [nodata(f"no hub data: {m['why']}")]
     v, s = m["view"], m["sample"]
     tech = []
-    if s is None:
-        tech.append(nodata("no machine sample (hub sample)"))
-    else:
+    if s is not None:
         com = sec(s, "commit")
         lim, tot = com.get("limit"), com.get("total")
         pct = (f"{tot / lim:.0%}" if isinstance(tot, (int, float)) and isinstance(lim, (int, float))
@@ -2501,9 +3196,8 @@ def machine_html(m):
                         ago(e.get("waited_s")), text(e.get("reason")))
                        for i, e in enumerate(q[:ROWS], 1)]) + more(min(len(q), ROWS), len(q), "waiters")
                 if q else nodata("nobody waits"))
-    out.append('<details class="tech" id="machine-tech"><summary>Hub jobs and queue</summary>'
-               + "".join(tech) + "</details>")
-    return out
+    return ['<details class="tech" id="machine-tech"><summary>Hub jobs and queue</summary>'
+            + "".join(tech) + "</details>"]
 
 
 SESSION_GROUPS = (("active", "Active"), ("paused", "Paused (its lane's state says paused: yes)"),
@@ -2651,7 +3345,7 @@ def roles_html(t):
 OPEN = ' open=""'
 LONG_TEXT = 160         # a text from a file longer than this is folded (long_text)
 LONG_CUT = 120          # the characters of a folded text its summary shows
-SAMPLE_STALE_S = 600    # a machine sample older than this is marked stale on the Overview strip
+SAMPLE_STALE_S = 600    # a machine sample older than this is stale (Overview's strip, Resources): "awaiting telemetry"
 RECENT_ROWS = 8         # events in a task view's "Recent events"
 ITEM_ATTEMPT_ROWS = 10  # an item's attempt rows shown in its plan row (the newest; the model keeps ATTEMPT_ROWS)
 
@@ -3215,58 +3909,18 @@ def projects_html(rec, names, classes, failed):
 
 
 def strip_html(m, now):
-    """Overview's short machine strip from what the page already has (machine_model): CPU and
-    memory from the hub's newest sample (its age beside them, "stale" when older than
-    SAMPLE_STALE_S), the disk under LIPOK_HOME, and Lipok's own overhead (the live watchers' RSS);
-    a figure nothing records says Not available and why - never 0. The full view is Resources."""
-    s = None if m["empty"] else m["sample"]
-    f = m["figures"]
-    why = "no hub data" if m["empty"] else "no hub sample" if s is None else "not in the hub sample"
-    at = parse_ts(None, s.get("t")) if s else None
-    age = now - at if at is not None else None
-    stale = age is not None and age > SAMPLE_STALE_S
-    hint = (f"sample {ago(age)} ago" if age is not None else "sample time unknown") if s else why
-    tag = ' <span class="pill p-warn">stale</span>' if stale or (s and age is None) else ""
-
-    def tile(label, hint_, value, unit, sub, bar=None):
-        b = (f'<div class="bar"><i style="width:{max(0, min(100, round(bar)))}%"></i></div>' if num(bar) else "")
-        return (f'<div class="mt"><div class="mh"><span>{esc(label)}</span><span>{hint_}</span></div>'
-                f'<div class="mv">{value}<span class="u">{esc(unit)}</span></div>{b}<div class="ms">{sub}</div></div>')
-
-    def none(reason):
-        return f'<span class="na">{esc(NA)}</span>', "", f'<span class="muted">{esc(reason)}</span>'
-    cpu, mem = sec(s, "cpu"), sec(s, "memory")
-    tiles = []
-    if num(cpu.get("percent")):
-        tiles.append(tile("CPU", esc(hint) + tag, esc(round(cpu["percent"])), "%", "in use, all cores", cpu["percent"]))
-    else:
-        tiles.append(tile("CPU", esc(hint) + tag, *none(why)))
-    tot, av = mem.get("physical_total"), mem.get("physical_available")
-    if num(tot) and num(av) and tot > 0:
-        tiles.append(tile("Memory", esc(hint) + tag, esc(gb(tot - av)), f"/ {gb(tot)} GB",
-                          esc(f"{100 * (tot - av) / tot:.0f}% in use · {gb(av)} GB available"), 100 * (tot - av) / tot))
-    else:
-        tiles.append(tile("Memory", esc(hint) + tag, *none(why)))
-    d = f["disk"]
-    if "na" in d or not d["total"]:
-        tiles.append(tile("Disk", "Lipok home", *none(d.get("na", "no total"))))
-    else:
-        used = 100 * (d["total"] - d["free"]) / d["total"]
-        tiles.append(tile("Disk", "Lipok home", esc(round(used)), "% used",
-                          esc(f"{gb(d['free'])} GB free of {gb(d['total'])} GB"), used))
-    lip = f["lipok"]
-    if "na" in lip:
-        tiles.append(tile("Lipok overhead", "watchers", *none(lip["na"])))
-    elif not lip["watchers"]:
-        tiles.append(tile("Lipok overhead", "watchers", '<span class="na">no live watcher</span>', "",
-                          '<span class="muted">nothing of Lipok\'s measures itself right now</span>'))
-    elif lip["rss_bytes"] is None:
-        tiles.append(tile("Lipok overhead", "watchers", f'<span class="na">{esc(NA)}</span>', "",
-                          esc(f"{lip['watchers']} live watchers; none records its RSS")))
-    else:
-        tiles.append(tile("Lipok overhead", "watchers", esc(f"{lip['rss_bytes'] / 1024 ** 2:.0f}"), "MB",
-                          esc(f"{lip['watchers']} live watchers"
-                              + (f" · CPU {lip['cpu_s']} s" if lip["cpu_s"] is not None else ""))))
+    """Overview's short machine strip from what the page already has (machine_model), with the
+    same tiles as Resources' (the numbers agree): CPU and memory from the hub's newest sample (its
+    age beside them, "stale" when older than SAMPLE_STALE_S), the disk under LIPOK_HOME, and
+    Lipok's own overhead (lipok_tile); a figure nothing records says Not available and why -
+    never 0. The full view is Resources."""
+    s, age, stale, why = sample_age(m, now)
+    why = why or "not in the hub sample"
+    hint = sample_hint(age) if s else why
+    tag = ' <span class="pill p-warn">stale</span>' if stale else ""
+    tiles = [cpu_tile(s, esc(hint) + tag, why), mem_tile(s, esc(hint) + tag, why)]
+    tiles.append(disk_tile(m))
+    tiles.append(lipok_tile(m, tag))
     return ['<div class="sh"><h2 id="strip">Machine</h2>' + go("Resources →", "machine", "resources") + "</div>",
             '<div class="strip">' + "".join(tiles) + "</div>"]
 
@@ -3409,7 +4063,11 @@ def page_css():
             + ",".join(f"#v-{k}:checked~.app .nav[for=v-{k}]" for k in views) + ",\n"
             + ",".join(f"#th-{k}:checked~.app label[for=th-{k}]" for k in themes) + on + "\n"
             + ",".join(f"#v-{k}:focus-visible~.app .nav[for=v-{k}]" for k in views) + ",\n"
-            + ",".join(f"#th-{k}:focus-visible~.app label[for=th-{k}]" for k in themes) + focus
+            + ",".join(f"#th-{k}:focus-visible~.app label[for=th-{k}]" for k in themes) + focus + "\n"
+            # Resources' period: the checked radio shows its blocks (.pc-<key>) and marks its label
+            + ",".join(f"#pe-{k}:checked~.app .pc-{k}" for k, _ in PERIODS) + "{display:block}\n"
+            + ",".join(f"#pe-{k}:checked~.app .per label[for=pe-{k}]" for k, _ in PERIODS) + on + "\n"
+            + ",".join(f"#pe-{k}:focus-visible~.app .per label[for=pe-{k}]" for k, _ in PERIODS) + focus
             + CSS_REST)
 
 
@@ -3490,6 +4148,25 @@ flex-direction:column;gap:6px;min-width:0}
 .mv .u{font-size:14px;color:var(--muted);font-weight:500;margin-left:4px}
 .mv .na{font-size:16px;color:var(--muted);font-weight:500}
 .ms{font-size:12px;color:var(--muted);overflow-wrap:anywhere}
+.strip.big .mv{font-size:36px}.strip.big .mt{padding:14px 18px;gap:8px}
+.rstate{display:flex;flex-wrap:wrap;align-items:center;gap:8px;font-size:13px;margin:-4px 0 12px}
+.pc{display:none}
+.per{display:flex;flex-wrap:wrap;align-items:center;gap:6px;font-size:13px;margin:18px 0 10px}
+.per .fl{color:var(--muted);margin-right:2px}
+.per label{border:1px solid var(--line);background:var(--panel);border-radius:99px;padding:2px 12px;cursor:pointer}
+.per .muted{font-size:12px;margin-left:6px}
+.charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(460px,100%),1fr));gap:12px}
+.charts>.panel{margin:0}.cs{font-size:12.5px;color:var(--muted);margin:6px 0}.cs b{color:var(--ink);font-weight:600}
+svg.chart{display:block;width:100%;height:150px;background:var(--soft);border-radius:6px}
+svg.chart .line{fill:none;stroke:var(--accent);stroke-width:1.6;vector-effect:non-scaling-stroke;stroke-linejoin:round;stroke-linecap:round}
+svg.chart .area{fill:var(--accent);fill-opacity:.12;stroke:none}
+svg.chart .gap{fill:var(--muted);fill-opacity:.16}
+.gapk{display:inline-block;width:10px;height:10px;border-radius:2px;background:var(--muted);opacity:.35;vertical-align:-1px}
+.ax{display:flex;justify-content:space-between;font-size:11.5px;color:var(--muted);margin-top:3px;font-variant-numeric:tabular-nums}
+.rcols{margin:16px 0}.rcols>.box{flex:1 1 320px;min-width:0}
+.dk{display:flex;align-items:center;gap:10px;font-size:13px;padding:4px 0}.dk .muted{flex:1;font-size:12px}
+.dk>span:last-child{font-variant-numeric:tabular-nums;white-space:nowrap}
+#cat-table td+td,#builds-table td+td{white-space:nowrap}
 .tiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(260px,1fr));gap:12px}
 .tile>label.go,.prow>label.go{color:var(--ink);text-decoration:none}
 .tile>label.go{display:flex;flex-direction:column;gap:9px;height:100%;border:1px solid var(--line);
@@ -3570,12 +4247,6 @@ details.tech{font-size:13px;color:var(--muted)}
 details.tech>summary{cursor:pointer;padding:2px 0}
 details.more{border:1px solid var(--line);border-radius:10px;padding:8px 16px 12px;color:var(--ink);background:var(--panel)}
 details.more>summary{color:var(--muted)}
-.machine{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:12px 14px;
-display:flex;gap:14px 28px;flex-wrap:wrap;align-items:flex-start}
-.gauge{min-width:200px;flex:1}
-.gauge .l{font-size:13px;color:var(--muted);display:flex;justify-content:space-between;gap:10px}
-.gauge .l span:last-child{color:var(--ink);text-align:right}
-.gauge .bar{margin-top:4px}
 .note{margin-top:28px;font-size:12.5px;color:var(--muted);border-top:1px solid var(--line);padding-top:12px;
 overflow-wrap:anywhere}
 .muted,.nodata{color:var(--muted)}.small{font-size:12.5px;margin:6px 0}.nodata{font-style:italic;font-size:13px}
@@ -3600,6 +4271,7 @@ overflow-x:auto;gap:2px;padding:6px 8px;border-right:0;border-bottom:1px solid v
 .summary{grid-template-columns:repeat(2,minmax(0,1fr))}.stat:last-child{grid-column:1/-1}
 .need{display:grid;grid-template-columns:auto minmax(0,1fr)}.need .act{grid-column:2;white-space:normal}
 .tiles{grid-template-columns:minmax(0,1fr)}.prow .mb{flex:1 1 100%}
+.strip.big{grid-template-columns:repeat(2,minmax(0,1fr));gap:8px}.strip.big .mt{padding:10px 12px}.strip.big .mv{font-size:26px}.strip.big .mh{flex-direction:column;gap:0}
 .an.ex{margin-left:6px}.agh .pill{margin-left:0}.agg{grid-template-columns:minmax(0,1fr)}
 .feed table,.feed tbody{display:block}.feed thead{display:none}
 .feed tr{display:flex;flex-wrap:wrap;align-items:center;gap:2px 8px;padding:8px 12px;border-bottom:1px solid var(--line)}
@@ -3946,7 +4618,8 @@ def page(rec, live=False, gen=0):
     "History"), Agents (agents_html: per open task the Manager -> workers -> executors tree; the
     Unified Watcher apart, watcher_box_html; the sessions), Activity (activity_html: the feed under
     its project, task, agent and type filters, their radios ahead of .app and their CSS in
-    <style id="fcss">), Resources ("Machine"), and one
+    <style id="fcss">), Resources (resources_html; its period radios, pe-<period>, ahead of .app
+    with the others, the offered default checked), and one
     view per task (task_view_html: its own radio v-<its anchor> of name "view", reached by a label
     from a tile, a row, a "Needs you" task, a session or an event; the Projects link stays marked
     while one is shown). A section with nothing to show is left out ("Needs you" says "nothing
@@ -4049,7 +4722,7 @@ def page(rec, live=False, gen=0):
         ac.append('<h2 id="activity">Events</h2>' + nodata(f"cannot be shown: {type(e).__name__}: {e}"))
     rs = [head("Resources", "this machine and the hub")]
     try:
-        rs += machine_html(rec["machine"])
+        rs += resources_html(rec["machine"], rec["now"])
     except Exception as e:   # a file of a shape no check foresaw: this panel only
         rs.append('<h2 id="machine">Machine</h2>' + nodata(f"cannot be shown: {type(e).__name__}: {e}"))
     body = {"overview": ov, "projects": pr, "agents": ag, "activity": ac, "resources": rs}
@@ -4058,6 +4731,10 @@ def page(rec, live=False, gen=0):
     radios += "".join(f'<input class="f" type="radio" name="view" id="v-{k}"'
                       + (' checked=""' if k == "overview" else "") + ">" for k, _, _ in VIEWS)
     radios += "".join(f'<input class="f" type="radio" name="view" id="v-{esc(k)}">' for k, _ in tviews)
+    series = ((rec["machine"].get("resources") or {}).get("series") or {})
+    radios += "".join(f'<input class="f" type="radio" name="period" id="pe-{p["key"]}"'
+                      + (' checked=""' if p["key"] == series.get("default") else "") + ">"
+                      for p in series.get("periods", ()) if p.get("offered"))
     radios += act_inputs
     if act_css:
         fcss += "\n" + act_css
@@ -4169,6 +4846,7 @@ class Cache:
         self.bytes_read = 0
         self.records_walked = 0     # records LogAgg walked for the pages (for tests)
         self.records_replayed = 0   # records replayed into a plan (for tests)
+        self.series = {}     # (home, period) -> (now, period_model's result): series_model's memo
 
     def __getattr__(self, name):
         return getattr(self.st, name)
