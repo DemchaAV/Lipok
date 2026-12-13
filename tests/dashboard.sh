@@ -4082,7 +4082,8 @@ try:
             steps = [b[0] - a[0] for a, b in zip(calls, calls[1:])]
             assert min(steps) >= every - 0.05 and sorted(steps)[len(steps) // 2] < every + 0.12, steps
             st_ = srv.sampler.stats
-            assert (st_["error"], st_["locked"], st_["rate"], st_["written"]) == (3, 1, n - 4, 0), st_
+            done = sum(st_[k] for k in ("written", "rate", "locked", "error"))   # a call in flight is not counted yet
+            assert done in (n, n - 1) and (st_["error"], st_["locked"], st_["rate"], st_["written"]) == (3, 1, done - 4, 0), (n, st_)
             assert "OSError: the hub failed" in st_["last_error"] or "cannot write x" in st_["last_error"] or "unexpected" in st_["last_error"], st_
             s.close()   # the last tab goes: the thread ends once the stream is seen gone and the grace passed
             t0 = time.monotonic()
