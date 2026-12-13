@@ -4007,6 +4007,20 @@ try:
             assert finish(q, kill=False).strip().split("\n") == ["DASHBOARD SERVE " + u.strip(), "DASHBOARD STOPPED idle"]
             assert not os.path.exists(f), name
         assert not os.path.exists(os.path.join(h, "dashboard")), "the default port file's folder stays"
+        # the default cannot be written (dashboard/ is a file): it serves without one; a home that
+        # does not exist is not made
+        open(os.path.join(h, "dashboard"), "w").write("x")
+        missing = os.path.join(WORK, "one-missing-home")
+        shutil.rmtree(missing, ignore_errors=True)
+        for home_, want in ((h, "NOTE cannot write"), (missing, None)):
+            env["LIPOK_HOME"] = home_
+            q = own("--idle-sec", "2")
+            q.wait(WAIT)
+            out = finish(q, kill=False)
+            assert q.returncode == 0 and re.search(r"^DASHBOARD SERVE http://127\.0\.0\.1:[0-9]+/\?t=", out, re.M) \
+                and out.strip().split("\n")[-1] == "DASHBOARD STOPPED idle", out
+            assert (want in out) if want else ("NOTE" not in out), out
+        assert open(os.path.join(h, "dashboard")).read() == "x" and not os.path.exists(missing), "a home or folder made"
 
     elif check == "sampler":   # the sampler thread: only while a tab is open, one at a time, every period
         m = load()

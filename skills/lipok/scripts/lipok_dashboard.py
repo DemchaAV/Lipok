@@ -2257,8 +2257,8 @@ class SeriesRows:
     nothing). series() is read_series' result
     for a window inside it, thinned and with its gaps by read_series' own rules (the same values
     as lipok_hub.read_series on the same files: tests/dashboard.sh checks it; its `skipped` is
-    0, the damaged lines are not kept, and its notes are the last whole read's and the tail
-    reads' since), so a week of samples
+    0, the damaged lines are not kept, and its notes are the last whole read's and the last tail
+    read's), so a week of samples
     is read once, then each sample once. The served page keeps one (Cache.rows); a static page
     reads its window once per build. `full_reads`, `tail_reads` and `read_s` count (for tests and
     measurements)."""
@@ -2322,7 +2322,7 @@ class SeriesRows:
                 t, v, notes = self.read(hub, home, max(frm, low), now)
                 cut = bisect.bisect_left(self.t, max(frm, low))
                 self.t, self.v = self.t[:cut] + t, self.v[:cut] + v
-                self.tail_notes = list(dict.fromkeys(self.tail_notes + notes))[-20:]
+                self.tail_notes = notes
                 self.tail_reads += 1
                 bad = notes
         if whole:
@@ -5487,7 +5487,7 @@ class Server(http.server.ThreadingHTTPServer):
         self.period = every if every is not None else SAMPLE_EVERY_S
         self.grace = TAB_PERIODS * self.period
         self.samples_due = False    # a samples change not sent yet (the period since the last wake not over)
-        self.woke = -math.inf       # monotonic time of the last raise of `gen`, or page built
+        self.woke = -math.inf       # monotonic time of the last raise of `gen`
         self.stopping = threading.Event()
         self.lock = threading.Lock()
         self.active = 0        # requests open: pages and event streams
@@ -5828,13 +5828,17 @@ def serve(home, repo, task, hub, idle_sec, port_file, max_sec=MAX_HOURS * 3600, 
     when it still holds this server's URL, is removed. When the port file names a live server
     (live_url), nothing is started: its line `DASHBOARD SERVE <its URL>` and `DASHBOARD LIVE
     <port file>`, 0. `every`: the machine sample's period while a tab is open (Sampler), None for
-    none. 0; 1 when it cannot listen or cannot write the port file (then the last line is the
-    ERROR, and nothing was served). lipok_state and lipok_hub are loaded here, before any request
+    none. The default port file is skipped when <LIPOK_HOME> is not a folder (it is never made
+    here), and when it cannot be written the server goes on without one (a `NOTE` on stderr: no
+    one-server check for it). 0; 1 when it cannot listen or cannot write a --port-file (then the
+    last line is the ERROR, and nothing was served). lipok_state and lipok_hub are loaded here, before any request
     (without lipok_state there is no cache, and each page reads as --html; without lipok_hub, no
     sample). The sampler and the watch thread are joined before the last line."""
     own = port_file is None   # the default's folder is made here; --port-file's must exist
     port_file = pathlib.Path(port_file) if not own else default_port_file(home, repo, task)
-    found = live_url(port_file)
+    if own and not pathlib.Path(home).is_dir():
+        port_file = None      # LIPOK_HOME itself is never made here
+    found = live_url(port_file) if port_file is not None else None
     if found is not None:
         print(f"DASHBOARD SERVE {found}")
         print(f"DASHBOARD LIVE {port_file}", flush=True)
@@ -5854,14 +5858,27 @@ def serve(home, repo, task, hub, idle_sec, port_file, max_sec=MAX_HOURS * 3600, 
                threading.Thread(target=srv.watch, daemon=True)]
     started, written, reason = False, False, "interrupt"
     try:
-        try:
-            if own:
-                port_file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-            write_page(port_file, url + "\n", private=True)
-            written = True
-        except OSError as e:
-            print(f"ERROR cannot write {port_file}: {type(e).__name__}: {e}")
-            return 1
+        for attempt in (1, 2) if port_file is not None else ():
+            try:
+                if own:
+                    port_file.parent.mkdir(mode=0o700, exist_ok=True)
+                    if os.name != "nt":
+                        os.chmod(port_file.parent, 0o700)
+                write_page(port_file, url + "\n", private=True)
+                written = True
+                break
+            except FileNotFoundError as e:   # another server's stop took the default's folder away between
+                if own and attempt == 1:     # the mkdir and the write: once more
+                    continue
+                err = e
+            except OSError as e:
+                err = e
+            if not own:
+                print(f"ERROR cannot write {port_file}: {type(err).__name__}: {err}")
+                return 1
+            print(f"NOTE cannot write {port_file}: {type(err).__name__}: {err}; serving without a port file",
+                  file=sys.stderr, flush=True)
+            break
         threads[0].start()
         started = True
         threads[1].start()
