@@ -2192,6 +2192,13 @@ elif check == "current":   # "current" is judged by the newest value's own sampl
     c, mm = chart(page, "cpu", "1h"), chart(page, "mem", "1h")
     assert "latest (15m" in c and "current <b>" not in c, c[:400]
     assert "current <b>" in mm, mm[:400]
+    # thinned windows (8 days of minute samples): the same, a bucket's time is not its value's
+    r, s = build(home("cpu-stops-week", span(NOW - 8 * 24 * H, NOW - 10, 60), rec))
+    page = m.page(r)
+    for k in ("24h", "7d"):
+        c = chart(page, "cpu", k)
+        assert re.search(r"latest \((15|16)m[0-9]{2}s ago\)|latest \((15|16)m ago\)", c) and "current <b>" not in c, (k, c[:300])
+        assert "current <b>" in chart(page, "mem", k), k
     # a memo's older window judged against the clock: an hour after the last sample no period says current
     h = home("memo-clock", span(NOW - 8 * 24 * H, NOW - 10, 300))
     st, _ = m.load_module("lipok_state")
@@ -2376,14 +2383,16 @@ elif check == "builds":
         for rec in ({"repo": "o/a", "ended": iso(NOW - H), "duration_s": 600, "cpu_s": 300.4, "peak_ws": 3 * GB, "verdict": "PASS"},
                     {"repo": "o/a", "ended": iso(NOW - 2 * H), "duration_s": 60, "verdict": "FAIL"},
                     {"repo": "o/b", "ended": iso(NOW - 30 * H), "duration_s": 60, "verdict": "PASS"},
-                    {"repo": "o/c", "ended": iso(NOW - 3 * H), "duration_s": 30, "cpu_s": 0.0, "recovered": True, "verdict": "FAIL"}):
+                    {"repo": "o/c", "ended": iso(NOW - 3 * H), "duration_s": 30, "cpu_s": 0.0, "recovered": True, "verdict": "FAIL"},
+                    {"repo": "o/c", "ended": iso(NOW - 4 * H), "duration_s": 0.0, "cpu_s": 12.0, "recovered": True, "verdict": "PASS"},
+                    {"repo": "o/d", "ended": iso(NOW - 4 * H), "duration_s": 0.0, "cpu_s": 0.0, "recovered": True, "verdict": "PASS"}):
             f.write(json.dumps(rec) + "\n")
         f.write("not json\n")
     r, _ = build(h)
     b = r["machine"]["resources"]["builds"]
     assert [(x["repo"], x["running"], x["running_ws"], x["queued"], x["runs"], x["failed"], x["build_s"], x["cpu_s"], x["peak_ws"]) for x in b] == [
         ("o/a", 1, 2 * GB, 0, 2, 1, 660, 300.4, 3 * GB), ("o/b", 0, None, 1, 0, 0, None, None, None),
-        ("o/c", 0, None, 0, 1, 1, 30, None, None)], b   # o/y's queue entry is a reservation; o/c's CPU 0.0 recovered, not read
+        ("o/c", 0, None, 0, 2, 1, 30, 12.0, None), ("o/d", 0, None, 0, 1, 0, None, None, None)], b   # o/y's queue entry is a reservation; o/c's recovered 0s are no reading
     v = view(m.page(r))
     assert "<tr><td>o/a</td><td>1</td><td>0</td><td>2</td><td class=\"bad\">1</td><td>11m</td><td>300 s</td><td>3.0 GB</td><td>2.0 GB</td></tr>" in v, v
     assert "<tr><td>o/b</td><td>0</td><td>1</td><td>0</td><td>0</td><td>not recorded</td><td>not recorded</td><td>not recorded</td><td>-</td></tr>" in v
@@ -2459,7 +2468,8 @@ elif check == "memo":   # the served page's Cache keeps each period for a bucket
             return getattr(hub_, k)
 
         def read_series(self, home_, since, fields, points, agg="max", now=None):
-            calls.append(round(now - since))
+            if points == m.CHART_POINTS:   # a period's own reads (a thinned one's newest bucket read again aside)
+                calls.append(round(now - since))
             return hub_.read_series(home_, since, fields, points, agg, now)
     st, _ = m.load_module("lipok_state")
     c = m.Cache(st)

@@ -2133,8 +2133,8 @@ def period_model(hub, home, now, key, span, start=None):
     start is then a gap, not where the history begins. The peak from the thinned points (a
     bucket's max or min keeps the extreme); the average and the current value from the samples
     themselves when read_series did not thin them, else from a third read thinned by the last
-    value (a bucket's own sample, not its extreme: the mean of those, and the newest), the
-    current one with its own time (last_at). "few" marks a window with fewer than two samples,
+    value (a bucket's own sample, not its extreme: the mean of those), the current one with its
+    own sample's time (last_at; when thinned, from the newest bucket read again unthinned). "few" marks a window with fewer than two samples,
     "first" is its first sample."""
     since = now - span
     cpu = hub.read_series(home, since, ["cpu.percent"], CHART_POINTS, "max", now)
@@ -2175,6 +2175,17 @@ def period_model(hub, home, now, key, span, start=None):
         lc, lm = lv["cpu.percent"], used(lv)
     total = stat_of(mv["memory.physical_total"], "last")
     (cat, cl), (mat, ml) = last_of(lt, lc), last_of(lt, lm)
+    if lt is not ct:   # thinned: a point's time is its bucket's last sample, not its value's; read the newest bucket unthinned
+        newest = max((x for x in (cat, mat) if x is not None), default=None)
+        if newest is not None:
+            edge = newest - span / CHART_POINTS - FUTURE_S
+            near = hub.read_series(home, edge, ["cpu.percent", "memory.physical_total", "memory.physical_available"],
+                                   10 ** 6, "last", now)
+            nt, nv = clip(near, ["cpu.percent", "memory.physical_total", "memory.physical_available"])
+            got = last_of(nt, nv["cpu.percent"]), last_of(nt, used(nv))
+            # a value older than that read: the thinned one, its time at most the read's start (never newer than it is)
+            (cat, cl), (mat, ml) = [g if g[0] is not None else ((min(t, edge), v) if t is not None else (t, v))
+                                    for g, (t, v) in zip(got, ((cat, cl), (mat, ml)))]
     out.update(offered=True, gaps=sorted(gaps), samples=max(cpu["samples"], mem["samples"]), total=total,
                cpu={"t": ct, "v": cv["cpu.percent"], "avg": stat_of(lc, "mean"), "peak": stat_of(cv["cpu.percent"], "peak"),
                     "last": cl, "last_at": cat},
@@ -2281,8 +2292,8 @@ def builds_model(home, now, notes, hub_mod=None):
     reservations, with the peak working set they recorded so far), its waiters in the hub queue,
     and the runs that ended in the last BUILDS_WINDOW_S (the history's two newest month files,
     their last HISTORY_TAIL bytes): runs, failed (a verdict other than PASS), build time
-    (duration_s), CPU time (cpu_s; a recovered line's, written for a run whose owner died, is
-    not counted: no reading backs it) and the highest peak_ws, each None where no run recorded
+    (duration_s), CPU time (cpu_s; a recovered line's 0, written for a run whose owner died,
+    is its fallback, not a reading, and is not counted - nor its duration's 0) and the highest peak_ws, each None where no run recorded
     it. A reservation ("reservation": true, or lipok_hub.is_reservation), in the ledger or the
     queue, is no build. [] without a hub folder."""
     hub = home / "hub"
@@ -2328,9 +2339,9 @@ def builds_model(home, now, notes, hub_mod=None):
             e = entry(rec.get("repo"))
             e["runs"] += 1
             e["failed"] += rec.get("verdict") != "PASS"
-            add(e, "build_s", rec.get("duration_s"))
-            if not rec.get("recovered"):
-                add(e, "cpu_s", rec.get("cpu_s"))
+            for k, f in (("build_s", "duration_s"), ("cpu_s", "cpu_s")):
+                if not (rec.get("recovered") and rec.get(f) == 0):   # a recovered line's 0 is its fallback, no reading
+                    add(e, k, rec.get(f))
             add(e, "peak_ws", rec.get("peak_ws"), max)
     return [by[k] for k in sorted(by)]
 
