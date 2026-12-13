@@ -22,7 +22,12 @@
 # an executor's open attempt timed from the status events, the watchers apart) and their view (a tree per
 # open task, each wait kind its own pill, "no data" its own, the Unified Watcher apart); the Activity
 # view (its filters by project, task, agent and type applied as the page's CSS for every choice, plan.*
-# its own type, each event's pill, the task view's label into Activity filtered to the task); no secret, token or chat text on
+# its own type, each event's pill, the task view's label into Activity filtered to the task); the Resources
+# view (CPU and memory charts only for the periods the history covers, read through lipok_hub's
+# read_series, gaps drawn as gaps, clipped at now, average / current / peak; the processes by
+# category, cpu not measured never 0, partial marked; machine total apart from Lipok's overhead; builds
+# by project; drives; a stale sample and no sample marked, "awaiting telemetry"; the Overview strip
+# saying the same); no secret, token or chat text on
 # the static or the served page. The layout: the sections in the approved order, each task in
 # its section by state with a card (or a completed line) that opens into its plan tree and who is
 # working, PR links, the filters by project and state (ids from names, so a project coming or
@@ -510,7 +515,7 @@ at = [p.index(x) for x in ('<section class=\"view\" id=\"view-overview\">', '<di
                            '<details class=\"hist fg fgp-z.2d.busy fgq-z.2d.busy-completed fgs-completed\" id=\"hist-z.2d.busy\">', '<div class=\"repo rp p-a.2d.quiet fg fgp-a.2d.quiet fgq-a.2d.quiet-idle fgs-idle\" id=\"repo-a.2d.quiet\">',
                            '<section class=\"view\" id=\"view-agents\">',
                            '<h2 id=\"sessions\">', '<section class=\"view\" id=\"view-activity\">', '<h2 id=\"activity\">',
-                           '<section class=\"view\" id=\"view-resources\">', '<h2 id=\"machine\">',
+                           '<section class=\"view\" id=\"view-resources\">', '<div class=\"rstate\" id=\"machine\">',
                            '<section class=\"view\" id=\"view-task-z.2d.busy-t1\">', '<section class=\"view\" id=\"view-task-z.2d.busy-t2\">',
                            '<section class=\"view\" id=\"view-task-a.2d.quiet-t1\">')]
 assert at == sorted(at), at
@@ -1015,8 +1020,8 @@ elif check == "watchers":   # the Watchers panel: every record, only what it car
         ("w-dead", "b/oard", "t9", "local_m9", "dead", ts(H), ts(20), 20, 10 ** 9, 1.5, None, 3),
         ("w-live", "b/oard", "t9", "local_m9", "live", ts(H), ts(20), 20, 20 * 1024 ** 2, 1.5, 2, 3)], rows
     page = m.page(rec)
-    view, mach = page.index('<section class="view" id="view-resources">'), page.index('<h2 id="machine">')
-    at = page.index('<h3 id="watchers">Watchers</h3>')
+    view, mach = page.index('<section class="view" id="view-resources">'), page.index('<div class="rstate" id="machine">')
+    at = page.index('<details class="tech" id="machine-watchers"><summary>Watchers</summary><h3 id="watchers">Watchers</h3>')
     assert view < mach < at < page.index('<details class="tech" id="machine-tech">'), (view, mach, at)
     for s in ('<th>watcher</th><th>task</th><th>session</th><th>state</th><th>started</th><th>last tick</th>'
               '<th>RSS</th><th>CPU</th><th>notifications (this run)</th><th>next seq</th>',
@@ -1539,8 +1544,10 @@ elif check == "deterministic":
     for x in (a, b):
         x.pop("build_s")
         x["machine"]["figures"].pop("disk")
+        x["machine"]["resources"].pop("drives")
     assert a == b
-    free = re.compile(r'<div class="gauge" id="disk">.*?</div></div>', re.S)   # the disk moves with the machine's writes
+    # the free disk moves with the machine's writes: the disk tiles and the drives
+    free = re.compile(r'<div class="mt"><div class="mh"><span>Disk</span>.*?</div></div>|<div class="box" id="disks">.*?</div></div>', re.S)
     pa, pb = (free.sub("", m.render(home, NOW)) for _ in range(2))
     assert pa == pb
 
@@ -1584,8 +1591,8 @@ elif check == "page":
               '<h4>Workers</h4><div class="agent"><b>Lane 1</b> · local_w9 <span class="sc p-run">active</span>',
               '<h4>Executors</h4><div class="agent"><b>Lane 1</b> · t9/L1/K1/build#2 <span class="sc p-run">WORKING</span>',
               '<div class="agent"><b>Watcher</b> · w-live <span class="sc p-run">live</span>',
-              '<span>Lipok overhead</span><span>1 live watchers · RSS 0.02 GB · CPU 1.5 s</span>',
-              '<span>Docker</span><span>1 hub jobs · limits 2.00 GB · own use Not available</span>',
+              '<div class="mt"><div class="mh"><span>Lipok overhead</span><span>watchers</span></div><div class="mv">20<span class="u">MB</span></div><div class="ms">1 live watchers · CPU 1.5 s</div></div>',
+              'Docker: 1 hub job, limits 2.00 GB, own use Not available · WSL: 1 hub job, limits Not available, own use Not available',
               'progress <b>Not available</b>', '<span class="pt">progress Not available</span>',
               # Running outranks a stale lane: the pill says so
               '<span class="pill p-run">Running · 1 lane stale</span>'):
@@ -1998,6 +2005,502 @@ done
 t activity-anchors 0 "OK" -- "${C[@]}" anchors "$T/act/act-link.html"
 t activity-noscript 0 "OK" -- "${C[@]}" noscript "$T/act/act-link.html"
 
+# --- the Resources view: CPU and memory charts per period the history covers, gaps drawn as gaps,
+# clipped at now; the processes by category (cpu absent is not measured, never 0), machine total
+# apart from Lipok's overhead; builds by project; drives; stale and absent samples marked --------
+# resview.py <check> <lipok_dashboard.py> <work dir>: prints "OK" or fails with the reason. Every
+# home is the check's own, under the work dir; the clock is pinned (NOW); the series come from
+# lipok_hub.read_series beside the dashboard (loaded by the dashboard itself).
+#   periods    a period is offered only when the history covers it: 2 h of samples offer 1h alone;
+#              8 days all four (3h the default); history from 6 days ago no 7d, 7 days less 1 h a
+#              7d; one sample no period; each refused period names why
+#   gaps       a 40-minute hole is one of the period's gaps, a shaded band on the chart, and the
+#              line breaks across it (no point inside it, two path segments)
+#   clip       a sample stamped after now is on no chart (every x within the frame, the last
+#              point at or before now)
+#   nocpu      a sample without cpu: no point (the line breaks), never 0; a category without cpu
+#              "not measured"; one covering fewer processes "partial"
+#   average    a thinned period's average is the mean of each bucket's own sample, not of the
+#              buckets' peaks; the peak stays the highest sample
+#   stale      the newest sample older than SAMPLE_STALE_S: the stale pill, "awaiting telemetry",
+#              the tiles marked stale (Lipok's from the sample too), the chart's "latest (... ago)"
+#   nosample   a hub folder with no sample: "awaiting telemetry", no period radio, no chart, no
+#              category table, never a 0 in the tiles
+#   categories the category table: rows with processes, a category with none listed apart, the
+#              Lipok overhead and machine total rows, Lipok's share
+#   builds     the hub's builds by project: running (with its peak WS so far), queued, the runs of
+#              the last 24 h (failed, build time, CPU time, peak WS), a run older left out
+#   drives     each fixed drive's free space, the one under LIPOK_HOME marked, a low one marked,
+#              one that cannot be read Not available; the drives listing failing: Not available
+#   page       the period radios (class f, ids pe-<key>, the default checked) ahead of .app, the
+#              CSS that shows a checked period's blocks and marks its label, one block per offered
+#              period in each chart and tile; empty parts left out
+#   memo       the served page's Cache keeps each period's series for one of its buckets: a build
+#              within it reads nothing again, a later one only the periods whose bucket ended; a
+#              static page reads every period
+#   strip      Overview's strip and Resources' tiles say the same: Lipok's overhead from the
+#              sample's categories on both
+cat > "$T/resview.py" <<'PYEOF'
+import importlib.util, json, math, os, re, shutil, sys
+sys.dont_write_bytecode = True
+check, DASH, WORK = sys.argv[1:4]
+NOW = 1796000000
+H, GB = 3600, 1024 ** 3
+spec = importlib.util.spec_from_file_location("lipok_dashboard", DASH)
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+from datetime import datetime, timezone
+
+
+def iso(t):
+    return datetime.fromtimestamp(t, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def home(name, times, rec=None, last=None):
+    """A home whose hub/samples hold one record per time (rec(i, t) or a plain one), `last`
+    added to the newest; returns its path."""
+    h = os.path.join(WORK, check, name)
+    shutil.rmtree(h, ignore_errors=True)
+    os.makedirs(os.path.join(h, "hub", "samples"))
+    by = {}
+    for i, t in enumerate(times):
+        r = rec(i, t) if rec else {"cpu": {"available": True, "percent": 40.0 + i % 5, "count": 8},
+                                   "memory": {"available": True, "physical_total": 16 * GB, "physical_available": 6 * GB}}
+        r = dict({"schema": 1, "t": iso(t)}, **r)
+        if last and i == len(times) - 1:
+            r.update(last)
+        by.setdefault(iso(t)[:10], []).append(json.dumps(r))
+    for day, lines in by.items():
+        with open(os.path.join(h, "hub", "samples", day + ".jsonl"), "w", encoding="utf-8", newline="\n") as f:
+            f.write("\n".join(lines) + "\n")
+    return h
+
+
+def span(a, b, step):
+    out, t = [], a
+    while t <= b:
+        out.append(t)
+        t += step
+    return out
+
+
+def build(h):
+    r = m.build(h, NOW)
+    return r, r["machine"]["resources"]["series"]
+
+
+def view(page, k="resources"):
+    i = page.index('<section class="view" id="view-%s">' % k)
+    return page[i:page.index("</section>", i)]
+
+
+def offered(series):
+    return [p["key"] for p in series["periods"] if p["offered"]]
+
+
+def why(series):
+    return {p["key"]: p["why"] for p in series["periods"] if not p["offered"]}
+
+
+def xs(svg):
+    return [float(a) for a, _ in re.findall(r"([0-9.]+),([0-9.]+)", " ".join(re.findall(r'class="line" d="([^"]+)"', svg)))]
+
+
+def chart(page, part, key):
+    v = view(page)
+    i = v.index('id="chart-%s"' % part)
+    j = v.index('<div class="pc pc-%s">' % key, i)
+    return v[j:v.index("</svg>", j)]
+
+
+CATS = {"available": True, "count": 40, "cpu_interval_s": 1.0, "cpu_count": 8,
+        "claude-code": {"count": 3, "ws": 900, "private_ws": 600 * 1024 ** 2, "commit": 700 * 1024 ** 2, "cpu": 2.5, "cpu_rows": 3},
+        "claude-desktop": {"count": 5, "private_ws": 900 * 1024 ** 2, "commit": 950 * 1024 ** 2},
+        "java-gradle": {"count": 0}, "docker": {"count": 0}, "wsl": {"count": 1},
+        "lipok-watchers": {"count": 2, "private_ws": 30 * 1024 ** 2, "cpu": 0.2, "cpu_rows": 2},
+        "lipok-dashboard": {"count": 1, "private_ws": 20 * 1024 ** 2, "cpu": 0.4, "cpu_rows": 1},
+        "lipok-hub": {"count": 1, "private_ws": 25 * 1024 ** 2, "cpu": 1.0, "cpu_rows": 1},
+        "hub-builds": {"count": 0},
+        "other": {"count": 27, "private_ws": 3 * GB, "commit": 4 * GB, "cpu": 7.5, "cpu_rows": 20},
+        "lipok": {"count": 4, "private_ws": 75 * 1024 ** 2, "commit": 80 * 1024 ** 2, "cpu": 1.6, "cpu_rows": 4}}
+
+if check == "periods":
+    s = build(home("short", span(NOW - 2 * H, NOW - 10, 15)))[1]
+    assert offered(s) == ["1h"] and s["default"] == "1h", (offered(s), s["default"])
+    assert why(s) == {"3h": "history starts 2h00m ago", "24h": "history starts 2h00m ago", "7d": "history starts 2h00m ago"}, why(s)
+    s = build(home("full", span(NOW - 8 * 24 * H, NOW - 4 * H, 300) + span(NOW - 4 * H + 15, NOW - 10, 15)))[1]
+    assert offered(s) == ["1h", "3h", "24h", "7d"] and s["default"] == "3h", (offered(s), s["default"])
+    s = build(home("six", span(NOW - 6 * 24 * H, NOW - 10, 600)))[1]
+    assert offered(s) == ["1h", "3h", "24h"] and why(s) == {"7d": "history starts 6d00h ago"}, (offered(s), why(s))
+    s = build(home("week", span(NOW - 7 * 24 * H + H, NOW - 10, 600)))[1]
+    assert offered(s) == ["1h", "3h", "24h", "7d"], offered(s)
+    s = build(home("one", [NOW - 30]))[1]
+    assert offered(s) == [] and s["default"] is None and why(s) == {
+        "1h": "fewer than two samples in the last 1h", "3h": "fewer than two samples in the last 3h",
+        "24h": "fewer than two samples in the last 24h", "7d": "one sample in the last 7d"}, why(s)
+    s = build(home("old", span(NOW - 9 * 24 * H, NOW - 8 * 24 * H, 300)))[1]
+    assert offered(s) == [] and why(s)["7d"] == "no sample in the last 7d" and why(s)["1h"] == "fewer than two samples in the last 1h", why(s)
+    p = m.page(build(home("short2", span(NOW - 2 * H, NOW - 10, 15)))[0])
+    assert re.findall(r'name="period" id="(pe-[0-9a-z]+)"', p) == ["pe-1h"], re.findall(r'name="period" id="([^"]+)"', p)
+    assert "not offered: 3h (history starts 2h00m ago)" in view(p), view(p)
+
+elif check == "gaps":
+    hole = (NOW - 2 * H - 2400, NOW - 2 * H)
+    h = home("gap", [t for t in span(NOW - 3 * H - 60, NOW - 10, 15) if not hole[0] < t < hole[1]])
+    r, s = build(h)
+    p3 = next(p for p in s["periods"] if p["key"] == "3h")
+    assert p3["offered"] and len(p3["gaps"]) == 1, p3.get("gaps")
+    a, b = p3["gaps"][0]
+    assert hole[0] <= a < hole[0] + 15 and hole[1] - 15 < b <= hole[1], (a, b, hole)
+    assert all(not a < t < b for t in p3["cpu"]["t"]), "a point inside the hole"
+    svg = chart(m.page(r), "cpu", "3h")
+    x0, x1 = ((a - p3["since"]) / p3["span"] * m.CHART_W, (b - p3["since"]) / p3["span"] * m.CHART_W)
+    band = re.findall(r'<rect class="gap" x="([0-9.]+)" y="0" width="([0-9.]+)"', svg)
+    assert len(band) == 1 and abs(float(band[0][0]) - x0) < 0.2 and abs(float(band[0][0]) + float(band[0][1]) - x1) < 0.2, (band, x0, x1)
+    assert "<title>no samples " in svg
+    line = re.findall(r'class="line" d="([^"]+)"', svg)
+    assert len(line) == 2, line
+    assert all(not x0 + 0.1 < x < x1 - 0.1 for x in xs(svg)), "the line crosses the hole"
+    assert "no samples: 1 stretch" in view(m.page(r)), "no gap count"
+
+elif check == "clip":
+    h = home("future", span(NOW - 2 * H, NOW - 10, 15) + [NOW + 240],
+             rec=lambda i, t: {"cpu": {"available": True, "percent": 99.0 if t > NOW else 10.0},
+                               "memory": {"available": True, "physical_total": 16 * GB, "physical_available": 8 * GB}})
+    r, s = build(h)
+    p1 = next(p for p in s["periods"] if p["key"] == "1h")
+    assert p1["offered"] and max(p1["cpu"]["t"]) <= NOW and max(p1["mem"]["t"]) <= NOW, max(p1["cpu"]["t"])
+    assert p1["cpu"]["peak"] == 10.0 and p1["cpu"]["last"] == 10.0, p1["cpu"]
+    svg = chart(m.page(r), "cpu", "1h")
+    assert xs(svg) and max(xs(svg)) <= m.CHART_W, max(xs(svg))
+    assert all(float(x) + float(w) <= m.CHART_W + 0.1 for x, w in re.findall(r'<rect class="gap" x="([0-9.]+)" y="0" width="([0-9.]+)"', svg))
+
+elif check == "ahead":   # a sample stamped further ahead than FUTURE_S: no thinned chart, stale, never "0s ago"
+    for ahead, txt in ((600, "10m"), (24 * H, "1d00h")):
+        r, s = build(home("ahead", span(NOW - 8 * 24 * H, NOW - 4 * H, 300) + span(NOW - 4 * H + 15, NOW - 10, 15) + [NOW + ahead]))
+        assert offered(s) == [] and set(why(s).values()) == {"a sample is stamped %s ahead of the clock" % txt}, why(s)
+        v = view(m.page(r))
+        assert "stamped %s ahead of the clock" % txt in v and "sample 0s ago" not in v and 'class="charts"' not in v, v[:2000]
+
+elif check == "current":   # "current" is judged by the newest value's own sample, against the page's clock
+    def rec(i, t):
+        r = {"memory": {"available": True, "physical_total": 16 * GB, "physical_available": 8 * GB}}
+        if t < NOW - 15 * 60:
+            r["cpu"] = {"available": True, "percent": 40.0}
+        return r
+    r, s = build(home("cpu-stops", span(NOW - 2 * H, NOW - 10, 15), rec))
+    page = m.page(r)
+    c, mm = chart(page, "cpu", "1h"), chart(page, "mem", "1h")
+    assert "latest (15m" in c and "current <b>" not in c, c[:400]
+    assert "current <b>" in mm, mm[:400]
+    # a memo's older window judged against the clock: an hour after the last sample no period says current
+    h = home("memo-clock", span(NOW - 8 * 24 * H, NOW - 10, 300))
+    st, _ = m.load_module("lipok_state")
+    cache = m.Cache(st)
+    m.build(h, NOW, cache=cache)
+    p = m.page(m.build(h, NOW + H, cache=cache))
+    for k in ("1h", "3h", "24h", "7d"):
+        if '<div class="pc pc-%s">' % k in p:
+            assert "current <b>" not in chart(p, "cpu", k), (k, chart(p, "cpu", k)[:300])
+    assert "latest (1h0" in chart(p, "cpu", "7d"), chart(p, "cpu", "7d")[:300]
+
+elif check == "sleep":   # no sample across a period's start, with older history: a gap, not where history begins
+    hole = (NOW - 70 * 60, NOW - 50 * 60)
+    r, s = build(home("sleep", [t for t in span(NOW - 3 * 24 * H, NOW - 10, 60) if not hole[0] < t < hole[1]]))
+    assert offered(s) == ["1h", "3h", "24h"], why(s)
+    p1 = next(p for p in s["periods"] if p["key"] == "1h")
+    assert p1["gaps"][0][0] == p1["since"] and hole[1] - 60 < p1["gaps"][0][1] <= hole[1], p1["gaps"]
+    assert '<rect class="gap" x="0.0"' in chart(m.page(r), "cpu", "1h")
+    # with no older sample the same hole is where history begins
+    s = build(home("sleep-new", [t for t in span(NOW - 50 * 60, NOW - 10, 60)]))[1]
+    assert offered(s) == [] and why(s)["1h"].startswith("history starts 50m"), why(s)
+
+elif check == "memofew":   # a cached week of fewer than two samples does not hide what came later
+    st, _ = m.load_module("lipok_state")
+    cache = m.Cache(st)
+    h = home("memofew", [NOW - 58 * 60])
+    assert offered(m.build(h, NOW - 58 * 60 + 10, cache=cache)["machine"]["resources"]["series"]) == []
+    h = home("memofew", span(NOW - 58 * 60, NOW - 10, 300))
+    s = m.build(h, NOW, cache=cache)["machine"]["resources"]["series"]
+    assert offered(s) == ["1h"], why(s)
+
+elif check == "wake":   # the served page is rebuilt when the newest sample turns stale, with no file changing
+    times = span(NOW - H, NOW - 10, 15)
+    r = m.build(home("wake", times), NOW)
+    assert r["wake"] == times[-1] + m.SAMPLE_STALE_S + 1, (r["wake"], times[-1])
+
+elif check == "linux":   # /proc/mounts: devices only, no optical drive or file bind-mount, octal escapes decoded
+    d = os.path.join(WORK, check)
+    shutil.rmtree(d, ignore_errors=True)
+    for n in ("root", "my disk", "a#b"):
+        os.makedirs(os.path.join(d, n))
+    open(os.path.join(d, "resolv.conf"), "w").close()
+    p = lambda n: os.path.join(d, n).replace("\\", "/").replace(" ", "\\040").replace("#", "\\043")
+    mounts = "\n".join(["/dev/sda1 %s ext4 rw 0 0" % p("root"), "/dev/sdb1 %s ext4 rw 0 0" % p("my disk"),
+                        "/dev/sdc1 %s ext4 rw 0 0" % p("a#b"), "/dev/sr0 %s iso9660 ro 0 0" % p("root"),
+                        "/dev/sda1 %s ext4 rw 0 0" % p("resolv.conf"), "tmpfs /tmp tmpfs rw 0 0", "/dev/loop0 /snap x ro 0 0"])
+    real_open, plat = m.__dict__.get("open"), m.sys.platform
+    ids = iter(range(1, 100))
+    real_stat = m.os.stat
+
+    def fake_open(path, *a, **k):
+        import io
+        assert path == "/proc/mounts", path
+        return io.StringIO(mounts + "\n")
+
+    class St:
+        def __init__(self, path):
+            r_ = real_stat(path)
+            self.st_mode, self.st_dev = r_.st_mode, next(ids)
+    try:
+        m.open, m.sys.platform, m.os.stat = fake_open, "linux", St
+        got = [os.path.basename(x) for x, _ in m.list_drives(d)]
+    finally:
+        m.sys.platform, m.os.stat = plat, real_stat
+        if real_open is None:
+            del m.open
+        else:
+            m.open = real_open
+    assert got == ["root", "my disk", "a#b"], got
+
+elif check == "nocpu":
+    def rec(i, t):
+        r = {"memory": {"available": True, "physical_total": 16 * GB, "physical_available": 8 * GB}}
+        if not 100 <= i < 120:
+            r["cpu"] = {"available": True, "percent": 30.0}
+        return r
+    r, s = build(home("nocpu", span(NOW - 58 * 60, NOW - 10, 15), rec, last={"categories": CATS}))
+    p1 = next(p for p in s["periods"] if p["key"] == "1h")
+    assert p1["offered"] and None in p1["cpu"]["v"] and 0 not in p1["cpu"]["v"] and 0.0 not in p1["cpu"]["v"], p1["cpu"]["v"]
+    assert p1["cpu"]["avg"] == 30.0 and p1["cpu"]["peak"] == 30.0, p1["cpu"]
+    page = m.page(r)
+    svg = chart(page, "cpu", "1h")
+    assert len(re.findall(r'class="line" d=', svg)) == 2, svg
+    ys = [float(y) for _, y in re.findall(r"([0-9.]+),([0-9.]+)", " ".join(re.findall(r'class="line" d="([^"]+)"', svg)))]
+    assert ys and min(ys) == max(ys) and max(ys) < m.CHART_H - 1, set(ys)   # 30% everywhere, no drop to 0
+    cat = r["machine"]["resources"]["categories"]
+    rows = {g["key"]: g for g in cat["rows"]}
+    assert rows["claude-desktop"]["cpu"] is None and rows["wsl"]["cpu"] is None and rows["other"]["cpu"] == 7.5, rows
+    v = view(page)
+    assert "<tr><td>Claude desktop app</td><td>5</td><td>900 MB</td><td>950 MB</td><td class=\"muted\">not measured</td></tr>" in v, v
+    assert "<tr><td>WSL</td><td>1</td><td>Not available</td><td>Not available</td><td class=\"muted\">not measured</td></tr>" in v
+    assert '<td class="warn">7.5% (partial: 20 of 27 processes)</td>' in v
+    assert ">0.0%<" not in v and ">0%<" not in v, "a 0 for what is not measured"
+    # the newest sample without cpu: the tile Not available, not 0
+    r2, _ = build(home("nocpu-last", span(NOW - 50 * 60, NOW - 10, 15), rec,
+                       last={"cpu": {"available": False, "reason": "x"}}))
+    v2 = view(m.page(r2))
+    assert '<div class="mh"><span>CPU</span><span>sample 15s ago</span></div><div class="mv"><span class="na">Not available</span>' in v2, v2[:3000]
+
+elif check == "average":
+    r, s = build(home("thin", span(NOW - 3 * H + 30, NOW - 10, 15),
+                      rec=lambda i, t: {"cpu": {"available": True, "percent": float(i % 7 * 10)},
+                                        "memory": {"available": True, "physical_total": 16 * GB, "physical_available": (8 + i % 3) * GB}}))
+    p3 = next(p for p in s["periods"] if p["key"] == "3h")
+    assert p3["offered"] and p3["samples"] > m.CHART_POINTS and len(p3["cpu"]["t"]) <= m.CHART_POINTS, (p3["samples"], len(p3["cpu"]["t"]))
+    assert p3["cpu"]["peak"] == 60.0 and 20.0 < p3["cpu"]["avg"] < 40.0, p3["cpu"]   # the buckets' peaks average about 60
+    assert sum(p3["cpu"]["v"]) / len(p3["cpu"]["v"]) > 50.0, "the chart's points are the buckets' peaks"
+    assert p3["mem"]["peak"] == 8 * GB and 6 * GB < p3["mem"]["avg"] < 8 * GB, p3["mem"]
+    # not thinned (60 samples): the exact mean and the newest sample
+    times = span(NOW - 58 * 60, NOW - 10, 60)
+    r, s = build(home("exact", times, rec=lambda i, t: {"cpu": {"available": True, "percent": float(i % 7 * 10)}}))
+    p1 = next(p for p in s["periods"] if p["key"] == "1h")
+    vals = [float(i % 7 * 10) for i in range(len(times))]
+    assert p1["samples"] == len(times) <= m.CHART_POINTS and p1["cpu"]["avg"] == sum(vals) / len(vals) and p1["cpu"]["last"] == vals[-1], p1["cpu"]
+
+elif check == "stale":
+    h = home("stale", span(NOW - 10 * 24 * H, NOW - 3 * 24 * H, 300), last={"categories": CATS})
+    r, s = build(h)
+    assert offered(s) == ["7d"], offered(s)
+    page = m.page(r)
+    v = view(page)
+    assert '<div class="rstate" id="machine"><span class="pill p-warn">stale</span>' in v and "awaiting telemetry" in v, v[:1500]
+    assert "the newest sample is 3d00h old" in v
+    assert v.count('<span class="pill p-warn">stale</span>') >= 5, v.count('<span class="pill p-warn">stale</span>')   # state, CPU, memory, Lipok, categories
+    assert '<span>Lipok overhead</span><span>watchers + dashboard + hub <span class="pill p-warn">stale</span></span>' in v
+    assert "latest (3d00h ago)" in v and "current <b>" not in v, "a stale chart says current"
+    ov = view(page, "overview")
+    assert '<span>CPU</span><span>sample 3d00h ago <span class="pill p-warn">stale</span></span>' in ov, ov
+    # fresh: live, no stale anywhere in the view
+    v2 = view(m.page(build(home("fresh", span(NOW - 2 * H, NOW - 10, 15), last={"categories": CATS}))[0]))
+    assert '<span class="pill p-run">live</span><span class="muted">sample 15s ago</span>' in v2 and "stale" not in v2, v2[:1500]
+    assert "current <b>" in v2
+
+elif check == "nosample":
+    h = os.path.join(WORK, check, "home")
+    shutil.rmtree(h, ignore_errors=True)
+    os.makedirs(os.path.join(h, "hub", "samples"))
+    r, s = build(h)
+    page = m.page(r)
+    v = view(page)
+    assert '<span class="pill p-idle">awaiting telemetry</span>' in v, v[:1500]
+    assert 'name="period"' not in page and 'class="charts"' not in v and 'id="categories"' not in v and 'id="memdetail"' not in v, v
+    assert re.search(r'<div class="mv">0<', v) is None and "0.0%" not in v
+    for k in ("CPU", "Memory"):
+        assert re.search(r'<span>%s</span><span>[^<]*</span></div><div class="mv"><span class="na">Not available</span>' % k, v), k
+    # no hub folder at all: the same text
+    h2 = os.path.join(WORK, check, "bare")
+    os.makedirs(h2, exist_ok=True)
+    v2 = view(m.page(m.build(h2, NOW)))
+    assert "awaiting telemetry" in v2 and 'class="charts"' not in v2
+
+elif check == "categories":
+    r, s = build(home("cats", span(NOW - 50 * 60, NOW - 10, 15), last={"categories": CATS}))
+    v = view(m.page(r))
+    r3, _ = build(home("cats-new", span(NOW - 50 * 60, NOW - 10, 15), last={"categories": dict(CATS, podman={"count": 2, "private_ws": GB})}))
+    assert "<tr><td>podman</td><td>2</td><td>1024 MB</td>" in view(m.page(r3)), "a category the hub added later dropped"
+    i = v.index('<h2 id="categories">Machine and Lipok</h2>')
+    t = v[i:v.index("</table>", i)]
+    names = re.findall(r"<tr><td>(?:<b>)?([^<]+)(?:</b>)?</td>", t)
+    assert names == ["Claude Code", "Claude desktop app", "WSL", "Lipok watchers", "Lipok dashboard", "Lipok hub", "Other",
+                     "Lipok overhead", "Machine total"], names
+    assert "<tr><td>Claude Code</td><td>3</td><td>600 MB</td><td>700 MB</td><td>2.5%</td></tr>" in t, t
+    assert "<tr><td><b>Lipok overhead</b></td><td>4</td><td>75 MB</td><td>80 MB</td><td>1.6%</td></tr>" in t
+    assert "<tr><td><b>Machine total</b></td><td>40</td><td>10240 MB</td><td>Not available</td><td>44.0%</td></tr>" in t, t
+    assert "No process in: Java / Gradle (all JVMs), Docker, Hub builds." in v
+    assert "Lipok's share of the machine: memory 0.7% of what is in use · CPU 1.6% of 44.0%" in v, v[i:i + 800]
+    # a block the sampler could not read: Not available with why, no table
+    r2, _ = build(home("cats-off", span(NOW - 50 * 60, NOW - 10, 15), last={"categories": {"available": False, "reason": "denied"}}))
+    v2 = view(m.page(r2))
+    assert "Processes by category: Not available (not available: denied)" in v2 and "processes by category</th>" not in v2
+
+elif check == "builds":
+    h = home("builds", span(NOW - 50 * 60, NOW - 10, 15))
+    for d in ("ledger", "queue", "history"):
+        os.makedirs(os.path.join(h, "hub", d), exist_ok=True)
+    json.dump({"schema": 1, "job": "h-1", "repo": "o/a", "class": "build-gate", "started": iso(NOW - 60), "peak_ws": 2 * GB, "admitted": True},
+              open(os.path.join(h, "hub", "ledger", "h-1.json"), "w"))
+    json.dump({"schema": 1, "job": "r-1", "repo": "o/z", "reservation": True, "holder": "x"}, open(os.path.join(h, "hub", "ledger", "r-1.json"), "w"))
+    json.dump({"schema": 1, "job": "h-2", "repo": "o/b", "class": "build-gate"}, open(os.path.join(h, "hub", "queue", "h-2.json"), "w"))
+    json.dump({"schema": 1, "job": "r-2", "repo": "o/y", "reservation": True}, open(os.path.join(h, "hub", "queue", "r-2.json"), "w"))
+    with open(os.path.join(h, "hub", "history", iso(NOW)[:7] + ".jsonl"), "w") as f:
+        for rec in ({"repo": "o/a", "ended": iso(NOW - H), "duration_s": 600, "cpu_s": 300.4, "peak_ws": 3 * GB, "verdict": "PASS"},
+                    {"repo": "o/a", "ended": iso(NOW - 2 * H), "duration_s": 60, "verdict": "FAIL"},
+                    {"repo": "o/b", "ended": iso(NOW - 30 * H), "duration_s": 60, "verdict": "PASS"},
+                    {"repo": "o/c", "ended": iso(NOW - 3 * H), "duration_s": 30, "cpu_s": 0.0, "recovered": True, "verdict": "FAIL"}):
+            f.write(json.dumps(rec) + "\n")
+        f.write("not json\n")
+    r, _ = build(h)
+    b = r["machine"]["resources"]["builds"]
+    assert [(x["repo"], x["running"], x["running_ws"], x["queued"], x["runs"], x["failed"], x["build_s"], x["cpu_s"], x["peak_ws"]) for x in b] == [
+        ("o/a", 1, 2 * GB, 0, 2, 1, 660, 300.4, 3 * GB), ("o/b", 0, None, 1, 0, 0, None, None, None),
+        ("o/c", 0, None, 0, 1, 1, 30, None, None)], b   # o/y's queue entry is a reservation; o/c's CPU 0.0 recovered, not read
+    v = view(m.page(r))
+    assert "<tr><td>o/a</td><td>1</td><td>0</td><td>2</td><td class=\"bad\">1</td><td>11m</td><td>300 s</td><td>3.0 GB</td><td>2.0 GB</td></tr>" in v, v
+    assert "<tr><td>o/b</td><td>0</td><td>1</td><td>0</td><td>0</td><td>not recorded</td><td>not recorded</td><td>not recorded</td><td>-</td></tr>" in v
+    assert "o/z" not in v.split('id="builds"')[1].split("</table>")[0], "a reservation counted as a build"
+    assert "o/y" not in v.split('id="builds"')[1].split("</table>")[0], "a queued reservation counted as a build"
+    # no hub builds at all: no section
+    assert 'id="builds"' not in view(m.page(build(home("nobuilds", span(NOW - 50 * 60, NOW - 10, 15)))[0]))
+
+elif check == "drives":
+    h = home("drives", span(NOW - 50 * 60, NOW - 10, 15))
+    real = m.list_drives
+    du = m.shutil.disk_usage
+    sizes = {"A": (100 * GB, 50 * GB), "B": (100 * GB, 5 * GB)}
+    def fake_du(p):
+        p = str(p)
+        if p.startswith("Z"):
+            raise PermissionError(p)
+        if p in sizes:
+            return type("U", (), {"total": sizes[p][0], "free": sizes[p][1], "used": 0})()
+        return du(p)
+    try:
+        m.list_drives = lambda home_: [("A:", "A"), ("B:", "B"), ("Z:", "Z"), ("H", str(home_))]
+        m.shutil.disk_usage = fake_du
+        r, _ = build(h)
+        d = r["machine"]["resources"]["drives"]["rows"]
+        assert [(x["name"], x["free"], x["total"], x["home"]) for x in d[:3]] == [
+            ("A:", 50 * GB, 100 * GB, False), ("B:", 5 * GB, 100 * GB, False), ("Z:", None, None, False)], d
+        assert d[3]["home"] is True and d[3]["free"] is not None, d[3]
+        v = view(m.page(r))
+        assert '<div class="dk"><span class="mono">B:</span><span class="muted">almost full</span><span class="bad">5.0 GB free of 100.0</span></div>' in v, v
+        assert '<div class="dk"><span class="mono">Z:</span><span class="muted">cannot be read (PermissionError)</span><span class="muted">Not available</span></div>' in v
+        assert '<span class="mono">H</span> <span class="tag">Lipok home</span>' in v
+        def broken(home_):
+            raise OSError("no")
+        m.list_drives = broken
+        r, _ = build(h)
+        assert r["machine"]["resources"]["drives"] == {"na": "the drives cannot be listed (OSError)"}
+        assert "Disks · free</b><p class=\"nodata\">Not available (the drives cannot be listed (OSError))</p>" in view(m.page(r))
+    finally:
+        m.list_drives, m.shutil.disk_usage = real, du
+    # the real listing on this machine: at least the drive under the home, each with numbers
+    rows = m.drives_model(m.pathlib.Path(h), [])["rows"]
+    assert rows and any(x["home"] for x in rows) and all(x["total"] for x in rows if x["free"] is not None), rows
+
+elif check == "page":
+    h = home("page", span(NOW - 8 * 24 * H, NOW - 4 * H, 300) + span(NOW - 4 * H + 15, NOW - 10, 15), last={"categories": CATS})
+    r, s = build(h)
+    page = m.page(r)
+    open(os.path.join(WORK, "res-page.html"), "w", encoding="utf-8").write(page)
+    radios = re.findall(r'<input class="f" type="radio" name="period" id="(pe-[0-9a-z]+)"( checked="")?>', page)
+    assert radios == [("pe-1h", ""), ("pe-3h", ' checked=""'), ("pe-24h", ""), ("pe-7d", "")], radios
+    assert page.index('name="period"') < page.index('<div class="app">')
+    for k in ("1h", "3h", "24h", "7d"):
+        assert "#pe-%s:checked~.app .pc-%s" % (k, k) in page and "#pe-%s:checked~.app .per label[for=pe-%s]" % (k, k) in page, k
+        v = view(page)
+        assert v.count('<div class="pc pc-%s">' % k) == 2 and v.count('<div class="ms pc pc-%s">' % k) == 2, k
+        assert '<label for="pe-%s">%s</label>' % (k, k) in v
+    assert ".pc{display:none}" in page and "not offered" not in view(page)
+    for part in ("cpu", "mem"):
+        svg = chart(page, part, "3h")
+        assert svg.startswith('<div class="pc pc-3h"><div class="cs">average <b>') and '<svg class="chart" viewbox="0 0 600 120"' in svg, svg[:300]
+    pts = sum(len(xs(chart(page, "cpu", k))) for k in ("1h", "3h", "24h", "7d"))
+    assert pts <= 4 * m.CHART_POINTS, pts
+    assert "<script" not in page.lower()
+
+elif check == "memo":   # the served page's Cache keeps each period for a bucket: no read_series again
+    h = home("memo", span(NOW - 8 * 24 * H, NOW - 4 * H, 300) + span(NOW - 4 * H + 15, NOW - 10, 15))
+    hub_, _ = m.load_module("lipok_hub")
+    calls = []
+
+    class Hub:
+        def __getattr__(self, k):
+            return getattr(hub_, k)
+
+        def read_series(self, home_, since, fields, points, agg="max", now=None):
+            calls.append(round(now - since))
+            return hub_.read_series(home_, since, fields, points, agg, now)
+    st, _ = m.load_module("lipok_state")
+    c = m.Cache(st)
+    first = m.build(h, NOW, hub=Hub(), cache=c)["machine"]["resources"]["series"]
+    assert sorted(set(calls)) == [H, 3 * H, 24 * H, 7 * 24 * H], calls
+    del calls[:]
+    again = m.build(h, NOW + 20, hub=Hub(), cache=c)["machine"]["resources"]["series"]
+    assert calls == [] and again == first, calls   # within every period's bucket (30 s for 1h)
+    later = m.build(h, NOW + 100, hub=Hub(), cache=c)["machine"]["resources"]["series"]
+    assert sorted(set(calls)) == [H, 3 * H], calls   # 1h (30 s) and 3h (90 s) read again
+    p1 = next(p for p in later["periods"] if p["key"] == "1h")
+    assert p1["since"] == NOW + 100 - H
+    del calls[:]
+    m.build(h, NOW + 100, hub=Hub())   # a static page: no memo, every period read
+    assert sorted(set(calls)) == [H, 3 * H, 24 * H, 7 * 24 * H], calls
+
+elif check == "strip":
+    r, _ = build(home("strip", span(NOW - 50 * 60, NOW - 10, 15), last={"categories": CATS}))
+    page = m.page(r)
+    ov, rs = view(page, "overview"), view(page)
+    lip = re.search(r'<div class="mt"><div class="mh"><span>Lipok overhead</span>.*?</div></div>', ov, re.S).group(0)
+    assert lip == '<div class="mt"><div class="mh"><span>Lipok overhead</span><span>watchers + dashboard + hub</span></div><div class="mv">75<span class="u">MB</span></div><div class="ms">4 processes · CPU 1.6%</div></div>', lip
+    assert lip in rs
+    for k in ("CPU", "Memory"):
+        a = re.search(r'<div class="mt"><div class="mh"><span>%s</span>.*?<div class="mv">(.*?)</div>' % k, ov, re.S).group(1)
+        b = re.search(r'<div class="mt"><div class="mh"><span>%s</span>.*?<div class="mv">(.*?)</div>' % k, rs, re.S).group(1)
+        assert a == b, (k, a, b)
+    hot = view(m.page(build(home("hot", span(NOW - 50 * 60, NOW - 10, 15), last={"cpu": {"available": True, "percent": 80.0}}))[0]), "overview")
+    assert '<span>CPU</span>' in hot and '<i class="hot" style="width:80%">' in hot, "no warning colour at 80% CPU"
+
+else:
+    raise SystemExit("unknown check " + check)
+print("OK")
+PYEOF
+mkdir -p "$T/res"
+for c in periods gaps clip ahead current sleep nocpu average stale nosample categories builds drives page memo memofew wake linux strip; do
+  t "resources-$c" 0 "OK" -- python -I "$T/resview.py" "$c" "$T/a b/lipok_dashboard.py" "$T/res"
+done
+t resources-anchors 0 "OK" -- "${C[@]}" anchors "$T/res/res-page.html"
+t resources-noscript 0 "OK" -- "${C[@]}" noscript "$T/res/res-page.html"
+
 # --- no secret, token or chat content on the page: planted in report bodies and headers, briefs,
 # notes, lane and chunk states, events, session files, task.json, the ledger; scan.py looks with its
 # own patterns (outside the page's policy and script, whose hash is not a secret) ----------------
@@ -2307,9 +2810,9 @@ printf 'not json' > "$M/hub/ledger/h-broken.json"
 before=$(snap "$M")
 dp machine 0 "DASHBOARD $T/out/machine.html tasks=0 sessions=0" "$M" -- "${D[@]}" --html --out "$T/out/machine.html"
 t machine-unchanged 0 "" -- test "$before" = "$(snap "$M")"
-t machine-page 0 "OK" -- "${C[@]}" has "$T/out/machine.html" "sample <b>2026-12-02T00:00:00Z</b>" '<span>Memory in use</span><span>8.00 of 16.00 GB</span></div><div class="bar"><i style="width:50%">' "commit <b>4.00</b> of 16.00 GB (25%)" '<span>CPU</span><span>12.5%</span></div><div class="bar"><i style="width:12%">' "hub sample 2026-12-02T00:00:00Z" "<span>Heavy jobs (tests, builds)</span><span>1 running · 1 queued · 1 reserved</span>" "<td>gate</td><td>build-gate</td><td>admitted</td>" "<td>me</td><td>build-gate</td><td class=\"warn\">reservation, stale</td>" "<td>h-broken</td>" "<td>1</td><td>h-20261202-000001-abcdef</td><td>o/r</td><td>tests</td><td>build-gate</td><td>high</td>" "waits for memory"
+t machine-page 0 "OK" -- "${C[@]}" has "$T/out/machine.html" "sample <b>2026-12-02T00:00:00Z</b>" '<div class="mv">8.00<span class="u">/ 16.00 GB</span></div><div class="bar"><i style="width:50%">' "commit <b>4.00</b> of 16.00 GB (25%)" '<span>CPU</span><span>sample ' '<div class="mv">12<span class="u">%</span></div><div class="bar"><i style="width:12%">' '<span>Commit</span><b>4.00 of 16.00 GB (25%)</b>' "<b>Build queue</b> 1 running · 1 queued · 1 reserved" "<td>gate</td><td>build-gate</td><td>admitted</td>" "<td>me</td><td>build-gate</td><td class=\"warn\">reservation, stale</td>" "<td>h-broken</td>" "<td>1</td><td>h-20261202-000001-abcdef</td><td>o/r</td><td>tests</td><td>build-gate</td><td>high</td>" "waits for memory"
 dp machine-via-hub 0 "DASHBOARD $T/out/machine2.html tasks=0 sessions=0" "$M" -- "${HD[@]}" --html --out "$T/out/machine2.html"
-t machine-via-hub-page 0 "OK" -- "${C[@]}" has "$T/out/machine2.html" "<span>8.00 of 16.00 GB</span>" "<td>h-broken</td>"
+t machine-via-hub-page 0 "OK" -- "${C[@]}" has "$T/out/machine2.html" '<div class="mv">8.00<span class="u">/ 16.00 GB</span></div>' "<td>h-broken</td>"
 MS="$T/machine-sample/home"; mkdir -p "$MS/hub"
 dp machine-empty-hub 0 "DASHBOARD $T/out/mempty.html tasks=0 sessions=0" "$MS" -- "${D[@]}" --html --out "$T/out/mempty.html"
 t machine-empty-hub-page 0 "OK" -- "${C[@]}" has "$T/out/mempty.html" "no hub data: no ledger entry, queue entry or sample"
@@ -2350,16 +2853,18 @@ with open(sys.argv[1], 'w', newline='\\n') as f:
         f.write(json.dumps({'schema': 1, 'ts': '2026-12-01T00:00:01Z', 'event': 'gate.passed', 'task': 't1', 'session': 'local_%d' % n, 'role': 'worker', 'verdict': 'PASS'}) + '\\n')
 " "$OST/events.jsonl"
 dp odd2 0 "DASHBOARD $T/out/odd2.html tasks=1 sessions=0" "$OS" -- "${D[@]}" --html --out "$T/out/odd2.html"
-t odd2-page 0 "OK" -- "${C[@]}" has "$T/out/odd2.html" '<h1>From the log</h1>' '<div class="mh"><span>CPU</span><span>sample 6d01h ago <span class="pill p-warn">stale</span></span></div><div class="mv"><span class="na">Not available</span><span class="u"></span></div><div class="ms"><span class="muted">not in the hub sample</span></div>' '<div class="mh"><span>Lipok overhead</span><span>watchers</span></div><div class="mv"><span class="na">no live watcher</span>' "<span>CPU</span><span><b>Not available</b> <span class=\"muted\">(not in the hub sample)</span>" "<span>Memory in use</span><span><b>Not available</b>" "200 of 300 sessions shown, 100 more not shown"
+t odd2-page 0 "OK" -- "${C[@]}" has "$T/out/odd2.html" '<h1>From the log</h1>' '<div class="mh"><span>CPU</span><span>sample 6d01h ago <span class="pill p-warn">stale</span></span></div><div class="mv"><span class="na">Not available</span><span class="u"></span></div><div class="ms"><span class="muted">not in the hub sample</span></div>' '<div class="mh"><span>Lipok overhead</span><span>watchers</span></div><div class="mv"><span class="na">no live watcher</span>' '<div class="rstate" id="machine"><span class="pill p-warn">stale</span>' "200 of 300 sessions shown, 100 more not shown"
 # a sample of NaN and Infinity (json reads them): Not available, never a failed Machine panel
 t odd2-nan 0 "OK" -- python -I -c "
 import importlib.util, sys
 sys.dont_write_bytecode = True
 s = importlib.util.spec_from_file_location('d', sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
 f = {'lipok': {'na': 'x'}, 'builds': {'na': 'x'}, 'docker': {'na': 'x'}, 'wsl': {'na': 'x'}, 'disk': {'na': 'x'}}
-h = m.figures_html({'empty': False, 'figures': f, 'sample': {'t': 'x', 'memory': {'physical_total': float('nan'), 'physical_available': 1},
-                                                              'cpu': {'percent': float('inf')}}})
-assert h.count('(not in the hub sample)') == 2, h
+mm = {'empty': False, 'figures': f, 'view': {'running': [], 'reservations': [], 'queue': []},
+      'sample': {'t': 'x', 'memory': {'physical_total': float('nan'), 'physical_available': 1}, 'cpu': {'percent': float('inf')}}}
+h = ''.join(m.resources_html(mm, 0)) + ''.join(m.strip_html(mm, 0))
+assert h.count('<span class=\"muted\">not in the hub sample</span>') == 4, h
+assert 'nan' not in h.lower(), h
 print('OK')" "$T/a b/lipok_dashboard.py"
 t odd2-capped 0 "OK" -- python -I -c "import sys; p=open(sys.argv[1],encoding='utf-8').read(); n=p.count('<li class=\"session\"'); assert n == 200, n; print('OK')" "$T/out/odd2.html"
 t odd2-anchors 0 "OK" -- "${C[@]}" anchors "$T/out/odd2.html" nolink
@@ -2405,8 +2910,8 @@ t alone-noscript 0 "OK" -- "${C[@]}" noscript "$T/out/alone.html"
 # swap.cjs <one.json> <two.json> <two.html> <script.js> <row id> <group id> <go data-to>: runs the served page's
 # own script (LIVE_JS, as the page carries it) in Node against a small DOM built from the first
 # page (one.json: {tree, fcss}, the parse serve.py makes with html.parser), plays the reader (opens a closed
-# plan row, closes an open session group, picks Projects, the light theme and a project filter,
-# scrolls), fires the event stream's `changed`, and serves the second page to the script's fetch
+# plan row, closes an open session group, picks Projects, the light theme, a project filter and
+# Resources' 1h period, scrolls), fires the event stream's `changed`, and serves the second page to the script's fetch
 # (DOMParser gets two.json's tree). It prints OK when the page was swapped in place - no reload,
 # no navigation, the same window - and the reader's state is back on the new elements; then a
 # label of class go (a link into another view) followed by Enter, and clicked again, reveals its target;
@@ -2507,6 +3012,8 @@ const tick = () => new Promise(r => setTimeout(r, 20));
   // the reader: a plan row opened, a group closed, Projects, the light theme, a filter, a scroll
   $(row).open = true; $(grp).open = false;
   $("v-projects").checked = true; $("th-light").checked = true; $("fp-acme.2d.widgets").checked = true;
+  if (!$("pe-3h") || !$("pe-3h").checked || !$("pe-1h")) fail("Resources' period radios");
+  $("pe-1h").checked = true;   // Resources' period: kept as the other radios are
   win.scrollTo(0, 420);
   const page = $("page");
   if (!/Widgets 2\.0/.test(page.textContent) || /swapped in place/.test(page.textContent)) fail("first page");
@@ -2518,7 +3025,7 @@ const tick = () => new Promise(r => setTimeout(r, 20));
   if (!$(row).open) fail("the plan row folded");
   if ($(grp).open) fail("the closed group opened again");
   const on = document.querySelectorAll("input.f:checked").map(e => e.id).sort().join(" ");
-  if (on !== "aa ap ay fp-acme.2d.widgets fs th-light v-projects") fail("radios " + on);
+  if (on !== "aa ap ay fp-acme.2d.widgets fs pe-1h th-light v-projects") fail("radios " + on);
   if (win.scrollY !== 420) fail("scroll " + win.scrollY);
   if ($("fcss").textContent !== JSON.parse(read(twoF)).fcss) fail("filter css not swapped");
   // a link into another view: from Activity, a label of class go, followed by the keyboard
@@ -2751,10 +3258,10 @@ try:
             for h in homes:
                 s = s.replace(h, "<HOME>")
             s = re.sub(r"seen \S+ ago", "seen ? ago", s.replace("\r\n", "\n"))
-            # the free disk moves with any write on the machine: not the state's (Resources' gauge,
-            # Overview's strip tile)
+            # the free disk moves with any write on the machine: not the state's (the disk tiles of
+            # Overview and Resources, Resources' drives)
             s = re.sub(r'<div class="mt"><div class="mh"><span>Disk</span>.*?</div></div>', "<disk>", s, flags=re.S)
-            return re.sub(r'<div class="gauge" id="disk">.*?</div></div>', "<disk>", s, flags=re.S)
+            return re.sub(r'<div class="box" id="disks">.*?</div></div>', "<disks>", s, flags=re.S)
         for cmd in ([PY, "-I", os.path.join(SRC, "lipok_state.py"), "events", ev],
                     [PY, "-I", os.path.join(SRC, "lipok_state.py"), "sessions"],
                     [PY, "-I", os.path.join(SRC, "lipok_hub.py"), "sessions", "--all"],
@@ -2955,6 +3462,14 @@ try:
 
     elif check == "swap":   # HOME is this check's own copy: DR-002's update in place, as the script makes it
         t1 = os.path.join(HOME, "projects", "acme-widgets", "tasks", "t1")
+        # four hours of machine samples to the clock: Resources offers its 1h and 3h periods
+        os.makedirs(os.path.join(HOME, "hub", "samples"), exist_ok=True)
+        clock = time.time()
+        for k in range(int(4 * 3600 / 15), 0, -1):
+            at = time.gmtime(clock - k * 15)
+            with open(os.path.join(HOME, "hub", "samples", time.strftime("%Y-%m-%d", at) + ".jsonl"), "a", encoding="utf-8") as f:
+                f.write(json.dumps({"schema": 1, "t": time.strftime("%Y-%m-%dT%H:%M:%SZ", at),
+                                    "cpu": {"available": True, "percent": 20.0 + k % 9}}) + "\n")
         p, url, port, tok = start(HOME)
         st_, h, b = req(port, "GET", "/?t=" + tok)
         one = b.decode()
@@ -2976,7 +3491,7 @@ try:
         assert radios(one) == radios(two) and len(radios(one)) > 8, (radios(one), radios(two))
         ids = {i for _, i in radios(one)}
         assert {"th-system", "th-dark", "th-light", "v-overview", "v-projects", "v-agents", "v-activity",
-                "v-resources", "fp", "fs", "fp-acme.2d.widgets"} <= ids, ids
+                "v-resources", "fp", "fs", "fp-acme.2d.widgets", "pe-1h", "pe-3h"} <= ids, ids
         det = lambda page: re.findall(r'<details[^>]* id="([^"]+)"', page)
         assert det(one) == det(two) and det(one), (det(one), det(two))
         # the rest of the page stays: the head's CSS, the script and the policy
