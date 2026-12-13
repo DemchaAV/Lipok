@@ -527,6 +527,38 @@ creates a file under `~/.lipok`, and never writes `plan.json`; agents never talk
   since it started (default 12; `DASHBOARD STOPPED lifetime`); every task it shows closed, once
   one of them was seen open (`DASHBOARD STOPPED closed`).
 
+### What the served page costs
+
+Measured with `tests/acceptance/overhead.sh <dir> --parts served` (stages of 60 s, the machine
+sample at its default 15 s) on a laptop with a 6-core, 12-thread x86-64 CPU from 2019, 32 GB of
+memory, Windows 11 and Python 3.14, over a world of 10 projects. The server process alone:
+
+| state | memory (working set / private) | CPU, share of one core | threads | handles | samples / min |
+|---|---|---|---|---|---|
+| idle, no tab | 43 / 35 MB | 0.2 % | 3 | 108 | 0 |
+| one tab, first minute | 55 / 45 MB | 4.3 % | 8 | 224 | 4 |
+| three tabs | 56 / 46 MB | 5.7 % | 10 | 234 | 4 |
+| tabs closed, after the sampler's grace | 55 / 45 MB | 0.2 % | 4 | 211 | 0 |
+
+- At most one sample per period: three tabs write the same 4 samples a minute as one (the hub's
+  14 s floor holds it whoever samples). After the last tab the sampler takes 3 more in its grace
+  (3 periods), then none.
+- Released: a second tab cycle ends at the same 211 handles as the first and within 2 threads of
+  it. The first sample loads the hub's readers once (108 to about 210 handles); the extra threads
+  are pool threads Windows starts for the sample's reads and ends on its own time. Memory stays
+  where the first page put it.
+- Pages: about 100 ms with one tab and 190 ms with three (each rebuilds on every change), for
+  10 projects. A sample is about 1.5 KB of `hub/samples`, about 8.6 MB a day with a tab open.
+- Restart: a new server listens 0.3 s after it starts; a second `--serve` on the same port file
+  finds the live one and starts nothing; the idle stop removes the port file.
+- The bench (`tests/bench/run.sh`) now compresses the watcher's 300 s sample with its timeline
+  and prints the samples written. Its one-minute smoke run went from 1 sample to 5, at 9.9 s of
+  CPU before and after (one run each).
+- The page's cache: on every task measured, `plan.json` was current, so the in-memory replay did
+  not run. Where it does, an append costs about 0.5 ms (the deep copy of the plan most of it;
+  about 4 ms for a plan ten times larger), and a whole log of 343 records is walked in under
+  2 ms under the cache lock. Neither was changed.
+
 ## Cost
 
 The Manager wakes only on events — a worker's line or a watch's exit — and reads a few lines each

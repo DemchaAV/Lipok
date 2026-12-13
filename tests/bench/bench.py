@@ -36,8 +36,9 @@ Two phases:
             total on Windows, the reaped processes' rusage elsewhere), processes (peak at once,
             and started - every fork - where the OS counts them), GitHub calls, wakes.
   timeline  scripted events, compressed by F (default 10): every window of the watchers that
-            can be compressed is divided by F (lipok_watch's test-only LIPOK_WATCH_*_S,
-            --every; wait-pr.sh --every; stall-check --every and --window-h), and latencies
+            can be compressed is divided by F (lipok_watch's test-only LIPOK_WATCH_*_S - its
+            machine sample's 300 s period included, so the bench pays for the samples a watcher
+            takes -, --every; wait-pr.sh --every; stall-check --every and --window-h), and latencies
             are multiplied back by F. watch-session.sh cannot be compressed (its 60 s poll and
             2-minute error rule are fixed): it runs at real scale with --quiet-min round(20/F),
             and its latencies are real seconds. Per project:
@@ -102,6 +103,7 @@ CONFIGS = {"baseline,watch": ("baseline", "watch"), "watch": ("watch",), "baseli
 QUIET_MIN, ERROR_STILL, UNSEEN, SLACK, COALESCE, EVERY = 20, 120, 600, 120, 5, 30
 GH_FAST, GH_SLOW, GH_SETTLE, GH_MISSING, GH_BACKOFF = 60, 300, 60, 1200, 900
 PROGRESS_H, STALL_EVERY, WAITPR_EVERY, WAIT_DIR = 3, 300, 180, 1800
+WATCH_SAMPLE = 300       # lipok_watch's machine sample period (SAMPLE_EVERY_S)
 # GO targets, real-equivalent seconds: (measured from, limit)
 TARGETS = {"error": ("raw", ERROR_STILL + EVERY + COALESCE), "quiet": ("past", EVERY + COALESCE),
            "ci": ("raw", 180), "merge": ("raw", 180), "unseen": ("past", EVERY + COALESCE)}
@@ -637,7 +639,8 @@ class Run:
                       "LIPOK_WATCH_WAIT_DIR_S": WAIT_DIR / f, "LIPOK_WATCH_GH_FAST_S": GH_FAST / f,
                       "LIPOK_WATCH_GH_SLOW_S": GH_SLOW / f, "LIPOK_WATCH_GH_SETTLE_S": GH_SETTLE / f,
                       "LIPOK_WATCH_GH_MISSING_S": GH_MISSING / f,
-                      "LIPOK_WATCH_GH_BACKOFF_MAX_S": GH_BACKOFF / f})
+                      "LIPOK_WATCH_GH_BACKOFF_MAX_S": GH_BACKOFF / f,
+                      "LIPOK_WATCH_SAMPLE_S": WATCH_SAMPLE / f})
             e = {k: str(v) for k, v in e.items()}
         return e
 
@@ -882,7 +885,7 @@ class Run:
                "scripts": self.source(),
                "watchers": len(self.watchers), "gh_calls": calls,
                "ws_quiet_min": self.ws_quiet_min, "quiet_s": self.quiet_s,
-               "groups": {}, "wakes": len(self.wakes)}
+               "groups": {}, "wakes": len(self.wakes), "samples": self.samples()}
 
         def usage(kinds, n_watchers):
             # the groups are sampled at the same moments: the peak of the sum, not a sum of peaks
@@ -903,6 +906,18 @@ class Run:
         res["wake_log"] = [{k: wk.get(k) for k in ("t", "kind", "i", "n", "rc", "line", "false")}
                            for wk in self.wakes]
         return res
+
+    def samples(self):
+        """The machine samples written in this run's world (hub/samples, one line each): the
+        watchers' sampling, one per period machine-wide."""
+        d = self.world.home / "hub" / "samples"
+        n = 0
+        for p in (d.glob("*.jsonl") if d.is_dir() else ()):
+            try:
+                n += len(p.read_bytes().splitlines())
+            except OSError:
+                pass
+        return n
 
     def classify(self):
         """Each wake's parts: news (a scripted event's first notice, after it happened) or false
@@ -986,6 +1001,12 @@ def steady_rows(results):
                         f"{fmt(g['cpu_s'], 1)} | {g['cpu_s'] / h:.0f} | {g['procs_peak']} | {per_min} | "
                         f"{gh} | {wk} |")
     return rows
+
+
+def samples_line(results):
+    """The machine samples each configuration's watchers wrote."""
+    return "Machine samples written (hub/samples; watch samples every 300 s real-equivalent, one " \
+           "per period machine-wide): " + "; ".join(f"{r['config']}: {r.get('samples', 0)}" for r in results)
 
 
 def false_line(results):
@@ -1273,6 +1294,25 @@ def _t_preflight(ch, root, a):
             ch.check(f"preflight: the fake gh passes ({config})", False, e)
 
 
+def _t_sampling(ch, root, a):
+    """watch's machine sample is on in both phases and compressed with the timeline (300 s / F),
+    and the samples written are counted from hub/samples."""
+    tl = Run(a, "timeline", "watch", root / "sampling-tl")
+    st = Run(a, "steady", "watch", root / "sampling-st")
+    e, s = tl.env(), st.env()
+    ch.check("sampling: the timeline compresses the watcher's sample period",
+             e.get("LIPOK_WATCH_SAMPLE_S") == str(WATCH_SAMPLE / tl.f), e.get("LIPOK_WATCH_SAMPLE_S"))
+    ch.check("sampling: on in both phases, the steady one at its default period",
+             "LIPOK_WATCH_SAMPLE" not in e and "LIPOK_WATCH_SAMPLE" not in s and "LIPOK_WATCH_SAMPLE_S" not in s,
+             sorted(k for k in {**e, **s} if k.startswith("LIPOK_WATCH_SAMPLE")))
+    d = st.world.home / "hub" / "samples"
+    ch.check("sampling: none counted before any is written", st.samples() == 0)
+    d.mkdir(parents=True, exist_ok=True)
+    (d / "2026-01-01.jsonl").write_text('{"t": 1}\n{"t": 2}\n', encoding="utf-8")
+    (d / "2026-01-02.jsonl").write_text('{"t": 3}\n', encoding="utf-8")
+    ch.check("sampling: the lines of every day file counted", st.samples() == 3, st.samples())
+
+
 def _t_lanes(ch, root, a):
     """--lanes: lanes past 5 are built, work in either phase, get every watcher of the baseline
     and no PR, and anything notified on them is false - never news, never a miss."""
@@ -1417,6 +1457,7 @@ def self_test(a):
                            ("checks", lambda: _t_checks(ch)),
                            ("fakegh", lambda: _t_fakegh(ch, root, a)), ("group", lambda: _t_group(ch, root)),
                            ("preflight", lambda: _t_preflight(ch, root, a)),
+                           ("sampling", lambda: _t_sampling(ch, root, a)),
                            ("lanes", lambda: _t_lanes(ch, root, a)), ("configs", lambda: _t_configs(ch, a)),
                            ("executors", lambda: _t_executors(ch, root, a)),
                            ("baseline-src", lambda: _t_baseline_src(ch, root, a))):
@@ -1539,7 +1580,7 @@ def main(argv=None):
                 "process), n/a where the OS does not count them. GitHub calls include the read each "
                 "watcher makes when it starts; a longer --minutes brings the /h figures nearer the "
                 "steady rate.", ""]
-        out += steady_rows(steady) + ["", false_line(steady), ""]
+        out += steady_rows(steady) + ["", false_line(steady), samples_line(steady), ""]
     if tl:
         f = tl[0]["factor"]
         ws = (" except watch-session.sh's (real scale, not compressible: its 60-s poll and 2-minute "
@@ -1548,7 +1589,7 @@ def main(argv=None):
         out += [f"Timeline: scripted events compressed x{f:g}; latencies x{f:g} back to real-equivalent "
                 f"seconds{ws}. GitHub calls per hour: of the compressed timeline, in real-equivalent "
                 "hours.", ""]
-        out += timeline_rows(tl) + ["", false_line(tl), ""] + latency_rows(tl) + [""]
+        out += timeline_rows(tl) + ["", false_line(tl), samples_line(tl), ""] + latency_rows(tl) + [""]
     out += ["The bench runs the processes the watchers are; the harness's own shell wrappers around "
             "a background command (one or more per armed watcher) are not counted. The fake gh is a "
             "Python script: its start costs are not the real gh's, the count of calls is."]

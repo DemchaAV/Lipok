@@ -3466,6 +3466,20 @@ def start(home, *args, via=None, env=None, pf=None):
     return p, url, u.port, urllib.parse.parse_qs(u.query)["t"][0]
 
 
+def read_pf(path):
+    """A port file's text. On Windows a read that meets the server's os.replace of it is refused
+    for a moment (PermissionError): read again, up to WAIT seconds."""
+    end = time.monotonic() + WAIT
+    while True:
+        try:
+            with open(path, encoding="utf-8") as f:
+                return f.read()
+        except PermissionError:
+            if time.monotonic() >= end:
+                raise
+            time.sleep(0.05)
+
+
 def finish(p, kill=True):
     """The process's whole output, after killing it (its own handle) or waiting for its end."""
     if kill and p.poll() is None:
@@ -4154,14 +4168,14 @@ try:
         assert r.returncode == 0 and out.split("\n") == ["DASHBOARD SERVE " + url, "DASHBOARD LIVE " + str(pathlib.Path(os.path.abspath(pf))), ""], (r.returncode, out)
         assert time.monotonic() - t0 < 10
         assert p.poll() is None and req(port, "GET", "/?t=" + tok)[0] == 200, "the first one stopped"
-        assert open(pf, encoding="utf-8").read() == url + "\n", "the port file changed"
+        assert read_pf(pf) == url + "\n", "the port file changed"
         open(pf, "w", encoding="utf-8", newline="").write(url)   # the live URL, but not one line: no port file's
         p2, url2, port2, tok2 = start(HOME, "--idle-sec", "60", pf=pf)
         assert tok2 != tok and p.poll() is None, "a URL with no newline was taken as a live server's"
         finish(p2)
         open(pf, "w", encoding="utf-8", newline="").write(url + "\n")
         finish(p)   # killed hard: its port file stays, naming a dead server
-        assert open(pf, encoding="utf-8").read() == url + "\n"
+        assert read_pf(pf) == url + "\n"
         # a stale port file does not block a start: a dead server, a file that is no URL, a port
         # where something else answers (no lipok-dashboard event stream)
         other = socket.socket()
@@ -4183,7 +4197,7 @@ try:
                 open(pf, "w", encoding="utf-8", newline="").write(text)
             p2, url2, port2, tok2 = start(HOME, "--idle-sec", "60", pf=pf)
             assert tok2 != tok and req(port2, "GET", "/?t=" + tok2)[0] == 200, what
-            assert open(pf, encoding="utf-8").read() == url2 + "\n", what
+            assert read_pf(pf) == url2 + "\n", what
             assert finish(p2).split("\n")[0] == "DASHBOARD SERVE " + url2, what
             os.remove(pf)
         other.close()
@@ -4208,7 +4222,7 @@ try:
                 assert q.poll() is None and time.monotonic() < end, (name, q.poll())
                 time.sleep(0.05)
             time.sleep(0.1)
-            u = open(f, encoding="utf-8").read()
+            u = read_pf(f)
             assert re.fullmatch(r"http://127\.0\.0\.1:[0-9]+/\?t=[A-Za-z0-9_-]{40,}", u.strip()) and u.endswith("\n"), u
             if os.name != "nt":
                 assert os.stat(f).st_mode & 0o777 == 0o600 and os.stat(os.path.dirname(f)).st_mode & 0o777 == 0o700
@@ -5254,7 +5268,7 @@ try:
         rc, out = again(pf, "--port", str(o))
         assert rc == 4 and out == "REFUSED --port %d: the live server of %s listens on port %d; stop it first, or give --port %d\n" % (
             o, pathlib.Path(os.path.abspath(pf)), n, n), (rc, out)
-        assert open(pf, encoding="utf-8").read() == url + "\n" and p.poll() is None, "the live server was touched"
+        assert read_pf(pf) == url + "\n" and p.poll() is None, "the live server was touched"
         # the same port from another port file: taken by the live server
         pf2 = os.path.join(WORK, "port-taken.txt")
         rc, out = again(pf2, "--port", str(n))
@@ -5350,7 +5364,7 @@ try:
         rc, out = again(pf, "--allow-host", "phone.example", "--allow-host", "else.example")
         assert rc == 4 and out == "REFUSED --allow-host else.example: the live server of %s does not accept it; stop it first\n" % (
             pathlib.Path(os.path.abspath(pf)),), (rc, out)
-        assert p.poll() is None and open(pf, encoding="utf-8").read() == url + "\n"
+        assert p.poll() is None and read_pf(pf) == url + "\n"
         out = finish(p)
         assert out.count(tok) == 1, "nothing logs a request: " + out
         # without --allow-host a name is refused, as before
