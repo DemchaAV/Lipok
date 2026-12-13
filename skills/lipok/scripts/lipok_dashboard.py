@@ -51,9 +51,8 @@ records count as not judged.)
             lane (chunk, PR and its link, stage,
             state), progress over the plan's leaves (dropped ones out of the total; a task without
             a plan over its chunk plans' marks), the plan tree with sub-items, open deps and the
-            items added during the run, and who is working: Manager, workers, executors (the
-            current keys' reports) and the Unified Watcher (lipok_watch.list_watchers, loaded by
-            path). A lane is Stalled when lipok.py stall-check's rule (stall, under needs) calls
+            items added during the run (who works on it is agents, below; the Unified Watcher's
+            records come from lipok_watch.list_watchers, loaded by path). A lane is Stalled when lipok.py stall-check's rule (stall, under needs) calls
             it stalled, ranked right after Blocked; a task with every live plan leaf merged and
             no lane holding a chunk is Ready to close (a closed task's lanes are never Stalled).
             Stale only from a session file (lipok_state.session_state); a live lock run or
@@ -137,7 +136,7 @@ records count as not judged.)
             last_tick and its age, rss_bytes, cpu_s, notified, seq; None with watchers_why
             where they cannot be judged). rec["watchers_model"] is the Watchers panel's model
             (watchers_panel: every watcher on the page; a task view's "Who is working" renders
-            agents; t["who"] has no reader on the page any more). The fields who and roles stay as they were
+            agents). The field roles stays as it was
   attempts  executor attempts: the report header of each chunks/<K>/reports/<slug>.md (STATUS,
             KEY <ck>/<slug>#<attempt>, PR, BRANCH, HEAD, TURN) first, then the item.started events
   lanes     lanes/<N>/state.md (key: value lines); chunks/<K>/plan.md with its marks counted
@@ -277,7 +276,10 @@ Options: one of --html and --serve. --html and --out FILE go together; --repo OW
 the page to one project (its folder name, matched exactly, case included); --task t<n> to that
 task (in every project, or in --repo's).
 
---serve: an HTTP server on 127.0.0.1 only, on a port the system picks, read-only, until the first
+--serve: an HTTP server on 127.0.0.1 only, on a port the system picks (--port N: on port N, 1 to
+65535; when N is taken - something answers on it at 127.0.0.1 or [::1], a listener on every
+address included - or cannot be used, `REFUSED --port N on 127.0.0.1 ...` and exit 4 - never
+another port), read-only, until the first
 of: Ctrl-C; --idle-min N minutes (default 30) with no request open and none ended in that time,
 an open event stream counting as an open request (an open tab is never idle, even with nothing
 changing; it is idle from its stream's end); --max-hours N hours since it started (default 12), whatever it serves; and every task the
@@ -298,7 +300,14 @@ other is still removed only by its own server); the hub's sampler lock keeps the
 per period anyway. The token is random
 (secrets.token_urlsafe) and is the session's secret: every request needs it as t=<token> (else
 403), and nothing logs a request. The Host header must be 127.0.0.1:<port> or localhost:<port>
-(else 400: a DNS-rebinding guard); only GET and HEAD are answered (else 405). `/` is the page,
+(else 400: a DNS-rebinding guard), or a name given by --allow-host NAME (repeatable; a host name:
+letters, digits, '-' and '.', no scheme, path, port or space, else a usage error; matched in lower
+case), alone or as NAME:<port> - for a proxy on the same machine that keeps the name it was asked
+for, such as `tailscale serve` (README, "Phone through Tailscale"); the token is still required,
+and the server still binds 127.0.0.1 only. A second --serve that finds the live server of its port
+file reports it only when that server is on its --port (when given) and accepts each of its
+--allow-host names; else `REFUSED ...`, exit 4, and nothing is started.
+Only GET and HEAD are answered (else 405). `/` is the page,
 built fresh on each request, with one inline script (allowed by its hash in the
 Content-Security-Policy, the only script it allows) that opens `/events` and, on `changed`,
 fetches `/` again and swaps the page's content in place - never a reload, which blinks (LIVE_JS) -
@@ -354,6 +363,7 @@ import base64
 import bisect
 import contextlib
 import copy
+import errno
 import hashlib
 import hmac
 import html
@@ -388,6 +398,10 @@ HEAD_BYTES = 16384      # bytes read from the head of a report or a lane state
 SAMPLE_TAIL = 1 << 20   # bytes read from the end of the newest samples file
 TASK_RE = re.compile(r"t[1-9][0-9]*")
 REPO_RE = re.compile(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+")
+# --allow-host NAME: a host name as a browser sends it in Host - dot-separated labels of letters,
+# digits and inner hyphens, at most 253 characters; no scheme, path, port or space
+HOST_RE = re.compile(r"(?=.{1,253}\Z)[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?"
+                     r"(?:\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*")
 SAMPLES_NAME = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}\.jsonl")
 MARK_RE = re.compile(r"^[ \t]*[-*][ \t]+\[([ ~>xX])\]", re.M)
 KV_RE = re.compile(r"^([A-Za-z][A-Za-z0-9_-]*):[ \t]*(.*?)[ \t]*$")
@@ -1174,7 +1188,7 @@ def needs_model(st, t, now):
     return out
 
 
-# --- the board: each task's state, "Now:", lanes, progress, tree and who is working ------------
+# --- the board: each task's state, "Now:", lanes, progress and tree ---------------------------
 
 def can_judge():
     """True where a process can be judged by its identity without starting one (Windows; Linux
@@ -1485,11 +1499,11 @@ def session_views(t, every):
             for s in every}
 
 
-def board_task(st, t, every, locks, watchers, watchers_why, now, queue=()):
+def board_task(st, t, every, locks, now, queue=()):
     """The task's board fields: chips (lane_view per lane, each given its stall reason), state
     (Ready to close instead of Idle when every live leaf is merged), state_group (STATE_GROUP)
     and why, now (the "Now:" text),
-    progress, tree, who {manager, workers, executors, watchers, watchers_why}; and its task-level
+    progress and tree; and its task-level
     "Needs you" entries appended to t["needs"] (finished: every live leaf merged; idle: no lane
     holds a chunk, items are left, and no session of the task is active). Read only."""
     repo = t["repo"] if t["repo"] and REPO_RE.fullmatch(t["repo"]) else None
@@ -1543,44 +1557,8 @@ def board_task(st, t, every, locks, watchers, watchers_why, now, queue=()):
         now_ = "nothing in progress"
     else:
         now_ = held[0]["stage"] if held else "nothing in progress"
-    # who is working
-    def person(sid, role):
-        s = by_id.get(sid)
-        return {"role": role, "who": sid, "state": s["view"] if s else "Unknown",
-                "why": f"its session file says {s['state']}" if s else "no session file",
-                "seen": s["last_seen"] if s else None, "age": s["age"] if s else None}
-    manager = [person(t["manager"], "manager")] if t["manager"] else []
-    workers = []
-    for ln, c in zip(t["lanes"], chips):
-        if ln.get("worker") in NONE:
-            continue
-        workers.append(dict(person(ln["worker"], "worker"), lane=ln["lane"], doing=c["stage"]))
-    executors = []
-    for c in held:
-        if not c["key"]:
-            continue
-        r, ch = reports.get(c["key"]), chunks.get(c["chunk"] or "")
-        at, age = since(st, now, r and r["when"], ch and ch.get("turn"))
-        executors.append({"role": "executor", "lane": c["lane"], "who": c["key"],
-                          "state": (r and r["status"]) or (ch and ch.get("status")) or "Unknown",
-                          "why": "its report's STATUS" if r and r["status"] else
-                          ("its chunk's lane-state.md" if ch and ch.get("status") else "no report"),
-                          "seen": at, "age": age})
-    if watchers is None:
-        mw = None
-    else:
-        mw = [{"role": "watcher", "who": text(r.get("id")), "state": text(r.get("state")),
-               "session": text(r.get("session")), "last_tick": text(r.get("last_tick")),
-               "rss_bytes": r.get("rss_bytes") if type(r.get("rss_bytes")) is int else None,
-               "cpu_s": r.get("cpu_s") if isinstance(r.get("cpu_s"), (int, float))
-               and not isinstance(r.get("cpu_s"), bool) else None,
-               "seq": r.get("seq") if type(r.get("seq")) is int else None}
-              for r in watchers if isinstance(r.get("project"), str)
-              and r["project"].replace("/", "-") == t["folder"] and r.get("task") == t["id"]]
     t.update(chips=chips, state=state, state_group=STATE_GROUP[state], why=why, now=now_,
-             progress=progress, tree=nodes,
-             who={"manager": manager, "workers": workers, "executors": executors,
-                  "watchers": mw, "watchers_why": watchers_why if watchers is None else None})
+             progress=progress, tree=nodes)
     if t["status"] == "closed":
         return
     if finished and not held:
@@ -2721,14 +2699,12 @@ def build(home, now, repo=None, task=None, hub=None, cache=None):
     for p in projects:
         for t in p["tasks"]:
             try:
-                board_task(st, t, every, locks, watchers, watchers_why, now, queue)
+                board_task(st, t, every, locks, now, queue)
             except Exception as e:   # a file of a shape no check foresaw: this task's board only
                 notes.append(f"{p['folder']} {t['id']}: its state cannot be told: {type(e).__name__}: {e}")
                 t.update(chips=[], state="Unknown", state_group=STATE_GROUP["Unknown"],
                          why=f"cannot be told: {type(e).__name__}",
-                         now="Unknown", progress=None, tree=[],
-                         who={"manager": [], "workers": [], "executors": [], "watchers": None,
-                              "watchers_why": "cannot be told"})
+                         now="Unknown", progress=None, tree=[])
     places = {(p["folder"], t["id"]): t for p in projects for t in p["tasks"]}
     needs = []
     for s in sessions:
@@ -4551,8 +4527,8 @@ details.item>summary{flex-wrap:wrap}details.item>summary .r{flex-basis:100%;padd
 # an id, every checked radio of class f (view, theme, filters; by id, which names a view, a
 # theme, a project or a state, never a place) and the scroll position. A change that comes while
 # a fetch runs makes one more fetch after it; a failed fetch leaves the page as it is. The theme
-# chosen is kept in localStorage (lipok-theme) for later visits to the same server (each --serve
-# run listens on a new port, a new origin, which starts again at System); without one the page
+# chosen is kept in localStorage (lipok-theme) for later visits to the same server (a --serve
+# run without --port listens on a new port, a new origin, which starts again at System); without one the page
 # follows the system's. The same state goes to sessionStorage on pagehide and comes back when
 # the page loads (a reload by hand, or going back to it); with nothing kept, it opens the view
 # and the <details> around the address's #target, as it does on every hashchange and on every
@@ -5090,6 +5066,7 @@ SAMPLE_ENV = "LIPOK_DASHBOARD_SAMPLE"        # "0": no machine samples
 SAMPLE_EVERY_ENV = "LIPOK_DASHBOARD_SAMPLE_S"   # test-only: the period in seconds
 TAB_PERIODS = 3         # a tab is open while its event stream is, or for this many periods after its last page request
 SAMPLE_OUTCOMES = ("written", "rate", "locked", "error")   # sample_once's results, counted
+TAKEN_SEC = 0.5        # how long --port N waits for something already on N to answer
 PROBE_SEC = 3.0         # how long a second --serve waits for the live server's answer
 
 # --- the server's cache: files read again only when they change -------------------------------
@@ -5542,11 +5519,14 @@ class Server(http.server.ThreadingHTTPServer):
     stream is open and raises `gen` on a change; every stream waits on `cond` for it. A change of
     the machine samples alone raises it at most once per sample period (`every`, else
     SAMPLE_EVERY_S): a sampler at 15 s, the watcher's 5 minutes or a `hub sample` never wake the
-    page more often; a change of anything else at once (taking a waiting samples change with it)."""
+    page more often; a change of anything else at once (taking a waiting samples change with it).
+    `port`: 0 for a port the system picks, else that port or OSError (never another one);
+    `hosts`: the extra names the Host header may carry (--allow-host), each alone and with
+    :<port>, beside 127.0.0.1:<port> and localhost:<port> (`accepted`)."""
     daemon_threads = True
     allow_reuse_address = False   # port 0 is a fresh port; SO_REUSEADDR on Windows lets others share it
 
-    def __init__(self, handler, token, home, repo, task, hub, cache=None, every=None):
+    def __init__(self, handler, token, home, repo, task, hub, cache=None, every=None, port=0, hosts=()):
         self.token = token.encode("ascii")
         self.home, self.repo, self.task, self.hub, self.cache = home, repo, task, hub, cache
         self.watcher = Watcher(home, repo, task, cache)
@@ -5565,7 +5545,14 @@ class Server(http.server.ThreadingHTTPServer):
         self.last = time.monotonic()
         self.tab_at = -math.inf     # monotonic time of the last page request or stream's end
         self.sampler = Sampler(self, hub, home, every)
-        super().__init__(("127.0.0.1", 0), handler)
+        # a fixed port on POSIX: SO_REUSEADDR lets a restart bind it while the last run's closed
+        # connections are in TIME_WAIT (a second listener is still refused there); never on
+        # Windows, where it would let two sockets share the port
+        self.allow_reuse_address = bool(port) and os.name != "nt"
+        super().__init__(("127.0.0.1", port), handler)
+        p = self.server_address[1]
+        self.accepted = frozenset([f"127.0.0.1:{p}", f"localhost:{p}",
+                                   *(h for n in hosts for h in (n, f"{n}:{p}"))])
 
     def server_bind(self):
         # HTTPServer.server_bind asks the resolver for the host's name (socket.getfqdn), which
@@ -5644,8 +5631,9 @@ class Server(http.server.ThreadingHTTPServer):
 
 class Handler(http.server.BaseHTTPRequestHandler):
     """Every request this handler answers is checked in this order: the Host header is exactly
-    127.0.0.1:<port> or localhost:<port> (a page of another site that a DNS name rebound to
-    127.0.0.1 sends its own name; else 400), the query holds t=<the token> once (compared in
+    127.0.0.1:<port> or localhost:<port>, or an --allow-host NAME alone or as NAME:<port>
+    (Server.accepted: a page of another site that a DNS name rebound to 127.0.0.1 sends its own
+    name; else 400), the query holds t=<the token> once (compared in
     constant time; else 403), the method is GET or HEAD (else 405), the path is / or /events
     (else 404). Every response it sends carries no-store, no-referrer, nosniff and a
     Content-Security-Policy. (A request http.server refuses before that - a malformed or
@@ -5685,9 +5673,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def gate(self):
         """The request's path when Host and token pass; else the error is sent and None comes
         back."""
-        port = self.server.server_address[1]
         hosts = self.headers.get_all("Host") or []
-        if len(hosts) != 1 or hosts[0] not in (f"127.0.0.1:{port}", f"localhost:{port}"):
+        if len(hosts) != 1 or hosts[0] not in self.server.accepted:
             self.respond(400, b"bad host\n")
             return None
         u = urllib.parse.urlsplit(self.path)
@@ -5876,28 +5863,72 @@ def live_url(port_file):
     m = URL_RE.fullmatch(text[:-1]) if text.endswith("\n") else None
     if m is None or not 0 < int(m.group(1)) < 65536:
         return None
+    return text[:-1] if answers(m.group(0)) == 200 else None
+
+
+def answers(url, host=None):
+    """How the dashboard server of `url` (URL_RE's form) answers a HEAD of its event stream with
+    its token and Host `host` (else 127.0.0.1:<port>) within PROBE_SEC - no page, no tab: 200
+    when it serves the stream, 400 when it refuses the Host, None for anything else (no answer in
+    time, or not a dashboard server)."""
+    m = URL_RE.fullmatch(url)
     port = int(m.group(1))
     c = http.client.HTTPConnection("127.0.0.1", port, timeout=PROBE_SEC)
     try:
-        c.request("HEAD", f"/events?t={m.group(2)}", headers={"Host": f"127.0.0.1:{port}"})
+        c.request("HEAD", f"/events?t={m.group(2)}", headers={"Host": host or f"127.0.0.1:{port}"})
         r = c.getresponse()
-        ok = (r.status == 200 and r.getheader("Server") == Handler.server_version
-              and r.getheader("Content-Type") == "text/event-stream")
+        if r.getheader("Server") != Handler.server_version:
+            return None
+        if r.status == 200 and r.getheader("Content-Type") == "text/event-stream":
+            return 200
+        return 400 if r.status == 400 else None
     except (OSError, http.client.HTTPException):
-        ok = False
+        return None
     finally:
         c.close()
-    return text[:-1] if ok else None
 
 
-def serve(home, repo, task, hub, idle_sec, port_file, max_sec=MAX_HOURS * 3600, every=SAMPLE_EVERY_S):
+def listened(port):
+    """The loopback address (127.0.0.1:<port> or [::1]:<port>) where something accepts a
+    connection on `port` - a listener on 0.0.0.0 or [::] included, which a bind on 127.0.0.1 alone
+    would not notice -, else None. Each try waits at most TAKEN_SEC: a refused connection on
+    Windows takes about two seconds to be told, a listener answers at once. A connection to
+    itself (Linux's simultaneous open, when the system picks `port` as the probe's own port) is
+    no listener. Not seen: a listener whose queue is full (Windows refuses the connection) - a
+    bind beside a wildcard one then succeeds."""
+    for fam, addr, shown in ((socket.AF_INET, "127.0.0.1", f"127.0.0.1:{port}"),
+                             (getattr(socket, "AF_INET6", None), "::1", f"[::1]:{port}")):
+        if fam is None:
+            continue
+        try:
+            s = socket.socket(fam, socket.SOCK_STREAM)
+        except OSError:   # no IPv6 on this machine
+            continue
+        try:
+            s.settimeout(TAKEN_SEC)
+            if s.connect_ex((addr, port)) == 0 and s.getsockname()[:2] != s.getpeername()[:2]:
+                return shown
+        except OSError:
+            pass
+        finally:
+            s.close()
+    return None
+
+
+def serve(home, repo, task, hub, idle_sec, port_file, max_sec=MAX_HOURS * 3600, every=SAMPLE_EVERY_S,
+          *, port=0, hosts=()):
     """Serve the live page until Ctrl-C, `idle_sec` seconds with no request open (an open event
     stream is one) and none ended in that time, `max_sec` seconds since it started, or every task
     it shows closed (until, Closure); the last line is `DASHBOARD STOPPED
     interrupt|idle|lifetime|closed`, and the port file - `port_file`, else default_port_file -,
     when it still holds this server's URL, is removed. When the port file names a live server
     (live_url), nothing is started: its line `DASHBOARD SERVE <its URL>` and `DASHBOARD LIVE
-    <port file>`, 0. `every`: the machine sample's period while a tab is open (Sampler), None for
+    <port file>`, 0 - unless `port` is not the live server's port, or the live server refuses one
+    of `hosts` as its Host header (answers): then `REFUSED ...` and 4, nothing started.
+    `port`: --port, 0 for a port the system picks; a fixed port that is taken (something answers
+    on it at a loopback address - listened -, or the bind says EADDRINUSE) or cannot be used
+    (EACCES: a reserved range on Windows) is `REFUSED ...` and 4, never another port. `hosts`: --allow-host's names (Server.accepted).
+    `every`: the machine sample's period while a tab is open (Sampler), None for
     none. When <LIPOK_HOME> is not a folder there is no default port file and no sample (it is
     never made here), and when it cannot be written the server goes on without one (a `NOTE` on stderr: no
     one-server check for it). 0; 1 when it cannot listen or cannot write a --port-file (then the
@@ -5913,6 +5944,21 @@ def serve(home, repo, task, hub, idle_sec, port_file, max_sec=MAX_HOURS * 3600, 
         every = None
     found = live_url(port_file) if port_file is not None else None
     if found is not None:
+        live_port = int(URL_RE.fullmatch(found).group(1))
+        if port and port != live_port:
+            print(f"REFUSED --port {port}: the live server of {port_file} listens on port {live_port};"
+                  f" stop it first, or give --port {live_port}")
+            return 4
+        for h in hosts:
+            said = answers(found, h)
+            if said == 400:
+                print(f"REFUSED --allow-host {h}: the live server of {port_file} does not accept it;"
+                      " stop it first")
+                return 4
+            if said != 200:
+                print(f"REFUSED --allow-host {h}: the live server of {port_file} did not answer within"
+                      f" {PROBE_SEC:g} s; try again")
+                return 4
         print(f"DASHBOARD SERVE {found}")
         print(f"DASHBOARD LIVE {port_file}", flush=True)
         return 0
@@ -5920,10 +5966,21 @@ def serve(home, repo, task, hub, idle_sec, port_file, max_sec=MAX_HOURS * 3600, 
     if hub is None:
         hub, _ = load_module("lipok_hub")
     token = secrets.token_urlsafe(32)
+    taken = port and listened(port)
+    if taken:   # a listener on a wildcard address does not stop a bind on 127.0.0.1
+        print(f"REFUSED --port {port} on 127.0.0.1 is taken: something answers on {taken}")
+        return 4
     try:
-        srv = Server(Handler, token, home, repo, task, hub, Cache(st) if st is not None else None, every)
+        srv = Server(Handler, token, home, repo, task, hub, Cache(st) if st is not None else None, every,
+                     port, hosts)
     except OSError as e:
-        print(f"ERROR cannot listen on 127.0.0.1: {type(e).__name__}: {e}")
+        if port and e.errno == errno.EADDRINUSE:   # never another port
+            print(f"REFUSED --port {port} on 127.0.0.1 is taken: {type(e).__name__}: {e}")
+            return 4
+        if port and e.errno == errno.EACCES:   # Windows: a reserved range (WinError 10013); POSIX: a low port
+            print(f"REFUSED --port {port} on 127.0.0.1 cannot be used: {type(e).__name__}: {e}")
+            return 4
+        print(f"ERROR cannot listen on 127.0.0.1{f':{port}' if port else ''}: {type(e).__name__}: {e}")
         return 1
     url = f"http://127.0.0.1:{srv.server_address[1]}/?t={token}"
     threads = [threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": WAKE_SEC},
@@ -5988,13 +6045,17 @@ def serve(home, repo, task, hub, idle_sec, port_file, max_sec=MAX_HOURS * 3600, 
 # --- command line ----------------------------------------------------------------------------
 
 USE = ("lipok_dashboard.py --html --out FILE [--repo OWNER/NAME] [--task t<n>]"
-       " | --serve [--idle-min N] [--max-hours N] [--port-file FILE] [--repo OWNER/NAME] [--task t<n>]")
+       " | --serve [--idle-min N] [--max-hours N] [--port-file FILE] [--port N] [--allow-host NAME]..."
+       " [--repo OWNER/NAME] [--task t<n>]")
 VALUED = ("--out", "--repo", "--task", "--idle-min", "--idle-sec", "--max-hours", "--max-sec",
-          "--port-file")
+          "--port-file", "--port")
+REPEATED = ("--allow-host",)   # valued, and may be given more than once
+SERVE_ONLY = ("--idle-min", "--idle-sec", "--max-hours", "--max-sec", "--port-file", "--port",
+              "--allow-host")
 
 
 def parse(argv):
-    o = {"--html": False, "--serve": False, **{k: None for k in VALUED}}
+    o = {"--html": False, "--serve": False, **{k: None for k in VALUED}, **{k: [] for k in REPEATED}}
     i = 0
     while i < len(argv):
         a = argv[i]
@@ -6003,8 +6064,8 @@ def parse(argv):
             if o[a]:
                 raise Usage(f"{a} given twice")
             o[a] = True
-        elif name in VALUED:
-            if o[name] is not None:
+        elif name in VALUED or name in REPEATED:
+            if name in VALUED and o[name] is not None:
                 raise Usage(f"{name} given twice")
             if not eq:
                 i += 1
@@ -6013,7 +6074,10 @@ def parse(argv):
                 val = argv[i]
             if not val:
                 raise Usage(f"{name} needs a value")
-            o[name] = val
+            if name in REPEATED:
+                o[name].append(val)
+            else:
+                o[name] = val
         else:
             raise Usage(f"unknown argument {a!r}")
         i += 1
@@ -6024,8 +6088,8 @@ def parse(argv):
     if o["--html"]:
         if o["--out"] is None:
             raise Usage("--html and --out FILE go together, and are required")
-        for k in ("--idle-min", "--idle-sec", "--max-hours", "--max-sec", "--port-file"):
-            if o[k] is not None:
+        for k in SERVE_ONLY:
+            if o[k]:   # None, or an empty list: not given
                 raise Usage(f"{k} goes with --serve")
     else:
         if o["--out"] is not None:
@@ -6038,6 +6102,18 @@ def parse(argv):
                 if not re.fullmatch(r"[1-9][0-9]{0,5}", o[k]):
                     raise Usage(f"{k} must be a whole number from 1, not {o[k]!r}")
                 o[k] = int(o[k])
+        if o["--port"] is not None:
+            if not re.fullmatch(r"[1-9][0-9]{0,4}", o["--port"]) or int(o["--port"]) > 65535:
+                raise Usage(f"--port must be a whole number from 1 to 65535, not {o['--port']!r}")
+            o["--port"] = int(o["--port"])
+        hosts = []
+        for h in o["--allow-host"]:
+            if not HOST_RE.fullmatch(h):
+                raise Usage("--allow-host must be a host name (letters, digits, '-' and '.';"
+                            f" no scheme, path, port or space), not {h!r}")
+            if h.lower() not in hosts:   # a browser sends the name in lower case
+                hosts.append(h.lower())
+        o["--allow-host"] = hosts
     if o["--repo"] is not None and not REPO_RE.fullmatch(o["--repo"]):
         raise Usage(f"--repo must be OWNER/NAME, not {o['--repo']!r}")
     if o["--task"] is not None and not TASK_RE.fullmatch(o["--task"]):
@@ -6113,7 +6189,8 @@ def main(argv, hub=None):
             print(f"USAGE {e}\nUSAGE {USE}")
             return 2
         return serve(home, o["--repo"], o["--task"], hub, idle,
-                     out if o["--port-file"] else None, life, every)
+                     out if o["--port-file"] else None, life, every,
+                     port=o["--port"] or 0, hosts=tuple(o["--allow-host"]))
     rec = build(home, time.time(), o["--repo"], o["--task"], hub)
     ntasks = sum(len(p["tasks"]) for p in rec["projects"])
     for n in rec["notes"]:
