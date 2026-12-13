@@ -2474,9 +2474,51 @@ elif check == "page":
     assert pts <= 4 * m.CHART_POINTS, pts
     assert "<script" not in page.lower()
 
-elif check == "memo":   # the served page's Cache keeps each period for a bucket: no read_series again
+elif check == "memo":   # the served page's Cache keeps each period for a bucket: not thinned again
     h = home("memo", span(NOW - 8 * 24 * H, NOW - 4 * H, 300) + span(NOW - 4 * H + 15, NOW - 10, 15))
     hub_, _ = m.load_module("lipok_hub")
+    raw, made = [], []
+
+    class Hub:
+        def __getattr__(self, k):
+            return getattr(hub_, k)
+
+        def read_series(self, home_, since, fields, points, agg="max", now=None):
+            raw.append((round(now - since), points))   # every read that reaches the hub
+            return hub_.read_series(home_, since, fields, points, agg, now)
+    real_pm = m.period_model
+    m.period_model = lambda hub, home_, now, key, span_, start=None: made.append(span_) or real_pm(hub, home_, now, key, span_, start)
+    st, _ = m.load_module("lipok_state")
+    c = m.Cache(st)
+    first = m.build(h, NOW, hub=Hub(), cache=c)["machine"]["resources"]["series"]
+    assert sorted(made) == [H, 3 * H, 24 * H, 7 * 24 * H], made
+    assert raw == [(7 * 24 * H + m.ROWS_MARGIN_S, m.RAW_POINTS)], raw   # the week read once, for every period
+    del made[:], raw[:]
+    again = m.build(h, NOW + 20, hub=Hub(), cache=c)["machine"]["resources"]["series"]
+    assert made == [] and raw == [] and again == first, (made, raw)   # within every period's bucket (30 s for 1h)
+    later = m.build(h, NOW + 100, hub=Hub(), cache=c)["machine"]["resources"]["series"]
+    assert sorted(made) == [H, 3 * H] and raw == [], (made, raw)   # 1h (30 s) and 3h (90 s) again, no file read
+    p1 = next(p for p in later["periods"] if p["key"] == "1h")
+    assert p1["since"] == NOW + 100 - H
+    del made[:], raw[:]
+    m.build(h, NOW + 100, hub=Hub())   # a static page: no memo, every period, the week read once
+    assert sorted(made) == [H, 3 * H, 24 * H, 7 * 24 * H] and raw == [(7 * 24 * H + m.ROWS_MARGIN_S, m.RAW_POINTS)], (made, raw)
+
+elif check == "rows":   # SeriesRows: the samples per day file, read again only where a file changed,
+    # and read_series' own result for every window inside them
+    hub_, _ = m.load_module("lipok_hub")
+    W = 7 * 24 * H
+
+    def rec(i, t):   # cpu missing now and then (never 0), memory moving
+        r = {"memory": {"available": True, "physical_total": 16 * GB, "physical_available": (5 + i % 7) * GB}}
+        if i % 11:
+            r["cpu"] = {"available": True, "percent": float(i % 97)}
+        return r
+    a = span(NOW - 2 * 24 * H + 3600, NOW - 30 * H, 60)
+    times = span(NOW - 8 * 24 * H, NOW - 2 * 24 * H, 300) + a + span(a[-1] + 150, NOW - 50 * 60, 60) \
+        + span(NOW - 10 * 60, NOW - 10, 15)   # a 150 s step among 60 s ones (no gap: under 3 x), a 40-minute hole an hour ago
+    h = home("rows", times, rec)
+    folder = os.path.join(h, "hub", "samples")
     calls = []
 
     class Hub:
@@ -2484,23 +2526,107 @@ elif check == "memo":   # the served page's Cache keeps each period for a bucket
             return getattr(hub_, k)
 
         def read_series(self, home_, since, fields, points, agg="max", now=None):
-            if points == m.CHART_POINTS:   # a period's own reads (a thinned one's newest bucket read again aside)
-                calls.append(round(now - since))
-            return hub_.read_series(home_, since, fields, points, agg, now)
+            r = hub_.read_series(home_, since, fields, points, agg, now)
+            calls.append((since, r["samples"]))
+            return r
+    rows = m.SeriesRows()
+
+    def same(now, tag):   # every window, field set, aggregation and thinning of the charts, and more
+        v = m.SeriesView(Hub(), rows, h, now - W, now)
+        for since in (now - H, now - 3 * H, now - 24 * H, now - W, now - 45 * 60, now - 2 * 60, now + 60):
+            for fields in (["cpu.percent"], ["memory.physical_total", "memory.physical_available"], list(m.SERIES_FIELDS),
+                           ["cpu.percent", "cpu.percent"]):
+                for agg in ("max", "min", "last"):
+                    for points in (120, 1, 7, 10 ** 6):
+                        n = len(calls)
+                        got = v.read_series(h, since, fields, points, agg, now)
+                        want = hub_.read_series(h, since, fields, points, agg, now)
+                        assert len(calls) - n <= 1, "more than the refresh read the files"
+                        want["skipped"] = got["skipped"]
+                        assert got == want, (tag, since - now, fields, agg, points)
+        # outside the rows (an earlier window, another field): read_series itself
+        n = len(calls)
+        v.read_series(h, now - W - H, ["cpu.percent"], 10, "max", now)
+        v.read_series(h, now - H, ["commit.total"], 10, "max", now)
+        assert len(calls) == n + 2, calls[n:]
+
+    same(NOW, "first")
+    assert (rows.full_reads, rows.tail_reads) == (1, 0) and len(calls) == 3, (rows.full_reads, rows.tail_reads, calls)
+    del calls[:]
+    rows.refresh(Hub(), h, NOW + 5 - W, NOW + 5)   # nothing changed: nothing read
+    assert calls == [] and (rows.full_reads, rows.tail_reads) == (1, 0), calls
+    def add(*ts):
+        for t in ts:
+            r = dict({"schema": 1, "t": iso(t)}, **rec(int(t) % 1000, t))
+            with open(os.path.join(folder, iso(t)[:10] + ".jsonl"), "a", encoding="utf-8", newline="\n") as f:
+                f.write(json.dumps(r) + "\n")
+    add(NOW + 5, NOW + 20, NOW + 35)   # a sampler appends to today's file: read from where it was
+    rows.refresh(Hub(), h, NOW + 40 - W, NOW + 40)
+    assert (rows.full_reads, rows.tail_reads) == (1, 1), (rows.full_reads, rows.tail_reads)
+    (since, n), = calls   # from the newest sample kept, less the slack: its lines and the three new ones
+    assert since == times[-1] - hub_.SERIES_SLACK_S and n == 3 + hub_.SERIES_SLACK_S // 15 + 1, (calls, times[-1])
+    del calls[:]
+    same(NOW + 40, "appended")
+    assert len(calls) == 2, calls   # the two reads outside the rows; the refresh read nothing
+    midnight = (int(NOW + 40) // 86400 + 1) * 86400   # a new day file: read from where it was too
+    add(midnight - 5, midnight + 5)
+    del calls[:]
+    rows.refresh(Hub(), h, midnight + 10 - W, midnight + 10)
+    assert (rows.full_reads, rows.tail_reads) == (1, 2) and len(calls) == 1, (rows.full_reads, rows.tail_reads, calls)
+    same(midnight + 10, "a new day")
+    now2 = midnight + 10
+    for what, act in (   # what the kept samples no longer match: the whole window again
+            ("an older file grown", lambda: add(NOW - 3 * 24 * H + 7)),
+            ("a file shrunk", lambda: open(p_old, "w").write("".join(open(p_old).readlines()[:-5]))),
+            ("a file replaced", lambda: (open(p_old + ".new", "w", newline="\n").write(open(p_old).read().replace("16", "17")),
+                                         os.replace(p_old + ".new", p_old))),
+            ("a file gone", lambda: os.remove(p_old)),
+            ("the newest file shrunk", lambda: open(p_new, "w", newline="\n").write("".join(open(p_new).readlines()[:3])))):
+        p_old = os.path.join(folder, iso(NOW - 3 * 24 * H)[:10] + ".jsonl")
+        p_new = os.path.join(folder, iso(NOW)[:10] + ".jsonl")
+        n = rows.full_reads
+        act()
+        rows.refresh(Hub(), h, now2 - W, now2)
+        assert rows.full_reads == n + 1, what
+        same(now2, what)
+    n = rows.full_reads   # a window starting before the kept samples: the whole window
+    rows.refresh(Hub(), h, now2 - W - H, now2)
+    assert rows.full_reads == n + 1
+    n_tail = rows.tail_reads
+    n = rows.full_reads   # another home: its own read
+    h2 = home("rows-other", span(NOW - H, NOW - 10, 60))
+    rows.refresh(Hub(), h2, NOW - W, NOW)
+    assert rows.full_reads == n + 1 and rows.home == str(h2)
+    # the window moves on: what left it is dropped, every sample kept is inside it
+    rows.refresh(Hub(), h2, NOW - 30 * 60, NOW)
+    edge = NOW - 30 * 60 - m.ROWS_MARGIN_S
+    assert rows.t and min(rows.t) >= edge and rows.since == edge and len(rows.t) == len(rows.v), (min(rows.t), rows.since)
+    # builds at once, one clock a moment behind the other: nothing read again
+    n = rows.full_reads
+    rows.refresh(Hub(), h2, NOW - 30 * 60 - 0.5, NOW - 0.5)
+    assert rows.full_reads == n and rows.tail_reads == n_tail, (rows.full_reads, rows.tail_reads)
+    # a sample stamped ahead, then the clock set back: the samples after it are still read
+    h3 = home("rows-ahead", span(NOW - H, NOW - 10, 15))
+    rows.refresh(Hub(), h3, NOW - W, NOW)
+    add3 = lambda t, cpu: open(os.path.join(h3, "hub", "samples", iso(t)[:10] + ".jsonl"), "a", encoding="utf-8", newline="\n").write(
+        json.dumps({"schema": 1, "t": iso(t), "cpu": {"available": True, "percent": cpu}}) + "\n")
+    add3(NOW + 600, 50.0)
+    rows.refresh(Hub(), h3, NOW + 5 - W, NOW + 5)
+    for k in range(1, 20):
+        add3(NOW + 5 + 15 * k, 99.0)
+        rows.refresh(Hub(), h3, NOW + 6 + 15 * k - W, NOW + 6 + 15 * k)
+    now3 = NOW + 6 + 15 * 19
+    v3 = m.SeriesView(Hub(), rows, h3, now3 - W, now3)
+    got, want = v3.read_series(h3, now3 - H, ["cpu.percent"], 10 ** 6, "max", now3), hub_.read_series(h3, now3 - H, ["cpu.percent"], 10 ** 6, "max", now3)
+    want["skipped"] = got["skipped"]
+    assert got == want and got["values"]["cpu.percent"].count(99.0) == 19, (got["samples"], want["samples"])
+    # a static page reads its week once; Resources says the same as a served one
     st, _ = m.load_module("lipok_state")
-    c = m.Cache(st)
-    first = m.build(h, NOW, hub=Hub(), cache=c)["machine"]["resources"]["series"]
-    assert sorted(set(calls)) == [H, 3 * H, 24 * H, 7 * 24 * H], calls
     del calls[:]
-    again = m.build(h, NOW + 20, hub=Hub(), cache=c)["machine"]["resources"]["series"]
-    assert calls == [] and again == first, calls   # within every period's bucket (30 s for 1h)
-    later = m.build(h, NOW + 100, hub=Hub(), cache=c)["machine"]["resources"]["series"]
-    assert sorted(set(calls)) == [H, 3 * H], calls   # 1h (30 s) and 3h (90 s) read again
-    p1 = next(p for p in later["periods"] if p["key"] == "1h")
-    assert p1["since"] == NOW + 100 - H
-    del calls[:]
-    m.build(h, NOW + 100, hub=Hub())   # a static page: no memo, every period read
-    assert sorted(set(calls)) == [H, 3 * H, 24 * H, 7 * 24 * H], calls
+    a = m.build(h, now2, hub=Hub())["machine"]["resources"]["series"]
+    assert len(calls) == 1, calls
+    b = m.build(h, now2, hub=Hub(), cache=m.Cache(st))["machine"]["resources"]["series"]
+    assert a == b
 
 elif check == "strip":
     r, _ = build(home("strip", span(NOW - 50 * 60, NOW - 10, 15), last={"categories": CATS}))
@@ -2521,7 +2647,7 @@ else:
 print("OK")
 PYEOF
 mkdir -p "$T/res"
-for c in periods gaps clip ahead current sleep nocpu average stale nosample categories builds drives page memo memofew wake linux strip; do
+for c in periods gaps clip ahead current sleep nocpu average stale nosample categories builds drives page memo rows memofew wake linux strip; do
   t "resources-$c" 0 "OK" -- python -I "$T/resview.py" "$c" "$T/a b/lipok_dashboard.py" "$T/res"
 done
 t resources-anchors 0 "OK" -- "${C[@]}" anchors "$T/res/res-page.html"
@@ -3122,12 +3248,19 @@ procs = []
 nums = iter(range(1, 1000))
 
 
-def start(home, *args, via=None):
-    """(process, url, port, token) of a server on `home`, once its port file is written."""
+def start(home, *args, via=None, env=None, pf=None):
+    """(process, url, port, token) of a server on `home`, once its port file (`pf`, else a new
+    one) is written. Its machine sampler is off (LIPOK_DASHBOARD_SAMPLE=0) unless `env` says
+    otherwise: a sample writes into the home, which most checks compare."""
     global last_pf
-    pf = last_pf = os.path.join(WORK, "port-%s-%d.txt" % (check, next(nums)))
+    pf = last_pf = pf or os.path.join(WORK, "port-%s-%d.txt" % (check, next(nums)))
+    try:   # a stale port file given: wait for the new server's line, not that one
+        stale = open(pf, encoding="utf-8").read()
+    except OSError:
+        stale = None
     cmd = via or [PY, "-I", DASH]
-    p = subprocess.Popen([*cmd, "--serve", "--port-file", pf, *args], env=dict(os.environ, LIPOK_HOME=home),
+    p = subprocess.Popen([*cmd, "--serve", "--port-file", pf, *args],
+                         env={**os.environ, "LIPOK_HOME": home, "LIPOK_DASHBOARD_SAMPLE": "0", **(env or {})},
                          stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
     procs.append(p)
     end = time.monotonic() + WAIT
@@ -3136,7 +3269,8 @@ def start(home, *args, via=None):
         if os.path.exists(pf):   # written atomically: there means whole
             try:
                 url = open(pf, encoding="utf-8").read()
-                break
+                if url != stale:
+                    break
             except PermissionError as e:   # seen on Windows right after the file appears: try again
                 denied = e
         assert p.poll() is None, "the server ended: %r" % p.communicate()[0]
@@ -3580,7 +3714,7 @@ try:
                             row, grp, task], capture_output=True, text=True, timeout=WAIT)
         assert r.returncode == 0 and r.stdout.strip() == "OK", (r.returncode, r.stdout, r.stderr)
 
-    elif check == "idle":   # page requests hold the idle stop off; a tab that only holds its stream does not
+    elif check == "idle":   # page requests hold the idle stop off, and so does an open tab's stream alone
         p, url, port, tok = start(HOME, "--idle-sec", "2")
         s = Stream(port, tok)
         end = time.monotonic() + 3.5
@@ -3588,27 +3722,19 @@ try:
             assert req(port, "GET", "/?t=" + tok)[0] == 200
             time.sleep(0.5)
         assert p.poll() is None, "stopped while pages were requested: " + finish(p, kill=False)
-        t0 = time.monotonic()   # from here only the stream stays open
+        time.sleep(5)   # from here only the stream stays open: an open tab, never idle
+        assert p.poll() is None, "an open tab's stream alone did not hold the server: " + finish(p, kill=False)
+        s.close()       # the tab goes: idle from its stream's end
+        t0 = time.monotonic()
         try:
             p.wait(WAIT)
         except subprocess.TimeoutExpired:
-            raise AssertionError("an open stream alone held the server %ds" % WAIT)
+            raise AssertionError("not idle %ds after the last stream ended" % WAIT)
         held = time.monotonic() - t0
         assert 1.0 < held < 10, held
         out = finish(p, kill=False)
         lines = out.strip().split("\n")
         assert p.returncode == 0 and lines == ["DASHBOARD SERVE " + url, "DASHBOARD STOPPED idle"], (p.returncode, out)
-        s.s.settimeout(5)   # the stop ends the stream too
-        try:
-            while s.s.recv(65536):
-                pass
-            ended = True
-        except socket.timeout:
-            ended = False
-        except OSError:   # reset: ended as well
-            ended = True
-        assert ended, "the stream stays open after the stop"
-        s.close()
         assert refused(port), "still answers after the stop"
         assert not os.path.exists(last_pf), "the port file stays after the stop"
         p2, url2, port2, tok2 = start(HOME, "--idle-sec", "1")   # no client at all
@@ -3617,7 +3743,19 @@ try:
         out2 = finish(p2, kill=False)
         assert p2.returncode == 0 and out2.strip().split("\n")[-1] == "DASHBOARD STOPPED idle", out2
         assert time.monotonic() - t1_ < 10 and tok2 != tok
-        print("idle: stopped %.1fs after its last page request, its stream open" % held, file=sys.stderr)
+        # a HEAD of the stream (a second --serve's probe) is no tab: it holds nothing off
+        p3, url3, port3, tok3 = start(HOME, "--idle-sec", "2")
+        t2_ = time.monotonic()
+        while p3.poll() is None and time.monotonic() - t2_ < WAIT:
+            try:
+                assert req(port3, "HEAD", "/events?t=" + tok3)[0] == 200
+            except OSError:   # stopped between the poll and the probe
+                break
+            time.sleep(0.3)
+        p3.wait(WAIT)
+        assert time.monotonic() - t2_ < 10, "probes held the server off"
+        assert finish(p3, kill=False).strip().split("\n")[-1] == "DASHBOARD STOPPED idle"
+        print("idle: stopped %.1fs after its tab's stream ended" % held, file=sys.stderr)
 
     elif check == "lifetime":   # --max-sec stops it however busy it is
         p, url, port, tok = start(HOME, "--max-sec", "2")
@@ -3631,6 +3769,16 @@ try:
             time.sleep(0.2)
         p.wait(WAIT)
         took = time.monotonic() - t0
+        s.s.settimeout(5)   # the stop ends the open stream too
+        try:
+            while s.s.recv(65536):
+                pass
+            ended = True
+        except socket.timeout:
+            ended = False
+        except OSError:   # reset: ended as well
+            ended = True
+        assert ended, "the stream stays open after the stop"
         s.close()
         out = finish(p, kill=False)
         lines = out.strip().split("\n")
@@ -3641,14 +3789,40 @@ try:
         assert m.MAX_HOURS == 12 and m.parse(["--serve"])["--max-hours"] is None
         assert m.parse(["--serve", "--max-hours", "2"])["--max-hours"] == 2
         assert m.parse(["--serve", "--max-sec=5"])["--max-sec"] == 5
-        assert m.serve.__defaults__ == (12 * 3600,), m.serve.__defaults__
+        assert m.serve.__defaults__ == (12 * 3600, 15.0), m.serve.__defaults__
         seen = []
         m.serve = lambda *a: seen.append(a) or 0
         os.environ["LIPOK_HOME"] = HOME
+        os.environ.pop("LIPOK_DASHBOARD_SAMPLE", None)
+        os.environ.pop("LIPOK_DASHBOARD_SAMPLE_S", None)
         with contextlib.redirect_stdout(io.StringIO()):
             assert m.main(["d", "--serve"]) == 0 and m.main(["d", "--serve", "--max-hours", "3", "--idle-min", "2"]) == 0
             assert m.main(["d", "--serve", "--max-sec", "7", "--idle-sec", "4"]) == 0
-        assert [(a[4], a[6]) for a in seen] == [(1800, 43200), (120, 10800), (4, 7)], [(a[4], a[6]) for a in seen]
+        assert [(a[4], a[6], a[7]) for a in seen] == [(1800, 43200, 15.0), (120, 10800, 15.0), (4, 7, 15.0)], seen
+        # the sampler's period from the environment: LIPOK_DASHBOARD_SAMPLE=0 none, the test-only
+        # LIPOK_DASHBOARD_SAMPLE_S its period; anything else a usage error (2), nothing started
+        del seen[:]
+        for env, want in ((("0", None), None), (("1", None), 15.0), (("", None), 15.0), (("1", "0.5"), 0.5), ((None, "2"), 2.0)):
+            for k, v in zip(("LIPOK_DASHBOARD_SAMPLE", "LIPOK_DASHBOARD_SAMPLE_S"), env):
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+            with contextlib.redirect_stdout(io.StringIO()):
+                assert m.main(["d", "--serve"]) == 0
+            assert seen[-1][7] == want, (env, seen[-1])
+        for env in (("2", None), ("yes", None), (None, "0"), (None, "-1"), (None, "x"), (None, "inf"), (None, "nan"), ("1", ""), (None, "0.05")):
+            for k, v in zip(("LIPOK_DASHBOARD_SAMPLE", "LIPOK_DASHBOARD_SAMPLE_S"), env):
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+            n, buf = len(seen), io.StringIO()
+            with contextlib.redirect_stdout(buf):
+                assert m.main(["d", "--serve"]) == 2, env
+            assert len(seen) == n and buf.getvalue().startswith("USAGE LIPOK_DASHBOARD_SAMPLE"), (env, buf.getvalue())
+        os.environ.pop("LIPOK_DASHBOARD_SAMPLE", None)
+        os.environ.pop("LIPOK_DASHBOARD_SAMPLE_S", None)
 
     elif check == "closed":   # every task the page shows closed: it stops by itself
         t1 = os.path.join(HOME, "projects", "acme-widgets", "tasks", "t1")
@@ -3756,6 +3930,323 @@ try:
         finally:
             m.os.listdir = real_ls
         m.read_json = real
+
+    elif check == "one":   # a second --serve of the same port file reports the live server, starts nothing
+        p, url, port, tok = start(HOME, "--idle-sec", "60")
+        pf = last_pf
+        t0 = time.monotonic()
+        r = subprocess.run([PY, "-I", DASH, "--serve", "--port-file", pf], env=dict(os.environ, LIPOK_HOME=HOME),
+                           stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=WAIT)
+        out = r.stdout.decode("utf-8", "replace").replace("\r\n", "\n")
+        assert r.returncode == 0 and out.split("\n") == ["DASHBOARD SERVE " + url, "DASHBOARD LIVE " + str(pathlib.Path(os.path.abspath(pf))), ""], (r.returncode, out)
+        assert time.monotonic() - t0 < 10
+        assert p.poll() is None and req(port, "GET", "/?t=" + tok)[0] == 200, "the first one stopped"
+        assert open(pf, encoding="utf-8").read() == url + "\n", "the port file changed"
+        open(pf, "w", encoding="utf-8", newline="").write(url)   # the live URL, but not one line: no port file's
+        p2, url2, port2, tok2 = start(HOME, "--idle-sec", "60", pf=pf)
+        assert tok2 != tok and p.poll() is None, "a URL with no newline was taken as a live server's"
+        finish(p2)
+        open(pf, "w", encoding="utf-8", newline="").write(url + "\n")
+        finish(p)   # killed hard: its port file stays, naming a dead server
+        assert open(pf, encoding="utf-8").read() == url + "\n"
+        # a stale port file does not block a start: a dead server, a file that is no URL, a port
+        # where something else answers (no lipok-dashboard event stream)
+        other = socket.socket()
+        other.bind(("127.0.0.1", 0))
+        other.listen(8)
+        def answer():
+            while True:
+                try:
+                    c, _ = other.accept()
+                except OSError:
+                    return
+                c.recv(4096)
+                c.sendall(b"HTTP/1.0 200 OK\r\nContent-Type: text/event-stream\r\nServer: other\r\n\r\n")
+                c.close()
+        threading.Thread(target=answer, daemon=True).start()
+        for what, text in (("a dead server", None), ("no URL", "not a url\n"),
+                           ("something else", "http://127.0.0.1:%d/?t=%s\n" % (other.getsockname()[1], tok))):
+            if text is not None:
+                open(pf, "w", encoding="utf-8", newline="").write(text)
+            p2, url2, port2, tok2 = start(HOME, "--idle-sec", "60", pf=pf)
+            assert tok2 != tok and req(port2, "GET", "/?t=" + tok2)[0] == 200, what
+            assert open(pf, encoding="utf-8").read() == url2 + "\n", what
+            assert finish(p2).split("\n")[0] == "DASHBOARD SERVE " + url2, what
+            os.remove(pf)
+        other.close()
+        # without --port-file: <LIPOK_HOME>/dashboard/serve.url, per --repo and --task
+        h = os.path.join(WORK, "one-home")
+        shutil.rmtree(h, ignore_errors=True)
+        shutil.copytree(HOME, h)
+        env = dict(os.environ, LIPOK_HOME=h, LIPOK_DASHBOARD_SAMPLE="0")
+
+        def own(*args):
+            q = subprocess.Popen([PY, "-I", DASH, "--serve", *args], env=env, stdin=subprocess.DEVNULL,
+                                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            procs.append(q)
+            return q
+        for args, name in (([], "serve.url"), (["--task", "t1"], "serve@t1.url"),
+                           (["--repo", "acme/widgets"], "serve-acme+widgets.url"),
+                           (["--repo", "acme/widgets", "--task", "t1"], "serve-acme+widgets@t1.url")):
+            f = os.path.join(h, "dashboard", name)
+            q = own("--idle-sec", "3", *args)
+            end = time.monotonic() + WAIT
+            while not os.path.exists(f):
+                assert q.poll() is None and time.monotonic() < end, (name, q.poll())
+                time.sleep(0.05)
+            time.sleep(0.1)
+            u = open(f, encoding="utf-8").read()
+            assert re.fullmatch(r"http://127\.0\.0\.1:[0-9]+/\?t=[A-Za-z0-9_-]{40,}", u.strip()) and u.endswith("\n"), u
+            if os.name != "nt":
+                assert os.stat(f).st_mode & 0o777 == 0o600 and os.stat(os.path.dirname(f)).st_mode & 0o777 == 0o700
+            r = subprocess.run([PY, "-I", DASH, "--serve", *args], env=env, stdin=subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=WAIT)
+            out = r.stdout.decode("utf-8", "replace").replace("\r\n", "\n")
+            assert r.returncode == 0 and out.split("\n") == ["DASHBOARD SERVE " + u.strip(), "DASHBOARD LIVE " + str(pathlib.Path(f)), ""], (name, out)
+            q.wait(WAIT)   # idle: it stops and takes its file away
+            assert finish(q, kill=False).strip().split("\n") == ["DASHBOARD SERVE " + u.strip(), "DASHBOARD STOPPED idle"]
+            assert not os.path.exists(f), name
+        assert not os.path.exists(os.path.join(h, "dashboard")), "the default port file's folder stays"
+        # the default cannot be written (dashboard/ is a file): it serves without one; a home that
+        # does not exist is not made
+        open(os.path.join(h, "dashboard"), "w").write("x")
+        missing = os.path.join(WORK, "one-missing-home")
+        shutil.rmtree(missing, ignore_errors=True)
+        for home_, want in ((h, "NOTE cannot write"), (missing, None)):
+            env["LIPOK_HOME"] = home_
+            q = own("--idle-sec", "2")
+            q.wait(WAIT)
+            out = finish(q, kill=False)
+            assert q.returncode == 0 and re.search(r"^DASHBOARD SERVE http://127\.0\.0\.1:[0-9]+/\?t=", out, re.M) \
+                and out.strip().split("\n")[-1] == "DASHBOARD STOPPED idle", out
+            assert (want in out) if want else ("NOTE" not in out), out
+        assert open(os.path.join(h, "dashboard")).read() == "x" and not os.path.exists(missing), "a home or folder made"
+        # a missing home with sampling on and a tab open: no sample, the home still not made
+        env.update(LIPOK_HOME=missing, LIPOK_DASHBOARD_SAMPLE="1", LIPOK_DASHBOARD_SAMPLE_S="0.5")
+        q = own("--idle-sec", "3")
+        first = q.stdout.readline().decode("utf-8", "replace").strip()
+        while first.startswith("NOTE"):
+            first = q.stdout.readline().decode("utf-8", "replace").strip()
+        u = urllib.parse.urlsplit(first.split(" ", 2)[2])
+        assert req(u.port, "GET", "/?" + u.query)[0] == 200
+        time.sleep(2)
+        q.wait(WAIT)
+        rest = finish(q, kill=False)
+        assert not os.path.exists(missing), "a tab on a missing home made it: " + rest
+        assert rest.strip().split("\n")[-1] == "DASHBOARD STOPPED idle", rest
+
+    elif check == "sampler":   # the sampler thread: only while a tab is open, one at a time, every period
+        m = load()
+        hub_ = m.load_module("lipok_hub")[0]
+        calls, most = [], [0]
+        slow, inside = threading.Event(), threading.Event()
+        answers = {3: OSError("the hub failed"), 4: {"written": False, "skip": "locked", "holder": {}}, 5: "odd",
+                   6: {"written": False, "skip": "error", "error": "cannot write x"}}
+
+        class Hub:
+            def __getattr__(self, k):
+                return getattr(hub_, k)
+
+            def sample_once(self, home, min_interval_s=None, **k):
+                calls.append((time.monotonic(), min_interval_s, threading.current_thread().name, k))
+                most[0] = max(most[0], sum(t.name == "lipok-dashboard-sampler" for t in threading.enumerate()))
+                time.sleep(0.15)   # a sample takes time: the period counts from the call's start
+                if slow.is_set():
+                    inside.set()
+                    time.sleep(1.5)
+                a = answers.get(len(calls), {"written": False, "skip": "rate"})
+                if isinstance(a, Exception):
+                    raise a
+                return a
+        every = 0.4
+        srv = m.Server(m.Handler, "tok", HOME, None, None, Hub(), None, every)
+        port = srv.server_address[1]
+        th = [threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True),
+              threading.Thread(target=srv.watch, daemon=True)]
+        for x in th:
+            x.start()
+        try:
+            time.sleep(1.0)
+            assert calls == [] and not srv.sampler.running(), "a sample with no tab"
+            assert req(port, "HEAD", "/events?t=tok")[0] == 200 and req(port, "GET", "/nope?t=tok")[0] == 404
+            time.sleep(0.6)
+            assert req(port, "HEAD", "/?t=tok")[0] == 200
+            time.sleep(0.6)
+            assert calls == [], "a probe, a HEAD or a 404 is no tab"
+            assert req(port, "GET", "/?t=tok")[0] == 200   # a page: a tab
+            s = Stream(port, "tok")
+            time.sleep(3.0)
+            n = len(calls)
+            assert 6 <= n <= 10, n
+            assert all(c[1] == every * 14 / 15 and c[2] == "lipok-dashboard-sampler" and c[3] == {} for c in calls), calls[:2]
+            steps = [b[0] - a[0] for a, b in zip(calls, calls[1:])]
+            assert min(steps) >= every - 0.05 and sorted(steps)[len(steps) // 2] < every + 0.12, steps
+            st_ = srv.sampler.stats
+            done = sum(st_[k] for k in ("written", "rate", "locked", "error"))   # a call in flight is not counted yet
+            assert done in (n, n - 1) and (st_["error"], st_["locked"], st_["rate"], st_["written"]) == (3, 1, done - 4, 0), (n, st_)
+            assert "OSError: the hub failed" in st_["last_error"] or "cannot write x" in st_["last_error"] or "unexpected" in st_["last_error"], st_
+            s.close()   # the last tab goes: the thread ends once the stream is seen gone and the grace passed
+            t0 = time.monotonic()
+            while srv.sampler.running() and time.monotonic() - t0 < WAIT:
+                time.sleep(0.05)
+            took = time.monotonic() - t0
+            assert not srv.sampler.running() and 3 * every - 0.3 <= took <= 3 * every + 3, took
+            n2 = len(calls)
+            time.sleep(1.2)
+            assert len(calls) == n2, "sampled with no tab"
+            assert req(port, "GET", "/?t=tok")[0] == 200   # a tab again: started again
+            t0 = time.monotonic()
+            while len(calls) == n2 and time.monotonic() - t0 < WAIT:
+                time.sleep(0.02)
+            assert len(calls) > n2 and srv.sampler.stats["threads"] == 2, srv.sampler.stats
+            s2 = Stream(port, "tok")   # a stream alone keeps it going past the grace
+            time.sleep(3 * every + 1.5)
+            assert srv.sampler.running() and len(calls) >= n2 + 4, len(calls) - n2
+            slow.set()   # the server stops while a sample is being taken: the stop waits for it
+            assert inside.wait(5)
+        finally:
+            srv.stop()
+            srv.shutdown()
+            srv.server_close()
+            th[1].join(5)
+            joined = srv.sampler.stop(10)
+        assert joined and not srv.sampler.running(), "the sampler outlived the server"
+        assert not any(t.name == "lipok-dashboard-sampler" for t in threading.enumerate())
+        assert most[0] == 1, most
+        # sampling off (every None) or a hub without sample_once: no thread at all
+        for hub, every_ in ((Hub(), None), (types.SimpleNamespace(), 0.2)):
+            srv = m.Server(m.Handler, "tok", HOME, None, None, hub, None, every_)
+            srv.enter(tab=True)
+            srv.leave(tab=True)
+            assert not srv.sampler.running() and srv.sampler.stats["threads"] == 0
+            srv.server_close()
+        print("sampler: %d calls in 3 s at %.1f s, ended %.1f s after the last tab" % (n, every, took), file=sys.stderr)
+
+    elif check == "nospawn":   # sample_once on the sampling path starts no process: every way to start one refused
+        m = load()
+        hub_ = m.load_module("lipok_hub")[0]
+        h = os.path.join(WORK, "nospawn-home")
+        shutil.rmtree(h, ignore_errors=True)
+        os.makedirs(h)
+        spawned = []
+
+        def refuse(name):
+            def f(*a, **k):
+                spawned.append(name)
+                raise AssertionError("started a process: " + name)
+            return f
+        saved = []
+        mods = [(subprocess, "Popen"), (os, "system"), (os, "popen"), (os, "fork"), (os, "forkpty"),
+                (os, "posix_spawn"), (os, "posix_spawnp"), (os, "startfile"), (os, "execv"), (os, "execve"),
+                (os, "spawnv"), (os, "spawnve"), (os, "spawnl"), (os, "spawnle")]
+        try:
+            import _winapi
+            mods.append((_winapi, "CreateProcess"))
+        except ImportError:
+            import _posixsubprocess
+            mods.append((_posixsubprocess, "fork_exec"))
+        for mod, name in mods:
+            if hasattr(mod, name):
+                saved.append((mod, name, getattr(mod, name)))
+                setattr(mod, name, refuse(name))
+        try:
+            smp = m.Sampler(types.SimpleNamespace(stopping=threading.Event(), tab_open=lambda: True), hub_, h, 15.0)
+            first = smp.take()
+            second = smp.take()
+        finally:
+            for mod, name, f in saved:
+                setattr(mod, name, f)
+        assert spawned == [], spawned
+        assert (first, second) == ("written", "rate"), (first, second, smp.stats)
+        days = os.listdir(os.path.join(h, "hub", "samples"))
+        assert len(days) == 1 and len(open(os.path.join(h, "hub", "samples", days[0])).read().splitlines()) == 1, days
+        assert not os.path.exists(os.path.join(h, "hub", "sampler.lock")), "the sampler lock stays"
+
+    elif check == "sample":   # end to end: the server samples into the home while a tab is open, then stops
+        folder = os.path.join(HOME, "hub", "samples")
+
+        def lines():
+            try:
+                return sum(len(open(os.path.join(folder, n), encoding="utf-8").read().splitlines()) for n in os.listdir(folder))
+            except FileNotFoundError:
+                return 0
+        p, url, port, tok = start(HOME, "--idle-sec", "120", env={"LIPOK_DASHBOARD_SAMPLE": "1", "LIPOK_DASHBOARD_SAMPLE_S": "1"})
+        time.sleep(2.5)
+        assert lines() == 0, "sampled with no tab"
+        page = req(port, "GET", "/?t=" + tok)[2].decode()
+        s = Stream(port, tok, re.search(r'data-g="([0-9]+)"', page).group(1))
+        t0 = time.monotonic()
+        while lines() == 0 and time.monotonic() - t0 < WAIT:
+            time.sleep(0.1)
+        assert lines() >= 1, "no sample while a tab was open"
+        assert s.wait(lambda b: CHANGED in b, 10), "a written sample did not wake the page: %r" % s.buf
+        time.sleep(4)
+        n = lines()
+        assert n >= 3, n
+        s.close()
+        time.sleep(1.5 + 3 + 2.5)   # the stream seen gone, the grace (3 periods), the call in flight
+        n2 = lines()
+        time.sleep(3)
+        assert lines() == n2, "still sampling with no tab: %d -> %d" % (n2, lines())
+        assert p.poll() is None
+        finish(p)
+        print("sample: %d samples while a tab was open" % n2, file=sys.stderr)
+
+    elif check == "samplewake":   # samples alone wake the page at most once per period; anything else at once
+        m = load()
+        hub_ = m.load_module("lipok_hub")[0]
+        os.makedirs(os.path.join(HOME, "hub", "samples"), exist_ok=True)
+
+        class Hub:   # no sampler here: this check writes the samples itself
+            sample_once = None
+
+            def __getattr__(self, k):
+                return getattr(hub_, k)
+        every = 5.0
+        srv = m.Server(m.Handler, "tok", HOME, None, None, Hub(), None, every)
+        port = srv.server_address[1]
+        th = [threading.Thread(target=srv.serve_forever, kwargs={"poll_interval": 0.1}, daemon=True),
+              threading.Thread(target=srv.watch, daemon=True)]
+        for x in th:
+            x.start()
+
+        def add():
+            at = time.gmtime()
+            with open(os.path.join(HOME, "hub", "samples", time.strftime("%Y-%m-%d", at) + ".jsonl"), "a", encoding="utf-8") as f:
+                f.write(json.dumps({"schema": 1, "t": time.strftime("%Y-%m-%dT%H:%M:%SZ", at), "cpu": {"available": True, "percent": 5.0}}) + "\n")
+        try:
+            page = req(port, "GET", "/?t=tok")[2].decode()
+            s = Stream(port, "tok", re.search(r'data-g="([0-9]+)"', page).group(1))
+            add()
+            assert s.wait(lambda b: CHANGED in b, 4), "no wake for the first sample: %r" % s.buf
+            first = time.monotonic()
+            s.buf = b""
+            while time.monotonic() - first < 3.5:   # a sample every 0.2 s: no wake within the period
+                add()
+                time.sleep(0.2)
+            assert CHANGED not in s.buf, "woke again within the period"
+            assert s.wait(lambda b: CHANGED in b, 5), "the samples' wake never came"
+            due = time.monotonic() - first
+            assert every - 0.3 <= due <= every + 2.5, due
+            assert s.buf.count(CHANGED) == 1, s.buf
+            woke = time.monotonic()
+            s.buf = b""
+            add()   # a sample right after a wake waits ...
+            time.sleep(1.5)
+            assert CHANGED not in s.buf, "woke for a sample within the period"
+            open(os.path.join(HOME, "hub", "machine.json"), "w").write("{}")   # looked at on every poll
+            assert s.wait(lambda b: CHANGED in b, 3), "no wake for another file"   # ... another file does not
+            other = time.monotonic() - woke
+            assert other < every - 0.5, other
+            s.buf = b""
+            assert not s.wait(lambda b: CHANGED in b, every + 1), "the sample's wake came after the page had it"
+            s.close()
+        finally:
+            srv.stop()
+            srv.shutdown()
+            srv.server_close()
+            th[1].join(5)
+        print("samplewake: the period's wake %.1f s after the first, another file %.1f s after a wake" % (due, other), file=sys.stderr)
 
     elif check == "until":   # the stop rule on a pinned clock: no real wait
         m = load()
@@ -4557,6 +5048,12 @@ mkdir -p "$SH/closed"; cp -R "$FX" "$SH/closed/home"
 t serve-closed 0 "OK" -- "${SV[@]}" closed "$SD" "$SH/closed/home" "$SH/work"
 t serve-closure 0 "OK" -- "${SV[@]}" closure "$SD" "$SH/home" "$SH/work"
 t serve-until 0 "OK" -- "${SV[@]}" until "$SD" "$SH/home" "$SH/work"
+t serve-one 0 "OK" -- "${SV[@]}" one "$SD" "$SH/home" "$SH/work"
+t serve-sampler 0 "OK" -- "${SV[@]}" sampler "$SD" "$SH/home" "$SH/work"
+t serve-nospawn 0 "OK" -- "${SV[@]}" nospawn "$SD" "$SH/home" "$SH/work"
+mkdir -p "$SH/sample" "$SH/samplewake"; cp -R "$FX" "$SH/sample/home"; cp -R "$FX" "$SH/samplewake/home"
+t serve-sample 0 "OK" -- "${SV[@]}" sample "$SD" "$SH/sample/home" "$SH/work"
+t serve-samplewake 0 "OK" -- "${SV[@]}" samplewake "$SD" "$SH/samplewake/home" "$SH/work"
 t serve-registry 0 "OK" -- "${SV[@]}" registry "$SD" "$SH/home" "$SH/work"
 t serve-interrupt 0 "OK" -- "${SV[@]}" interrupt "$SD" "$SH/home" "$SH/work"
 t serve-via-hub 0 "OK" -- "${SV[@]}" via-hub "$SD" "$SH/home" "$SH/work"
