@@ -3121,7 +3121,8 @@ def gbs(v):
 
 
 def pct_s(v):
-    """A CPU percent of a chart or a tile's per-period line, by used_pct's rule (never 0 above 0)."""
+    """A CPU percent of a chart or a tile's per-period line, by used_pct's rule (never 0 above 0,
+    held to 0-100: the whole machine's share, never a per-process figure that may pass 100)."""
     return f"{used_pct(v)}%"
 
 
@@ -3864,7 +3865,12 @@ def who_html(t, ids):
     shows (agent_html: the same state, wait and words) - the Manager, the workers, their executors
     and the executors on no lane, then the task's Unified Watcher records, apart. `ids` are the
     task view's (its folded texts get ids of their own, never the Agents view's)."""
-    a = t.get("agents") or {}
+    a = t.get("agents")
+    if a is None or (a.get("watchers_why") or "").startswith("cannot be told"):   # no model, or agents_model failed
+        why = nodata(f"{NA} ({a['watchers_why'] if a else 'no agents model'})")
+        return (['<div class="who"><h3>Who is working</h3>']
+                + [x for h in ("Manager", "Workers", "Executors", "Unified Watcher") for x in (f"<h4>{h}</h4>", why)]
+                + ["</div>"])
     workers = a.get("workers") or []
     executors = [e for w in workers for e in w.get("executors") or []] + list(a.get("loose") or [])
 
@@ -4742,7 +4748,8 @@ def activity_html(rec, names, where=None):
              + [f"#v-act-{sel(a)}:checked~.app .ar:not(.at-{sel(a)})" for a, _ in tasks])
     css = [h + "{display:none}" for h in hides]
     css.append(nomatch_css("activity", "ar", hides, [x for x in radios if x not in ("ap", "aa", "ay")]
-                           + [f"v-act-{a}" for a, _ in tasks]))
+                           + [f"v-act-{a}" for a, _ in tasks]) or "")
+    css = [x for x in css if x]
     marked = radios + ["v-activity"] + [f"v-act-{a}" for a, _ in tasks]
     if tasks:
         css += [",".join(f"#v-act-{sel(a)}:checked~.app #view-activity" for a, _ in tasks) + "{display:block}",

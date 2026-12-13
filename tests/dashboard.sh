@@ -1699,12 +1699,21 @@ elif check == "page":
     i = p2.index('<section class="view" id="view-%s">' % t9["anchor"])
     w9 = p2[i:p2.index("</section>", i)]
     assert '<b>Worker · lane 1</b><span class="mono">local_w9</span><span class="pill p-warn">paused</span>' in w9 and "its state.md says paused: yes" in w9, w9
-    # no agents model at all (a record from before it): each group says it has none
-    t9.pop("agents")
-    p3 = m.page(r2)
-    i = p3.index('<section class="view" id="view-%s">' % t9["anchor"])
-    w9 = p3[i:p3.index("</section>", i)]
-    assert '<h4>Manager</h4><p class="nodata">task.json names no Manager</p>' in w9 and "<h4>Unified Watcher</h4><p class=\"nodata\">Not available (not read)</p>" in w9, w9
+    # agents_model failed for the task (build's fallback), or no agents model at all: every group
+    # Not available with why - never "names no Manager", which would be a claim
+    for agents, why in (({"manager": None, "workers": [], "loose": [], "watchers": None,
+                          "watchers_why": "cannot be told (KeyError)"}, "cannot be told (KeyError)"),
+                        (None, "no agents model")):
+        if agents is None:
+            t9.pop("agents")
+        else:
+            t9["agents"] = agents
+        p3 = m.page(r2)
+        i = p3.index('<section class="view" id="view-%s">' % t9["anchor"])
+        w9 = p3[i:p3.index("</section>", i)]
+        for h in ("Manager", "Workers", "Executors", "Unified Watcher"):
+            assert '<h4>%s</h4><p class="nodata">Not available (%s)</p>' % (h, why) in w9, (h, w9)
+        assert "names no" not in w9 and "no lane" not in w9, w9
     assert page.count('<details class="tech more" id="task-b.2d.oard-') == len(state)
     # the filters: one per state present and per project, ids and classes from names (in both
     # bars, Overview's and Projects')
