@@ -5892,7 +5892,10 @@ def listened(port):
     """The loopback address (127.0.0.1:<port> or [::1]:<port>) where something accepts a
     connection on `port` - a listener on 0.0.0.0 or [::] included, which a bind on 127.0.0.1 alone
     would not notice -, else None. Each try waits at most TAKEN_SEC: a refused connection on
-    Windows takes about two seconds to be told, a listener answers at once."""
+    Windows takes about two seconds to be told, a listener answers at once. A connection to
+    itself (Linux's simultaneous open, when the system picks `port` as the probe's own port) is
+    no listener. Not seen: a listener whose queue is full (Windows refuses the connection) - a
+    bind beside a wildcard one then succeeds."""
     for fam, addr, shown in ((socket.AF_INET, "127.0.0.1", f"127.0.0.1:{port}"),
                              (getattr(socket, "AF_INET6", None), "::1", f"[::1]:{port}")):
         if fam is None:
@@ -5903,7 +5906,7 @@ def listened(port):
             continue
         try:
             s.settimeout(TAKEN_SEC)
-            if s.connect_ex((addr, port)) == 0:
+            if s.connect_ex((addr, port)) == 0 and s.getsockname()[:2] != s.getpeername()[:2]:
                 return shown
         except OSError:
             pass

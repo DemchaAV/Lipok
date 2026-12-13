@@ -5273,6 +5273,16 @@ try:
             assert not os.path.exists(pf2)
         finally:
             hold.close()
+        # bound and not listening (nothing answers the probe): the bind itself is refused
+        hold = socket.socket()
+        try:
+            hold.bind(("127.0.0.1", 0))
+            b = hold.getsockname()[1]
+            rc, out = again(pf2, "--port", str(b))
+            assert rc == 4 and out.startswith("REFUSED --port %d on 127.0.0.1 is taken: " % b) and out.count("\n") == 1, (rc, out)
+            assert not os.path.exists(pf2)
+        finally:
+            hold.close()
         # taken on every address (0.0.0.0, and [::] where the machine has IPv6): a bind on
         # 127.0.0.1 alone would succeed there, and is refused all the same
         for fam, addr in ((socket.AF_INET, "0.0.0.0"), (getattr(socket, "AF_INET6", None), "::")):
