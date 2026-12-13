@@ -1039,18 +1039,6 @@ elif check == "old-progress":   # a task from before the state engine: its chunk
     t = {t["id"]: t for p in m.build(home, NOW)["projects"] for t in p["tasks"]}["t20"]
     assert t["progress"] == {"done": 2, "total": 4, "dropped": 0, "source": "chunk plan marks"}, t["progress"]
 
-elif check == "who":
-    w = tasks["t9"]["who"]
-    assert [(x["who"], x["state"]) for x in w["manager"]] == [("local_m9", "active")], w["manager"]
-    assert [(x["who"], x["lane"], x["state"], x["doing"]) for x in w["workers"]] == \
-        [("local_w9", "1", "active", "item build, attempt 2, report WORKING, CI failed (1 failed)")], w["workers"]
-    assert [(x["who"], x["state"], x["seen"]) for x in w["executors"]] == [("t9/L1/K1/build#2", "WORKING", ts(300))], w["executors"]
-    assert [(x["who"], x["state"], x["rss_bytes"], x["cpu_s"], x["seq"]) for x in w["watchers"]] == \
-        [("w-dead", "dead", 10 ** 9, 1.5, 3), ("w-live", "live", 20 * 1024 ** 2, 1.5, 3)], w["watchers"]
-    assert tasks["t10"]["who"]["workers"][0]["state"] == "Unknown" and tasks["t10"]["who"]["watchers"] == []
-    assert tasks["t6"]["who"]["workers"][0]["state"] == "lost"
-    assert tasks["t14"]["who"]["workers"][0]["state"] == "Unknown"
-
 elif check == "machine":
     f = rec["machine"]["figures"]
     assert f["lipok"] == {"watchers": 1, "rss_bytes": 20 * 1024 ** 2, "cpu_s": 1.5}, f["lipok"]
@@ -1394,8 +1382,7 @@ elif check == "agents":   # who works on each task: Manager -> workers -> execut
     assert not [n for n in every if n["role"] not in ("manager", "worker", "executor")]
     assert tasks["t10"]["agents"]["watchers"] == [] and tasks["t9"]["agents"]["watchers_why"] is None
     assert rec["watchers_model"] is rec["machine"]["watchers"] and rec["watchers_model"]["total"] == 2
-    # the existing fields stay
-    assert [(x["who"], x["state"]) for x in tasks["t9"]["who"]["executors"]] == [("t9/L1/K1/build#2", "WORKING")]
+    # the existing field stays
     assert any(r["role"] == "executor" for r in tasks["t9"]["roles"])
     # the Agents view (agents_html): per open task its tree, each wait kind its own words and pill,
     # "no data" its own dashed pill, never "ended" or "finished"; the Unified Watcher apart
@@ -1561,7 +1548,7 @@ elif check == "unknown":   # every path that cannot tell: Not available, never a
     f = r["machine"]["figures"]
     assert f["lipok"] == {"na": "judging a watcher by its identity would start ps on this system"}, f["lipok"]
     assert f["disk"] == {"na": "cannot be read (PermissionError)"}, f["disk"]
-    assert t["t9"]["who"]["watchers"] is None and "start ps" in t["t9"]["who"]["watchers_why"]
+    assert t["t9"]["agents"]["watchers"] is None and "start ps" in t["t9"]["agents"]["watchers_why"]
     assert t["t5"]["state"] == "Running" and t["t7"]["state"] == "Stale", (t["t5"]["state"], t["t7"]["state"])
     sys.modules.pop("lipok_watch")
     real = m.load_module
@@ -1930,7 +1917,7 @@ else:
 print("OK")
 PYEOF
 mkdir -p "$T/board"
-for c in states needs needs-groups now progress old-progress who agents machine watchers summary unknown odd deterministic page; do
+for c in states needs needs-groups now progress old-progress agents machine watchers summary unknown odd deterministic page; do
   t "board-$c" 0 "OK" -- python -I "$T/board.py" "$c" "$T/a b/lipok_dashboard.py" "$T/board"
 done
 t board-anchors 0 "OK" -- "${C[@]}" anchors "$T/board/board.html"

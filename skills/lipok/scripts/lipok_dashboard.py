@@ -51,9 +51,8 @@ records count as not judged.)
             lane (chunk, PR and its link, stage,
             state), progress over the plan's leaves (dropped ones out of the total; a task without
             a plan over its chunk plans' marks), the plan tree with sub-items, open deps and the
-            items added during the run, and who is working: Manager, workers, executors (the
-            current keys' reports) and the Unified Watcher (lipok_watch.list_watchers, loaded by
-            path). A lane is Stalled when lipok.py stall-check's rule (stall, under needs) calls
+            items added during the run (who works on it is agents, below; the Unified Watcher's
+            records come from lipok_watch.list_watchers, loaded by path). A lane is Stalled when lipok.py stall-check's rule (stall, under needs) calls
             it stalled, ranked right after Blocked; a task with every live plan leaf merged and
             no lane holding a chunk is Ready to close (a closed task's lanes are never Stalled).
             Stale only from a session file (lipok_state.session_state); a live lock run or
@@ -137,7 +136,7 @@ records count as not judged.)
             last_tick and its age, rss_bytes, cpu_s, notified, seq; None with watchers_why
             where they cannot be judged). rec["watchers_model"] is the Watchers panel's model
             (watchers_panel: every watcher on the page; a task view's "Who is working" renders
-            agents; t["who"] has no reader on the page any more). The fields who and roles stay as they were
+            agents). The fields who and roles stay as they were
   attempts  executor attempts: the report header of each chunks/<K>/reports/<slug>.md (STATUS,
             KEY <ck>/<slug>#<attempt>, PR, BRANCH, HEAD, TURN) first, then the item.started events
   lanes     lanes/<N>/state.md (key: value lines); chunks/<K>/plan.md with its marks counted
@@ -1188,7 +1187,7 @@ def needs_model(st, t, now):
     return out
 
 
-# --- the board: each task's state, "Now:", lanes, progress, tree and who is working ------------
+# --- the board: each task's state, "Now:", lanes, progress and tree ---------------------------
 
 def can_judge():
     """True where a process can be judged by its identity without starting one (Windows; Linux
@@ -1499,11 +1498,11 @@ def session_views(t, every):
             for s in every}
 
 
-def board_task(st, t, every, locks, watchers, watchers_why, now, queue=()):
+def board_task(st, t, every, locks, now, queue=()):
     """The task's board fields: chips (lane_view per lane, each given its stall reason), state
     (Ready to close instead of Idle when every live leaf is merged), state_group (STATE_GROUP)
     and why, now (the "Now:" text),
-    progress, tree, who {manager, workers, executors, watchers, watchers_why}; and its task-level
+    progress and tree; and its task-level
     "Needs you" entries appended to t["needs"] (finished: every live leaf merged; idle: no lane
     holds a chunk, items are left, and no session of the task is active). Read only."""
     repo = t["repo"] if t["repo"] and REPO_RE.fullmatch(t["repo"]) else None
@@ -1557,44 +1556,8 @@ def board_task(st, t, every, locks, watchers, watchers_why, now, queue=()):
         now_ = "nothing in progress"
     else:
         now_ = held[0]["stage"] if held else "nothing in progress"
-    # who is working
-    def person(sid, role):
-        s = by_id.get(sid)
-        return {"role": role, "who": sid, "state": s["view"] if s else "Unknown",
-                "why": f"its session file says {s['state']}" if s else "no session file",
-                "seen": s["last_seen"] if s else None, "age": s["age"] if s else None}
-    manager = [person(t["manager"], "manager")] if t["manager"] else []
-    workers = []
-    for ln, c in zip(t["lanes"], chips):
-        if ln.get("worker") in NONE:
-            continue
-        workers.append(dict(person(ln["worker"], "worker"), lane=ln["lane"], doing=c["stage"]))
-    executors = []
-    for c in held:
-        if not c["key"]:
-            continue
-        r, ch = reports.get(c["key"]), chunks.get(c["chunk"] or "")
-        at, age = since(st, now, r and r["when"], ch and ch.get("turn"))
-        executors.append({"role": "executor", "lane": c["lane"], "who": c["key"],
-                          "state": (r and r["status"]) or (ch and ch.get("status")) or "Unknown",
-                          "why": "its report's STATUS" if r and r["status"] else
-                          ("its chunk's lane-state.md" if ch and ch.get("status") else "no report"),
-                          "seen": at, "age": age})
-    if watchers is None:
-        mw = None
-    else:
-        mw = [{"role": "watcher", "who": text(r.get("id")), "state": text(r.get("state")),
-               "session": text(r.get("session")), "last_tick": text(r.get("last_tick")),
-               "rss_bytes": r.get("rss_bytes") if type(r.get("rss_bytes")) is int else None,
-               "cpu_s": r.get("cpu_s") if isinstance(r.get("cpu_s"), (int, float))
-               and not isinstance(r.get("cpu_s"), bool) else None,
-               "seq": r.get("seq") if type(r.get("seq")) is int else None}
-              for r in watchers if isinstance(r.get("project"), str)
-              and r["project"].replace("/", "-") == t["folder"] and r.get("task") == t["id"]]
     t.update(chips=chips, state=state, state_group=STATE_GROUP[state], why=why, now=now_,
-             progress=progress, tree=nodes,
-             who={"manager": manager, "workers": workers, "executors": executors,
-                  "watchers": mw, "watchers_why": watchers_why if watchers is None else None})
+             progress=progress, tree=nodes)
     if t["status"] == "closed":
         return
     if finished and not held:
@@ -2735,14 +2698,12 @@ def build(home, now, repo=None, task=None, hub=None, cache=None):
     for p in projects:
         for t in p["tasks"]:
             try:
-                board_task(st, t, every, locks, watchers, watchers_why, now, queue)
+                board_task(st, t, every, locks, now, queue)
             except Exception as e:   # a file of a shape no check foresaw: this task's board only
                 notes.append(f"{p['folder']} {t['id']}: its state cannot be told: {type(e).__name__}: {e}")
                 t.update(chips=[], state="Unknown", state_group=STATE_GROUP["Unknown"],
                          why=f"cannot be told: {type(e).__name__}",
-                         now="Unknown", progress=None, tree=[],
-                         who={"manager": [], "workers": [], "executors": [], "watchers": None,
-                              "watchers_why": "cannot be told"})
+                         now="Unknown", progress=None, tree=[])
     places = {(p["folder"], t["id"]): t for p in projects for t in p["tasks"]}
     needs = []
     for s in sessions:
