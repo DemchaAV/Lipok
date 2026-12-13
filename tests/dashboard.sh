@@ -2352,7 +2352,9 @@ try:
             for h in homes:
                 s = s.replace(h, "<HOME>")
             s = re.sub(r"seen \S+ ago", "seen ? ago", s.replace("\r\n", "\n"))
-            # the free disk moves with any write on the machine: not the state's
+            # the free disk moves with any write on the machine: not the state's (Resources' gauge,
+            # Overview's strip tile)
+            s = re.sub(r'<div class="mt"><div class="mh"><span>Disk</span>.*?</div></div>', "<disk>", s, flags=re.S)
             return re.sub(r'<div class="gauge" id="disk">.*?</div></div>', "<disk>", s, flags=re.S)
         for cmd in ([PY, "-I", os.path.join(SRC, "lipok_state.py"), "events", ev],
                     [PY, "-I", os.path.join(SRC, "lipok_state.py"), "sessions"],

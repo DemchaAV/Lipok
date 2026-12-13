@@ -3103,7 +3103,7 @@ def task_view_html(t, name, back):
     side = who_html(t) + ['<div class="box"><h3>Durations</h3>'] + durations_html(t) + ["</div>"]
     if t["history"]:
         side.append('<div class="box"><h3>Recent events</h3><ul class="ev">' + "".join(
-            f'<li><span class="mono">{esc((e["ts"] or "-")[5:16].replace("T", " "))}</span><span>{esc(e["event"] or "?")}'
+            f'<li><span class="mono">{esc(e["ts"][5:16].replace("T", " ") if e["ts"] and TS_RE.fullmatch(e["ts"]) else e["ts"] or "-")}</span><span>{esc(e["event"] or "?")}'
             f' <span class="muted">{long_text(e["what"], lambda e=e: text_id("re", t["folder"], t["id"], e["ts"], e["event"], e["what"]), ids)}</span></span></li>'
             for e in t["history"][:RECENT_ROWS]) + "</ul></div>")
     out.append('<div class="cols"><div class="panel plan">' + "".join(plan) + "</div>"
