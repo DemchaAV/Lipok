@@ -327,7 +327,9 @@ when none is, the thread ends (it looks before each call and at least once a sec
 them), and the next tab starts it again; the server's stop joins it. A HEAD request is no tab.
 LIPOK_DASHBOARD_SAMPLE=0 turns it off (tests, constrained machines; 1, empty or unset: on);
 LIPOK_DASHBOARD_SAMPLE_S=<seconds> (test-only) replaces the period, the floor staying 14/15 of
-it; any other value of either is a usage error (2). Without lipok_hub.py there is no sample.
+it; any other value of either is a usage error (2). Without lipok_hub.py, or when
+<LIPOK_HOME> is not a folder (sample_once would make it; the dashboard never does), there is no
+sample.
 Closing the dashboard, or killing it, stops only its own sampling: agents and the watcher go on.
 Responses carry
 Cache-Control: no-store and Referrer-Policy: no-referrer. The port file is created owner-only
@@ -5828,16 +5830,19 @@ def serve(home, repo, task, hub, idle_sec, port_file, max_sec=MAX_HOURS * 3600, 
     when it still holds this server's URL, is removed. When the port file names a live server
     (live_url), nothing is started: its line `DASHBOARD SERVE <its URL>` and `DASHBOARD LIVE
     <port file>`, 0. `every`: the machine sample's period while a tab is open (Sampler), None for
-    none. The default port file is skipped when <LIPOK_HOME> is not a folder (it is never made
-    here), and when it cannot be written the server goes on without one (a `NOTE` on stderr: no
+    none. When <LIPOK_HOME> is not a folder there is no default port file and no sample (it is
+    never made here), and when it cannot be written the server goes on without one (a `NOTE` on stderr: no
     one-server check for it). 0; 1 when it cannot listen or cannot write a --port-file (then the
     last line is the ERROR, and nothing was served). lipok_state and lipok_hub are loaded here, before any request
     (without lipok_state there is no cache, and each page reads as --html; without lipok_hub, no
     sample). The sampler and the watch thread are joined before the last line."""
     own = port_file is None   # the default's folder is made here; --port-file's must exist
     port_file = pathlib.Path(port_file) if not own else default_port_file(home, repo, task)
-    if own and not pathlib.Path(home).is_dir():
-        port_file = None      # LIPOK_HOME itself is never made here
+    if not pathlib.Path(home).is_dir():   # LIPOK_HOME itself is never made here: no default port
+        port_file = None if own else port_file   # file, and no sample (sample_once would make it)
+        if every is not None:
+            print(f"NOTE {home} is not a folder: no machine sample", file=sys.stderr, flush=True)
+        every = None
     found = live_url(port_file) if port_file is not None else None
     if found is not None:
         print(f"DASHBOARD SERVE {found}")
@@ -5860,10 +5865,13 @@ def serve(home, repo, task, hub, idle_sec, port_file, max_sec=MAX_HOURS * 3600, 
     try:
         for attempt in (1, 2) if port_file is not None else ():
             try:
-                if own:
-                    port_file.parent.mkdir(mode=0o700, exist_ok=True)
-                    if os.name != "nt":
-                        os.chmod(port_file.parent, 0o700)
+                if own and not port_file.parent.is_dir():
+                    try:
+                        port_file.parent.mkdir(mode=0o700)
+                        if os.name != "nt":   # the mode, whatever the umask
+                            os.chmod(port_file.parent, 0o700)
+                    except FileExistsError:   # another server made it in between
+                        pass
                 write_page(port_file, url + "\n", private=True)
                 written = True
                 break

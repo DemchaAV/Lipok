@@ -4021,6 +4021,19 @@ try:
                 and out.strip().split("\n")[-1] == "DASHBOARD STOPPED idle", out
             assert (want in out) if want else ("NOTE" not in out), out
         assert open(os.path.join(h, "dashboard")).read() == "x" and not os.path.exists(missing), "a home or folder made"
+        # a missing home with sampling on and a tab open: no sample, the home still not made
+        env.update(LIPOK_HOME=missing, LIPOK_DASHBOARD_SAMPLE="1", LIPOK_DASHBOARD_SAMPLE_S="0.5")
+        q = own("--idle-sec", "3")
+        first = q.stdout.readline().decode("utf-8", "replace").strip()
+        while first.startswith("NOTE"):
+            first = q.stdout.readline().decode("utf-8", "replace").strip()
+        u = urllib.parse.urlsplit(first.split(" ", 2)[2])
+        assert req(u.port, "GET", "/?" + u.query)[0] == 200
+        time.sleep(2)
+        q.wait(WAIT)
+        rest = finish(q, kill=False)
+        assert not os.path.exists(missing), "a tab on a missing home made it: " + rest
+        assert rest.strip().split("\n")[-1] == "DASHBOARD STOPPED idle", rest
 
     elif check == "sampler":   # the sampler thread: only while a tab is open, one at a time, every period
         m = load()
