@@ -2341,7 +2341,23 @@ elif check == "nosample":
     v = view(page)
     assert '<span class="pill p-idle">awaiting telemetry</span>' in v, v[:1500]
     assert 'name="period"' not in page and 'class="charts"' not in v and 'id="categories"' not in v and 'id="memdetail"' not in v, v
-    assert re.search(r'<div class="mv">0<', v) is None and "0.0%" not in v
+    def zeros(v):
+        return re.findall(r'.{0,80}(?:<div class="mv">0<|0\.0%).{0,40}', v)
+    assert not zeros(v), "a 0 in the no-sample view (live disk): %r" % zeros(v)
+    # a nearly empty disk (the Windows runner's work drive): "<1", never the 0 an absent figure reads as;
+    # a nearly full one ">99", never 100
+    import collections
+    DU, real = collections.namedtuple("DU", "total used free"), m.shutil.disk_usage
+    for used, want in ((int(0.4 * GB), "<1"), (int(149.5 * GB), ">99"), (2 * GB, "1"), (int(1.5 * GB), "1"), (int(148.5 * GB), "99"), (150 * GB, "100"), (0, "0")):
+        m.shutil.disk_usage = lambda p, u=used: DU(150 * GB, u, 150 * GB - u)
+        try:
+            vv = view(m.page(build(h)[0]))
+        finally:
+            m.shutil.disk_usage = real
+        got = re.search(r'<span>Disk</span><span>Lipok home</span></div><div class="mv">(.*?)<span class="u">% used', vv)
+        assert got and got.group(1) == m.esc(want), "disk %d bytes used of 150 GB: %r, want %r" % (used, got and got.group(1), want)
+        if used:
+            assert not zeros(vv), "a 0 in the no-sample view, disk %d bytes used: %r" % (used, zeros(vv))
     for k in ("CPU", "Memory"):
         assert re.search(r'<span>%s</span><span>[^<]*</span></div><div class="mv"><span class="na">Not available</span>' % k, v), k
     # no hub folder at all: the same text

@@ -2865,7 +2865,17 @@ def disk_tile(m):
         return mtile("Disk", "Lipok home", f'<span class="na">{esc(NA)}</span>', "",
                      f'<span class="muted">{esc(d.get("na", "no total"))}</span>')
     used = 100 * (d["total"] - d["free"]) / d["total"]
-    return mtile("Disk", "Lipok home", esc(round(used)), "% used", esc(f"{gb(d['free'])} GB free of {gb(d['total'])} GB"), used)
+    return mtile("Disk", "Lipok home", esc(used_pct(used)), "% used", esc(f"{gb(d['free'])} GB free of {gb(d['total'])} GB"), used)
+
+
+def used_pct(used):
+    """The Disk tile's used share as a whole percent: a disk with something used never reads 0 (a
+    nearly empty one is "<1", not the 0 an absent figure would read as), one not full never 100."""
+    if 0 < used < 1:
+        return "<1"
+    if 99 < used < 100:
+        return ">99"
+    return str(round(used))
 
 
 def gbs(v):
