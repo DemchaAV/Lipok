@@ -2586,18 +2586,21 @@ def needs_html(rec, places, where=None, names=None):
     its entries (need_html), or its one "abandoned" line when it is quiet past NEEDS_STALE_H
     (folded_html). `places` maps a task's anchor to (project name, task, filter classes): a task's
     block takes its filter classes (one of no task on the page none, so no filter hides it);
-    `where` an anchor to the view it is in (go); `names` a project's folder to its name."""
+    `where` an anchor to the view it is in (go); `names` a project's folder to its name. A group,
+    and the panel as a whole (heading and rule text: <div class="nsec">), take their tasks'
+    group_classes, so a filter that leaves none of their tasks hides them."""
     where, names = where or {}, names or {}
     out = ['<h2 id="needs">Needs you</h2>']
     groups = rec["needs_groups"]
     if not groups:
         out.append('<p class="ok">nothing needs you</p>')
     else:
-        blocks = []
+        blocks, every = [], []
         for g in groups:
-            tasks = []
+            tasks, held = [], []
             for x in g["tasks"]:
                 name, t, cls = places.get(x["href"], (None, None, "")) if x["href"] else (None, None, "")
+                held.append(cls)
                 n = len(x["entries"]) + (x["collapsed"] is not None)
                 if t is not None:
                     to = where.get(x["href"])
@@ -2610,8 +2613,10 @@ def needs_html(rec, places, where=None, names=None):
                 tasks.append(f'<div class="nt{" t " + cls if cls else ""}"><div class="nth">{head}'
                              f'<span class="muted">{esc(n)} {"line" if n == 1 else "lines"}</span></div>{body}</div>')
             rp = f' rp p-{anchor(g["folder"])}' if g["folder"] in names else ""   # the project filter hides it
-            blocks.append(f'<div class="ng{rp}"><div class="ngh">{esc(names.get(g["folder"], g["folder"]))}</div>'
+            every += held
+            blocks.append(f'<div class="ng{rp}{group_classes(held)}"><div class="ngh">{esc(names.get(g["folder"], g["folder"]))}</div>'
                           + "".join(tasks) + "</div>")
+        out[0] = f'<div class="nsec{group_classes(every)}">' + out[0]
         out.append('<div class="needs">' + "".join(blocks) + "</div>")
     out.append('<details class="tech" id="needs-tech"><summary>what counts</summary>'
                f'<p class="muted">DECISION and BLOCKED (plan items, lane and chunk states, current'
@@ -2624,6 +2629,8 @@ def needs_html(rec, places, where=None, names=None):
                f" Grouped by project and task; a task with nothing on it (no event, lane line, chunk turn"
                f" or session sign of life) for more than {esc(NEEDS_STALE_H)} h folds all its entries into"
                f" one abandoned line, which counts once in need you</p></details>")
+    if groups:
+        out.append("</div>")
     return out
 
 
@@ -2795,7 +2802,8 @@ def tree_view_html(t, items, ids):
     how many of them are merged (of the live ones below it, at any depth) with a bar, its working
     time and its status. Its body: the whole title when cut, its deps (those not merged yet named),
     chunk, lane, owner, sha and last checks, its durations (item_durations_html) and its own events
-    (ITEM_EVENTS, newest first, long text folded). An item opens by itself when one of its
+    (ITEM_EVENTS, newest first, long text folded), folded too (a closed <details>, id the item's
+    anchor and -ev). An item opens by itself when one of its
     sub-items is not merged or dropped."""
     by_id = {text(i.get("id")) or "?": i for i in items}
     out, depths = ['<div class="tree">'], []
@@ -2839,11 +2847,13 @@ def tree_view_html(t, items, ids):
         if d is not None:
             out.append(item_durations_html(d))
         total, evs = t["item_events"].get(k, (0, []))
-        if evs:
+        if evs:   # technical detail: folded, its open state kept by its id (LIVE_JS)
+            out.append(f'<details class="tech" id="{esc(anchor("i", t["folder"], t["id"], k))}-ev"><summary>events of this item'
+                       f' <span class="muted">{esc(total)}</span></summary>')
             out.append(table(["when", "event", "session", "what"],
                              [(e["ts"], e["event"], e["session"] or "-",
                                Raw(long_text(e["what"], lambda e=e: text_id("ie", t["folder"], t["id"], k, e["ts"], e["event"], e["what"]), ids)))
-                              for e in evs]) + more(len(evs), total, "events"))
+                              for e in evs]) + more(len(evs), total, "events") + "</details>")
         elif d is None and not bits and not node["deps"] and not cut:
             out.append('<p class="muted small">no event of this item in the log</p>')
         depths.append(node["depth"])
@@ -3070,8 +3080,11 @@ def task_view_html(t, name, back):
     its title and state, repository, id, progress and dates; a chip per lane holding a chunk (its
     PR a link); "Now:" and the rule that gave the state; the plan (its items by mark, the progress
     bar and the whole tree, tree_view_html) beside who is working (who_html), the durations
-    (durations_html) and the recent events; the executor attempts (attempts_html); the history
-    (newest first, HISTORY_ROWS, long text folded); its technical details, folded (tech_html). The
+    (durations_html) and the recent events (the RECENT_ROWS newest, with a link "all events" to
+    the history when there are more); the executor attempts (attempts_html); the history, folded
+    (the events after the recent ones: newest first, up to HISTORY_ROWS in all, long text folded;
+    no event in both lists; no History block when every event fits in Recent events, a "no event"
+    one when the task has none); its technical details, folded (tech_html). The
     element with the task's anchor as its id is the view's head: every link to the task lands
     there."""
     ids = Ids()
@@ -3101,18 +3114,24 @@ def task_view_html(t, name, back):
                            "a task from before the state engine: its plan is in its chunks' marks"
                            " (Technical details, Chunks)"))
     side = who_html(t) + ['<div class="box"><h3>Durations</h3>'] + durations_html(t) + ["</div>"]
+    rest = t["history"][RECENT_ROWS:]
     if t["history"]:
         side.append('<div class="box"><h3>Recent events</h3><ul class="ev">' + "".join(
             f'<li><span class="mono">{esc(e["ts"][5:16].replace("T", " ") if e["ts"] and TS_RE.fullmatch(e["ts"]) else e["ts"] or "-")}</span><span>{esc(e["event"] or "?")}'
             f' <span class="muted">{long_text(e["what"], lambda e=e: text_id("re", t["folder"], t["id"], e["ts"], e["event"], e["what"]), ids)}</span></span></li>'
-            for e in t["history"][:RECENT_ROWS]) + "</ul></div>")
+            for e in t["history"][:RECENT_ROWS]) + "</ul>"
+            + (f'<p class="small">{go("all events →", t["anchor"] + "-history")}</p>' if rest else "") + "</div>")
     out.append('<div class="cols"><div class="panel plan">' + "".join(plan) + "</div>"
                '<aside class="aside">' + "".join(side) + "</aside></div>")
     out.append('<div class="panel">' + "".join(attempts_html(t)) + "</div>")
-    out.append(f'<div class="panel"><h3 id="{esc(t["anchor"])}-history">History'
-               f' <span class="muted">{esc(t["history_total"])} events, newest first</span></h3>'
-               + (history_html(t, ids, t["history"], "h") + more(len(t["history"]), t["history_total"], "events")
-                  if t["history"] else nodata("no event")) + "</div>")
+    if rest:   # the events after Recent events' (no event twice); "all events" lands here
+        out.append(f'<details class="panel hist" id="{esc(t["anchor"])}-history"><summary><b>History</b>'
+                   f' <span class="muted">{esc(t["history_total"])} events, newest first: the {esc(RECENT_ROWS)} newest in'
+                   f' Recent events, the rest here</span></summary>'
+                   + history_html(t, ids, rest, "h") + more(len(rest), t["history_total"] - RECENT_ROWS, "events")
+                   + "</details>")
+    elif not t["history"]:
+        out.append(f'<div class="panel"><h3 id="{esc(t["anchor"])}-history">History</h3>' + nodata("no event") + "</div>")
     out.append(f'<details class="tech more" id="{esc(t["anchor"])}-tech"><summary>Technical details</summary>'
                + "".join(tech_html(t)) + "</details>")
     return "".join(out)
@@ -3162,20 +3181,22 @@ def projects_html(rec, names, classes, failed):
     first), a block (id repo-<project_key>, class rp p-<project_key>: the project filter hides it
     whole) with its name, repository and counts, its open tasks (row_html; a task whose view could
     not be built says so in its row) and its completed ones folded under "History" (a <details>,
-    id hist-<project_key>), newest first."""
+    id hist-<project_key>), newest first. The block and the fold take their tasks' group_classes,
+    so a filter that leaves none of their tasks hides them."""
     out = []
     for p, name in zip(rec["projects"], names):
         key = project_key(p)
         opened = [t for t in p["tasks"] if t["state"] != "Completed"]
         done = [t for t in reversed(p["tasks"]) if t["state"] == "Completed"]
         repo = project_repo(p)
-        blk = [f'<div class="repo rp p-{esc(key)}" id="repo-{esc(key)}"><div class="rh"><b>{esc(name)}</b>'
+        gc = group_classes([classes[t["anchor"]] for t in p["tasks"]])
+        blk = [f'<div class="repo rp p-{esc(key)}{gc}" id="repo-{esc(key)}"><div class="rh"><b>{esc(name)}</b>'
                f' <span class="muted">{esc(repo or p["folder"])} · {len(opened)} open · {len(done)} completed</span></div>']
         if opened:
             blk.append('<div class="rows">' + "".join(
                 failed.get(t["anchor"]) or row_html(t, name, classes[t["anchor"]]) for t in opened) + "</div>")
         if done:
-            blk.append(f'<details class="hist" id="hist-{esc(key)}"><summary><b>History</b>'
+            blk.append(f'<details class="hist{group_classes([classes[t["anchor"]] for t in done])}" id="hist-{esc(key)}"><summary><b>History</b>'
                        f' <span class="muted">{len(done)} completed</span></summary>'
                        + history_rows_html([t for t in done if t["anchor"] not in failed], classes)
                        + "".join(failed[t["anchor"]] for t in done if t["anchor"] in failed) + "</details>")
@@ -3261,6 +3282,23 @@ def task_classes(p, t):
     return f"p-{project_key(p)} s-{state_key(st_)}"
 
 
+def group_classes(classes):
+    """The filter classes of a block that holds tasks under a heading (a project's Projects block
+    and its History fold, a "Needs you" group and the whole panel, the "Open tasks" tiles): `fg`
+    and, from each task's filter classes (task_classes), fgp-<project_key>, fgs-<state_key> and
+    fgq-<project_key>-<state_key> (a project key has no '-', so the pair reads one way only), so
+    a filter that leaves none of its tasks hides the block, heading and all (filters). Empty -
+    no filter hides it - when it holds no task or a task without filter classes (a "Needs you"
+    task not on the page)."""
+    if not classes or not all(classes):
+        return ""
+    out = set()
+    for c in classes:
+        p, s = c.split()
+        out |= {"fg" + p, "fg" + s, f"fgq-{p[2:]}-{s[2:]}"}
+    return " fg " + " ".join(sorted(out))
+
+
 def sel(x):
     """An id or class made by anchor or state_key, written into a CSS selector: its dots escaped
     (the only character of those that a selector reads as syntax)."""
@@ -3272,7 +3310,8 @@ def filters(rec, names):
     page's CSS hides every .t element without the chosen class: only an Overview tile, a Projects
     row, a completed task's history row and a "Needs you" task carry the class t; the project
     filter also hides a whole project block, .rp: its Projects block and its "Needs you" group;
-    the state filter leaves a project's block and header in place, its rows hidden), their labels in a bar (shown on Overview and Projects;
+    a block under a heading, .fg (group_classes), hides when the filters chosen - the project, the
+    state or the two together - leave none of its tasks, so no heading stays over nothing), their labels in a bar (shown on Overview and Projects;
     the first bar has the id). Ids and classes come from names, never from places: fp-<project_key>
     and fs-<state_key>, the "All" ones fp and fs, so a filter the served page keeps across an
     update names the same project or state after projects come and go or STATES grows. Only
@@ -3298,6 +3337,11 @@ def filters(rec, names):
     css = [f"#fp-{sel(k)}:checked~.app .t:not(.p-{sel(k)}){{display:none}}" for k in pids]
     css += [f"#fp-{sel(k)}:checked~.app .rp:not(.p-{sel(k)}){{display:none}}" for k in pids]
     css += [f"#fs-{state_key(s)}:checked~.app .t:not(.s-{state_key(s)}){{display:none}}" for s in present]
+    css += [f"#fp-{sel(k)}:checked~.app .fg:not(.fgp-{sel(k)}){{display:none}}" for k in pids]
+    css += [f"#fs-{state_key(s)}:checked~.app .fg:not(.fgs-{state_key(s)}){{display:none}}" for s in present]
+    # both chosen (the project radios come before the state ones): a block keeps only the pair
+    css += [f"#fp-{sel(k)}:checked~#fs-{state_key(s)}:checked~.app .fg:not(.fgq-{sel(k)}-{state_key(s)}){{display:none}}"
+            for k in pids for s in present]
     css += [",".join(f'#{sel(x)}:checked~.app label[for="{x}"]' for x in ids)
             + "{background:var(--ink);color:var(--bg);border-color:var(--ink)}",
             ",".join(f'#{sel(x)}:focus-visible~.app label[for="{x}"]' for x in ids)
@@ -3673,7 +3717,7 @@ def page(rec, live=False, gen=0):
                                  rec["task"] and f"task {rec['task']}") if x)
     ntasks = sum(len(p["tasks"]) for p in rec["projects"])
     names = [project_name(p) for p in rec["projects"]]
-    places, where, classes, failed, tiles, tviews = {}, {}, {}, {}, [], []
+    places, where, classes, failed, tiles, tviews, tiled = {}, {}, {}, {}, [], [], []
     for i, p in enumerate(rec["projects"]):
         for t in p["tasks"]:
             cls = classes[t["anchor"]] = task_classes(p, t)
@@ -3684,6 +3728,7 @@ def page(rec, live=False, gen=0):
                 tviews.append((t["anchor"], task_view_html(t, names[i], f"repo-{project_key(p)}")))
                 if t["state"] != "Completed":
                     tiles.append(tile_html(t, names[i], cls))
+                    tiled.append(cls)
             except Exception as e:   # a file of a shape no check foresaw: this task only
                 failed[t["anchor"]] = (f'<div class="prow t {cls}" id="{esc(t["anchor"])}"><b>{esc(names[i])} {esc(t["id"])}</b>'
                                        + nodata(f"cannot be shown: {type(e).__name__}: {e}") + "</div>")
@@ -3721,8 +3766,9 @@ def page(rec, live=False, gen=0):
     except Exception as e:   # a file of a shape no check foresaw: this panel only
         ov.append('<h2 id="strip">Machine</h2>' + nodata(f"cannot be shown: {type(e).__name__}: {e}"))
     if tiles:
-        ov.append('<div class="sh"><h2 id="open">Open tasks</h2>' + go("All projects →", "projects-top", "projects")
-                  + '</div><div class="tiles">' + "".join(tiles) + "</div>")
+        ov.append(f'<div class="osec{group_classes(tiled)}"><div class="sh"><h2 id="open">Open tasks</h2>'
+                  + go("All projects →", "projects-top", "projects")
+                  + '</div><div class="tiles">' + "".join(tiles) + "</div></div>")
     pr = [head("Projects", f"{count} · open tasks first, completed ones folded per project").replace(
         '<div class="vh">', '<div class="vh" id="projects-top">', 1)]
     if rec["projects"]:
