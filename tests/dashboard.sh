@@ -344,6 +344,8 @@ t usage-repo 2 "$USE" -- "${D[@]}" --html --out "$T/out/x.html" --repo noslash
 t usage-unknown 2 "$USE" -- "${D[@]}" --html --out "$T/out/x.html" --json
 t usage-no-page 1 "" -- test -e "$T/out/x.html"
 t help 0 "" -- sh -c '"$@" --help | head -1 | grep -q "^lipok_dashboard.py - "' _ "${D[@]}"
+# the help's synopsis (its first paragraph, before the first blank line) names --port and --allow-host
+t help-synopsis 0 "" -- sh -c 'p=$("$@" --help | tr -d "\r" | sed "/^\$/q"); case "$p" in *"[--port N]"*) ;; *) exit 1;; esac; case "$p" in *"[--allow-host NAME]..."*) ;; *) exit 1;; esac' _ "${D[@]}"
 
 # --- a fresh home: nothing there, nothing created ----------------------------------------------
 E="$T/empty-home"
