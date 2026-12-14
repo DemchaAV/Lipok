@@ -7,15 +7,36 @@ splits it into chunks that never touch the same files, runs each chunk in its ow
 with a worker session, and brings you only what needs a human: the cut to approve, decisions to
 answer, and pull requests to merge. Nothing is merged without you.
 
-> **Status — 1.2.0.** Two lanes in parallel built this release's execution state, dashboard and
-> watcher (50 pull requests in one task), and a release acceptance suite runs it end to end: two
-> repositories at once, kill and recover, restart, and a task migrated from 1.1.0. The resource hub
-> is off for a repository until its `hub.json` turns it on. Developed on Windows with Git Bash; CI
-> runs on Ubuntu and Windows; macOS is untested.
+> **Status — 1.3.0.** Lipok built this release's dashboard itself: one task, two lanes, 40 plan
+> items in 19 pull requests, and a 12-hour run of the served page (3 MB of memory growth, no
+> errors). The resource hub is off for a repository until its `hub.json` turns it on. Developed on
+> Windows with Git Bash; CI runs on Ubuntu and Windows; macOS is untested.
 
 Lipok is a set of Claude Code skills plus a few scripts. There is no daemon, and no server but the
 optional dashboard: sessions talk to each other with one-line messages, and the state lives in
 plain files under `~/.lipok`.
+
+![The dashboard's Overview: the counts, what needs you, the machine and the open tasks](assets/dashboard/overview.png)
+
+## Why Lipok
+
+One Claude Code session works through a large plan one step at a time, and its context fills up
+long before the plan ends. Several sessions started by hand go faster, until two of them edit the
+same file, one stalls and nobody notices, or a pull request goes in with red CI. Lipok is the
+coordination layer that makes parallel sessions safe:
+
+- **Parallel without conflicts.** The plan is cut into chunks whose files never overlap, and a
+  script checks the cut before anything starts. Each chunk runs in its own git worktree.
+- **A fresh context for every item.** Each plan item goes to a new executor subagent, so the
+  fortieth item gets the same attention as the first.
+- **Nothing unchecked reaches your main branch.** Every pull request is verified against GitHub
+  (CI, conflicts, review threads, files outside its chunk) before it is called ready.
+- **You do only the human part.** Approve the cut, answer decisions, merge. The dashboard shows
+  what every agent is doing, what waits on you, and what it all costs the machine.
+- **Nothing to host.** Skills and Python scripts with no dependencies; the state is plain files.
+
+It pays off for a plan of ten items or more: a feature across several modules, a migration, a
+refactor, a round of fixes from an audit. For one small change, a single session is simpler.
 
 ## Requirements
 
@@ -164,6 +185,23 @@ works with no script:
 - **Resources** — CPU, memory, disk and Lipok's own overhead, CPU and memory charts for 1 h, 3 h,
   24 h and 7 days (only the periods the samples cover; a stretch with no sample is a gap, never
   0), the processes by category, the hub's builds and the free space per drive.
+
+| A task's own view: the plan tree and who is working | Resources: the machine over 24 hours |
+| --- | --- |
+| ![A task view with its plan tree, lanes and agents](assets/dashboard/task.png) | ![The Resources view with CPU and memory charts](assets/dashboard/resources.png) |
+
+<img src="assets/dashboard/mobile.png" alt="The Overview on a phone" width="260" align="right">
+
+To open it now, run the dashboard from the installed skill and open the link it prints:
+
+```bash
+python -I ~/.claude/skills/lipok/scripts/lipok_dashboard.py --serve
+```
+
+On a phone the sidebar becomes a bar across the top (right); "Phone through Tailscale" below
+shows how to reach it from one. The screenshots show a made-up project.
+
+<br clear="right">
 
 A task's state is one of Running, Waiting for CI, Waiting for resources, Waiting for review,
 Blocked, Stalled, Stale, Ready to close, Idle, Completed, else Unknown, with the rule that gave it.
