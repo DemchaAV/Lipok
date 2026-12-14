@@ -77,7 +77,8 @@ hub's side: [docs/resource-hub/architecture.md](docs/resource-hub/architecture.m
   the exact `tailscale serve` commands.
 - `docs/architecture.md`, "Dashboard": the views, states, "Needs you" and its fold, stable ids,
   the in-place update, sampling and the stops; "What the served page costs" with the measured
-  figures. `docs/resource-hub/architecture.md`: the categories block, retention, `read_series`,
+  figures and a 12-hour run (memory, threads, handles, CPU and samples over the whole run).
+  `docs/resource-hub/architecture.md`: the categories block, retention, `read_series`,
   `sample_once` and its lock, and who samples.
 
 ### Tests
