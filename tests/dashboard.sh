@@ -41,8 +41,9 @@
 # sidebar label per view with its icon, the CSS for the checked view and theme, the phone's bar,
 # empty sections left out; every <details> with an id, and a link into another view a label for
 # that view's radio (anchors, views-links: no script needed); the served page's script never
-# reloads (DR-002): it fetches the page again and swaps #page and the filters' CSS in place,
-# keeping the view, the theme, the filters, every open or closed <details> and the scroll position
+# reloads (a reload blinks): it fetches the page again and swaps #page and the filters' CSS
+# in place, keeping the view, the theme, the filters, every open or closed <details> and the
+# scroll position
 # (serve-swap: the same radios and <details> ids after a change, and the script itself run in Node
 # against a small DOM - swap.cjs - with a plan row opened before the change and open after it).
 # --serve (serve.py below drives each server as its own child and kills it by its own handle on
@@ -3716,7 +3717,7 @@ try:
         assert len(scripts) == 1 and page.lower().count("<script") == 1, scripts
         assert 'EventSource("events"+location.search+"&g="+document.documentElement.dataset.g)' in scripts[0]
         assert re.search(r'<html lang="en" data-g="[0-9]+">', page)
-        # DR-002: the page is never reloaded (a reload blinks): on `changed` the script fetches its
+        # the page is never reloaded (a reload blinks): on `changed` the script fetches its
         # own address, parses it and swaps #page and the filters' CSS in place
         assert "reload" not in scripts[0] and "location.assign" not in scripts[0] and "location.href=" not in scripts[0], scripts[0]
         assert '.addEventListener("changed",swap)' in scripts[0]
@@ -3845,7 +3846,7 @@ try:
         assert {x for x in new if not x.startswith("file projects/acme-widgets/tasks/t1/events.jsonl")} == made, sorted(new)
         print("sse: changed after %s s" % ", ".join("%.1f" % x for x in took), file=sys.stderr)
 
-    elif check == "swap":   # HOME is this check's own copy: DR-002's update in place, as the script makes it
+    elif check == "swap":   # HOME is this check's own copy: the update in place, as the script makes it
         t1 = os.path.join(HOME, "projects", "acme-widgets", "tasks", "t1")
         # four hours of machine samples to the clock: Resources offers its 1h and 3h periods
         os.makedirs(os.path.join(HOME, "hub", "samples"), exist_ok=True)
