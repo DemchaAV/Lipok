@@ -1,8 +1,8 @@
 """lipok_dashboard.py - Lipok's dashboard page. Run with
 `python -I lipok_dashboard.py --html --out FILE [--repo OWNER/NAME] [--task t<n>]`, or
 `python -I lipok_dashboard.py --serve [--idle-min N] [--max-hours N] [--port-file FILE]
-[--repo OWNER/NAME] [--task t<n>]`, or as `lipok_hub.py dashboard ...` (lipok.py hub dashboard
-...) with the same arguments.
+[--port N] [--allow-host NAME]... [--repo OWNER/NAME] [--task t<n>]`, or as `lipok_hub.py
+dashboard ...` (lipok.py hub dashboard ...) with the same arguments.
 
 It reads <LIPOK_HOME> (the environment variable, else ~/.lipok) and writes one static HTML page
 (--html), or serves it (--serve, below); it starts no process and changes or creates no file
@@ -279,13 +279,15 @@ task (in every project, or in --repo's).
 --serve: an HTTP server on 127.0.0.1 only, on a port the system picks (--port N: on port N, 1 to
 65535; when N is taken - something answers on it at 127.0.0.1 or [::1], a listener on every
 address included - or cannot be used, `REFUSED --port N on 127.0.0.1 ...` and exit 4 - never
-another port), read-only, until the first
-of: Ctrl-C; --idle-min N minutes (default 30) with no request open and none ended in that time,
-an open event stream counting as an open request (an open tab is never idle, even with nothing
-changing; it is idle from its stream's end); --max-hours N hours since it started (default 12), whatever it serves; and every task the
-page shows closed (task.json status "closed", looked at about every CLOSED_SEC, each task.json
-read again only when it changes) once one of them was seen open - a page of tasks that were all
-closed when it started stops only by the other rules, and an empty one shows no task to close.
+another port), writing only its port file (the default one's folder too) and, while a tab is open,
+the machine samples through lipok_hub.sample_once (below), until the first of: Ctrl-C;
+--idle-min N minutes (default 30) with no request open and none ended in that time, an open
+event stream counting as an open request (an open tab is never idle, even with nothing changing;
+it is idle from its stream's end); --max-hours N hours since it started (default 12), whatever
+it serves; and every task the page shows closed (task.json status "closed", looked at about
+every CLOSED_SEC, each task.json read again only when it changes) once one of them was seen
+open - a page of tasks that were all closed when it started stops only by the other rules, and
+an empty one shows no task to close.
 It prints `DASHBOARD SERVE http://127.0.0.1:<port>/?t=<token>` once it listens, and writes the
 same line's URL to its port file (atomically, as --out): --port-file FILE when given, else
 <LIPOK_HOME>/dashboard/serve[-<owner>+<name>][@t<n>].url (default_port_file: one per --repo and

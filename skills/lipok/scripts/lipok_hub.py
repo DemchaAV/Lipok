@@ -1634,7 +1634,7 @@ def _series_value(rec, path):
 
 def read_series(home, since, fields, points, agg="max", now=None):
     """Time series of sample fields since `since`, from <home>/hub/samples, for a caller that
-    loads this module by path (the watcher, the dashboard). Never raises for the files; a wrong
+    loads this module by path (the dashboard). Never raises for the files; a wrong
     argument is a ValueError.
 
     since   epoch seconds, or an ISO UTC time (YYYY-MM-DDTHH:MM:SS[Z])

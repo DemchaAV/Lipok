@@ -51,8 +51,9 @@
 # HEAD only (405), --port N (on N, a taken N refused with exit 4, a second --serve on another
 # --port refused) and --allow-host NAME (NAME and NAME:<port> pass, with the token only), the headers and the script's hash; the event stream's `changed` after a watched
 # file changes and none for an unwatched one, a watcher record coming or going but not its
-# rewrite; the stops: idle (held off by page requests, not by an open stream), lifetime
-# (--max-sec), every task shown closed (Closure), their order on a pinned clock (until), Ctrl-C;
+# rewrite; the stops: idle (held off by page requests and by an open tab's event stream, idle
+# from that stream's end), lifetime (--max-sec), every task shown closed (Closure), their order
+# on a pinned clock (until), Ctrl-C;
 # the Watchers panel of the Machine section (board-watchers); the cache going on from what it
 # walked and replayed (one appended line costs its own record, equal to a fresh build) and the
 # activity feed (bounded, newest first, from each task's tail, its filter fields); the item, attempt and task
