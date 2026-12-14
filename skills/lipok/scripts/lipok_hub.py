@@ -43,10 +43,10 @@ Commands (a machine-readable result comes with --json; the last line is the one 
                                    a fixed port; --allow-host: a Host name a proxy on this
                                    machine keeps), updating in place when the state files
                                    change and sampling the machine while a tab is open, until
-                                   Ctrl-C, N idle minutes (default 30; a tab that
-                                   only holds its event stream is idle), N hours (default 12) or
-                                   every task it shows closed (lipok_dashboard.py: its
-                                   arguments, output, last line and exit code)
+                                   Ctrl-C, N idle minutes (default 30; an open tab is never
+                                   idle, a closed one idle from its event stream's end), N hours
+                                   (default 12) or every task it shows closed (lipok_dashboard.py:
+                                   its arguments, output, last line and exit code)
   mcp      [--json]                agent sessions, their MCP servers, duplicates, orphans
   reap     [--dry-run] [--json]    end ledger entries whose owner is gone, with proof
   config-check --repo R [--json]   check a repository's hub.json, and machine.json when present

@@ -84,6 +84,8 @@ hub's side: [docs/resource-hub/architecture.md](docs/resource-hub/architecture.m
 - `tests/hub.sh`: the categories rules, retention and pruning, `read_series`' bounds, thinning and
   gaps, and `sample_once`'s lock, floor, takeovers and threads, with an audit hook that records
   every process start.
+- `tests/hub.sh`'s `dashboard-help` check pins the help's idle clause (an open tab is never idle)
+  and fails if the old wording comes back.
 - `tests/watch.sh`: the watcher's sampling, its record and `LIPOK_WATCH_SAMPLE`.
 - `tests/dashboard.sh`: the views, filters, the in-place swap (its script run in Node against a
   small DOM), the sampler, one server per port file, `--port` and `--allow-host`.

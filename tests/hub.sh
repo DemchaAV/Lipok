@@ -3131,7 +3131,7 @@ t import 0 "OK import" -- python -I "$T/probe.py" "$PY" import
 t top-imports 0 "OK top-imports" -- python -I "$T/probe.py" "$PY" top-imports
 t table 0 "OK table" -- python -I "$T/probe.py" "$PY" table $CMDS
 # the dashboard row names its --serve flags and every stop (its rules are tests/dashboard.sh's)
-t dashboard-help 0 "" -- python -I -c "import subprocess, sys; o = subprocess.run(sys.argv[1:], capture_output=True, text=True).stdout; i = o.index('  dashboard '); r = ' '.join(o[i:o.index('  mcp ', i)].split()); assert '--serve [--idle-min N] [--max-hours N] [--port-file FILE] [--repo R] [--task T]' in r and 'until Ctrl-C, N idle minutes (default 30; a tab that only holds its event stream is idle), N hours (default 12) or every task it shows closed' in r, r" "${H[@]}" --help
+t dashboard-help 0 "" -- python -I -c "import subprocess, sys; o = subprocess.run(sys.argv[1:], capture_output=True, text=True).stdout; i = o.index('  dashboard '); r = ' '.join(o[i:o.index('  mcp ', i)].split()); assert '--serve [--idle-min N] [--max-hours N] [--port-file FILE] [--repo R] [--task T]' in r and 'until Ctrl-C, N idle minutes (default 30; an open tab is never idle, a closed one idle from its event stream\'s end), N hours (default 12) or every task it shows closed' in r and 'only holds its event stream' not in r, r" "${H[@]}" --help
 t probe-unknown 1 "unknown check nothing" -- python -I "$T/probe.py" "$PY" nothing
 
 # hub sample, live on the running OS, into the temp LIPOK_HOME. s <name> <expected exit> cmd...
