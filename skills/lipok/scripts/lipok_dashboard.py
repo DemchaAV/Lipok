@@ -279,8 +279,8 @@ task (in every project, or in --repo's).
 --serve: an HTTP server on 127.0.0.1 only, on a port the system picks (--port N: on port N, 1 to
 65535; when N is taken - something answers on it at 127.0.0.1 or [::1], a listener on every
 address included - or cannot be used, `REFUSED --port N on 127.0.0.1 ...` and exit 4 - never
-another port), writing only its port file (the default one's folder too) and, while a tab is open,
-the machine samples through lipok_hub.sample_once (below), until the first of: Ctrl-C;
+another port), writing only its port file (the default one's folder too) and, while a tab is
+open, the machine samples through lipok_hub.sample_once (below), until the first of: Ctrl-C;
 --idle-min N minutes (default 30) with no request open and none ended in that time, an open
 event stream counting as an open request (an open tab is never idle, even with nothing changing;
 it is idle from its stream's end); --max-hours N hours since it started (default 12), whatever

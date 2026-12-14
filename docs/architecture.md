@@ -631,7 +631,7 @@ memory, Windows 11 and Python 3.14, over a world of 10 projects. The server proc
   about 4 ms for a plan ten times larger), and a whole log of 343 records is walked in under
   2 ms under the cache lock. Neither was changed.
 
-Over 12 hours on the same machine: one server (`--idle-min 120`, its lifetime 12 h and 2 min),
+Over 12 hours on the same machine: one server (`--idle-min 120`, `--max-sec` 12 h and 2 min),
 one simulated tab that held the event stream and fetched the page on every `changed`, a world of
 one project with one task and no file changed but the samples (so every `changed` came from a
 new sample), the server process read every 5 minutes (144 readings, the last at 11 h 55 min):
@@ -643,7 +643,7 @@ new sample), the server process read every 5 minutes (144 readings, the last at 
   twice; handles 219 to 220 from the second reading on.
 - CPU: 655 s to the last reading, 55 s an hour (1.5 % of one core). In the last six hours, the
   machine at 3 to 6 % CPU (hourly means), about 41 s an hour (1.1 %); in the first three, with
-  other work's builds holding the machine at 29, 92 and 73 %, up to 112 s an hour, and the
+  other work holding the machine at 29, 92 and 73 %, up to 112 s an hour, and the
   page's 5-minute medians up to 308 ms against about 25 ms otherwise.
 - Samples: 2878 in the 12 hours against 2880 expected (12 h / 15 s); every period 14 to 16 s
   (mean 15.01 s, which accounts for the 2), no gap. When the tab closed at 12 h: one more as it
