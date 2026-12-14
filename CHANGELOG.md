@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.3.0 — in progress
+## 1.3.0 — 2026-12-14
 
 The dashboard rebuilt as five views with themes, a phone layout and a page that updates in place,
 on a machine history the resource hub now keeps: samples split by category, kept 31 days, read
@@ -73,6 +73,8 @@ hub's side: [docs/resource-hub/architecture.md](docs/resource-hub/architecture.m
   samples file again only when it changed (a week of 15 s samples: the static page 5.9 → 1.9 s).
 
 ### Documentation
+- README: a "Why Lipok" section for a first visit, and screenshots of the dashboard (Overview,
+  a task view, Resources, a phone) taken on a made-up project, under `assets/dashboard/`.
 - README: the five views, the task states, server sampling, and "Phone through Tailscale" with
   the exact `tailscale serve` commands.
 - `docs/architecture.md`, "Dashboard": the views, states, "Needs you" and its fold, stable ids,
