@@ -688,8 +688,8 @@ the counters `written`, `locked`, `rate`, `error`, and `last` (the last outcome)
 `LIPOK_DASHBOARD_SAMPLE` accept `0` (off) or `1` (empty or unset: on); the test periods take
 seconds, above 0 for the watcher and from 0.1 to below a day for the dashboard, the floor staying
 the same share of the period. Anything else is a usage error (the watcher's `ERROR usage: …`, the
-dashboard's exit 2). A dashboard whose `LIPOK_HOME` is not a folder takes
-no sample, since `sample_once` would create it. With neither running, nothing samples.
+dashboard's exit 2). A dashboard whose `LIPOK_HOME` is not a folder takes no sample, since
+`sample_once` would create it. With neither running, nothing samples.
 
 - `hub status` gives one screen: running jobs (admitted or record-only) with their owner's
   liveness, the reservations, the queue in line order with the reason each waiter last wrote.

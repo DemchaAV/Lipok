@@ -566,8 +566,9 @@ project's history, a folded text), never from its place, and filter ids come fro
 project's folder, a state's name), so a project coming or going moves no other. A link into
 another view is a label for that view's radio, so navigation needs no script.
 
-The dashboard starts no process, never writes `plan.json` and never shows a report body, a brief,
-a note or a transcript; every value from a file is escaped and secret-looking text redacted.
+The dashboard starts no process; under `~/.lipok` it writes only its port file and, while a
+tab is open, the machine samples. It never writes `plan.json` and never shows a report body, a
+brief, a note or a transcript; every value from a file is escaped and secret-looking text redacted.
 Agents never talk to it, and a task runs the same with it running, stopped or killed.
 
 - `--html --out FILE` writes one static page; its last line is `DASHBOARD <FILE> tasks=<n>
@@ -575,11 +576,11 @@ Agents never talk to it, and a task runs the same with it running, stopped or ki
 - `--serve` serves the page on 127.0.0.1 only, on a port the system picks, or on `--port N`
   (a taken port is refused, `REFUSED --port N on 127.0.0.1 ...`, exit 4, never another one),
   and prints `DASHBOARD SERVE http://127.0.0.1:<port>/?t=<token>`: every request needs the
-  random token, and the Host header must be 127.0.0.1 or localhost, or a name given with
+  random token, and the Host header must be 127.0.0.1:<port> or localhost:<port>, or a name given with
   `--allow-host NAME` (repeatable) for a proxy on the same machine, such as `tailscale serve`
   (README, "Phone through Tailscale"). The page updates in place: its one script holds an event
   stream, and on a change it fetches the page again and swaps the content, keeping the view, the
-  theme, the filters, the open folds and the scroll (a reload blinked). It writes its URL
+  theme, the filters, the open folds and the scroll (never a reload, which blinks). It writes its URL
   to a port file (`<LIPOK_HOME>/dashboard/serve[-<owner>+<name>][@t<n>].url`, or
   `--port-file FILE`); a second `--serve` of the same port file that finds the first answering
   starts nothing, prints its `DASHBOARD SERVE` line and `DASHBOARD LIVE <port file>`, exit 0 —

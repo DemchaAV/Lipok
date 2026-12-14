@@ -167,15 +167,15 @@ works with no script:
 
 A task's state is one of Running, Waiting for CI, Waiting for resources, Waiting for review,
 Blocked, Stalled, Stale, Ready to close, Idle, Completed, else Unknown, with the rule that gave it.
-A filter that leaves a view empty says "nothing matches this filter".
+A filter that leaves Overview, Projects or Activity empty says "nothing matches this filter".
 
 The served page updates in place when a file it reads changes, keeping the view, the filters, the
 open folds and the scroll. While a tab is open, the server also samples the machine every 15
 seconds through the resource hub, so the charts have a history; the Manager's watcher samples
 every 5 minutes while it runs, and the two together still write one sample per period. A second
-`--serve` finds the running one and prints its link. The server stops on Ctrl-C, after 30
-minutes with no tab open, after 12 hours, or once every task it shows is closed (after one of
-them was seen open). Apart from the samples and its own port file it writes nothing, and agents
+`--serve` for the same projects and task finds the running one and prints its link. The server
+stops on Ctrl-C, after 30 minutes with no tab open, after 12 hours, or once every task it shows
+is closed (after one of them was seen open). Apart from the samples and its own port file it writes nothing, and agents
 never talk to it: closing it changes nothing for a task.
 
 #### Phone through Tailscale
@@ -238,8 +238,8 @@ a repository opts in with one file, `~/.lipok/projects/<owner>-<repo>/hub.json`,
 
 - **Observe** — `hub sample` (CPU, memory, commit, paging, GPU; `--categories` splits memory and
   CPU by who uses them: the Claude app and Claude Code, Java and Gradle, Docker, WSL, Lipok
-  itself, the hub's builds and the rest), kept 31 days, one sampler per machine at a time; `hub mcp` (agent sessions and their
-  MCP servers, duplicates, orphans), `hub status` (running jobs, the queue, unmanaged and orphan
+  itself, the hub's builds and the rest), kept 31 days by default, one sampler per machine at a
+  time; `hub mcp` (agent sessions and their MCP servers, duplicates, orphans), `hub status` (running jobs, the queue, unmanaged and orphan
   load), `hub why` (what a job or a lock waits for). Report only: they stop nothing.
 - **Account** — `hub run` runs a job of `hub.json` as the parent of its process tree and records
   it: a ledger entry with a heartbeat while it runs, a timeout, and a history line (wait,
