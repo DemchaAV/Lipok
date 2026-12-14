@@ -3,7 +3,8 @@ Run through tests/acceptance/overhead.sh (it takes the 1.1.0 scripts from git an
 fake gh); never run in CI. Usage:
 
   python -I overhead.py --old <1.1.0 scripts> --new <current scripts> --dir <empty folder>
-                        [--runs N] [--projects 1,10,50] [--serve-sec S] [--parts commands,dashboard,served]
+                        [--runs N] [--projects 1,10,50] [--serve-sec S]
+                        [--parts commands,dashboard,served]
 
 Each side builds the same world with its own commands, in one fixed folder (<dir>/world, so every
 absolute path the state files hold is the same for both): a project, a task of two lanes from a
@@ -37,11 +38,13 @@ core), the machine samples written, the pages fetched and their median time. The
 own idle stop, a restart (how long until it listens, its first page) and a second --serve while it
 runs. Checked, each a `SERVED ok|FAIL <what>` line: no sample with no tab; at most one sample per
 period with three tabs (the rate; that one sampler runs at a time is pinned in process by
-tests/dashboard.sh's `sampler` check, since the hub's 14 s floor would hide a second one here); no sample a period past the sampler's grace after each
-last tab (it ended); no thread or handle kept per tab (the second cycle ends within 2 threads and
-10 handles of the first: the first sample loads what the hub's readers use once, and Windows ends
-the pool threads of the sample's reads on its own time); the idle stop removes the port file; the second --serve finds the live one and
-starts nothing; the restarted one stops by itself. --parts runs some of the three parts only.
+tests/dashboard.sh's `sampler` check, since the hub's 14 s floor would hide a second one here);
+no sample a period past the sampler's grace after each last tab (it ended); no thread or handle
+kept per tab (the second cycle ends within 2 threads and 10 handles of the first: the first
+sample loads what the hub's readers use once, and Windows ends the pool threads of the sample's
+reads on its own time); the idle stop removes the port file; the second --serve finds the live
+one and starts nothing; the restarted one stops by itself. A server still running when the
+served part fails is killed by its own handle. --parts runs some of the three parts only.
 
 Per run: wall time (process start to exit); CPU time (user + kernel of every process the command
 starts - on Windows a job object around it, elsewhere wait4's rusage); peak RSS (Windows: the
@@ -384,6 +387,8 @@ class Tab(threading.Thread):
             # the stream on a socket of its own: closing an http.client response leaves its
             # socket open, and the server would go on seeing the tab
             self.sock = socket.create_connection(("127.0.0.1", self.port), timeout=60)
+            if self.halt.is_set():   # closed while the first page loaded: no stream
+                return
             self.sock.sendall(f"GET /events?t={self.token} HTTP/1.1\r\nHost: 127.0.0.1:{self.port}\r\n"
                               "\r\n".encode("ascii"))
             r = self.sock.makefile("rb")
@@ -399,6 +404,13 @@ class Tab(threading.Thread):
         except (OSError, http.client.HTTPException):
             if not self.halt.is_set():
                 self.errors += 1
+        finally:
+            if self.sock is not None:   # whoever ends first, the stream's connection ends
+                try:
+                    self.sock.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                self.sock.close()
 
     def close(self):
         """The tab closed, as a browser closes it: the stream's connection ends."""
@@ -510,8 +522,19 @@ def served(world, scripts, seconds):
     on its own time, so it is compared between the two cycles, not with idle."""
     port_file = os.path.join(world.scratch, "serve.url")
     period, grace = 15.0, 3 * 15.0
-    rows, checks = [], []
+    rows, checks, started = [], [], []
+    try:
+        return served_stages(world, scripts, seconds, port_file, period, grace, rows, checks, started)
+    finally:
+        for sv in started:   # a failure part way: our own servers, by their handles
+            if sv.p.poll() is None:
+                sv.p.kill()
+                sv.p.wait()
+
+
+def served_stages(world, scripts, seconds, port_file, period, grace, rows, checks, started):
     a = Served(world, scripts, port_file, idle_sec=max(seconds, grace + period + 10) + 15)
+    started.append(a)
     idle = a.stage("idle, no tab", seconds)
     one = a.stage("1 tab", seconds, tabs=1)
     three = a.stage("3 tabs", seconds, tabs=3)
@@ -541,11 +564,12 @@ def served(world, scripts, seconds):
                    rc == 0 and last == "DASHBOARD STOPPED idle" and not os.path.exists(port_file),
                    f"exit {rc}, {last!r}, port file {'left' if os.path.exists(port_file) else 'gone'}"))
     b = Served(world, scripts, port_file, idle_sec=10)
+    started.append(b)
     first = b.stage("restart, 1 tab", 5, tabs=1)
     first["label"] += f" (listening {b.ready_ms:.0f} ms after start)"
     rows.append(first)
-    r = subprocess.run(a.argv, env=a.env, capture_output=True, text=True, timeout=60,
-                       stdin=subprocess.DEVNULL)
+    r = subprocess.run(a.argv, env=a.env, capture_output=True, text=True, encoding="utf-8",
+                       errors="replace", timeout=60, stdin=subprocess.DEVNULL)
     lines = r.stdout.replace("\r", "").strip().splitlines()
     checks.append(("a second --serve finds the live one and starts nothing",
                    r.returncode == 0 and lines[-1:] == [f"DASHBOARD LIVE {port_file}"] and b.p.poll() is None,
@@ -569,7 +593,8 @@ def served_rows(rows):
         cpu_s = "n/a" if cpu is None else f"{cpu:.2f}"
         share = "n/a" if cpu is None else f"{100 * cpu / r['wall']:.2f}"
         out.append(f"{r['label']:<46} {mb(f.get('rss')):>7} {mb(f.get('private')):>7} "
-                   f"{cpu_s:>6} {share:>6} {na(f.get('threads')):>4} {na(f.get('handles')):>7} {r['samples']:>7} "
+                   f"{cpu_s:>6} {share:>6} {na(f.get('threads')):>4} {na(f.get('handles')):>7} "
+                   f"{r['samples']:>7} "
                    f"{r['pages']:>5} {'-' if r['page_ms'] is None else round(r['page_ms']):>7}")
     return out
 
@@ -733,15 +758,17 @@ def main():
                 pass
         try:
             srows, checks = served(world, sides["tree"], a.serve_sec)
-        except SystemExit as e:   # a server that did not start or stop, a tab that failed
-            checks = [("the served part ran to its end", False, str(e.code))]
+        except (SystemExit, Exception) as e:   # a server that did not start or stop, a failed tab or read
+            checks = [("the served part ran to its end", False,
+                       str(e.code) if isinstance(e, SystemExit) else f"{type(e).__name__}: {e}")]
     if srows:
         print(f"served: 10 projects, stages of {a.serve_sec:g} s, machine sample every 15 s while a tab"
               " is open; figures at each stage's end, CPU over the stage (% of one core)")
         print("\n".join(served_rows(srows)))
     for what, ok, got in checks:
         print(f"SERVED {'ok' if ok else 'FAIL'} {what}: {got}")
-    print(f"OVERHEAD runs={a.runs}" + (f" served={sum(1 for c in checks if c[1])}/{len(checks)}" if checks else ""))
+    ok = sum(1 for c in checks if c[1])
+    print(f"OVERHEAD runs={a.runs}" + (f" served={ok}/{len(checks)}" if checks else ""))
     return 0 if all(c[1] for c in checks) else 1
 
 

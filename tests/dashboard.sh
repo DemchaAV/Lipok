@@ -3467,8 +3467,8 @@ def start(home, *args, via=None, env=None, pf=None):
 
 
 def read_pf(path):
-    """A port file's text. On Windows a read that meets the server's os.replace of it is refused
-    for a moment (PermissionError): read again, up to WAIT seconds."""
+    """A port file's text. A read can be refused for a moment (PermissionError, seen on Windows,
+    where another program may hold the file briefly): read again, up to WAIT seconds."""
     end = time.monotonic() + WAIT
     while True:
         try:

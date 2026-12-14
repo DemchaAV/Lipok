@@ -533,12 +533,12 @@ Measured with `tests/acceptance/overhead.sh <dir> --parts served` (stages of 60 
 sample at its default 15 s) on a laptop with a 6-core, 12-thread x86-64 CPU from 2019, 32 GB of
 memory, Windows 11 and Python 3.14, over a world of 10 projects. The server process alone:
 
-| state | memory (working set / private) | CPU, share of one core | threads | handles | samples / min |
+| state (stage length) | memory (working set / private) | CPU, share of one core | threads | handles | samples in the stage |
 |---|---|---|---|---|---|
-| idle, no tab | 43 / 35 MB | 0.2 % | 3 | 108 | 0 |
-| one tab, first minute | 55 / 45 MB | 4.3 % | 8 | 224 | 4 |
-| three tabs | 56 / 46 MB | 5.7 % | 10 | 234 | 4 |
-| tabs closed, after the sampler's grace | 55 / 45 MB | 0.2 % | 4 | 211 | 0 |
+| idle, no tab (60 s) | 43 / 35 MB | 0.2 % | 3 | 108 | 0 |
+| one tab, its first minute (60 s) | 55 / 45 MB | 4.3 % | 8 | 224 | 4 |
+| three tabs (60 s) | 56 / 46 MB | 5.7 % | 10 | 234 | 4 |
+| tabs closed, after the sampler's grace (20 s) | 55 / 45 MB | 0.2 % | 4 | 211 | 0 |
 
 - At most one sample per period: three tabs write the same 4 samples a minute as one (the hub's
   14 s floor holds it whoever samples). After the last tab the sampler takes 3 more in its grace
