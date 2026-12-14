@@ -557,7 +557,7 @@ stays 0 and the sample stays written. `hub report --days N` shows only the days 
 a value below 31 also shortens the default `hub report`.
 
 **Reading samples back: `read_series(home, since, fields, points, agg="max", now=None)`**,
-for a caller that loads `lipok_hub.py` by path (the watcher, the dashboard). It returns a plain
+for a caller that loads `lipok_hub.py` by path (the dashboard's Resources view). It returns a plain
 JSON-serialisable dict:
 
 ```json
@@ -670,6 +670,26 @@ callers together therefore give one sample per period, not one each.
   that was asked for was not taken, and a script reading 0 as done would be wrong. A scheduled
   task that runs `hub sample` while the dashboard or the watcher samples gets this 4 now and
   then: for it, 4 means skipped, not failed.
+
+**Who samples.** Two callers keep the record without anyone running `hub sample`, both in their
+own process through `sample_once` (no child process), each counting its outcomes (`written`,
+`locked`, `rate`, `error`) and never failing on one:
+
+| Caller | When | Period / floor | Off, test period |
+|---|---|---|---|
+| the Manager's watcher (`lipok_watch.py`) | while a watch runs: after its first poll, then every period from the start of the pass that took the last; not under `watch --once`, nor in an `arm` that finds a watcher already running | 300 s / 290 s (29/30 of the period) | `LIPOK_WATCH_SAMPLE=0`; `LIPOK_WATCH_SAMPLE_S=<seconds>` |
+| the dashboard's server (`hub dashboard --serve`) | while a tab is open: its event stream is open, or for 3 periods (45 s) after a page request or the stream's end; the thread ends when no tab is open and starts again with the next | 15 s / 14 s | `LIPOK_DASHBOARD_SAMPLE=0`; `LIPOK_DASHBOARD_SAMPLE_S=<seconds>` |
+
+The floor is a little under the period, so drift never skips one; whichever caller comes first
+writes the period's sample, the others get `rate` or `locked`. The watcher's registry record
+(`~/.lipok/watchers/<id>.json`) carries a `sampling` object: `on` (whether it samples), `every_s`,
+the counters `written`, `locked`, `rate`, `error`, and `last` (the last outcome), `last_at`,
+`last_ms` (its duration) and `last_error` (at most 300 characters). `LIPOK_WATCH_SAMPLE` and
+`LIPOK_DASHBOARD_SAMPLE` accept `0` (off) or `1` (empty or unset: on); the test periods take
+seconds, above 0 for the watcher and from 0.1 to below a day for the dashboard, the floor staying
+the same share of the period. Anything else is a usage error (the watcher's `ERROR usage: …`, the
+dashboard's exit 2). A dashboard whose `LIPOK_HOME` is not a folder takes
+no sample, since `sample_once` would create it. With neither running, nothing samples.
 
 - `hub status` gives one screen: running jobs (admitted or record-only) with their owner's
   liveness, the reservations, the queue in line order with the reason each waiter last wrote.
@@ -869,6 +889,7 @@ lipok.py hub report   --html --out FILE [--days N] [--json]   # at least one of 
 lipok.py hub sessions [--all] [--stale-min N] [--json]         # the Lipok sessions and their state
 lipok.py hub dashboard --html --out FILE [--repo R] [--task T]
 lipok.py hub dashboard --serve [--idle-min N] [--max-hours N] [--port-file FILE] [--repo R] [--task T]
+                       [--port N] [--allow-host NAME]...
 ```
 
 Not built: `hub run --sha-check` and `--dirty` (a usage error, exit 2).
@@ -878,7 +899,12 @@ output, last line (`REPORT <path>`) and exit code (0 done, 1 the page could not 
 usage, 3 nothing to report, 4 refused) are the report's own.
 `hub dashboard` is `lipok_dashboard.py` beside it, given the arguments unchanged in the same way
 (last line `DASHBOARD <FILE> tasks=<n> sessions=<m>`, or with `--serve`
-`DASHBOARD STOPPED interrupt|idle|lifetime|closed`); it only reads. `hub sessions` reads
+`DASHBOARD STOPPED interrupt|idle|lifetime|closed`, or `DASHBOARD LIVE <port file>` when a server
+of the same port file already runs: it starts nothing, prints that server's `DASHBOARD SERVE <URL>`
+and exits 0; `REFUSED`, exit 4, when that server is on another `--port` or does not accept one
+of its `--allow-host` names). It reads the state files and writes only its port file and, while a tab is open,
+the machine samples (above, "Who samples"); `--port N` and `--allow-host NAME` are for a proxy on
+the same machine (README, "Phone through Tailscale"). `hub sessions` reads
 `<LIPOK_HOME>/sessions` (last line `SESSIONS shown=<n> active=<a> stale=<s> ended=<e>
 skipped=<k> stale_after=<m>m`).
 

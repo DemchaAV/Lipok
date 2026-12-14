@@ -1,5 +1,98 @@
 # Changelog
 
+## 1.3.0 — in progress
+
+The dashboard rebuilt as five views with themes, a phone layout and a page that updates in place,
+on a machine history the resource hub now keeps: samples split by category, kept 31 days, read
+back as bounded series and written by one sampler per machine, which the Manager's watcher and the
+dashboard's server feed. Design: [docs/architecture.md](docs/architecture.md), "Dashboard"; the
+hub's side: [docs/resource-hub/architecture.md](docs/resource-hub/architecture.md).
+
+### Resource hub
+- `hub sample --categories` (and `take_sample(categories=True, home=…)` in process) adds a
+  categories block: every process in exactly one of `hub-builds`, `docker`, `lipok-dashboard`,
+  `lipok-watchers`, `lipok-hub`, `claude-desktop`, `claude-code`, `java-gradle`, `wsl` and `other`,
+  with its count, working set, private working set and commit, and CPU percent of the machine
+  where measured (a category with nothing measured has no `cpu`); a `lipok` object sums Lipok's
+  own three.
+- Samples are kept 31 UTC days (`LIPOK_HUB_SAMPLE_DAYS`, 1 to 3650; a bad value keeps 31 and says
+  so in a `NOTE` line); only `YYYY-MM-DD.jsonl` files of `hub/samples` are pruned.
+- `read_series(home, since, fields, points, agg="max", now=None)` reads dotted fields back as
+  thinned series with their gaps marked, reading only the day files of the window.
+- `sample_once(home, min_interval_s=10, …)` takes, appends and prunes one sample under the
+  machine's sampler lock (`hub/sampler.lock`) and a rate floor; it never waits, never starts a
+  process and is safe from threads, so several callers give one sample per period. `hub sample`
+  takes the same lock with no floor and ends `REFUSED another sampler holds …` (exit 4) while
+  another sampler holds it.
+
+### The Manager's watcher
+- A running watcher samples the machine through `sample_once`: after its first poll, then every
+  300 s, with a 290 s floor. Its registry record gains `sampling` (`on`, `every_s`, the
+  `written` / `locked` / `rate` / `error` counters, `last`, `last_at`, `last_ms`, `last_error`).
+  `watch --once` and an `arm` that finds a running watcher take none; `LIPOK_WATCH_SAMPLE=0`
+  turns it off (`LIPOK_WATCH_SAMPLE_S` sets the period, for tests).
+
+### Dashboard
+- Five views in a sidebar (a bar across the top on a phone): Overview, Projects, Agents, Activity
+  and Resources, plus a view per task; dark, light and System themes; views, filters and the theme
+  on radio inputs and CSS, so the static page still needs no script. Every fold has an id from
+  what it shows and every filter an id from a name, and a link into another view is a label for
+  its radio.
+- Overview: the counts, "Needs you", a machine strip and a tile per open task. "Needs you" is
+  grouped by project and task, and a task quiet for more than 72 hours folds into one "abandoned
+  task?" line; in a task with recent activity nothing folds.
+- Task states: Running, Waiting for CI, Waiting for resources, Waiting for review, Blocked,
+  Stalled (`stall-check`'s rule from the files), Stale, Ready to close, Idle, Completed, else
+  Unknown, in seven pill colours (the three Waiting states share one).
+- Projects by repository with completed tasks under History; a view per task with its whole plan
+  tree, per-item working time and attempts (from the status events), who is working, its events
+  and history.
+- Agents: per task the Manager, its workers and their executors, each with its state and what it
+  waits for, "no data" where the files cannot tell; the watcher apart.
+- Activity: the newest 200 events across the tasks, filtered by project, task, agent and type
+  (`lane.*` and `watch.*` events have types of their own).
+- Resources, in place of the machine panel: CPU, memory, disk and Lipok's overhead as tiles, CPU
+  and memory charts for 1 h, 3 h, 24 h and 7 days where the samples cover them (a stretch with no
+  sample a gap, never 0), the processes by category, the hub's builds and free space per drive.
+- A share above 0 shows "<1" and one below 100 ">99", the bar agreeing; a filter that leaves a
+  view empty shows "nothing matches this filter".
+- The served page no longer reloads: on a change its script fetches the page and swaps the content
+  in place, keeping the view, theme, filters, open folds and scroll.
+- While a tab is open, `--serve` samples the machine every 15 s (a 14 s floor) through
+  `sample_once`, and stops 45 s after the last tab; `LIPOK_DASHBOARD_SAMPLE=0` turns it off
+  (`LIPOK_DASHBOARD_SAMPLE_S` sets the period, for tests). An open tab is never idle for
+  `--idle-min`; a tab that only held its event stream used to count as idle.
+- One server per port file: a second `--serve` that finds the first answering starts nothing,
+  prints its `DASHBOARD SERVE` line and `DASHBOARD LIVE <port file>`, exit 0; when the first is on
+  another `--port`, or does not accept one of the second's `--allow-host` names, `REFUSED`, exit 4.
+- `--port N` serves on a fixed port (taken: `REFUSED`, exit 4, never another port) and
+  `--allow-host NAME` (repeatable) accepts NAME in the Host header besides 127.0.0.1 and
+  localhost, the token still required and the bind still 127.0.0.1 only: for a proxy on the same
+  machine such as `tailscale serve`.
+- The served page's cache walks and replays only the records appended to a log, and reads a
+  samples file again only when it changed (a week of 15 s samples: the static page 5.9 → 1.9 s).
+
+### Documentation
+- README: the five views, the task states, server sampling, and "Phone through Tailscale" with
+  the exact `tailscale serve` commands.
+- `docs/architecture.md`, "Dashboard": the views, states, "Needs you" and its fold, stable ids,
+  the in-place update, sampling and the stops; "What the served page costs" with the measured
+  figures. `docs/resource-hub/architecture.md`: the categories block, retention, `read_series`,
+  `sample_once` and its lock, and who samples.
+
+### Tests
+- `tests/hub.sh`: the categories rules, retention and pruning, `read_series`' bounds, thinning and
+  gaps, and `sample_once`'s lock, floor, takeovers and threads, with an audit hook that records
+  every process start.
+- `tests/watch.sh`: the watcher's sampling, its record and `LIPOK_WATCH_SAMPLE`.
+- `tests/dashboard.sh`: the views, filters, the in-place swap (its script run in Node against a
+  small DOM), the sampler, one server per port file, `--port` and `--allow-host`.
+- `tests/acceptance/overhead.sh <dir> --parts served` measures the served page from outside: idle,
+  one and three tabs, after the tabs close, the idle stop, a restart and a second `--serve`. The
+  bench compresses the watcher's sample period with its timeline and prints the samples written.
+- The dashboard checks that read a stalled lane's quiet time from a fixture stamped at the
+  script's start match it to the hour, so a loaded machine no longer fails them.
+
 ## 1.2.0 — 2026-12-11
 
 An execution state for every task, a dashboard that reads it, and one watcher per task in place of
