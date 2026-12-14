@@ -41,8 +41,9 @@
 # sidebar label per view with its icon, the CSS for the checked view and theme, the phone's bar,
 # empty sections left out; every <details> with an id, and a link into another view a label for
 # that view's radio (anchors, views-links: no script needed); the served page's script never
-# reloads (DR-002): it fetches the page again and swaps #page and the filters' CSS in place,
-# keeping the view, the theme, the filters, every open or closed <details> and the scroll position
+# reloads (a reload blinks): it fetches the page again and swaps #page and the filters' CSS
+# in place, keeping the view, the theme, the filters, every open or closed <details> and the
+# scroll position
 # (serve-swap: the same radios and <details> ids after a change, and the script itself run in Node
 # against a small DOM - swap.cjs - with a plan row opened before the change and open after it).
 # --serve (serve.py below drives each server as its own child and kills it by its own handle on
@@ -576,7 +577,7 @@ t views-needs 0 "OK" -- "${C[@]}" has "$T/out/views.html" \
   '<div class="need"><span class="pill p-stop">blocked</span><div class="what"><div class="why">item 3 Blocked one · since' \
   '<div class="why">chunk K2, z/L2/K2/b#1 (report) · since' '<div class="why">lane 3, chunk K3 · since 2h00m ago' \
   '<div class="ng rp p-a.2d.quiet fg fgp-a.2d.quiet fgq-a.2d.quiet-idle fgs-idle"><div class="ngh">a-quiet</div><div class="nt t p-a.2d.quiet s-idle"><div class="nth"><label class="go" for="v-task-a.2d.quiet-t1" data-to="task-a.2d.quiet-t1" tabindex="0" role="link">Quiet</label> <span class="muted">t1</span><span class="muted">1 line</span></div><div class="need"><span class="pill p-idle">idle</span><div class="what"><div class="why">0 of 1 done; no lane holds a chunk and no session of the task is active</div></div><div class="act">hand out the next chunk, or close the task?</div></div></div></div>' \
-  '<div class="need"><span class="pill p-warn">stalled</span><div class="what"><div class="why">lane 1, chunk K1: no progress line for 5h00m' '<div class="why">lane 4, chunk K4: a loop: z/L4/K4/d#5 is at attempt 5, past 4 · since' \
+  '<div class="need"><span class="pill p-warn">stalled</span><div class="what"><div class="why">lane 1, chunk K1: no progress line for 5h' '<div class="why">lane 4, chunk K4: a loop: z/L4/K4/d#5 is at attempt 5, past 4 · since' \
   '<div class="need"><span class="pill p-stop">lost</span><div class="what"><div class="why">worker local_w9, lane 9: no sign of life for more than 360 minutes · since 8h00m ago · <label class="go" for="v-task-z.2d.busy-t1" data-to="s-z.2d.busy-t1-local_w9" tabindex="0" role="link">the session</label>'
 t views-needs-not 0 "OK" -- "${C[@]}" needs-lacks "$T/out/views.html" "z/L1/K1/old#1" "item 5: gate" "item 4: gate" "CI 1 passed" "item 1 Closed decision" "worker local_w2" "chunk K7" "chunk K4, z/L4/K4/d#5: CI" "chunk K1, z/L1/K1/a#2 (report)" "worker local_c" "lane 5, chunk K5" "lane 2, chunk K2"
 t views-needs-count 0 "OK" -- python -I -c "import re,sys; p=open(sys.argv[1],encoding='utf-8').read(); s=p[p.index('<h2 id=\"needs\">'):p.index('<summary>what counts</summary>')]; n=len(re.findall(r'<div class=\"need[ \"]', s)); lines=sum(int(x) for x in re.findall(r'<span class=\"muted\">([0-9]+) lines?</span></div>', s)); assert n == lines == 8 and '<span class=\"badge\">8</span>' in p, (n, lines); print('OK')" "$T/out/views.html"
@@ -705,14 +706,17 @@ s = importlib.util.spec_from_file_location('d', sys.argv[1]); m = importlib.util
 now = time.time(); r = m.build(sys.argv[2], now)
 assert r['wake'] is not None and abs(r['wake'] - now - 3600) < 600, r['wake'] and r['wake'] - now
 print('OK')" "$T/a b/lipok_dashboard.py" "$VP"
-# a 4 h window alone: lane 1 stalls again; max_attempts stays lipok.py's 3 (lane 4: past 4)
+# a 4 h window alone: lane 1 stalls again; max_attempts stays lipok.py's 3 (lane 4: past 4). Lane 1's
+# quiet time is only matched to the hour here: the fixture is stamped 5 h before the script's start,
+# and on a loaded machine these pages are built minutes later (views-needs matches it the same way;
+# the exact text is pinned on a fixed clock by the board checks, t29 and t30)
 printf '{"progress_window_h": 4}\n' > "$VP/projects/z-busy/project.json"
 dp views-prof-w 0 "DASHBOARD $T/out/views-prof-w.html tasks=3 sessions=6" "$VP" -- "${D[@]}" --html --out "$T/out/views-prof-w.html"
-t views-prof-w-rule 0 "OK" -- "${C[@]}" has "$T/out/views-prof-w.html" "stall rule 4 h, 3 attempts (project.json)" '<div class="why">lane 1, chunk K1: no progress line for 5h00m' '<div class="why">lane 4, chunk K4: a loop: z/L4/K4/d#5 is at attempt 5, past 4 · since'
+t views-prof-w-rule 0 "OK" -- "${C[@]}" has "$T/out/views-prof-w.html" "stall rule 4 h, 3 attempts (project.json)" '<div class="why">lane 1, chunk K1: no progress line for 5h' '<div class="why">lane 4, chunk K4: a loop: z/L4/K4/d#5 is at attempt 5, past 4 · since'
 # a value that is not a positive number: lipok.py's defaults, and a note
 printf '{"progress_window_h": "soon", "max_attempts": 0}\n' > "$VP/projects/z-busy/project.json"
 dp views-prof-bad 0 "DASHBOARD $T/out/views-prof-bad.html tasks=3 sessions=6" "$VP" -- "${D[@]}" --html --out "$T/out/views-prof-bad.html"
-t views-prof-bad-rule 0 "OK" -- "${C[@]}" has "$T/out/views-prof-bad.html" "stall rule 3 h, 3 attempts (lipok.py&#x27;s defaults)" "z-busy/project.json: progress_window_h or max_attempts is not a positive number" '<div class="why">lane 1, chunk K1: no progress line for 5h00m'
+t views-prof-bad-rule 0 "OK" -- "${C[@]}" has "$T/out/views-prof-bad.html" "stall rule 3 h, 3 attempts (lipok.py&#x27;s defaults)" "z-busy/project.json: progress_window_h or max_attempts is not a positive number" '<div class="why">lane 1, chunk K1: no progress line for 5h'
 printf '{"progress_window_h": -1, "max_attempts": 0}\n' >"$VP/projects/z-busy/project.json"
 dp views-prof-neg 0 "DASHBOARD $T/out/views-prof-neg.html tasks=3 sessions=6" "$VP" -- "${D[@]}" --html --out "$T/out/views-prof-neg.html"
 t views-prof-neg-rule 0 "OK" -- "${C[@]}" has "$T/out/views-prof-neg.html" "stall rule 3 h, 3 attempts (lipok.py&#x27;s defaults)" "z-busy/project.json: progress_window_h or max_attempts is not a positive number"
@@ -3713,7 +3717,7 @@ try:
         assert len(scripts) == 1 and page.lower().count("<script") == 1, scripts
         assert 'EventSource("events"+location.search+"&g="+document.documentElement.dataset.g)' in scripts[0]
         assert re.search(r'<html lang="en" data-g="[0-9]+">', page)
-        # DR-002: the page is never reloaded (a reload blinks): on `changed` the script fetches its
+        # the page is never reloaded (a reload blinks): on `changed` the script fetches its
         # own address, parses it and swaps #page and the filters' CSS in place
         assert "reload" not in scripts[0] and "location.assign" not in scripts[0] and "location.href=" not in scripts[0], scripts[0]
         assert '.addEventListener("changed",swap)' in scripts[0]
@@ -3842,7 +3846,7 @@ try:
         assert {x for x in new if not x.startswith("file projects/acme-widgets/tasks/t1/events.jsonl")} == made, sorted(new)
         print("sse: changed after %s s" % ", ".join("%.1f" % x for x in took), file=sys.stderr)
 
-    elif check == "swap":   # HOME is this check's own copy: DR-002's update in place, as the script makes it
+    elif check == "swap":   # HOME is this check's own copy: the update in place, as the script makes it
         t1 = os.path.join(HOME, "projects", "acme-widgets", "tasks", "t1")
         # four hours of machine samples to the clock: Resources offers its 1h and 3h periods
         os.makedirs(os.path.join(HOME, "hub", "samples"), exist_ok=True)

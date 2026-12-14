@@ -13,8 +13,9 @@ answer, and pull requests to merge. Nothing is merged without you.
 > is off for a repository until its `hub.json` turns it on. Developed on Windows with Git Bash; CI
 > runs on Ubuntu and Windows; macOS is untested.
 
-Lipok is a set of Claude Code skills plus a few scripts. There is no server and no daemon: sessions
-talk to each other with one-line messages, and the state lives in plain files under `~/.lipok`.
+Lipok is a set of Claude Code skills plus a few scripts. There is no daemon, and no server but the
+optional dashboard: sessions talk to each other with one-line messages, and the state lives in
+plain files under `~/.lipok`.
 
 ## Requirements
 
@@ -144,10 +145,38 @@ reads the live plan, adds items, sets an item `working`, `blocked`, `decision` o
 hand, gives an older task its log, and renders the marks on demand.
 
 `lipok.py hub dashboard --html --out FILE` writes one page of every project's tasks, plans,
-sessions and the machine, with what needs you first (decisions, blocks, stalled lanes, lost
-sessions, finished and idle tasks). `--serve` serves it live on 127.0.0.1 with a token, and stops
-on Ctrl-C, after 30 idle minutes, after 12 hours, or once every task it shows is closed (after
-one of them was seen open). It only reads.
+agents and the machine; `--serve` serves it live on 127.0.0.1 with a token. The page has five
+views in a sidebar (a bar across the top on a phone), a dark, a light and a System theme, and
+works with no script:
+
+- **Overview** — the counts, then "Needs you": decisions, blocks, stalled lanes, lost sessions,
+  finished and idle tasks, grouped by project and task, each with the answer it waits for. A task
+  quiet for more than 72 hours folds into one "abandoned task?" line; in a live task every entry
+  stays, an unanswered decision or block of any age included. Then a short machine strip and a
+  tile per open task.
+- **Projects** — the tasks by repository, open ones first, completed ones folded under History.
+  Every task opens its own view: its plan tree with sub-items, deps, PR links, durations and
+  attempts, who is working, its events and history.
+- **Agents** — per open task the Manager, its workers and their executors, each with its state
+  and what it waits for; "no data" where the files cannot tell, never shown as finished. The
+  watcher apart, then the sessions.
+- **Activity** — the newest events across the tasks, filtered by project, task, agent and type.
+- **Resources** — CPU, memory, disk and Lipok's own overhead, CPU and memory charts for 1 h, 3 h,
+  24 h and 7 days (only the periods the samples cover; a stretch with no sample is a gap, never
+  0), the processes by category, the hub's builds and the free space per drive.
+
+A task's state is one of Running, Waiting for CI, Waiting for resources, Waiting for review,
+Blocked, Stalled, Stale, Ready to close, Idle, Completed, else Unknown, with the rule that gave it.
+A filter that leaves Overview, Projects or Activity empty says "nothing matches this filter".
+
+The served page updates in place when a file it reads changes, keeping the view, the filters, the
+open folds and the scroll. While a tab is open, the server also samples the machine every 15
+seconds through the resource hub, so the charts have a history; the Manager's watcher samples
+every 5 minutes while it runs, and the two together still write one sample per period. A second
+`--serve` for the same projects and task finds the running one and prints its link. The server
+stops on Ctrl-C, after 30 minutes with no tab open, after 12 hours, or once every task it shows
+is closed (after one of them was seen open). Apart from the samples and its own port file it writes nothing, and agents
+never talk to it: closing it changes nothing for a task.
 
 #### Phone through Tailscale
 
@@ -207,8 +236,10 @@ process ownership and a record of what each job used. Running jobs through it is
 a repository opts in with one file, `~/.lipok/projects/<owner>-<repo>/hub.json`, and turns scheduling on with
 `"schedule": true` there plus a machine budget in `~/.lipok/hub/machine.json`.
 
-- **Observe** — `hub sample` (CPU, memory, commit, paging, GPU), `hub mcp` (agent sessions and their
-  MCP servers, duplicates, orphans), `hub status` (running jobs, the queue, unmanaged and orphan
+- **Observe** — `hub sample` (CPU, memory, commit, paging, GPU; `--categories` splits memory and
+  CPU by who uses them: the Claude app and Claude Code, Java and Gradle, Docker, WSL, Lipok
+  itself, the hub's builds and the rest), kept 31 days by default, one sampler per machine at a
+  time; `hub mcp` (agent sessions and their MCP servers, duplicates, orphans), `hub status` (running jobs, the queue, unmanaged and orphan
   load), `hub why` (what a job or a lock waits for). Report only: they stop nothing.
 - **Account** — `hub run` runs a job of `hub.json` as the parent of its process tree and records
   it: a ledger entry with a heartbeat while it runs, a timeout, and a history line (wait,

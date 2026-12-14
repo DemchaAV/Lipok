@@ -327,7 +327,7 @@ page's build gives that time, "wake"); other ages on it ("seen ... ago") move on
 A change of the newest two day files of hub/samples alone wakes the page at most once per sample
 period (Server.look; a change of anything else at once).
 
-While a tab is open the server samples the machine (Sampler, DR-001): one background thread calls
+While a tab is open the server samples the machine (Sampler): one background thread calls
 lipok_hub.sample_once(<LIPOK_HOME>, min_interval_s=14) at once and every SAMPLE_EVERY_S (15)
 seconds - in this process, no child process -, so the Resources view has its history; the hub's
 machine-wide sampler lock and the 14 s floor keep it to one sample per period whoever else samples
@@ -4519,7 +4519,7 @@ details.item>summary{flex-wrap:wrap}details.item>summary .r{flex-basis:100%;padd
 """
 
 
-# The served page's one script. It never reloads the page (DR-002: a reload blinks). When the
+# The served page's one script. It never reloads the page (a reload blinks). When the
 # server says a watched file changed, it fetches the page's own address again (the same URL with
 # its token: connect-src 'self'), parses it (DOMParser, which runs nothing) and swaps the page's
 # #page element (the radios and the whole app) and the filters' <style id="fcss"> for the new

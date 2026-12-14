@@ -9,8 +9,8 @@ Lipok is a multi-agent development harness for Claude Code. It takes a task too 
 session — a plan of many items — and runs it as **chunks** on parallel **lanes**. Each lane is a
 worker session in its own git worktree; every item ends as a pull request that a human merged.
 Lipok is two skills and a few scripts: no daemon, no database, and no server but an optional
-read-only dashboard. State is plain files under `~/.lipok`; sessions coordinate through one-line
-messages and background watches.
+dashboard, which reads the state and, while a tab is open, samples the machine. State is plain
+files under `~/.lipok`; sessions coordinate through one-line messages and background watches.
 
 The human keeps three things: approving the cut, answering decisions, and merging. **Nothing
 auto-merges.** No role merges (but the one exception below), enables auto-merge or force-pushes,
@@ -508,24 +508,96 @@ then (`verify-pr --lane` fails while the lane state is still `BLOCKED`).
 
 ## Dashboard
 
-`lipok.py hub dashboard` (`lipok_dashboard.py`) shows the projects, tasks, sessions and machine
-under `~/.lipok` on one page, from the state files alone. "Needs you" comes first: decisions,
-blocks, stalled lanes, lost sessions, finished and idle tasks, each with the answer it waits for.
-Each task has a state (Running, Waiting for CI, Waiting for resources, Waiting for review, Idle,
-Blocked, Stale, Completed, else Unknown) with the rule that gave it, its plan tree, and who is
-working on it (Manager, workers, executors, the watcher); the machine panel shows the hub's jobs,
-the newest sample and the watchers' own memory and CPU. It starts no process, never changes or
-creates a file under `~/.lipok`, and never writes `plan.json`; agents never talk to it.
+`lipok.py hub dashboard` (`lipok_dashboard.py`) shows the projects, tasks, agents, sessions and
+the machine under `~/.lipok` on one page, from the state files. Its contract in full is the
+script's docstring.
+
+**Views.** A sidebar (a bar across the top under 760 px, for a phone) switches between five views,
+one shown at a time; views, filters and the theme (dark, light, or System, which follows the
+system) are radio inputs and CSS, so the static page works with no script.
+
+- **Overview**: the counts (tasks running, waiting review, ready to close, agents working, PRs in
+  progress, ready to merge, need you); "Needs you"; a short machine strip (CPU, memory, disk,
+  Lipok's overhead, the sample's age, "stale" past 10 minutes); a tile per open task.
+- **Projects**: a block per repository, the one with an active session first: its open tasks, each
+  with its state, "Now:" and progress, and its completed ones folded under History.
+- **Agents**: per open task the Manager, a worker per lane and its executors, each with its state
+  (working, waiting, idle, paused, lost, ended, or "no data" when the files cannot tell: silence
+  is never read as finished) and what it waits for (CI, resources, review, the Manager's GO,
+  blocked, a decision, stalled) as pills of their own, its current work, duration and last
+  activity. The Unified Watcher apart, then the sessions (active, paused, lost, ended).
+- **Activity**: the newest 200 events across the tasks, filtered by project, task, agent and type;
+  the type is item, plan, pr, gate, chunk, task, session, lane or watch, else other.
+- **Resources**: the sample's state (live, stale with its age, or "awaiting telemetry"); CPU,
+  memory, disk and Lipok's overhead as large tiles; CPU and memory charts in inline SVG for 1 h,
+  3 h, 24 h and 7 days, each period offered only when the samples cover it, with average, current
+  and peak, a stretch with no sample a shaded band where the line breaks (never interpolated or
+  drawn as 0); the machine against Lipok's overhead and the processes by category from the newest
+  sample (CPU "not measured" where the sample has none); the hub's builds by project; free space
+  per local drive; the build queue and limits; the watchers and the hub's jobs, folded. The
+  series come from the hub's `read_series` ([resource-hub](resource-hub/architecture.md)).
+- **A view per task**, opened from its tile, row or "Needs you" line: its state, lane chips with
+  their PRs, "Now:", the whole plan tree (each item with its sub-items' progress, deps, PR, working
+  time, attempts and events), who is working, its durations, recent events, executor attempts and
+  history.
+
+A share above 0 never reads 0 and one below 100 never 100: a tile shows "<1" and ">99", and its
+bar agrees. A filter choice that leaves a view (Overview, Projects, Activity) with nothing shows one
+"nothing matches this filter" line.
+
+**Task states.** Each task has one, with the rule that gave it: Running, Waiting for CI, Waiting
+for resources, Waiting for review, Blocked, Stalled (a lane that `stall-check`'s rule calls stalled),
+Stale (from a session file), Ready to close (every live plan leaf merged, no lane holding a chunk),
+Idle, Completed, else Unknown when the files cannot tell. They fall in five groups for the
+filters (running, waiting, attention, idle, done), and the seven a reader tells apart (Running,
+Waiting, Blocked, Stalled, Idle, Ready to close, Completed) have their own pill colour.
+
+**Needs you** lists what waits for the user, each entry with the answer it waits for: plan items in
+decision or blocked, chunks and lanes that say `DECISION` or `BLOCKED`, stalled lanes, lost
+sessions, finished tasks (ready to close) and idle ones (items left, no lane holding a chunk, no
+session active). Entries are grouped by project and task. A task quiet for more than 72 hours (no
+event, lane line, chunk turn or session seen) folds into one "abandoned task? close it or resume
+it" line with the count and the quiet time; a task with activity inside that window folds nothing,
+so an unanswered `DECISION` or `BLOCKED` stays visible at any age: the fold is per task, not per
+entry.
+
+**Stable ids.** Every fold (`<details>`) has an id taken from what it shows (a plan item, a
+project's history, a folded text), never from its place, and filter ids come from names (a
+project's folder, a state's name), so a project coming or going moves no other. A link into
+another view is a label for that view's radio, so navigation needs no script.
+
+The dashboard starts no process; under `~/.lipok` it writes only its port file and, while a
+tab is open, the machine samples. It never writes `plan.json` and never shows a report body, a
+brief, a note or a transcript; every value from a file is escaped and secret-looking text redacted.
+Agents never talk to it, and a task runs the same with it running, stopped or killed.
 
 - `--html --out FILE` writes one static page; its last line is `DASHBOARD <FILE> tasks=<n>
   sessions=<m>`.
-- `--serve` serves the page on 127.0.0.1, on a port the system picks, and prints
-  `DASHBOARD SERVE http://127.0.0.1:<port>/?t=<token>`: every request needs the random token,
-  and the page reloads itself when the files it reads change. It stops at the first of: Ctrl-C
-  (`DASHBOARD STOPPED interrupt`); `--idle-min N` minutes (default 30) with no page request — a
-  tab that only holds its event stream is idle (`DASHBOARD STOPPED idle`); `--max-hours N` hours
-  since it started (default 12; `DASHBOARD STOPPED lifetime`); every task it shows closed, once
-  one of them was seen open (`DASHBOARD STOPPED closed`).
+- `--serve` serves the page on 127.0.0.1 only, on a port the system picks, or on `--port N`
+  (a taken port is refused, `REFUSED --port N on 127.0.0.1 ...`, exit 4, never another one),
+  and prints `DASHBOARD SERVE http://127.0.0.1:<port>/?t=<token>`: every request needs the
+  random token, and the Host header must be 127.0.0.1:<port> or localhost:<port>, or a name given with
+  `--allow-host NAME` (repeatable) for a proxy on the same machine, such as `tailscale serve`
+  (README, "Phone through Tailscale"). The page updates in place: its one script holds an event
+  stream, and on a change it fetches the page again and swaps the content, keeping the view, the
+  theme, the filters, the open folds and the scroll (never a reload, which blinks). It writes its URL
+  to a port file (`<LIPOK_HOME>/dashboard/serve[-<owner>+<name>][@t<n>].url`, or
+  `--port-file FILE`); a second `--serve` of the same port file that finds the first answering
+  starts nothing, prints its `DASHBOARD SERVE` line and `DASHBOARD LIVE <port file>`, exit 0 —
+  or, when the first is on another `--port` or does not accept one of the second's
+  `--allow-host` names, `REFUSED ...`, exit 4.
+- **Sampling.** While a tab is open (its event stream, or for 3 periods, 45 s, after a page
+  request or the stream's end), one thread of the server calls the hub's `sample_once` every
+  15 s with a 14 s floor, so the Resources view has a history; with the watcher's 5-minute
+  sample and any other server, the hub's sampler lock and floor keep it to one sample per period
+  ([resource-hub, "Who samples"](resource-hub/architecture.md)). A new sample alone wakes the page
+  at most once a period. `LIPOK_DASHBOARD_SAMPLE=0` turns it off. Closing or killing the server
+  stops only its own sampling.
+- It stops at the first of: Ctrl-C (`DASHBOARD STOPPED interrupt`); `--idle-min N` minutes
+  (default 30) with no request open and none ended in that time — an open tab holds its event
+  stream, so it is never idle (`DASHBOARD STOPPED idle`); `--max-hours N` hours since it started
+  (default 12; `DASHBOARD STOPPED lifetime`); every task it shows closed, once one of them was
+  seen open (`DASHBOARD STOPPED closed`). On stop it removes its port file.
 
 ### What the served page costs
 
