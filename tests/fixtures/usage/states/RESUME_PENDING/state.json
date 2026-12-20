@@ -1,0 +1,78 @@
+{
+  "schema": 1,
+  "provider": "claude",
+  "account": "default",
+  "updated_at": "2026-03-01T11:05:02Z",
+  "state": "NORMAL",
+  "reason": "every limited window is below its limit",
+  "fresh_until": "2026-03-01T11:20:00Z",
+  "suspension": null,
+  "resume": {
+    "suspension": "20260301T100000Z",
+    "by": "reset",
+    "ended_at": "2026-03-01T11:05:00Z",
+    "claim": {
+      "holder": "watcher-a",
+      "expires": "2026-03-01T11:07:02Z"
+    },
+    "sessions": {
+      "session-a": {
+        "project": "owner/repo",
+        "task": "t1",
+        "lane": "1",
+        "outcome": "sent",
+        "at": "2026-03-01T11:05:02Z"
+      },
+      "session-b": {
+        "project": "owner/repo",
+        "task": "t1",
+        "lane": "2",
+        "outcome": null,
+        "at": "2026-03-01T11:05:00Z"
+      }
+    }
+  },
+  "windows": {
+    "five_hour": {
+      "label": "5-hour limit",
+      "resets_at": "2026-03-01T16:00:00Z",
+      "after": "2026-03-01T11:00:00Z",
+      "moved": null,
+      "named": {
+        "usage": {
+          "measured_at": "2026-03-01T11:05:00Z",
+          "resets_at": "2026-03-01T16:00:00Z"
+        }
+      },
+      "readings": {
+        "usage": {
+          "used_percent": 1,
+          "measured_at": "2026-03-01T11:05:00Z",
+          "resets_at": "2026-03-01T16:00:00Z"
+        }
+      }
+    },
+    "seven_day": {
+      "label": "Weekly limit",
+      "resets_at": "2026-03-04T10:00:00Z",
+      "after": null,
+      "moved": null,
+      "named": {
+        "usage": {
+          "measured_at": "2026-03-01T11:05:00Z",
+          "resets_at": "2026-03-04T10:00:00Z"
+        }
+      },
+      "readings": {
+        "usage": {
+          "used_percent": 23,
+          "measured_at": "2026-03-01T11:05:00Z",
+          "resets_at": "2026-03-04T10:00:00Z"
+        }
+      }
+    }
+  },
+  "sessions": {
+    "session-a": "2026-03-01T11:05:00Z"
+  }
+}

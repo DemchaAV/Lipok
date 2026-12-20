@@ -1,0 +1,35 @@
+{
+  "schema": 1,
+  "provider": "claude",
+  "account": "default",
+  "updated_at": "2026-03-01T10:00:00Z",
+  "state": "UNKNOWN",
+  "reason": "Weekly limit: no reading yet",
+  "fresh_until": null,
+  "suspension": null,
+  "resume": null,
+  "windows": {
+    "five_hour": {
+      "label": "5-hour limit",
+      "resets_at": "2026-03-01T11:00:00Z",
+      "after": null,
+      "moved": null,
+      "named": {
+        "usage": {
+          "measured_at": "2026-03-01T10:00:00Z",
+          "resets_at": "2026-03-01T11:00:00Z"
+        }
+      },
+      "readings": {
+        "usage": {
+          "used_percent": 41,
+          "measured_at": "2026-03-01T10:00:00Z",
+          "resets_at": "2026-03-01T11:00:00Z"
+        }
+      }
+    }
+  },
+  "sessions": {
+    "session-a": "2026-03-01T10:00:00Z"
+  }
+}

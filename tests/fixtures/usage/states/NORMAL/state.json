@@ -1,0 +1,91 @@
+{
+  "schema": 1,
+  "provider": "claude",
+  "account": "default",
+  "updated_at": "2026-03-01T10:00:00Z",
+  "state": "NORMAL",
+  "reason": "every limited window is below its limit",
+  "fresh_until": "2026-03-01T10:15:00Z",
+  "suspension": null,
+  "resume": null,
+  "windows": {
+    "five_hour": {
+      "label": "5-hour limit",
+      "resets_at": "2026-03-01T11:00:00Z",
+      "after": null,
+      "moved": null,
+      "named": {
+        "usage": {
+          "measured_at": "2026-03-01T10:00:00Z",
+          "resets_at": "2026-03-01T11:00:00Z"
+        },
+        "get_usage": {
+          "measured_at": "2026-03-01T10:00:00Z",
+          "resets_at": "2026-03-01T11:00:00Z"
+        }
+      },
+      "readings": {
+        "usage": {
+          "used_percent": 41,
+          "measured_at": "2026-03-01T10:00:00Z",
+          "resets_at": "2026-03-01T11:00:00Z"
+        },
+        "get_usage": {
+          "used_percent": 42,
+          "measured_at": "2026-03-01T10:00:00Z",
+          "resets_at": "2026-03-01T11:00:00Z"
+        }
+      }
+    },
+    "seven_day": {
+      "label": "Weekly limit",
+      "resets_at": "2026-03-04T10:00:00Z",
+      "after": null,
+      "moved": null,
+      "named": {
+        "usage": {
+          "measured_at": "2026-03-01T10:00:00Z",
+          "resets_at": "2026-03-04T10:00:00Z"
+        },
+        "get_usage": {
+          "measured_at": "2026-03-01T10:00:00Z",
+          "resets_at": "2026-03-04T10:00:00Z"
+        }
+      },
+      "readings": {
+        "usage": {
+          "used_percent": 23,
+          "measured_at": "2026-03-01T10:00:00Z",
+          "resets_at": "2026-03-04T10:00:00Z"
+        },
+        "get_usage": {
+          "used_percent": 24,
+          "measured_at": "2026-03-01T10:00:00Z",
+          "resets_at": "2026-03-04T10:00:00Z"
+        }
+      }
+    },
+    "label:Weekly · Model X": {
+      "label": "Weekly · Model X",
+      "resets_at": "2026-03-04T10:00:00Z",
+      "after": null,
+      "moved": null,
+      "named": {
+        "get_usage": {
+          "measured_at": "2026-03-01T10:00:00Z",
+          "resets_at": "2026-03-04T10:00:00Z"
+        }
+      },
+      "readings": {
+        "get_usage": {
+          "used_percent": 7,
+          "measured_at": "2026-03-01T10:00:00Z",
+          "resets_at": "2026-03-04T10:00:00Z"
+        }
+      }
+    }
+  },
+  "sessions": {
+    "session-a": "2026-03-01T10:00:00Z"
+  }
+}

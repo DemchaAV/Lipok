@@ -1,0 +1,16 @@
+{
+  "provider": "claude",
+  "source": "usage",
+  "measured_at": "2026-03-01T10:00:00Z",
+  "raw": {
+    "rateLimits": [
+      {
+        "kind": "five_hour",
+        "percentUsed": 12.5,
+        "resetsAt": "2026-03-01T11:00:00Z"
+      }
+    ]
+  },
+  "account": "example-account",
+  "session": "session-c"
+}

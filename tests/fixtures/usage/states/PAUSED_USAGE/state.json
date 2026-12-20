@@ -1,0 +1,83 @@
+{
+  "schema": 1,
+  "provider": "claude",
+  "account": "default",
+  "updated_at": "2026-03-01T10:00:10Z",
+  "state": "PAUSED_USAGE",
+  "reason": "5-hour limit: 91% used, limit 90%, resets 2026-03-01T11:00:00Z",
+  "fresh_until": null,
+  "suspension": {
+    "id": "20260301T100000Z",
+    "since": "2026-03-01T10:00:00Z",
+    "ready": null,
+    "windows": {
+      "five_hour": {
+        "label": "5-hour limit",
+        "used_percent": 91,
+        "limit": 90,
+        "resets_at": "2026-03-01T11:00:00Z",
+        "confirmed": null
+      }
+    },
+    "sessions": {
+      "session-a": {
+        "project": "owner/repo",
+        "task": "t1",
+        "lane": "1",
+        "status": "stopped",
+        "at": "2026-03-01T10:00:10Z"
+      },
+      "session-b": {
+        "project": "owner/repo",
+        "task": "t1",
+        "lane": "2",
+        "status": "stopping",
+        "at": "2026-03-01T10:00:00Z"
+      }
+    }
+  },
+  "resume": null,
+  "windows": {
+    "five_hour": {
+      "label": "5-hour limit",
+      "resets_at": "2026-03-01T11:00:00Z",
+      "after": null,
+      "moved": null,
+      "named": {
+        "usage": {
+          "measured_at": "2026-03-01T10:00:00Z",
+          "resets_at": "2026-03-01T11:00:00Z"
+        }
+      },
+      "readings": {
+        "usage": {
+          "used_percent": 91,
+          "measured_at": "2026-03-01T10:00:00Z",
+          "resets_at": "2026-03-01T11:00:00Z"
+        }
+      }
+    },
+    "seven_day": {
+      "label": "Weekly limit",
+      "resets_at": "2026-03-04T10:00:00Z",
+      "after": null,
+      "moved": null,
+      "named": {
+        "usage": {
+          "measured_at": "2026-03-01T10:00:00Z",
+          "resets_at": "2026-03-04T10:00:00Z"
+        }
+      },
+      "readings": {
+        "usage": {
+          "used_percent": 23,
+          "measured_at": "2026-03-01T10:00:00Z",
+          "resets_at": "2026-03-04T10:00:00Z"
+        }
+      }
+    }
+  },
+  "sessions": {
+    "session-a": "2026-03-01T10:00:00Z"
+  }
+}

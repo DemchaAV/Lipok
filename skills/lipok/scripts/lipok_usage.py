@@ -3,7 +3,8 @@
 
 Under <LIPOK_HOME> (~/.lipok):
   config.json                                the user's settings: its "usage_guard" object
-  usage/<provider>/<account>/state.json      the readings kept for one account (schema 1)
+  usage/<provider>/<account>/state.json      all that is kept for one account (schema 1)
+  usage/<provider>/<account>/gate.json       what a caller may do now, derived from state.json
   usage/<provider>/<account>/history.jsonl   what changed, the newest HISTORY_LINES lines
 Every write here is under lipok_state.py's file_lock and replaces the file whole (write_atomic);
 a reader takes no lock.
@@ -14,12 +15,17 @@ this file; any other provider is a file lipok_usage_<name>.py beside it whose PR
 make_provider's arguments. A name with neither is "not supported": never a number.
 
 A reading is what one source said about the windows at `measured_at`. For each window the newest
-reading of each source is kept, whatever order they arrive in, and the value is the highest of
-the fresh ones (window_view), never a sum.
+reading of each source is kept, whatever order they arrive in (_merge names the one exception, a
+reset time that was moved), and the value is the highest of the fresh ones (window_view), never a
+sum.
 
 An account is known by a short hash; the raw value is never written or printed. No settings file
 means the guard is disabled; a settings file that cannot be used is an error (ConfigError), never
 "disabled", and a file that is not JSON is never rewritten.
+
+The policy turns the readings and the settings into one of STATES for each account. Reaching a limit
+starts a suspension, a record that ends only as _evaluate says; what it stopped is then resumed once,
+through resume_claim and resume_take. docs/usage-guard/core.md is the contract for callers.
 
 The clock is the caller's: every function that needs the time takes `now`, seconds since the
 epoch. Standard library only; needs lipok_state.py beside it and imports nothing from lipok.py.
@@ -34,10 +40,12 @@ Usage (for tests and for a look):
                                                      and optionally account, session
   python -I lipok_usage.py simulate FILE             publish FILE's readings that are due
   python -I lipok_usage.py show PROVIDER [ACCOUNT]   the account's windows, as JSON
+  python -I lipok_usage.py gate PROVIDER [ACCOUNT]   the gate as a caller sees it, as JSON
   each takes --now <ISO time> in place of the real clock
 Exit codes: 0 done, 1 a file cannot be read or used, 2 usage, 4 refused
 (REFUSED <reason>: <detail>).
 """
+import contextlib
 import datetime
 import hashlib
 import importlib.util
@@ -77,6 +85,11 @@ RESET_TOLERANCE = 60    # seconds two reset times may differ and still name one 
 HISTORY_LINES = 1000    # lines history.jsonl keeps
 SESSION_DAYS = 30       # days after its last reading that a session's account is remembered
 DEFAULT_ACCOUNT = "default"
+DEFAULT_PROVIDER = "claude"   # the provider of a session record that names none
+CLAIM_SECONDS = 120     # a resume claim with no sign of its holder for this long can be taken over
+
+STATES = ("NORMAL", "WARNING", "DRAINING", "PAUSED_USAGE", "WAITING_RESET", "UNKNOWN", "DISABLED")
+_RANK = ("NORMAL", "UNKNOWN", "WARNING", "DRAINING", "PAUSED_USAGE")   # the strongest is last
 
 MEASURE = ("push", "pull", "none")
 BLOCK = ("hard", "launch-only", "none")
@@ -119,6 +132,16 @@ def iso(t):
     """YYYY-MM-DDTHH:MM:SSZ of `t` seconds since the epoch."""
     when = datetime.datetime(1970, 1, 1) + datetime.timedelta(seconds=int(t))
     return when.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _compact(t):
+    """iso(t) for a name: YYYYMMDDTHHMMSSZ."""
+    return iso(t).replace("-", "").replace(":", "")
+
+
+def _line(e):
+    """An exception's text as one line that can be written: a setting's name may be no text."""
+    return " ".join(str(e).split()).encode("utf-8", "backslashreplace").decode("utf-8")
 
 
 def is_number(v):
@@ -423,12 +446,13 @@ def _setting(path, value):
 def set_config(changes, now, home=None):
     """Change settings: {"usage_guard.enabled": True, ...}; None removes a limit. One write under
     the lock, so writers at once lose no field; unknown fields stay, and the order of all of them.
-    When something changed, the history of each account gets a line, after the settings' lock is
-    released: no function here holds two locks.
+    Every account is then judged again under them, and its history gets a line when something
+    changed. That is after the settings' lock is released: no function here holds two locks.
 
     (before, after, missed): the settings as load_config gives them, `before` None when the file
     held a bad value (which a change may mend); `missed` is [(provider, account, why)] for the
-    histories that could not be written, the settings being changed all the same.
+    accounts where that failed, the settings being changed all the same. Such an account is judged
+    under the new settings by its next publish, or by calling this again, also with no change.
 
     Refused for an unknown setting or a bad value, ConfigError for a file that cannot be read:
     nothing is written."""
@@ -464,11 +488,12 @@ def set_config(changes, now, home=None):
             raise Refused("bad-value", str(e))
         if changed:
             lipok_state.write_atomic(target, text)
-    for name, account in all_accounts(home) if changed else ():
-        folder = account_dir(name, account, home)
+    for name, account in all_accounts(home):
         try:
-            with lipok_state.file_lock(folder / "state.json"):
-                _history(folder, now, "config.changed", changed=changed)
+            with _changing(name, account, now, home) as (record, state, events):
+                if changed:
+                    events.append(("config.changed", {"changed": changed}))
+                _evaluate(record, state, _settings(home), now, home, events)
         except (OSError, Refused) as e:
             missed.append((name, account, str(e)))
     return before, after, missed
@@ -527,13 +552,17 @@ def only_account(provider, home=None):
 
 def session_account(provider, session, home=None):
     """The account a session last published for; only_account() for one that never did."""
-    seen = []
+    known = {}
     for account in accounts(provider, home):
         state, _ = read_state(provider, account, home)
-        at = state["sessions"].get(session) if state else None
-        if at is not None:
-            seen.append((at, account))
-    return max(seen)[1] if seen else only_account(provider, home)
+        known[account] = state["sessions"] if state else {}
+    return _account_of(session, known)
+
+
+def _account_of(session, known):
+    """The session's account from {account: its state's sessions}; None when it cannot be told."""
+    seen = [(sessions[session], account) for account, sessions in known.items() if session in sessions]
+    return max(seen)[1] if seen else next(iter(known)) if len(known) == 1 else None
 
 
 # ---------------------------------------------------------------- state and history
@@ -541,24 +570,60 @@ def session_account(provider, session, home=None):
 def new_state(provider, account):
     """state.json before any reading:
     updated_at  when it was last written
-    windows     {id: {label, resets_at, after, readings: {source: {used_percent, measured_at,
-                resets_at}}}}: `resets_at` the window's reset time or null, `after` the reset time
-                of the window before it, or null
+    state       one of STATES, and `reason`, one line that says why
+    fresh_until the last second the state holds with no newer reading; null: it does not age
+    suspension  null, or {id, since, ready, windows, sessions}:
+                windows {id: {label, used_percent, limit, resets_at, confirmed}}, each exhausted
+                window as it was last seen at its limit; `confirmed` is the measured_at of the
+                reading that showed its reset, or null
+                sessions {id: {project, task, lane, status: stopping|stopped, at}}
+                `ready`: since when only resume() is missing, or null
+    resume      null, or what the last suspension that ended left to resume: {suspension, by:
+                reset|limits|disable|manual, ended_at, claim: null | {holder, expires}, sessions
+                {id: {project, task, lane, outcome: null|sent|paused|ended, at}}}
+    windows     {id: {label, resets_at, after, moved, named, readings: {source: {used_percent,
+                measured_at, resets_at}}}}: `resets_at` the window's reset time or null, `after` the
+                reset time of the window before it, or null, `moved` the measured_at of the reading
+                that started it by naming an earlier reset time than the window it replaced, or
+                null, `named` {source: {measured_at, resets_at}}, the last reading kept of each
+                source that gave a reset time, also from before this window
     sessions    {session id: the measured_at of the newest reading it published}"""
     return {"schema": SCHEMA, "provider": provider, "account": account, "updated_at": None,
-            "windows": {}, "sessions": {}}
+            "state": "UNKNOWN", "reason": "no reading yet", "fresh_until": None, "suspension": None,
+            "resume": None, "windows": {}, "sessions": {}}
+
+
+def _need(ok, what):
+    if not ok:
+        raise ValueError(what)
+
+
+def _stamp(v, null=False):
+    return (null and v is None) or parse_time(v) is not None
+
+
+def _text(v, null=False):
+    return (null and v is None) or (isinstance(v, str) and v != "")
+
+
+def _check_exhausted(wid, w):
+    _need(isinstance(w, dict) and _text(wid) and _text(w.get("label")) and is_number(w.get("used_percent"))
+          and is_number(w.get("limit")) and _stamp(w.get("resets_at", 0), null=True),
+          f"bad exhausted window {wid}")
+
+
+def _check_entries(sessions, key, values):
+    _need(isinstance(sessions, dict), "bad suspended sessions")
+    for sid, e in sessions.items():
+        _need(isinstance(e, dict) and e.get(key, 0) in values and _stamp(e.get("at"))
+              and all(_text(e.get(k, 0), null=True) for k in ("project", "task", "lane")),
+              f"bad suspended session {sid}")
 
 
 def _parse_state(text, provider, account):
     """The state in `text`. ValueError when it is not one; Refused for a newer schema."""
     state = lipok_state.parse_json(text)
-
-    def need(ok, what):
-        if not ok:
-            raise ValueError(what)
-
-    def stamp(v, null=False):
-        return (null and v is None) or parse_time(v) is not None
+    need, stamp = _need, _stamp
     need(isinstance(state, dict), "not an object")
     schema = state.get("schema")
     if type(schema) is int and schema > SCHEMA:
@@ -569,11 +634,32 @@ def _parse_state(text, provider, account):
     need(stamp(state.get("updated_at"), null=True), "bad updated_at")
     need(isinstance(state.get("sessions"), dict) and all(map(stamp, state["sessions"].values())),
          "bad sessions")
+    need(state.get("state") in STATES and _text(state.get("reason"))
+         and stamp(state.get("fresh_until", 0), null=True), "bad state")
+    s, r = state.get("suspension", 0), state.get("resume", 0)
+    if s is not None:
+        need(isinstance(s, dict) and _text(s.get("id")) and stamp(s.get("since"))
+             and stamp(s.get("ready", 0), null=True) and isinstance(s.get("windows"), dict)
+             and s["windows"], "bad suspension")
+        for wid, w in s["windows"].items():
+            _check_exhausted(wid, w)
+            need(stamp(w.get("confirmed", 0), null=True), f"bad exhausted window {wid}")
+        _check_entries(s.get("sessions"), "status", ("stopping", "stopped"))
+    if r is not None:
+        need(isinstance(r, dict) and _text(r.get("suspension")) and _text(r.get("by"))
+             and stamp(r.get("ended_at")), "bad resume")
+        c = r.get("claim", 0)
+        need(c is None or (isinstance(c, dict) and _text(c.get("holder")) and stamp(c.get("expires"))),
+             "bad claim")
+        _check_entries(r.get("sessions"), "outcome", (None, "sent", "paused", "ended"))
     need(isinstance(state.get("windows"), dict), "no windows")
     for wid, w in state["windows"].items():
         need(isinstance(w, dict) and isinstance(w.get("label"), str)
-             and stamp(w.get("resets_at", 0), null=True) and stamp(w.get("after", 0), null=True)
-             and isinstance(w.get("readings"), dict) and w["readings"], f"bad window {wid}")
+             and all(stamp(w.get(k, 0), null=True) for k in ("resets_at", "after", "moved"))
+             and isinstance(w.get("readings"), dict) and w["readings"]
+             and isinstance(w.get("named"), dict)
+             and all(isinstance(r, dict) and stamp(r.get("measured_at")) and stamp(r.get("resets_at"))
+                     for r in w["named"].values()), f"bad window {wid}")
         for r in w["readings"].values():
             need(isinstance(r, dict) and is_number(r.get("used_percent")) and r["used_percent"] >= 0
                  and stamp(r.get("measured_at")) and stamp(r.get("resets_at", 0), null=True),
@@ -593,21 +679,77 @@ def read_state(provider, account, home=None):
 
 
 def _open_state(provider, account, now, home):
-    """The state to change, under its lock: a new one when there is none. A broken file is first
-    copied to state.json.broken-<time>, never lost, and the history says so."""
+    """(state, broken): the state to change, a new one when there is none, and why the file cannot
+    be used when it is broken, else None. A new one takes over the suspension that gate.json still
+    shows, and the sessions left to resume."""
     state, why = read_state(provider, account, home)
     if state is not None:
-        return state
-    if why != "missing":
-        folder = account_dir(provider, account, home)
-        name = "state.json.broken-" + iso(now).replace("-", "").replace(":", "")
-        aside, n = folder / name, 1
-        while aside.exists():
-            n += 1
-            aside = folder / f"{name}-{n}"
-        aside.write_bytes((folder / "state.json").read_bytes())
-        _history(folder, now, "state.set-aside", file=aside.name, why=why)
-    return new_state(provider, account)
+        return state, None
+    broken = None if why == "missing" else why
+    state = new_state(provider, account)
+    gate = _read_gate(provider, account, home)
+    if gate is None:
+        return state, broken
+    nobody = {"project": None, "task": None, "lane": None}   # _sync fills them in
+    if gate["suspension"]:
+        s = gate["suspension"]
+        state.update(state=gate["state"], reason=gate["reason"])
+        state["suspension"] = {
+            "id": s["id"], "since": s["since"], "ready": None,
+            "windows": {w["id"]: {k: w[k] for k in ("label", "used_percent", "limit", "resets_at")}
+                        | {"confirmed": None} for w in gate["windows"]},
+            "sessions": {i: {**nobody, "status": v, "at": iso(now)} for i, v in s["sessions"].items()}}
+    elif gate["resume"]:
+        r = gate["resume"]
+        state["resume"] = {"suspension": r["suspension"], "by": r["by"], "ended_at": gate["updated_at"],
+                           "claim": None, "sessions": {i: {**nobody, "outcome": None, "at": iso(now)}
+                                                       for i in r["pending"]}}
+    return state, broken
+
+
+def _set_aside(folder, now):
+    """Copy the broken state.json to state.json.broken-<time>, so it is never lost; its name."""
+    name = "state.json.broken-" + _compact(now)
+    aside, n = folder / name, 1
+    while aside.exists():
+        n += 1
+        aside = folder / f"{name}-{n}"
+    aside.write_bytes((folder / "state.json").read_bytes())
+    return aside.name
+
+
+@contextlib.contextmanager
+def _changing(provider, account, now, home):
+    """Change an account's state under its lock: yields (record, state, events), then writes
+    state.json, gate.json and the history lines `events` [(event, fields)], in this order; a broken
+    state.json is set aside first. Nothing is written when the body raises. A history that cannot be
+    written raises nothing: the change is made by then, and a caller told otherwise would repeat
+    it or, after resume_take, not send the message."""
+    record = get_provider(provider)
+    folder = account_dir(provider, account, home)
+    with lipok_state.file_lock(folder / "state.json"):
+        (state, broken), events = _open_state(provider, account, now, home), []
+        before = state["state"]
+        if state["updated_at"] is None and state["suspension"]:
+            events.append(("suspension.restored", {"suspension": state["suspension"]["id"]}))
+        yield record, state, events
+        if state["state"] != before:
+            events.append(("state.changed", {"from": before, "to": state["state"],
+                                             "reason": state["reason"]}))
+        if broken:
+            events.insert(0, ("state.set-aside", {"file": _set_aside(folder, now), "why": broken}))
+        state["updated_at"] = iso(now)
+        lipok_state.write_atomic(folder / "state.json", _dump(state))
+        lipok_state.write_atomic(folder / "gate.json", _dump(_gate(record, state)))
+        with contextlib.suppress(OSError):
+            for event, fields in events:
+                _history(folder, now, event, **fields)
+
+
+def _known_account(provider, account, home):
+    """Refused unless the account has a folder: taking the lock would make one."""
+    if not account_dir(provider, account, home).is_dir():
+        raise Refused("no-account", f"{provider} has no account {account}")
 
 
 def _history(folder, now, event, **fields):
@@ -648,10 +790,16 @@ def _merge(windows, w, source, measured, now):
 
     The current window is the one with the latest reset time. A later reset time (beyond
     RESET_TOLERANCE) starts a new window and drops the old one's readings; an earlier one is an
-    old reading. A reading without a reset time belongs to the current window if it was measured
-    before that window's reset, else to a new one. Such a reading of an old window can pass for one
-    of the current window when no reading of the old one ever gave its reset time: it counts until
-    it is stale."""
+    old reading, unless the same source measured it later than the last one kept of its own, and
+    later than the readings of the current window, and that reset time was still ahead then: the
+    provider moved the reset, and this is a new window too. What was measured before such a move
+    does not bring the replaced window back; which of several sources' readings around a move are
+    kept can depend on the order they arrive in, until each source reads again.
+
+    A reading without a reset time belongs to the current window if it was measured before that
+    window's reset, else to a new one. Such a reading of an old window can pass for one of the
+    current window when no reading of the old one ever gave its reset time: it counts until it is
+    stale."""
     def older():
         # The old window's end is known now: readings without a reset time from before it go.
         if resets is not None and resets <= now and (after is None or resets > after):
@@ -662,6 +810,11 @@ def _merge(windows, w, source, measured, now):
             if not cur["readings"]:
                 del windows[w["id"]]
         return "older window"
+
+    def moved():
+        # The source's own newer reading names the earlier reset time, still ahead when measured.
+        return (own is not None and measured < parse_time(own["measured_at"]) < parse_time(own["resets_at"])
+                or cur["moved"] is not None and measured < parse_time(cur["moved"]))
     resets = None if w["resets_at"] is None else parse_time(w["resets_at"])
     cur = windows.get(w["id"])
     if cur is not None:
@@ -669,11 +822,17 @@ def _merge(windows, w, source, measured, now):
         for s, r in list(cur["readings"].items()):
             if parse_time(r["measured_at"]) > now + CLOCK_SKEW:
                 del cur["readings"][s]
+        for s, r in list(cur["named"].items()):
+            if parse_time(r["measured_at"]) > now + CLOCK_SKEW:
+                del cur["named"][s]
         if not cur["readings"]:
             cur = None
     if cur is None:
-        cur = {"label": w["label"], "resets_at": w["resets_at"], "after": None, "readings": {}}
+        cur = {"label": w["label"], "resets_at": w["resets_at"], "after": None, "moved": None,
+               "named": {}, "readings": {}}
     else:
+        own = cur["named"].get(source)
+        newest = max(parse_time(r["measured_at"]) for r in cur["readings"].values())
         old = None if cur["resets_at"] is None else parse_time(cur["resets_at"])
         after = None if cur["after"] is None else parse_time(cur["after"])
         if resets is None:
@@ -682,17 +841,24 @@ def _merge(windows, w, source, measured, now):
             starts = old is not None and measured >= old
         elif old is None:
             # No reading kept here has a reset time: this one is old if it ended before the newest.
-            newest = max(parse_time(r["measured_at"]) for r in cur["readings"].values())
             if resets <= newest or (after is not None and resets <= after + RESET_TOLERANCE):
                 return older()
             starts = False
         elif resets < old - RESET_TOLERANCE:
-            return older()
+            if own is None or not max(newest, parse_time(own["measured_at"])) < measured < resets:
+                return older()
+            # `after` goes when it has not come yet: it is no end of a window before this one.
+            cur = {"label": w["label"], "resets_at": w["resets_at"], "moved": iso(measured),
+                   "after": cur["after"] if after is not None and after <= measured else None,
+                   "named": cur["named"], "readings": {}}
+            starts = False
         else:
             starts = resets > old + RESET_TOLERANCE
+            if starts and moved():
+                return older()
         if starts:
             cur = {"label": w["label"], "resets_at": w["resets_at"], "after": cur["resets_at"],
-                   "readings": {}}
+                   "moved": None, "named": cur["named"], "readings": {}}
         elif resets is not None and (old is None or resets > old):
             cur["resets_at"] = w["resets_at"]
     windows[w["id"]] = cur
@@ -703,6 +869,8 @@ def _merge(windows, w, source, measured, now):
             return "not newer"
     cur["readings"][source] = {"used_percent": w["used_percent"], "measured_at": iso(measured),
                                "resets_at": w["resets_at"]}
+    if resets is not None:
+        cur["named"][source] = {"measured_at": iso(measured), "resets_at": w["resets_at"]}
     return None
 
 
@@ -740,8 +908,9 @@ def publish(provider, source, measured_at, raw, now, account=None, session=None,
     """Take one reading: what `source` said (`raw`, in the provider's own form) at `measured_at`.
     `account` is the raw account or None. `session`, when given, is remembered as running on that
     account. Returns {"account": id, "kept": [window ids], "ignored": [[id, why]],
-    "refused": [[id, why]]}: a window is ignored when the state knows better, refused when its
-    value cannot be used, and the others are kept all the same.
+    "refused": [[id, why]], "gate": gate.json's object}: a window is ignored when the state knows
+    better, refused when its value cannot be used, and the others are kept all the same. The account
+    is judged again under the settings of this moment, whatever was kept.
 
     Refused, with nothing written: an unknown provider, a bad source, account or session, a
     measured_at that is no time or is more than CLOCK_SKEW ahead of `now`, an answer without one
@@ -762,10 +931,8 @@ def publish(provider, source, measured_at, raw, now, account=None, session=None,
             raise Refused("bad-session", "not a session id")
     account = account_id(account)
     windows, refused = _checked_windows(record, raw)
-    path = account_dir(provider, account, home) / "state.json"
     kept, ignored = [], []
-    with lipok_state.file_lock(path):
-        state = _open_state(provider, account, now, home)
+    with _changing(provider, account, now, home) as (record, state, events):
         for w in windows:
             why = _merge(state["windows"], w, source, measured, now)
             if why:
@@ -778,9 +945,9 @@ def publish(provider, source, measured_at, raw, now, account=None, session=None,
                 if not now - SESSION_DAYS * 86400 <= parse_time(at) <= now + CLOCK_SKEW:
                     del sessions[sid]
             sessions[session] = max(sessions.get(session, ""), iso(measured))
-        state["updated_at"] = iso(now)
-        lipok_state.write_atomic(path, _dump(state))
-    return {"account": account, "kept": kept, "ignored": ignored, "refused": refused}
+        _evaluate(record, state, _settings(home), now, home, events)
+    return {"account": account, "kept": kept, "ignored": ignored, "refused": refused,
+            "gate": _gate(record, state)}
 
 
 MESSAGE_KEYS = ("provider", "source", "measured_at", "raw", "account", "session")
@@ -802,6 +969,21 @@ def publish_message(text, now, home=None):
     return publish(now=now, home=home, **msg)
 
 
+def _aged(provider, w, now):
+    """[(reading with its source, whether its window still runs, the last second it counts)]"""
+    out = []
+    for source, r in sorted(w["readings"].items()):
+        end = parse_time(r["resets_at"] or w["resets_at"])
+        until = parse_time(r["measured_at"]) + int(provider["stale_seconds"])
+        out.append(({"source": source, **r}, end is None or end > now,
+                    until if end is None else min(until, end - 1)))
+    return out
+
+
+def _is_fresh(r, until, now):
+    return parse_time(r["measured_at"]) - CLOCK_SKEW <= now <= until
+
+
 def window_view(provider, state, now):
     """What is known at `now`, a list of {id, label, status, used_percent, source, measured_at,
     resets_at, last}: the provider's declared windows in their order, then the others by id.
@@ -813,6 +995,7 @@ def window_view(provider, state, now):
             none: never read
     Only a fresh window has a used_percent; `last` is the newest reading whatever its age, with
     its source, or null."""
+    now = int(now)
     windows = state["windows"] if state else {}
     out = []
     for wid in list(provider["windows"]) + sorted(set(windows) - set(provider["windows"])):
@@ -823,30 +1006,491 @@ def window_view(provider, state, now):
         out.append(row)
         if w is None:
             continue
-        rows = [{"source": s, **r} for s, r in sorted(w["readings"].items())]
-        row["last"] = max(rows, key=lambda r: (r["measured_at"], r["used_percent"]))
-        ends = [(r, r["resets_at"] or w["resets_at"]) for r in rows]
-        running = [r for r, end in ends if end is None or parse_time(end) > now]
-        fresh = [r for r in running
-                 if -CLOCK_SKEW <= now - parse_time(r["measured_at"]) <= provider["stale_seconds"]]
-        row["status"] = "fresh" if fresh else "stale" if running else "expired"
+        rows = _aged(provider, w, now)
+        row["last"] = max((r for r, _, _ in rows), key=lambda r: (r["measured_at"], r["used_percent"]))
+        fresh = [r for r, _, until in rows if _is_fresh(r, until, now)]
+        row["status"] = "fresh" if fresh else "stale" if any(x[1] for x in rows) else "expired"
         if fresh:
             best = max(fresh, key=lambda r: (r["used_percent"], r["measured_at"]))
             row.update({k: best[k] for k in ("used_percent", "source", "measured_at")})
     return out
 
 
+# ---------------------------------------------------------------- policy
+
+def _settings(home):
+    """load_config's result, or the ConfigError it raised."""
+    try:
+        return load_config(home)
+    except ConfigError as e:
+        return e
+
+
+def _level(used, limit, config):
+    """The state `used` percent of a window means under its limit; no threshold is below 1."""
+    for state, margin in (("PAUSED_USAGE", 0), ("DRAINING", config["stop_new_agents_margin"]),
+                          ("WARNING", config["warning_margin"])):
+        if used >= max(1, round(limit - margin, 6)):
+            return state
+    return "NORMAL"
+
+
+def _judge(record, limits, config, rows, state, now):
+    """(state, reason, fresh_until) from the readings alone; `rows` is window_view's. The strongest
+    window decides. fresh_until is the last second this holds with no newer reading: for NORMAL until
+    the first window has no fresh reading left, above it until the last reading that says so ages."""
+    if not limits:
+        return "NORMAL", "no limits are set", None
+    judged = []
+    for wid, limit in limits.items():
+        row = rows[wid]
+        if row["status"] != "fresh":
+            why = {"none": "no reading yet", "stale": "the last reading is too old",
+                   "expired": "its reset time has passed and no newer reading has come"}[row["status"]]
+            judged.append(("UNKNOWN", f"{row['label']}: {why}", None))
+            continue
+        level = _level(row["used_percent"], limit, config)
+        until = max(u for r, _, u in _aged(record, state["windows"][wid], now) if _is_fresh(r, u, now)
+                    and _RANK.index(_level(r["used_percent"], limit, config)) >= _RANK.index(level))
+        judged.append((level, f"{row['label']}: {row['used_percent']:g}% used, limit {limit:g}%", until))
+    top = max((j[0] for j in judged), key=_RANK.index)
+    if top == "NORMAL":
+        return top, "every limited window is below its limit", iso(min(j[2] for j in judged))
+    mine = [j for j in judged if j[0] == top]
+    return top, "; ".join(j[1] for j in mine), None if top == "UNKNOWN" else iso(max(j[2] for j in mine))
+
+
+def _registered(session, home):
+    """(record, why) of a session in the registry, as lipok_state.read_session, but a file that
+    Windows refuses for an instant while it is being replaced is read again. (None, "missing") for
+    what is not a session id."""
+    try:
+        path = lipok_state.session_path(session, home)
+    except ValueError:
+        return None, "missing"
+    for _ in range(20):
+        rec, why = lipok_state.read_session(path)
+        if why != "unreadable: PermissionError":
+            break
+        time.sleep(0.05)
+    return rec, why
+
+
+def _details(rec):
+    return {k: rec[k] for k in ("project", "task", "lane")}
+
+
+def _sync(state, now, home):
+    """Bring the suspension's sessions up to date with the registry (lipok_state.list_sessions):
+    every running session of this provider and account is in, one still "stopping" that is no
+    longer such a session is out, and so is a stopped one that has ended."""
+    provider, account, sessions = state["provider"], state["account"], state["suspension"]["sessions"]
+    known = {}
+    for other in accounts(provider, home):
+        try:
+            found = state if other == account else read_state(provider, other, home)[0]
+        except (OSError, Refused):
+            found = None
+        known[other] = found["sessions"] if found else {}
+    records, skipped = lipok_state.list_sessions(home)
+    registry = {r["id"]: r for r in records}
+    unread = set()   # what cannot be read now stays as it is
+    for name, _ in skipped:
+        rec, _ = _registered(name[:-5], home)
+        if rec:
+            registry[rec["id"]] = rec
+        else:
+            unread.add(name[:-5])
+    mine = {i for i, r in registry.items() if r["ended"] is None and session_provider(r) == provider
+            and _account_of(i, known) == account}
+    for sid, e in list(sessions.items()):
+        if sid in unread:
+            continue
+        if (sid not in mine if e["status"] == "stopping" else
+                sid in registry and registry[sid]["ended"] is not None):
+            del sessions[sid]
+        elif sid in registry:
+            e.update(_details(registry[sid]))
+    for sid in sorted(mine - set(sessions)):
+        sessions[sid] = {**_details(registry[sid]), "status": "stopping", "at": iso(now)}
+
+
+def _start(state, now, events):
+    """A new suspension. The sessions the one before it left to resume are still stopped."""
+    last = state["resume"] or {"suspension": "", "sessions": {}}
+    sid = _compact(now)
+    before, _, n = last["suspension"].partition("-")
+    if before == sid:   # the second in one second is -2
+        sid += f"-{int(n or 1) + 1}"
+    state["suspension"] = {
+        "id": sid, "since": iso(now), "ready": None, "windows": {},
+        "sessions": {i: {**{k: e[k] for k in ("project", "task", "lane")}, "status": "stopped", "at": e["at"]}
+                     for i, e in last["sessions"].items() if e["outcome"] is None}}
+    state["resume"] = None
+    events.append(("suspension.started", {"suspension": state["suspension"]["id"]}))
+
+
+def _end(state, by, now, events):
+    """End the suspension; the sessions it stopped are left to resume_claim."""
+    s = state["suspension"]
+    state["suspension"] = None
+    state["resume"] = {
+        "suspension": s["id"], "by": by, "ended_at": iso(now), "claim": None,
+        "sessions": {i: {**{k: e[k] for k in ("project", "task", "lane")}, "outcome": None, "at": iso(now)}
+                     for i, e in s["sessions"].items() if e["status"] == "stopped"}}
+    events.append(("suspension.ended", {"suspension": s["id"], "by": by,
+                                        "to_resume": len(state["resume"]["sessions"])}))
+
+
+def _exhausted(state, limits, config, rows, now, events):
+    """Note in the suspension each limited window whose fresh reading is at or over its limit
+    (starting a suspension when there is none), and each reset that a reading confirms."""
+    for wid, limit in limits.items():
+        row = rows[wid]
+        noted = state["suspension"]["windows"].get(wid) if state["suspension"] else None
+        if row["status"] != "fresh":
+            continue
+        if _level(row["used_percent"], limit, config) == "PAUSED_USAGE":
+            if not state["suspension"]:
+                _start(state, now, events)
+            s = state["suspension"]
+            if noted is None or noted["confirmed"]:
+                events.append(("window.exhausted", {"suspension": s["id"], "window": wid, "limit": limit,
+                                                    "used_percent": row["used_percent"],
+                                                    "resets_at": row["resets_at"]}))
+            s["windows"][wid] = {"label": row["label"], "used_percent": row["used_percent"], "limit": limit,
+                                 "resets_at": row["resets_at"], "confirmed": None}
+        elif noted and not noted["confirmed"]:
+            # Under the limit, which by itself says nothing: it must be a later window, read after
+            # the reset time and the delay. A reset time not known till now is learned first.
+            if noted["resets_at"] is None:
+                noted["resets_at"] = row["resets_at"]
+            old, new = parse_time(noted["resets_at"]), parse_time(row["resets_at"])
+            read = parse_time(row["last"]["measured_at"])
+            if (old is not None and read >= old + config["resume_delay_minutes"] * 60
+                    and (new is None or new > old + RESET_TOLERANCE)):
+                noted["confirmed"] = iso(read)
+                events.append(("reset.confirmed", {"suspension": state["suspension"]["id"], "window": wid}))
+
+
+def _try_end(record, state, limits, config, rows, now, events):
+    """End the suspension if every exhausted window is let go, by a confirmed reset or by a limit
+    raised or removed since, and every limited window has a fresh reading under its limit. After a
+    reset it ends by itself only where the settings and the provider allow that; else it is ready."""
+    s = state["suspension"]
+    by_limit = [w not in limits or limits[w] > x["limit"] for w, x in s["windows"].items()]
+    if not all(raised or x["confirmed"] for raised, x in zip(by_limit, s["windows"].values())):
+        s["ready"] = None
+        return
+    if not all(rows[w]["status"] == "fresh" for w in limits):   # none is at its limit: _exhausted
+        return
+    by = "limits" if all(by_limit) else "reset"
+    if by == "reset" and not (config["auto_resume"] and record["confirm_reset"] == "yes"
+                              and record["resume"] == "auto"):
+        if not s["ready"]:
+            s["ready"] = iso(now)
+            events.append(("suspension.ready", {"suspension": s["id"]}))
+        return
+    _end(state, by, now, events)
+
+
+def _evaluate(record, state, config, now, home, events):
+    """Set the account's state, reason and fresh_until from its readings and the settings (`config`,
+    load_config's result or the ConfigError), and start or end its suspension.
+
+    A suspension ends only here, in _try_end or because the guard is off, and in resume(). Time
+    alone does not end it, nor do readings that grow old, a lower reading of the same window, or
+    settings that cannot be used: those leave it as it is, and make any other state UNKNOWN."""
+    now, problem, limits = int(now), None, {}
+    try:
+        if isinstance(config, ConfigError):
+            raise config
+        limits = limits_for(config, record) if config["enabled"] else {}
+    except ConfigError as e:
+        problem = "the settings cannot be used: " + _line(e)
+    rows = {r["id"]: r for r in window_view(record, state, now)}
+    if problem is None and not config["enabled"]:
+        if state["suspension"]:
+            _end(state, "disable", now, events)
+        state.update(state="DISABLED", reason="the usage guard is off", fresh_until=None)
+        return
+    if problem is None:
+        _exhausted(state, limits, config, rows, now, events)
+        if state["suspension"]:
+            _try_end(record, state, limits, config, rows, now, events)
+    if state["suspension"]:
+        _sync(state, now, home)
+        _suspended(state, problem)
+    elif problem:
+        state.update(state="UNKNOWN", reason=problem, fresh_until=None)
+    else:
+        name, reason, until = _judge(record, limits, config, rows, state, now)
+        state.update(state=name, reason=reason, fresh_until=until)
+
+
+def _suspended(state, problem=None):
+    """The state and reason of an account with a suspension in force."""
+    s = state["suspension"]
+    parts = [f"{w['label']}: {w['used_percent']:g}% used, limit {w['limit']:g}%, "
+             + ("reset confirmed" if w["confirmed"] else f"resets {w['resets_at'] or 'at an unknown time'}")
+             for w in s["windows"].values()]
+    if s["ready"]:
+        parts.append("ready to resume by hand")
+    if problem:
+        parts.append(problem)
+    stopping = any(e["status"] == "stopping" for e in s["sessions"].values())
+    state.update(state="PAUSED_USAGE" if stopping else "WAITING_RESET", reason="; ".join(parts),
+                 fresh_until=None)
+
+
+# ---------------------------------------------------------------- gate
+
+def _gate(record, state):
+    """gate.json's object, from the state alone:
+    state, reason, fresh_until, updated_at  as in the state
+    block       make no model request: a suspension, where the provider can stop one (block: hard)
+    launch      new work may start: false from DRAINING on, where the provider's work can be refused
+    windows     the exhausted windows [{id, label, used_percent, limit, resets_at}]
+    suspension  null, or {id, since, ready, sessions: {id: stopping|stopped}}
+    resume      null, or {suspension, by, pending: [ids of the sessions not resumed yet]}"""
+    s, r = state["suspension"], state["resume"]
+    pending = [i for i, e in r["sessions"].items() if e["outcome"] is None] if r else []
+    return {
+        "schema": SCHEMA, "provider": state["provider"], "account": state["account"],
+        "state": state["state"], "block": s is not None and record["block"] == "hard",
+        "launch": record["block"] == "none" or not (s or state["state"] == "DRAINING"),
+        "reason": state["reason"],
+        "windows": [{"id": i, **{k: w[k] for k in ("label", "used_percent", "limit", "resets_at")}}
+                    for i, w in s["windows"].items()] if s else [],
+        "suspension": {"id": s["id"], "since": s["since"], "ready": s["ready"] is not None,
+                       "sessions": {i: e["status"] for i, e in s["sessions"].items()}} if s else None,
+        "resume": {"suspension": r["suspension"], "by": r["by"], "pending": pending} if pending else None,
+        "updated_at": state["updated_at"], "fresh_until": state["fresh_until"]}
+
+
+def _parse_gate(text, provider, account):
+    """The gate in `text`. ValueError when it is not one."""
+    g = lipok_state.parse_json(text)
+    _need(lipok_state.is_schema1(g), "no schema 1")
+    _need((g.get("provider"), g.get("account")) == (provider, account), "another account's")
+    _need(g.get("state") in STATES and _text(g.get("reason")) and isinstance(g.get("block"), bool)
+          and isinstance(g.get("launch"), bool) and _stamp(g.get("updated_at"))
+          and _stamp(g.get("fresh_until", 0), null=True) and isinstance(g.get("windows"), list), "not a gate")
+    for w in g["windows"]:
+        _need(isinstance(w, dict), "bad window")
+        _check_exhausted(w.get("id"), w)
+    s, r = g.get("suspension", 0), g.get("resume", 0)
+    _need(s is None or (isinstance(s, dict) and _text(s.get("id")) and _stamp(s.get("since")) and g["windows"]
+                        and isinstance(s.get("ready"), bool) and isinstance(s.get("sessions"), dict)
+                        and all(v in ("stopping", "stopped") for v in s["sessions"].values())), "bad suspension")
+    _need(r is None or (isinstance(r, dict) and _text(r.get("suspension")) and _text(r.get("by"))
+                        and isinstance(r.get("pending"), list) and all(map(_text, r["pending"]))), "bad resume")
+    return g
+
+
+def _read_gate(provider, account, home):
+    """gate.json's object, None when it is missing or broken."""
+    try:
+        text = _read_text(account_dir(provider, account, home) / "gate.json")
+        return None if text is None else _parse_gate(text, provider, account)
+    except ValueError:
+        return None
+
+
+def read_gate(provider, now, account=None, session=None, home=None):
+    """The gate for a caller, at `now`: of `account` (an id), else of the account `session` is
+    known to run on, else of the only one there is. It writes nothing and takes no lock.
+
+    Past its fresh_until a gate reads as UNKNOWN, which blocks nothing; a suspension has none and
+    holds. Without a gate file it is made from state.json; without an account, from the settings
+    alone. Whatever cannot be read or told is UNKNOWN with the reason, never an exception, but for
+    an `account` that is not an id (ValueError)."""
+    if account is not None:
+        account_dir(DEFAULT_PROVIDER, account, home)
+    gate = {"schema": SCHEMA, "provider": provider, "account": account, "state": "UNKNOWN",
+            "block": False, "launch": True, "reason": "", "windows": [], "suspension": None,
+            "resume": None, "updated_at": None, "fresh_until": None}
+    now, found = int(now), None
+    try:
+        config = _settings(home)
+        if not isinstance(config, ConfigError) and not config["enabled"]:
+            gate.update(state="DISABLED", reason="the usage guard is off")
+        record = get_provider(provider)
+        ids = accounts(provider, home)
+        if account is None:
+            account = session_account(provider, session, home)
+        if account is None and len(ids) > 1:
+            if gate["state"] != "DISABLED":
+                gate["reason"] = f"{provider} has {len(ids)} accounts and this one is not known"
+            return gate
+        if account in ids:
+            gate["account"] = account
+            found = _read_gate(provider, account, home)
+            if found is None:
+                state, why = read_state(provider, account, home)
+                if state is None and why != "missing":
+                    raise ValueError(f"the state of {provider}/{account} is {why}")
+                found = _gate(record, state) if state else None
+        if found is None:   # no account, or nothing was written for it yet
+            state = new_state(provider, account)
+            _evaluate(record, state, config, now, home, [])
+            return _gate(record, state)
+    except (OSError, ValueError, Refused) as e:
+        return gate if gate["state"] == "DISABLED" else {**gate, "reason": _line(e)}
+    until = parse_time(found["fresh_until"])
+    if found["suspension"] is None and found["state"] != "DISABLED" and (
+            until is not None and now > until or parse_time(found["updated_at"]) > now + CLOCK_SKEW):
+        found = {**found, "state": "UNKNOWN", "block": False, "launch": True, "fresh_until": None,
+                 "reason": f"the last reading is too old (it was {found['state']})"}
+    return found
+
+
+def session_provider(rec):
+    """The provider a registered session runs on: its record's `provider`, which is optional."""
+    return rec.get("provider") or DEFAULT_PROVIDER
+
+
+def session_gate(session, now, home=None):
+    """read_gate for a session id: its provider from its record in the registry."""
+    rec, _ = _registered(session, home)
+    return read_gate(session_provider(rec or {}), now, session=session, home=home)
+
+
+# ---------------------------------------------------------------- stop and resume
+
+def session_stopped(provider, session, now, account=None, home=None):
+    """A session reports that it makes no more requests because of the gate. `account` is an id, by
+    default session_account()'s. Returns gate.json's object. A report that comes after the
+    suspension ended puts the session among those to resume, once. Refused: "not-registered" for a
+    session the registry does not have running, "no-account", "no-suspension"."""
+    rec, why = _registered(session, home)
+    if rec is None or rec["ended"] is not None:
+        raise Refused("not-registered", f"no running session {ascii(session)[:80]}: {why or 'it has ended'}")
+    account = account or session_account(provider, session, home)
+    if account is None:
+        raise Refused("no-account", f"the account of {session} is not known")
+    _known_account(provider, account, home)
+    with _changing(provider, account, now, home) as (record, state, events):
+        s, r = state["suspension"], state["resume"]
+        if s:
+            if s["sessions"].get(session, {}).get("status") != "stopped":
+                s["sessions"][session] = {**_details(rec), "status": "stopped", "at": iso(now)}
+        elif r:
+            r["sessions"].setdefault(session, {**_details(rec), "outcome": None, "at": iso(now)})
+        else:
+            raise Refused("no-suspension", f"{provider}/{account} is not suspended")
+        _evaluate(record, state, _settings(home), now, home, events)
+    return _gate(record, state)
+
+
+def resume(provider, account, now, home=None):
+    """End the suspension by hand, when nothing confirms the reset. Returns gate.json's object.
+    Refused: "no-suspension"; "over-limit" when a fresh reading is at or over a limit, which would
+    only start it again: raise the limit, or disable the guard. ConfigError when the settings cannot
+    be used."""
+    _known_account(provider, account, home)
+    with _changing(provider, account, now, home) as (record, state, events):
+        if not state["suspension"]:
+            raise Refused("no-suspension", f"{provider}/{account} is not suspended")
+        config = load_config(home)
+        limits = limits_for(config, record)
+        over = [f"{r['label']}: {r['used_percent']:g}% used, limit {limits[r['id']]:g}%"
+                for r in window_view(record, state, now) if config["enabled"]
+                and r["status"] == "fresh" and r["id"] in limits
+                and _level(r["used_percent"], limits[r["id"]], config) == "PAUSED_USAGE"]
+        if over:
+            raise Refused("over-limit", "; ".join(over) + ": raise the limit, or disable the guard")
+        _end(state, "manual", now, events)
+        _evaluate(record, state, config, now, home, events)
+    return _gate(record, state)
+
+
+def _skip(session, e, paused, home):
+    """Bring a session left to resume up to date with its record in the registry, read now. None
+    when it may be resumed; why not: "ended" (or it has no record any more), "paused" by hand, or
+    "unreadable", which a later try may mend."""
+    rec, why = _registered(session, home)
+    if rec is None:
+        return "ended" if why == "missing" else "unreadable"
+    e.update(_details(rec))
+    return "ended" if rec["ended"] is not None else "paused" if paused(rec) else None
+
+
+def _note_skipped(r, session, why, now, events):
+    r["sessions"][session].update(outcome=why, at=iso(now))
+    events.append(("resume.skipped", {"suspension": r["suspension"], "session": session, "why": why}))
+
+
+def resume_claim(provider, account, holder, now, paused, home=None):
+    """Claim the resume that an ended suspension left, so that one caller does it. Returns
+    {suspension, by, expires, sessions: [{id, project, task, lane}]}, or None when no session is
+    left. Call resume_take before each message. The claim of a holder not heard from for
+    CLAIM_SECONDS can be taken over; another's live claim is Refused "claimed".
+
+    `paused(record)`, given a session's record in the registry, says whether its lane is paused by
+    hand: then, as when the session has ended, it is left alone for good. One whose record cannot be
+    read now is not given out and stays pending."""
+    _known_account(provider, account, home)
+    if not _text(holder):
+        raise Refused("bad-holder", "a holder is a name")
+    with _changing(provider, account, now, home) as (_, state, events):
+        r = state["resume"]
+        if r is None:
+            return None
+        c = r["claim"]
+        if c and c["holder"] != holder and parse_time(c["expires"]) > now:
+            raise Refused("claimed", f"{c['holder']} resumes {provider}/{account} until {c['expires']}")
+        left = []
+        for sid, e in r["sessions"].items():
+            if e["outcome"] is not None:
+                continue
+            why = _skip(sid, e, paused, home)
+            if why in ("ended", "paused"):
+                _note_skipped(r, sid, why, now, events)
+            elif why is None:
+                left.append({"id": sid, **{k: e[k] for k in ("project", "task", "lane")}})
+        r["claim"] = {"holder": holder, "expires": iso(now + CLAIM_SECONDS)} if left else None
+        return {"suspension": r["suspension"], "by": r["by"], "expires": r["claim"]["expires"],
+                "sessions": left} if left else None
+
+
+def resume_take(provider, account, holder, session, now, paused, home=None):
+    """True when the claim's holder is to send the session its one RESUME now. It is marked as sent
+    before this returns: a caller that dies in between loses that message, and never doubles it.
+    False when nothing is to be sent: it was sent, a new suspension has begun, or the session has
+    ended, was paused by hand since the claim (`paused` as there) or cannot be read now. Refused
+    "not-claimed" for anyone but the holder."""
+    _known_account(provider, account, home)
+    with _changing(provider, account, now, home) as (_, state, events):
+        r = state["resume"]
+        e = r["sessions"].get(session) if r else None
+        if e is None or e["outcome"] is not None:
+            return False
+        if not r["claim"] or r["claim"]["holder"] != holder:
+            raise Refused("not-claimed", f"{holder} does not hold the resume of {provider}/{account}")
+        why = _skip(session, e, paused, home)
+        if why is None:
+            e.update(outcome="sent", at=iso(now))
+            events.append(("resume.sent", {"suspension": r["suspension"], "session": session, "by": holder}))
+        elif why != "unreadable":
+            _note_skipped(r, session, why, now, events)
+        more = any(x["outcome"] is None for x in r["sessions"].values())
+        r["claim"] = {"holder": holder, "expires": iso(now + CLAIM_SECONDS)} if more else None
+        return why is None
+
+
 # ---------------------------------------------------------------- command line
 
 USAGE = ("USAGE lipok_usage.py config | set PATH=JSON ... | providers | accounts PROVIDER | publish"
-         " | simulate FILE | show PROVIDER [ACCOUNT]  (each with --now TIME)")
+         " | simulate FILE | show PROVIDER [ACCOUNT] | gate PROVIDER [ACCOUNT]  (each with --now TIME)")
 
 
 def _published(result):
     def pairs(rows):
         return ",".join(f"{i} ({why})" for i, why in rows) or "-"
     lipok_state._out(f"PUBLISHED account={result['account']} kept={','.join(result['kept']) or '-'} "
-                     f"ignored={pairs(result['ignored'])} refused={pairs(result['refused'])}\n")
+                     f"ignored={pairs(result['ignored'])} refused={pairs(result['refused'])} "
+                     f"state={result['gate']['state']}\n")
 
 
 def _show(name, account, now):
@@ -877,7 +1521,7 @@ def _command(argv, now):
                 raise Refused("bad-value", f"{path}: not JSON")
         _, after, missed = set_config(changes, now)
         for name, account, why in missed:
-            lipok_state._out(f"NO HISTORY {name}/{account}: {why}\n")
+            lipok_state._out(f"NOT APPLIED {name}/{account}: {why}\n")
         print(f"CONFIG enabled={str(after['enabled']).lower()}")
     elif cmd == "providers" and not args:
         for name in provider_names():
@@ -902,6 +1546,10 @@ def _command(argv, now):
         lipok_state._out(f"SIMULATED {len(due)}\n")
     elif cmd == "show" and len(args) in (1, 2):
         _show(args[0], args[1] if len(args) == 2 else None, now)
+    elif cmd == "gate" and len(args) in (1, 2):
+        if len(args) == 2 and not ACCOUNT_RE.fullmatch(args[1]):
+            raise Refused("bad-account", "an account id is expected, as `accounts` prints it")
+        lipok_state._out(_dump(read_gate(args[0], now, account=args[1] if len(args) == 2 else None)))
     else:
         print(USAGE)
         return 2

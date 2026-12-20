@@ -1,0 +1,14 @@
+{
+  "schema": 1,
+  "provider": "claude",
+  "account": "default",
+  "state": "DRAINING",
+  "block": false,
+  "launch": false,
+  "reason": "5-hour limit: 88% used, limit 90%",
+  "windows": [],
+  "suspension": null,
+  "resume": null,
+  "updated_at": "2026-03-01T10:00:00Z",
+  "fresh_until": "2026-03-01T10:15:00Z"
+}
