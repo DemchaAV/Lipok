@@ -117,8 +117,8 @@ It ends only in these ways (`by`):
 - With `auto_resume` off, or a provider with `confirm_reset: no` or `resume: manual`, a confirmed reset
   sets `ready` and waits for `resume()`.
 - A window whose reset time nobody ever gave cannot be confirmed: `limits`, `disable` or `manual`.
-- A broken or lost `state.json` does not end it: it goes on from `gate.json`. A broken file is kept as
-  `state.json.broken-<time>`.
+- A broken or lost `state.json` does not end it: it goes on from `gate.json`, which also names its
+  sessions. A broken file is kept as `state.json.broken-<time>`.
 
 ## Functions for callers
 
@@ -148,7 +148,8 @@ calls `resume_take` and sends the message only on `True`. The session is marked 
 goes out, so a crash can lose one message and never doubles one. A claim is free again 120 seconds
 after its holder's last call. `paused(record)` gets the session's registry record and says whether its
 lane is paused by hand: that session, like one that has ended, is left alone. Both calls ask it. A
-session whose record cannot be read at that moment stays pending. When a new suspension
+session whose record cannot be read at that moment, or that now runs on another account that is
+suspended, stays pending; if that suspension stopped it too, it is left to that one. When a new suspension
 starts first, the sessions not yet resumed go into it as stopped.
 
 ## Adding a provider

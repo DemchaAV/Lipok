@@ -629,6 +629,7 @@ elif check == "moved":   # a later reading of the same source that names an earl
     assert got(T0 + 60) == ("fresh", 3) and view(T0 + 60)["resets_at"] == iso(T0 + 2 * day)
     # What was read before the move does not bring the old window back, whoever read it.
     assert again(now=T0 + 61)["ignored"] == [["short", "older window"]]
+    assert pub(96, at=T0 + 30, resets=None, source="c", now=T0 + 61)["ignored"] == [["short", "older window"]]
     assert pub(96, at=T0 + 59, resets=T0 + 5 * day, source="b", now=T0 + 61)["ignored"] == [["short", "older window"]]
     assert pub(96, at=T0 + 60, resets=None, source="c")["kept"] == ["short"]
     # The suspension in force is not ended by it, nor by the new window's own reset before the noted one.
@@ -642,6 +643,11 @@ elif check == "moved":   # a later reading of the same source that names an earl
     setup(home); again(home=home); pub(3, at=T0 + 60, resets=T0 + 2 * day, home=home)
     assert pub(4, at=T0 + 61, resets=T0 + 5 * day, source="b", home=home)["kept"] == ["short"]
     g = pub(95, at=T0 + 120, resets=T0 + 2 * day, home=home)
+    assert g["kept"] == ["short"] and g["gate"]["windows"][0]["used_percent"] == 95, g
+    # Moved later, while the earlier time is still ahead: readings without a reset time go on to count.
+    home = H / "later"
+    setup(home); pub(5, at=T0, resets=T0 + 2 * day, home=home); pub(6, at=T0 + 60, resets=T0 + 5 * day, home=home)
+    g = pub(95, at=T0 + 120, resets=None, source="c", home=home)
     assert g["kept"] == ["short"] and g["gate"]["windows"][0]["used_percent"] == 95, g
     # A delayed reading of the window before is no move, also of a source whose last gave no reset time.
     home = H / "delayed"
@@ -724,6 +730,7 @@ elif check == "gate-age":   # UNKNOWN from the first second after which the stat
     assert until(g) == 19 and seen(g, 19, c) == RUNS and seen(g, 20, c)[0] == "UNKNOWN"   # the reset itself
     both(1, 1, at=T0 + 9999999, sr=T0 + 99999999, lr=T0 + 99999999, home=c)               # a clock that was ahead
     assert seen(None, 30, c)[0] == "UNKNOWN"
+    assert "clock that was ahead (it was NORMAL)" in m.read_gate("simulated", T0 + 30, home=c)["reason"]
     d = H / "d"                                                      # but a suspension holds then too
     setup(d); both(91, 1, at=T0 + 9999999, sr=T0 + 99999999, lr=T0 + 99999999, home=d)
     assert seen(None, 30, d) == WAITING
@@ -921,6 +928,9 @@ elif check == "sessions":   # many projects on one account, many accounts, many 
         m.lipok_state.session_path(sid, H).write_text("{", "utf-8")
     (m.account_dir("simulated", two, H) / "state.json").write_text('{"schema": 2}', "utf-8")   # and so another account
     assert both(None, 10, at=T0 + 8)["suspension"]["sessions"] == {"a3": "stopped", "a4": "stopping"}
+    home = H / "text"                                                                   # a record that is no text
+    setup(home); reg("s1", home, lane="\ud800")
+    assert both(91, 10, home=home)["block"] is True and state_of(home)["suspension"]["sessions"]["s1"]["lane"] == "\\ud800"
 elif check == "resume":   # one claim, one RESUME a session, none for what the user paused
     setup()
     for s in ("a", "b", "hand", "ends", "busy"):
@@ -1001,6 +1011,24 @@ elif check == "resume-registry":   # what the registry says at the last moment; 
         return (None, "unreadable: PermissionError") if n[0] < 4 else real(p)
     m.lipok_state.read_session = read
     assert m._registered("b", H)[0]["id"] == "b"
+elif check == "resume-moved":   # stopped on one account, then on another: not woken to be blocked, nor twice
+    setup(); reg("s1"); reg("s2")
+    one, two, t = m.account_id("one"), m.account_id("two"), R1 + 300
+    for s in ("s1", "s2"):
+        both(91, 10, account="one", session=s)
+        m.session_stopped("simulated", s, T0, home=H)
+    for s in ("s1", "s2"):
+        both(10, 96, at=T0 + 9, account="two", session=s, lr=R1 + 9000)
+    m.session_stopped("simulated", "s1", T0 + 10, home=H)             # s2 makes no request, so it reports nothing
+    both(1, 10, at=t, sr=R2, account="one")
+    assert m.resume_claim("simulated", one, "w", t, nobody, H) is None
+    assert gate_of(account=one)["resume"]["pending"] == ["s2"]
+    assert state_of(account=one)["resume"]["sessions"]["s1"]["outcome"] == "moved"
+    t = R1 + 9300
+    both(1, 1, at=t, sr=R1 + 20000, lr=R1 + 999999, account="two")
+    for account, sid in ((one, "s2"), (two, "s1")):
+        assert [s["id"] for s in m.resume_claim("simulated", account, "w", t, nobody, H)["sessions"]] == [sid]
+        assert m.resume_take("simulated", account, "w", sid, t, nobody, H) is True
 elif check == "write-order":   # a crash between the writes: state.json is first, the history last
     setup(); both(10, 10)
     real = m.lipok_state.write_atomic
@@ -1071,6 +1099,22 @@ elif check == "restore":   # a broken or lost state.json: the suspension gate.js
     c = m.resume_claim("simulated", "default", "w", R1 + 302, nobody, H)
     assert c["sessions"] == [{"id": "s1", "project": "owner/repo", "task": "t1", "lane": "1"}], c
     good = gate_of()
+    # With several accounts a session is found through gate.json, whichever state cannot be read.
+    home = H / "several"
+    setup(home); reg("s1", home); reg("s2", home); one, two = m.account_id("one"), m.account_id("two")
+    both(10, 10, account="two", session="s2", home=home)
+    both(10, 10, at=T0 + 1, account="one", session="s2", home=home)
+    both(91, 10, at=T0 + 2, account="one", session="s1", home=home)
+    at_one = m.account_dir("simulated", one, home) / "state.json"
+    at_two = m.account_dir("simulated", two, home) / "state.json"
+    whole = at_two.read_bytes()
+    at_two.write_text('{"schema": 2}', "utf-8")
+    assert m.session_gate("s2", T0 + 3, home)["block"] is True
+    at_two.write_bytes(whole); at_one.write_text("{", "utf-8")
+    assert m.session_gate("s2", T0 + 3, home)["block"] is True
+    g = both(None, 10, at=T0 + 4, account="one", session="s1", home=home)
+    assert g["suspension"]["sessions"] == {"s1": "stopping", "s2": "stopping"}, g
+    assert m.session_stopped("simulated", "s2", T0 + 5, home=home)["suspension"]["sessions"]["s2"] == "stopped"
     for change in (dict(schema=2), dict(state="X"), dict(block=1), dict(windows={}), dict(suspension={}), dict(resume=[]),
                    dict(account="x"), dict(fresh_until=5), dict(suspension={"id": "x", "since": iso(T0), "ready": True, "sessions": {}})):
         (folder / "gate.json").write_text(json.dumps({**good, **change}), "utf-8")
@@ -1212,7 +1256,7 @@ for c in config-absent config-read config-broken config-set config-history confi
          neutral claude-raw bad-values which-wins windows stale any-order clock accounts \
          broken-state history publish-race moved thresholds strongest disabled gate-age suspension \
          two-windows limits-change missed manual auto-resume-off broken-settings sessions resume \
-         resume-race resume-registry write-order restore gate-reader scripted no-model; do
+         resume-race resume-moved resume-registry write-order restore gate-reader scripted no-model; do
   t "$c" 0 "OK $c" -- "${P[@]}" "$c" "$T/w"
 done
 t adapter-file 0 "OK adapter-file" -- python -I "$T/probe.py" "$B/lipok_usage.py" adapter-file "$T/w2"

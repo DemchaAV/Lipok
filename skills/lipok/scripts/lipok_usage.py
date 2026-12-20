@@ -140,7 +140,7 @@ def _compact(t):
 
 
 def _line(e):
-    """An exception's text as one line that can be written: a setting's name may be no text."""
+    """An exception or a text as one line that can be written: UTF-8 cannot hold a lone surrogate."""
     return " ".join(str(e).split()).encode("utf-8", "backslashreplace").decode("utf-8")
 
 
@@ -552,11 +552,27 @@ def only_account(provider, home=None):
 
 def session_account(provider, session, home=None):
     """The account a session last published for; only_account() for one that never did."""
-    known = {}
-    for account in accounts(provider, home):
+    return _account_of(session, {a: _sessions_of(provider, a, home) for a in accounts(provider, home)})
+
+
+def _sessions_of(provider, account, home):
+    """The sessions of an account's state; when that cannot be used, those its gate.json names."""
+    try:
         state, _ = read_state(provider, account, home)
-        known[account] = state["sessions"] if state else {}
-    return _account_of(session, known)
+        return state["sessions"] if state else _gate_sessions(_read_gate(provider, account, home))
+    except (OSError, Refused):
+        try:
+            return _gate_sessions(_read_gate(provider, account, home))
+        except OSError:
+            return {}
+
+
+def _gate_sessions(gate):
+    """{session id: the gate's updated_at} of the sessions a gate stopped or left to resume."""
+    if gate is None:
+        return {}
+    ids = [*(gate["suspension"] or {"sessions": ()})["sessions"], *(gate["resume"] or {"pending": ()})["pending"]]
+    return dict.fromkeys(ids, gate["updated_at"])
 
 
 def _account_of(session, known):
@@ -580,7 +596,8 @@ def new_state(provider, account):
                 `ready`: since when only resume() is missing, or null
     resume      null, or what the last suspension that ended left to resume: {suspension, by:
                 reset|limits|disable|manual, ended_at, claim: null | {holder, expires}, sessions
-                {id: {project, task, lane, outcome: null|sent|paused|ended, at}}}
+                {id: {project, task, lane, outcome: null|sent|paused|ended|
+                moved, at}}}
     windows     {id: {label, resets_at, after, moved, named, readings: {source: {used_percent,
                 measured_at, resets_at}}}}: `resets_at` the window's reset time or null, `after` the
                 reset time of the window before it, or null, `moved` the measured_at of the reading
@@ -651,7 +668,7 @@ def _parse_state(text, provider, account):
         c = r.get("claim", 0)
         need(c is None or (isinstance(c, dict) and _text(c.get("holder")) and stamp(c.get("expires"))),
              "bad claim")
-        _check_entries(r.get("sessions"), "outcome", (None, "sent", "paused", "ended"))
+        _check_entries(r.get("sessions"), "outcome", (None, "sent", "paused", "ended", "moved"))
     need(isinstance(state.get("windows"), dict), "no windows")
     for wid, w in state["windows"].items():
         need(isinstance(w, dict) and isinstance(w.get("label"), str)
@@ -690,6 +707,7 @@ def _open_state(provider, account, now, home):
     gate = _read_gate(provider, account, home)
     if gate is None:
         return state, broken
+    state["sessions"] = _gate_sessions(gate)
     nobody = {"project": None, "task": None, "lane": None}   # _sync fills them in
     if gate["suspension"]:
         s = gate["suspension"]
@@ -835,8 +853,11 @@ def _merge(windows, w, source, measured, now):
         newest = max(parse_time(r["measured_at"]) for r in cur["readings"].values())
         old = None if cur["resets_at"] is None else parse_time(cur["resets_at"])
         after = None if cur["after"] is None else parse_time(cur["after"])
+        # What a new window notes as the end of the one before it: a time that has come, or none.
+        ended = cur["after"] if after is not None and after <= measured else None
         if resets is None:
-            if after is not None and measured < after:
+            if (after is not None and measured < after
+                    or cur["moved"] is not None and measured < parse_time(cur["moved"])):
                 return older()
             starts = old is not None and measured >= old
         elif old is None:
@@ -847,17 +868,17 @@ def _merge(windows, w, source, measured, now):
         elif resets < old - RESET_TOLERANCE:
             if own is None or not max(newest, parse_time(own["measured_at"])) < measured < resets:
                 return older()
-            # `after` goes when it has not come yet: it is no end of a window before this one.
             cur = {"label": w["label"], "resets_at": w["resets_at"], "moved": iso(measured),
-                   "after": cur["after"] if after is not None and after <= measured else None,
-                   "named": cur["named"], "readings": {}}
+                   "after": ended, "named": cur["named"],
+                   "readings": {}}
             starts = False
         else:
             starts = resets > old + RESET_TOLERANCE
             if starts and moved():
                 return older()
         if starts:
-            cur = {"label": w["label"], "resets_at": w["resets_at"], "after": cur["resets_at"],
+            cur = {"label": w["label"], "resets_at": w["resets_at"],
+                   "after": cur["resets_at"] if old <= measured else ended,
                    "moved": None, "named": cur["named"], "readings": {}}
         elif resets is not None and (old is None or resets > old):
             cur["resets_at"] = w["resets_at"]
@@ -1077,7 +1098,8 @@ def _registered(session, home):
 
 
 def _details(rec):
-    return {k: rec[k] for k in ("project", "task", "lane")}
+    """Of a registry record, what is kept; text that UTF-8 cannot hold is escaped."""
+    return {k: rec[k] and _line(rec[k]) for k in ("project", "task", "lane")}
 
 
 def _sync(state, now, home):
@@ -1085,13 +1107,8 @@ def _sync(state, now, home):
     every running session of this provider and account is in, one still "stopping" that is no
     longer such a session is out, and so is a stopped one that has ended."""
     provider, account, sessions = state["provider"], state["account"], state["suspension"]["sessions"]
-    known = {}
-    for other in accounts(provider, home):
-        try:
-            found = state if other == account else read_state(provider, other, home)[0]
-        except (OSError, Refused):
-            found = None
-        known[other] = found["sessions"] if found else {}
+    known = {other: state["sessions"] if other == account else _sessions_of(provider, other, home)
+             for other in accounts(provider, home)}
     records, skipped = lipok_state.list_sessions(home)
     registry = {r["id"]: r for r in records}
     unread = set()   # what cannot be read now stays as it is
@@ -1337,11 +1354,14 @@ def read_gate(provider, now, account=None, session=None, home=None):
             return _gate(record, state)
     except (OSError, ValueError, Refused) as e:
         return gate if gate["state"] == "DISABLED" else {**gate, "reason": _line(e)}
-    until = parse_time(found["fresh_until"])
-    if found["suspension"] is None and found["state"] != "DISABLED" and (
-            until is not None and now > until or parse_time(found["updated_at"]) > now + CLOCK_SKEW):
+    until, why = parse_time(found["fresh_until"]), None
+    if parse_time(found["updated_at"]) > now + CLOCK_SKEW:
+        why = "the gate was written under a clock that was ahead"
+    elif until is not None and now > until:
+        why = "the last reading is too old"
+    if why and found["suspension"] is None and found["state"] != "DISABLED":
         found = {**found, "state": "UNKNOWN", "block": False, "launch": True, "fresh_until": None,
-                 "reason": f"the last reading is too old (it was {found['state']})"}
+                 "reason": f"{why} (it was {found['state']})"}
     return found
 
 
@@ -1405,15 +1425,24 @@ def resume(provider, account, now, home=None):
     return _gate(record, state)
 
 
-def _skip(session, e, paused, home):
+def _skip(state, session, paused, now, home):
     """Bring a session left to resume up to date with its record in the registry, read now. None
-    when it may be resumed; why not: "ended" (or it has no record any more), "paused" by hand, or
-    "unreadable", which a later try may mend."""
+    when it may be resumed; or why not. For good: "ended" (or it has no record any more), "paused" by
+    hand, "moved" to an account whose own suspension has stopped it and will resume it. For now:
+    "unreadable", or "blocked" by the account it is on now."""
     rec, why = _registered(session, home)
     if rec is None:
         return "ended" if why == "missing" else "unreadable"
-    e.update(_details(rec))
-    return "ended" if rec["ended"] is not None else "paused" if paused(rec) else None
+    state["resume"]["sessions"][session].update(_details(rec))
+    if rec["ended"] is not None or paused(rec):
+        return "paused" if rec["ended"] is None else "ended"
+    gate = session_gate(session, now, home)
+    if gate["suspension"] and gate["account"] != state["account"]:
+        return "moved" if gate["suspension"]["sessions"].get(session) == "stopped" else "blocked"
+    return None
+
+
+_FOR_GOOD = ("ended", "paused", "moved")
 
 
 def _note_skipped(r, session, why, now, events):
@@ -1429,7 +1458,7 @@ def resume_claim(provider, account, holder, now, paused, home=None):
 
     `paused(record)`, given a session's record in the registry, says whether its lane is paused by
     hand: then, as when the session has ended, it is left alone for good. One whose record cannot be
-    read now is not given out and stays pending."""
+    read now, or that now runs on another account that is suspended, is not given out and stays pending."""
     _known_account(provider, account, home)
     if not _text(holder):
         raise Refused("bad-holder", "a holder is a name")
@@ -1444,8 +1473,8 @@ def resume_claim(provider, account, holder, now, paused, home=None):
         for sid, e in r["sessions"].items():
             if e["outcome"] is not None:
                 continue
-            why = _skip(sid, e, paused, home)
-            if why in ("ended", "paused"):
+            why = _skip(state, sid, paused, now, home)
+            if why in _FOR_GOOD:
                 _note_skipped(r, sid, why, now, events)
             elif why is None:
                 left.append({"id": sid, **{k: e[k] for k in ("project", "task", "lane")}})
@@ -1458,7 +1487,7 @@ def resume_take(provider, account, holder, session, now, paused, home=None):
     """True when the claim's holder is to send the session its one RESUME now. It is marked as sent
     before this returns: a caller that dies in between loses that message, and never doubles it.
     False when nothing is to be sent: it was sent, a new suspension has begun, or the session has
-    ended, was paused by hand since the claim (`paused` as there) or cannot be read now. Refused
+    ended, was paused by hand since the claim (`paused` as there) or must wait, as there. Refused
     "not-claimed" for anyone but the holder."""
     _known_account(provider, account, home)
     with _changing(provider, account, now, home) as (_, state, events):
@@ -1468,11 +1497,11 @@ def resume_take(provider, account, holder, session, now, paused, home=None):
             return False
         if not r["claim"] or r["claim"]["holder"] != holder:
             raise Refused("not-claimed", f"{holder} does not hold the resume of {provider}/{account}")
-        why = _skip(session, e, paused, home)
+        why = _skip(state, session, paused, now, home)
         if why is None:
             e.update(outcome="sent", at=iso(now))
             events.append(("resume.sent", {"suspension": r["suspension"], "session": session, "by": holder}))
-        elif why != "unreadable":
+        elif why in _FOR_GOOD:
             _note_skipped(r, session, why, now, events)
         more = any(x["outcome"] is None for x in r["sessions"].values())
         r["claim"] = {"holder": holder, "expires": iso(now + CLAIM_SECONDS)} if more else None
