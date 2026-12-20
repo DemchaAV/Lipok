@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "provider": "claude",
+  "account": "default",
+  "state": "NORMAL",
+  "block": false,
+  "launch": true,
+  "reason": "every limited window is below its limit",
+  "windows": [],
+  "suspension": null,
+  "resume": null,
+  "restore": {
+    "sessions": {
+      "session-a": "2026-03-01T10:00:00Z"
+    },
+    "resumed": {},
+    "stopped": {}
+  },
+  "updated_at": "2026-03-01T10:00:00Z",
+  "fresh_until": "2026-03-01T10:15:00Z"
+}

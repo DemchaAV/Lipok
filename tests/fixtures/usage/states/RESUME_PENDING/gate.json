@@ -1,0 +1,31 @@
+{
+  "schema": 1,
+  "provider": "claude",
+  "account": "default",
+  "state": "NORMAL",
+  "block": false,
+  "launch": true,
+  "reason": "every limited window is below its limit",
+  "windows": [],
+  "suspension": null,
+  "resume": {
+    "suspension": "20260301T100000Z",
+    "by": "reset",
+    "pending": [
+      "session-b"
+    ]
+  },
+  "restore": {
+    "sessions": {
+      "session-a": "2026-03-01T11:05:00Z"
+    },
+    "resumed": {
+      "session-a": "2026-03-01T11:05:02Z"
+    },
+    "stopped": {
+      "session-b": "2026-03-01T10:00:20Z"
+    }
+  },
+  "updated_at": "2026-03-01T11:05:02Z",
+  "fresh_until": "2026-03-01T11:20:00Z"
+}

@@ -1,0 +1,13 @@
+{
+  "usage_guard": {
+    "enabled": true,
+    "providers": {
+      "simulated": {
+        "limits": {
+          "short": 80,
+          "long": 90
+        }
+      }
+    }
+  }
+}

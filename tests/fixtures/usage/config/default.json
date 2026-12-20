@@ -1,0 +1,10 @@
+{
+  "usage_guard": {
+    "enabled": false,
+    "warning_margin": 5,
+    "stop_new_agents_margin": 2,
+    "auto_resume": true,
+    "resume_delay_minutes": 5,
+    "notifications": true
+  }
+}

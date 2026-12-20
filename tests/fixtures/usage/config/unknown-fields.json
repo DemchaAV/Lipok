@@ -1,0 +1,24 @@
+{
+  "later": {
+    "kept": [
+      1,
+      "é"
+    ]
+  },
+  "usage_guard": {
+    "new_field": null,
+    "enabled": true,
+    "five_hour_limit": 90,
+    "weekly_limit": 95,
+    "warning_margin": 5,
+    "stop_new_agents_margin": 2,
+    "auto_resume": true,
+    "resume_delay_minutes": 5,
+    "notifications": true,
+    "providers": {
+      "later": {
+        "note": "kept"
+      }
+    }
+  }
+}

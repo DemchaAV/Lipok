@@ -1,0 +1,21 @@
+{
+  "schema": 1,
+  "provider": "claude",
+  "account": "default",
+  "state": "UNKNOWN",
+  "block": false,
+  "launch": true,
+  "reason": "Weekly limit: no reading yet",
+  "windows": [],
+  "suspension": null,
+  "resume": null,
+  "restore": {
+    "sessions": {
+      "session-a": "2026-03-01T10:00:00Z"
+    },
+    "resumed": {},
+    "stopped": {}
+  },
+  "updated_at": "2026-03-01T10:00:00Z",
+  "fresh_until": null
+}

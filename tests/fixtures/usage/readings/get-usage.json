@@ -1,0 +1,31 @@
+{
+  "provider": "claude",
+  "source": "get_usage",
+  "measured_at": "2026-03-01T10:00:00Z",
+  "raw": {
+    "plan": {
+      "status": "ok",
+      "windows": [
+        {
+          "label": "5-hour limit",
+          "percentUsed": 42,
+          "resetsAt": "2026-03-01T11:00:00Z",
+          "resetsIn": "1h"
+        },
+        {
+          "label": "Weekly · all models",
+          "percentUsed": 24,
+          "resetsAt": "2026-03-04T10:00:00Z",
+          "resetsIn": "3d"
+        },
+        {
+          "label": "Weekly · Model X",
+          "percentUsed": 7,
+          "resetsAt": "2026-03-04T10:00:00Z",
+          "resetsIn": "3d"
+        }
+      ]
+    }
+  },
+  "session": "session-a"
+}

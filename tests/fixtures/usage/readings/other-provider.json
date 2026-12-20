@@ -1,0 +1,19 @@
+{
+  "provider": "simulated",
+  "source": "script",
+  "measured_at": "2026-03-01T10:00:00Z",
+  "raw": {
+    "windows": [
+      {
+        "id": "short",
+        "used_percent": 30,
+        "resets_at": "2026-03-01T11:00:00Z"
+      },
+      {
+        "id": "long",
+        "used_percent": 12,
+        "resets_at": "2026-03-04T10:00:00Z"
+      }
+    ]
+  }
+}

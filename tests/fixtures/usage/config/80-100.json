@@ -1,0 +1,7 @@
+{
+  "usage_guard": {
+    "enabled": true,
+    "five_hour_limit": 80,
+    "weekly_limit": 100
+  }
+}

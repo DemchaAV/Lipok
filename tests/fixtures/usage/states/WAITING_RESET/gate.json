@@ -1,0 +1,40 @@
+{
+  "schema": 1,
+  "provider": "claude",
+  "account": "default",
+  "state": "WAITING_RESET",
+  "block": true,
+  "launch": false,
+  "reason": "5-hour limit: 91% used, limit 90%, resets 2026-03-01T11:00:00Z",
+  "windows": [
+    {
+      "id": "five_hour",
+      "label": "5-hour limit",
+      "used_percent": 91,
+      "limit": 90,
+      "resets_at": "2026-03-01T11:00:00Z"
+    }
+  ],
+  "suspension": {
+    "id": "20260301T100000Z",
+    "since": "2026-03-01T10:00:00Z",
+    "ready": false,
+    "sessions": {
+      "session-a": "stopped",
+      "session-b": "stopped"
+    }
+  },
+  "resume": null,
+  "restore": {
+    "sessions": {
+      "session-a": "2026-03-01T10:00:00Z"
+    },
+    "resumed": {},
+    "stopped": {
+      "session-a": "2026-03-01T10:00:10Z",
+      "session-b": "2026-03-01T10:00:20Z"
+    }
+  },
+  "updated_at": "2026-03-01T10:00:20Z",
+  "fresh_until": null
+}

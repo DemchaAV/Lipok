@@ -28,7 +28,7 @@ jobs:
           node-version: "20"
       - name: Syntax
         run: |
-          python -I -m py_compile skills/lipok/scripts/lipok.py skills/lipok/scripts/crlf-replace.py skills/lipok/scripts/lipok_runner.py skills/lipok/scripts/lipok_hub.py skills/lipok/scripts/lipok_hub_report.py skills/lipok/scripts/lipok_state.py
+          python -I -m py_compile skills/lipok/scripts/lipok.py skills/lipok/scripts/crlf-replace.py skills/lipok/scripts/lipok_runner.py skills/lipok/scripts/lipok_hub.py skills/lipok/scripts/lipok_hub_report.py skills/lipok/scripts/lipok_state.py skills/lipok/scripts/lipok_usage.py
           if [ -f skills/lipok/scripts/lipok_dashboard.py ]; then python -I -m py_compile skills/lipok/scripts/lipok_dashboard.py; fi
           if [ -f skills/lipok/scripts/lipok_watch.py ]; then python -I -m py_compile skills/lipok/scripts/lipok_watch.py; fi
           if [ -f tests/bench/bench.py ]; then python -I -m py_compile tests/bench/bench.py tests/bench/fakegh.py; bash -n tests/bench/run.sh; fi
@@ -99,6 +99,35 @@ jobs:
             T="$RUNNER_TEMP/lipok-state-tests"
           fi
           rc=0; out=$(bash tests/state.sh "$PY" "$T" 2>&1) || rc=$?; echo "$out"
+          [ "$rc" = 0 ] && echo "$out" | tail -1 | grep -q ' FAIL=0$'
+      - name: Usage tests
+        run: |
+          if command -v cygpath >/dev/null 2>&1; then
+            PY=$(cygpath -w "$PWD/skills/lipok/scripts/lipok_usage.py")
+            T=$(cygpath -m "$RUNNER_TEMP/lipok-usage-tests")
+          else
+            PY="$PWD/skills/lipok/scripts/lipok_usage.py"
+            T="$RUNNER_TEMP/lipok-usage-tests"
+          fi
+          rc=0; out=$(bash tests/usage.sh "$PY" "$T" 2>&1) || rc=$?; echo "$out"
+          [ "$rc" = 0 ] && echo "$out" | tail -1 | grep -q ' FAIL=0$'
+      - name: Guard tests
+        run: |
+          # the mod and its tests come together: with neither, nothing to run; one without the
+          # other fails
+          M=skills/lipok-guard/hooks/register.js
+          if [ ! -f tests/guard.sh ] && [ ! -f "$M" ]; then echo "no mod yet: skipped"; exit 0; fi
+          if [ ! -f tests/guard.sh ] || [ ! -f "$M" ]; then
+            echo "register.js and tests/guard.sh come together; one is missing"; exit 1
+          fi
+          if command -v cygpath >/dev/null 2>&1; then
+            PY=$(cygpath -w "$PWD/$M")
+            T=$(cygpath -m "$RUNNER_TEMP/lipok-guard-tests")
+          else
+            PY="$PWD/$M"
+            T="$RUNNER_TEMP/lipok-guard-tests"
+          fi
+          rc=0; out=$(bash tests/guard.sh "$PY" "$T" 2>&1) || rc=$?; echo "$out"
           [ "$rc" = 0 ] && echo "$out" | tail -1 | grep -q ' FAIL=0$'
       - name: Dashboard tests
         run: |
