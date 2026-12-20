@@ -2665,11 +2665,12 @@ USAGE_OFF_HINT = ("turn it on with `usage-guard set …`: usage_guard.enabled an
                   " window, such as five_hour_limit and weekly_limit")
 
 
-def _usage_compat(gate, state, has_config):
+def _usage_compat(gate, state, has_config, limits=None):
     """What lipok_usage's next format adds, read with today's fallbacks - the one place to change
     when it lands: each exhausted window's `confirmed` (gate.json's window rows, today only in
     state.json's suspension), the resume's `ended_at` (likewise), the windows the suspension
-    waits for (its reason, today its exhausted windows not confirmed yet), and "never set" against
+    waits for (its reason; today its exhausted windows neither confirmed nor let go by a limit raised
+    or removed since, `limits` the ones in force, None when unknown), and "never set" against
     "disabled" (today: whether config.json exists). Either of gate and state may be None."""
     gate, state = gate or {}, state or {}
     kept = (state.get("suspension") or {}).get("windows") or {}
@@ -2681,7 +2682,12 @@ def _usage_compat(gate, state, has_config):
         confirmed.setdefault(wid, w.get("confirmed"))
     resume = gate.get("resume") or {}
     ended = resume.get("ended_at") if "ended_at" in resume else (state.get("resume") or {}).get("ended_at")
-    waits = [wid for wid, c in confirmed.items() if not c] if gate.get("suspension") or state.get("suspension") else []
+    noted = {w.get("id"): w.get("limit") for w in gate.get("windows") or []}
+    noted.update({wid: w.get("limit") for wid, w in kept.items() if wid not in noted})
+    raised = {wid for wid, at in noted.items() if limits is not None and (wid not in limits or
+              (num(at) and limits[wid] > at))}
+    waits = ([wid for wid, c in confirmed.items() if not c and wid not in raised]
+             if gate.get("suspension") or state.get("suspension") else [])
     return {"confirmed": confirmed, "ended_at": ended, "waits_for": waits,
             "off": "disabled" if has_config else "never set"}
 
@@ -2700,6 +2706,7 @@ def usage_window(um, record, row, limits, config, now, turns):
     limit = limits.get(row["id"]) if declared and limits is not None else None
     w = {"id": row["id"], "label": row["label"] or row["id"], "declared": declared, "status": row["status"],
          "limit_unknown": declared and limits is None,
+         "guard_off": config is not None and not config["enabled"],
          "used": row["used_percent"] if row["status"] == "fresh" else None, "measured_at": row["measured_at"],
          "limit": limit, "warn_at": None, "stop_at": None, "left": None, "before_suspend": None,
          "resets_at": row["resets_at"], "reset_in": None, "last_used": None, "last_at": None, "age": None}
@@ -2760,12 +2767,9 @@ def usage_account(um, provider, account, config, now, home, has_config):
         state, why = None, f"cannot be read: {e}"
     if why is not None and why != "missing":
         a["error"] = f"its state.json {why}"
-    limits = None if config is None else {}
+    limits = None if config is None else {}   # None: the settings cannot be used (usage_model says why)
     if config is not None and config["enabled"]:
-        try:
-            limits = um.limits_for(config, record)
-        except um.ConfigError:   # usage_model names it as the settings' error
-            limits = None
+        limits = um.limits_for(config, record)   # usage_model checked it: a ConfigError made config None
     cfg = config
     a["windows"] = [usage_window(um, record, row, limits, cfg, now, a["turns"])
                     for row in um.window_view(record, state, now)]
@@ -2775,7 +2779,7 @@ def usage_account(um, provider, account, config, now, home, has_config):
     if seen:
         at, a["last_at"] = max(seen)
         a["age"] = now - at
-    a["compat"] = _usage_compat(gate, state, has_config)
+    a["compat"] = _usage_compat(gate, state, has_config, limits)
     s = gate["suspension"]
     if s:
         sessions = s.get("sessions") or {}
@@ -3519,6 +3523,8 @@ def usage_window_html(w):
         figs.append(esc("a window the provider does not declare: no limit applies"))
     elif w["limit_unknown"]:
         figs.append(esc("limit unknown: the settings cannot be used"))
+    elif w["guard_off"]:
+        figs.append(esc("no limit in force: the guard is off"))
     elif w["limit"] is not None:
         figs.append(esc(f"warning at {upct(w['warn_at'])}, no new agents at {upct(w['stop_at'])}"))
     else:
@@ -3578,7 +3584,9 @@ def usage_html(u):
     elif u["off"]:
         why = "no settings file" if u["off"] == "never set" else "usage_guard.enabled is false"
         out.append(f'<p class="small"><span class="pill p-idle">off</span> '
-                   + esc(f"The usage guard is off ({why}); {USAGE_OFF_HINT}.") + "</p>")
+                   + esc(f"The usage guard is off ({why}); {USAGE_OFF_HINT}."
+                         + (" An account's gate below holds as it was written until its next reading."
+                            if any(a["state"] != "DISABLED" for a in u["accounts"]) else "")) + "</p>")
     elif u["settings"] is not None:
         out.append(f'<p class="small muted">{esc(usage_settings(u))}</p>')
     if not u["accounts"]:

@@ -5552,6 +5552,8 @@ if check == "states":   # each fixture a minute after it was written: every stat
             assert u["off"] == "disabled" and "The usage guard is off (usage_guard.enabled is false)" in txt, txt
             assert "usage-guard set" in txt and a["auto_resume"] is None and "auto-resume" not in txt, txt
             assert all(w["limit"] is None for w in rows.values()) and 'class="mk' not in sec, rows
+            assert txt.count("no limit in force: the guard is off") == 2 and "no limit set" not in txt, txt
+            assert "holds as it was written" not in txt, txt
         else:
             assert u["off"] is None and "limits: claude 5-hour limit 90%; claude Weekly limit 95%" in txt, txt
             assert a["auto_resume"] is True and "auto-resume on" in txt
@@ -5692,6 +5694,16 @@ elif check == "auto":   # auto-resume off in the settings, and its reason
     r, p = built(h, T0 + 60)
     a = r["usage"]["accounts"][0]
     assert (a["auto_resume"], a["auto_why"]) == (False, "off in the settings") and "auto-resume off: off in the settings" in plain(section(p))
+    assert a["suspension"]["waits_for"] == ["5-hour limit"] and "waits for the reset of: 5-hour limit" in plain(section(p))
+    data["usage_guard"]["five_hour_limit"] = 95   # a limit raised by hand: the window waits for no reset
+    open(c, "w", encoding="utf-8").write(json.dumps(data))
+    r, p = built(h, T0 + 60)
+    a = r["usage"]["accounts"][0]
+    assert a["suspension"]["waits_for"] == [] and "waits for" not in plain(section(p)), a["suspension"]
+    data["usage_guard"]["enabled"] = False   # off by hand: the gate holds until the next reading, and says so
+    open(c, "w", encoding="utf-8").write(json.dumps(data))
+    r, p = built(h, T0 + 60)
+    assert "An account's gate below holds as it was written until its next reading." in plain(section(p)).replace("&#x27;", "'")
 elif check == "nomodule":   # lipok_usage.py missing: the section says so, the page renders, nothing reads "off"
     keep = m.load_module
     m.load_module = lambda name: (None, "cannot load lipok_usage.py: gone") if name == "lipok_usage" else keep(name)
