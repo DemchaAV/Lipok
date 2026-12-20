@@ -84,7 +84,6 @@ CLOCK_SKEW = 60         # seconds a reading's time may be ahead of `now`
 RESET_TOLERANCE = 60    # seconds two reset times may differ and still name one window
 HISTORY_LINES = 1000    # lines history.jsonl keeps
 SESSION_DAYS = 30       # days after its last reading that a session's account is remembered
-LONG_AGO = "2000-01-01T00:00:00Z"
 DEFAULT_ACCOUNT = "default"
 DEFAULT_PROVIDER = "claude"   # the provider of a session record that names none
 CLAIM_SECONDS = 120     # a resume claim with no sign of its holder for this long can be taken over
@@ -591,12 +590,11 @@ def _sessions_of(provider, account, home):
 
 
 def _named(state):
-    """{session id: when it last published for this account}; LONG_AGO, less than any reading's time,
-    for one that never did and is known to have stopped here."""
+    """{session id: when it last published for this account, or stopped on it}."""
     s, r = state["suspension"], state["resume"]
-    held = [i for i, e in s["sessions"].items() if e["status"] == "stopped"] if s else []
-    held += [i for i, e in r["sessions"].items() if e["outcome"] is None] if r else []
-    return {**dict.fromkeys(held, LONG_AGO), **state["sessions"]}
+    held = {i: e["at"] for i, e in s["sessions"].items() if e["status"] == "stopped"} if s else {}
+    held.update({i: e["stopped"] for i, e in r["sessions"].items() if e["outcome"] is None} if r else {})
+    return {i: max(held.get(i, ""), state["sessions"].get(i, "")) for i in {**held, **state["sessions"]}}
 
 
 def _account_of(session, known):

@@ -1108,6 +1108,19 @@ elif check == "resume-moved":   # stopped on one account, then on another: not w
         both(1, 10, at=R1 + 310, sr=R2, account="one", source="z", home=home)
         m.resume_claim("simulated", one, "w", R1 + 311, nobody, home)
         assert state_of(home, account=one)["resume"]["sessions"]["s1"]["outcome"] == want, want
+    # Two was spent before it came: it stops there without a reading of its own, and is on two all the same.
+    for first, last in (("one", "two"), ("two", "one")):
+        home = H / f"unread-{first}"
+        a, b = m.account_id(first), m.account_id(last)
+        setup(home); reg("s1", home)
+        both(91, 10, at=T0, account=first, session="s1", home=home); m.session_stopped("simulated", "s1", T0 + 1, home=home)
+        both(10, 96, at=T0 + 5, account=last, home=home)
+        m.session_stopped("simulated", "s1", T0 + 10, account=b, home=home)
+        both(1, 10, at=R1 + 300, sr=R2, account=first, source="z", home=home)
+        assert m.resume_claim("simulated", a, "w", R1 + 301, nobody, home) is None
+        late = R2 + 200000
+        both(1, 1, at=late, sr=late + 9000, lr=late + 99999, account=last, home=home)
+        assert m.resume_claim("simulated", b, "w", late, nobody, home)["sessions"][0]["id"] == "s1"
     # Woken from two, it stops on one again: that is a new stop, and gets its own.
     home = H / "back"
     setup(home); reg("s1", home)
@@ -1263,6 +1276,13 @@ elif check == "gate-reader":   # never an exception for what is missing or canno
     assert flags(m.read_gate("simulated", T0, session="s2", home=H)) == RUNS
     reg("s1"); m.session_stopped("simulated", "s1", T0, account="default", home=H)        # it never published
     assert flags(m.read_gate("simulated", T0, session="s1", home=H)) == WAITING
+    home = H / "pending"                                                 # nor when it is left to resume
+    setup(home); reg("s1", home); both(91, 10, home=home)
+    both(1, 10, account="two", session="s2", home=home)
+    m.session_stopped("simulated", "s1", T0, account="default", home=home)
+    both(1, 10, at=R1 + 300, sr=R2, home=home)
+    assert gate_of(home)["resume"]["pending"] == ["s1"]
+    assert flags(m.read_gate("simulated", R1 + 301, session="s1", home=home)) == RUNS
     try:
         m.read_gate("simulated", T0, account="who@example.com", home=H)
     except ValueError as e:

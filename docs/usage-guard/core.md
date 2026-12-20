@@ -145,15 +145,20 @@ must report it. A report that comes after the suspension ended still counts: the
 to resume.
 
 **Resuming.** When `gate.resume` is not null, one caller takes `resume_claim`, then for each session
-calls `resume_take` and sends the message only on `True`. The session is marked before the message
-goes out, so a crash can lose one message and never doubles one. A claim is free again 120 seconds
-after its holder's last call. `paused(record)` gets the session's registry record and says whether its
-lane is paused by hand: that session, like one that has ended, is left alone. Both calls ask it. A
-session whose record cannot be read at that moment, or that now runs on another account that is
-suspended, stays pending. A session that stopped on several accounts is resumed once: by the first of them
-to end while the one it is on now is not suspended. A session that went on by itself, on another account,
-gets its message all the same, so it must be one that does no harm to a session at work. When a new suspension
-starts first, the sessions not yet resumed go into it as stopped.
+calls `resume_take` and sends the message only on `True`. The session is marked before the message goes
+out, so a crash can lose one message and never doubles one. A claim is free again 120 seconds after its
+holder's last call. Both calls can be refused with `locked`: try again. `paused(record)` gets the
+session's registry record and says whether its lane is paused by hand: that session, like one that has
+ended, is left alone. Both calls ask it, under a lock, so it must be quick and must not call this
+module. A session whose record cannot be read at that moment, or that now runs on another account that
+is suspended, stays pending.
+
+A session that stopped on several accounts is resumed once: by the first of them to end while the one it
+is on now is not suspended. The one it is on now is where it last published or stopped: a stopped
+session that goes back to an earlier account has to publish there, with its `session`; until it does, it
+waits for the later account's suspension to end. A session that went on by itself, on another account,
+gets its message all the same, so it must be one that does no harm to a session at work. When a new
+suspension starts first, the sessions not yet resumed go into it as stopped.
 
 ## Adding a provider
 
