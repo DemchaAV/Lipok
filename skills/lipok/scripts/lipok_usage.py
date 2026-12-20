@@ -163,6 +163,20 @@ def _read_text(path):
         return None
 
 
+def _read_bytes(path):
+    """The bytes of `path`, b"" when there is no such file; read again, as lipok_state._read_text does,
+    while Windows refuses it because another process replaces it."""
+    for i in range(100):
+        try:
+            return path.read_bytes()
+        except FileNotFoundError:
+            return b""
+        except PermissionError:
+            if i == 99 or path.is_dir():
+                raise
+            time.sleep(0.05)
+
+
 def _dump(value):
     return json.dumps(value, ensure_ascii=False, allow_nan=False, indent=2) + "\n"
 
@@ -448,7 +462,7 @@ def set_config(changes, now, home=None):
     """Change settings: {"usage_guard.enabled": True, ...}; None removes a limit. One write under
     the lock, so writers at once lose no field; unknown fields stay, and the order of all of them.
     Every account is then judged again under them, and its history gets a line when something
-    changed. That is after the settings' lock is released: no function here holds two locks.
+    changed. That is after the settings' lock is released.
 
     (before, after, missed): the settings as load_config gives them, `before` None when the file
     held a bad value (which a change may mend); `missed` is [(provider, account, why)] for the
@@ -556,27 +570,32 @@ def session_account(provider, session, home=None):
     return _account_of(session, {a: _sessions_of(provider, a, home) for a in accounts(provider, home)})
 
 
-def _sessions_of(provider, account, home):
-    """_named() of an account's state; when that cannot be used, of its gate.json."""
+def _usable(provider, account, home):
+    """An account's state; when that cannot be used, what its gate.json restores; else None."""
     try:
         state, _ = read_state(provider, account, home)
+        if state:
+            return state
     except (OSError, Refused):
-        state = None
-    if state:
-        return _named(state)
+        pass
     try:
         gate = _read_gate(provider, account, home)
     except OSError:
-        gate = None
-    ids = [*((gate["suspension"] or {}).get("sessions", ())), *((gate["resume"] or {}).get("pending", ()))] if gate else ()
-    return {**dict.fromkeys(ids, LONG_AGO), **(gate["seen"] if gate else {})}
+        return None
+    return _restored(gate) if gate else None
+
+
+def _sessions_of(provider, account, home):
+    state = _usable(provider, account, home)
+    return _named(state) if state else {}
 
 
 def _named(state):
     """{session id: when it last published for this account}; LONG_AGO, less than any reading's time,
-    for one that only the suspension or the resume knows."""
-    r = (state["resume"] or {"sessions": {}})["sessions"]
-    held = [*(state["suspension"] or {"sessions": ()})["sessions"], *(i for i, e in r.items() if e["outcome"] is None)]
+    for one that never did and is known to have stopped here."""
+    s, r = state["suspension"], state["resume"]
+    held = [i for i, e in s["sessions"].items() if e["status"] == "stopped"] if s else []
+    held += [i for i, e in r["sessions"].items() if e["outcome"] is None] if r else []
     return {**dict.fromkeys(held, LONG_AGO), **state["sessions"]}
 
 
@@ -703,20 +722,22 @@ def read_state(provider, account, home=None):
         return None, f"broken: {e}"
 
 
-def _open_state(provider, account, now, home):
+def _open_state(provider, account, home):
     """(state, broken): the state to change, a new one when there is none, and why the file cannot
-    be used when it is broken, else None. A new one takes over the suspension that gate.json still
-    shows, and the sessions left to resume."""
+    be used when it is broken, else None. A new one is restored from gate.json, if that can be read."""
     state, why = read_state(provider, account, home)
     if state is not None:
         return state, None
-    broken = None if why == "missing" else why
-    state = new_state(provider, account)
     gate = _read_gate(provider, account, home)
-    if gate is None:
-        return state, broken
-    state["sessions"] = dict(gate["seen"])
-    nobody = {"project": None, "task": None, "lane": None}   # _sync fills them in
+    return _restored(gate) if gate else new_state(provider, account), None if why == "missing" else why
+
+
+def _restored(gate):
+    """The state that a gate still shows: the suspension or the sessions left to resume, and whom the
+    account knows. The readings are lost, and so is a reset already confirmed."""
+    state, kept, at = new_state(gate["provider"], gate["account"]), gate["restore"], gate["updated_at"]
+    state.update(sessions=dict(kept["sessions"]), resumed=dict(kept["resumed"]))
+    nobody = {"project": None, "task": None, "lane": None}   # filled in from the registry
     if gate["suspension"]:
         s = gate["suspension"]
         state.update(state=gate["state"], reason=gate["reason"])
@@ -724,14 +745,14 @@ def _open_state(provider, account, now, home):
             "id": s["id"], "since": s["since"], "ready": None,
             "windows": {w["id"]: {k: w[k] for k in ("label", "used_percent", "limit", "resets_at")}
                         | {"confirmed": None} for w in gate["windows"]},
-            "sessions": {i: {**nobody, "status": v, "at": iso(now)} for i, v in s["sessions"].items()}}
+            "sessions": {i: {**nobody, "status": v, "at": kept["stopped"].get(i, at)}
+                         for i, v in s["sessions"].items()}}
     elif gate["resume"]:
         r = gate["resume"]
-        state["resume"] = {"suspension": r["suspension"], "by": r["by"], "ended_at": gate["updated_at"],
-                           "claim": None, "sessions": {i: {**nobody, "stopped": gate["updated_at"],
-                                                           "outcome": None, "at": iso(now)}
-                                                       for i in r["pending"]}}
-    return state, broken
+        state["resume"] = {"suspension": r["suspension"], "by": r["by"], "ended_at": at, "claim": None,
+                           "sessions": {i: {**nobody, "stopped": kept["stopped"].get(i, at), "outcome": None,
+                                            "at": at} for i in r["pending"]}}
+    return state
 
 
 def _set_aside(folder, now):
@@ -755,7 +776,7 @@ def _changing(provider, account, now, home):
     record = get_provider(provider)
     folder = account_dir(provider, account, home)
     with lipok_state.file_lock(folder / "state.json"):
-        (state, broken), events = _open_state(provider, account, now, home), []
+        (state, broken), events = _open_state(provider, account, home), []
         before = state["state"]
         if state["updated_at"] is None and state["suspension"]:
             events.append(("suspension.restored", {"suspension": state["suspension"]["id"]}))
@@ -783,10 +804,7 @@ def _history(folder, now, event, **fields):
     """Add a line to history.jsonl, under the account's lock; the oldest lines past HISTORY_LINES
     go. For changes only: never one line for each reading."""
     path = folder / "history.jsonl"
-    try:
-        lines = path.read_bytes().split(b"\n")
-    except FileNotFoundError:
-        lines = []
+    lines = _read_bytes(path).split(b"\n")
     line = json.dumps({"schema": SCHEMA, "ts": iso(now), "event": event, **fields})
     kept = [x.decode("utf-8", "replace") for x in lines if x.strip()][-(HISTORY_LINES - 1):]
     lipok_state.write_atomic(path, "\n".join(kept + [line]) + "\n")
@@ -796,11 +814,7 @@ def read_history(provider, account, home=None):
     """The records of history.jsonl, oldest first; a line that is not one is skipped."""
     out = []
     path = account_dir(provider, account, home) / "history.jsonl"
-    try:
-        data = path.read_bytes()
-    except FileNotFoundError:
-        data = b""
-    for line in data.decode("utf-8", "replace").split("\n"):
+    for line in _read_bytes(path).decode("utf-8", "replace").split("\n"):
         try:
             rec = lipok_state.parse_json(line)
         except ValueError:
@@ -1282,8 +1296,8 @@ def _gate(record, state):
     windows     the exhausted windows [{id, label, used_percent, limit, resets_at}]
     suspension  null, or {id, since, ready, sessions: {id: stopping|stopped}}
     resume      null, or {suspension, by, pending: [ids of the sessions not resumed yet]}
-    seen        {session id: when it last published for this account}, of the sessions named above, so
-                that they are still found when state.json cannot be used"""
+    restore     not for callers: what _restored needs when state.json cannot be used, {sessions and
+                resumed as in the state, stopped: {session id: when it stopped}}"""
     s, r = state["suspension"], state["resume"]
     pending = [i for i, e in r["sessions"].items() if e["outcome"] is None] if r else []
     return {
@@ -1296,7 +1310,9 @@ def _gate(record, state):
         "suspension": {"id": s["id"], "since": s["since"], "ready": s["ready"] is not None,
                        "sessions": {i: e["status"] for i, e in s["sessions"].items()}} if s else None,
         "resume": {"suspension": r["suspension"], "by": r["by"], "pending": pending} if pending else None,
-        "seen": {i: state["sessions"][i] for i in [*(s["sessions"] if s else ()), *pending] if i in state["sessions"]},
+        "restore": {"sessions": state["sessions"], "resumed": state["resumed"],
+                    "stopped": {i: e["at"] for i, e in s["sessions"].items() if e["status"] == "stopped"} if s
+                    else {i: r["sessions"][i]["stopped"] for i in pending}},
         "updated_at": state["updated_at"], "fresh_until": state["fresh_until"]}
 
 
@@ -1317,7 +1333,9 @@ def _parse_gate(text, provider, account):
                         and all(v in ("stopping", "stopped") for v in s["sessions"].values())), "bad suspension")
     _need(r is None or (isinstance(r, dict) and _text(r.get("suspension")) and _text(r.get("by"))
                         and isinstance(r.get("pending"), list) and all(map(_text, r["pending"]))), "bad resume")
-    _need(isinstance(g.get("seen"), dict) and all(map(_stamp, g["seen"].values())), "bad seen")
+    kept = g.get("restore")
+    _need(isinstance(kept, dict) and all(isinstance(kept.get(k), dict) and all(map(_stamp, kept[k].values()))
+                                         for k in ("sessions", "resumed", "stopped")), "bad restore")
     return g
 
 
@@ -1342,7 +1360,7 @@ def read_gate(provider, now, account=None, session=None, home=None):
         account_dir(DEFAULT_PROVIDER, account, home)
     gate = {"schema": SCHEMA, "provider": provider, "account": account, "state": "UNKNOWN",
             "block": False, "launch": True, "reason": "", "windows": [], "suspension": None,
-            "resume": None, "seen": {}, "updated_at": None, "fresh_until": None}
+            "resume": None, "restore": {"sessions": {}, "resumed": {}, "stopped": {}}, "updated_at": None, "fresh_until": None}
     now, found = int(now), None
     try:
         config = _settings(home)
@@ -1411,8 +1429,9 @@ def session_stopped(provider, session, now, account=None, home=None):
         if s:
             s["sessions"][session] = {**_details(rec), "status": "stopped", "at": iso(now)}
         elif r:
-            r["sessions"].setdefault(session, {**_details(rec), "stopped": iso(now), "outcome": None,
-                                               "at": iso(now)})
+            # Once resumed from here, or left alone for good, it stays so.
+            if r["sessions"].get(session, {"outcome": None})["outcome"] in (None, "moved"):
+                r["sessions"][session] = {**_details(rec), "stopped": iso(now), "outcome": None, "at": iso(now)}
         else:
             raise Refused("no-suspension", f"{provider}/{account} is not suspended")
         _evaluate(record, state, _settings(home), now, home, events)
@@ -1444,36 +1463,28 @@ def resume(provider, account, now, home=None):
 def _skip(state, session, paused, now, home):
     """Bring a session left to resume up to date with its record in the registry, read now. None
     when it may be resumed; or why not. For good: "ended" (or it has no record any more), "paused" by
-    hand, "moved": it stopped on another account later, which resumes it, or was resumed from one since
-    it stopped here. For now: "unreadable", or "blocked" by the account it is on now."""
+    hand, here or where it stopped later, "moved": another account has resumed it since it stopped here.
+    For now: "unreadable", or "blocked": the account it is on now is suspended."""
     rec, why = _registered(session, home)
     if rec is None:
         return "ended" if why == "missing" else "unreadable"
     state["resume"]["sessions"][session].update(_details(rec))
     if rec["ended"] is not None or paused(rec):
         return "paused" if rec["ended"] is None else "ended"
-    provider, mine = state["provider"], state["account"]
-    stopped = state["resume"]["sessions"][session]["stopped"]
+    provider, entry = state["provider"], state["resume"]["sessions"][session]
+    current = session_account(provider, session, home)
     for other in accounts(provider, home):
-        if other == mine:
-            continue
-        try:
-            there, _ = read_state(provider, other, home)
-        except (OSError, Refused):
-            there = None
+        there = _usable(provider, other, home) if other != state["account"] else None
         if there is None:
-            if session in _sessions_of(provider, other, home):
-                return "blocked"
             continue
-        s, r = there["suspension"], there["resume"]
-        e, f = s and s["sessions"].get(session), r and r["sessions"].get(session)
-        at = (e["at"] if e and e["status"] == "stopped" else
-              f["stopped"] if f and f["outcome"] is None else None)
-        if (at is not None and (at, other) > (stopped, mine)
-                or there["resumed"].get(session, "") > stopped):
+        if entry["stopped"] < there["resumed"].get(session, "") <= iso(now + CLOCK_SKEW):
             return "moved"
-    gate = read_gate(provider, now, session=session, home=home)
-    return "blocked" if gate["suspension"] and gate["account"] != mine else None
+        r = there["resume"] and there["resume"]["sessions"].get(session)
+        if r and r["outcome"] == "paused" and r["stopped"] > entry["stopped"]:
+            return "paused"
+        if other == current and there["suspension"]:
+            return "blocked"
+    return None
 
 
 _FOR_GOOD = ("ended", "paused", "moved")
@@ -1524,7 +1535,9 @@ def resume_take(provider, account, holder, session, now, paused, home=None):
     ended, was paused by hand since the claim (`paused` as there) or must wait, as there. Refused
     "not-claimed" for anyone but the holder."""
     _known_account(provider, account, home)
-    with _changing(provider, account, now, home) as (_, state, events):
+    # A session may be left to resume on two accounts: one caller at a time looks at both. This is the
+    # one place that holds two locks, and always this one first.
+    with lipok_state.file_lock(account_dir(provider, account, home).parent / "resume"), _changing(provider, account, now, home) as (_, state, events):
         r = state["resume"]
         e = r["sessions"].get(session) if r else None
         if e is None or e["outcome"] is not None:

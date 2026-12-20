@@ -25,8 +25,14 @@
     }
   },
   "resume": null,
-  "seen": {
-    "session-a": "2026-03-01T10:00:00Z"
+  "restore": {
+    "sessions": {
+      "session-a": "2026-03-01T10:00:00Z"
+    },
+    "resumed": {},
+    "stopped": {
+      "session-a": "2026-03-01T10:00:10Z"
+    }
   },
   "updated_at": "2026-03-01T10:00:10Z",
   "fresh_until": null
