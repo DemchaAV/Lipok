@@ -1,0 +1,370 @@
+{
+  "config": "config/90-95.json",
+  "steps": [
+    {
+      "command": "publish",
+      "now": "2026-03-01T10:00:00Z",
+      "in": {
+        "provider": "claude",
+        "source": "usage",
+        "measured_at": "2026-03-01T10:00:00Z",
+        "raw": {
+          "rateLimits": [
+            {
+              "kind": "five_hour",
+              "percentUsed": 91,
+              "resetsAt": "2026-03-01T11:00:00Z"
+            },
+            {
+              "kind": "seven_day",
+              "percentUsed": 23,
+              "resetsAt": "2026-03-04T10:00:00Z"
+            }
+          ]
+        },
+        "session": "session-a",
+        "worked_at": "2026-03-01T10:00:00Z"
+      },
+      "exit": 0,
+      "out": {
+        "ok": true,
+        "guard": "on",
+        "account": "default",
+        "kept": [
+          "five_hour",
+          "seven_day"
+        ],
+        "ignored": [],
+        "refused": [],
+        "gate": {
+          "schema": 1,
+          "provider": "claude",
+          "account": "default",
+          "state": "PAUSED_USAGE",
+          "block": true,
+          "launch": false,
+          "reason": "5-hour limit: 91% used, limit 90%, resets 2026-03-01T11:00:00Z",
+          "windows": [
+            {
+              "id": "five_hour",
+              "label": "5-hour limit",
+              "used_percent": 91,
+              "limit": 90,
+              "resets_at": "2026-03-01T11:00:00Z",
+              "confirmed": null
+            }
+          ],
+          "suspension": {
+            "id": "20260301T100000Z",
+            "since": "2026-03-01T10:00:00Z",
+            "ready": false,
+            "sessions": {
+              "session-a": "stopping",
+              "session-b": "stopping"
+            }
+          },
+          "resume": null,
+          "restore": {
+            "sessions": {
+              "session-a": "2026-03-01T10:00:00Z"
+            },
+            "resumed": {},
+            "worked": {
+              "session-a": "2026-03-01T10:00:00Z"
+            },
+            "stopped": {}
+          },
+          "updated_at": "2026-03-01T10:00:00Z",
+          "fresh_until": null
+        }
+      }
+    },
+    {
+      "command": "stopped",
+      "now": "2026-03-01T10:00:10Z",
+      "in": {
+        "provider": "claude",
+        "session": "session-a"
+      },
+      "exit": 0,
+      "out": {
+        "ok": true,
+        "guard": "on",
+        "gate": {
+          "schema": 1,
+          "provider": "claude",
+          "account": "default",
+          "state": "PAUSED_USAGE",
+          "block": true,
+          "launch": false,
+          "reason": "5-hour limit: 91% used, limit 90%, resets 2026-03-01T11:00:00Z",
+          "windows": [
+            {
+              "id": "five_hour",
+              "label": "5-hour limit",
+              "used_percent": 91,
+              "limit": 90,
+              "resets_at": "2026-03-01T11:00:00Z",
+              "confirmed": null
+            }
+          ],
+          "suspension": {
+            "id": "20260301T100000Z",
+            "since": "2026-03-01T10:00:00Z",
+            "ready": false,
+            "sessions": {
+              "session-a": "stopped",
+              "session-b": "stopping"
+            }
+          },
+          "resume": null,
+          "restore": {
+            "sessions": {
+              "session-a": "2026-03-01T10:00:00Z"
+            },
+            "resumed": {},
+            "worked": {
+              "session-a": "2026-03-01T10:00:00Z"
+            },
+            "stopped": {
+              "session-a": "2026-03-01T10:00:10Z"
+            }
+          },
+          "updated_at": "2026-03-01T10:00:10Z",
+          "fresh_until": null
+        }
+      }
+    },
+    {
+      "command": "stopped",
+      "now": "2026-03-01T10:00:20Z",
+      "in": {
+        "provider": "claude",
+        "session": "session-b"
+      },
+      "exit": 0,
+      "out": {
+        "ok": true,
+        "guard": "on",
+        "gate": {
+          "schema": 1,
+          "provider": "claude",
+          "account": "default",
+          "state": "WAITING_RESET",
+          "block": true,
+          "launch": false,
+          "reason": "5-hour limit: 91% used, limit 90%, resets 2026-03-01T11:00:00Z",
+          "windows": [
+            {
+              "id": "five_hour",
+              "label": "5-hour limit",
+              "used_percent": 91,
+              "limit": 90,
+              "resets_at": "2026-03-01T11:00:00Z",
+              "confirmed": null
+            }
+          ],
+          "suspension": {
+            "id": "20260301T100000Z",
+            "since": "2026-03-01T10:00:00Z",
+            "ready": false,
+            "sessions": {
+              "session-a": "stopped",
+              "session-b": "stopped"
+            }
+          },
+          "resume": null,
+          "restore": {
+            "sessions": {
+              "session-a": "2026-03-01T10:00:00Z"
+            },
+            "resumed": {},
+            "worked": {
+              "session-a": "2026-03-01T10:00:00Z"
+            },
+            "stopped": {
+              "session-a": "2026-03-01T10:00:10Z",
+              "session-b": "2026-03-01T10:00:20Z"
+            }
+          },
+          "updated_at": "2026-03-01T10:00:20Z",
+          "fresh_until": null
+        }
+      }
+    },
+    {
+      "command": "publish",
+      "now": "2026-03-01T11:05:00Z",
+      "in": {
+        "provider": "claude",
+        "source": "usage",
+        "measured_at": "2026-03-01T11:05:00Z",
+        "raw": {
+          "rateLimits": [
+            {
+              "kind": "five_hour",
+              "percentUsed": 1,
+              "resetsAt": "2026-03-01T16:00:00Z"
+            },
+            {
+              "kind": "seven_day",
+              "percentUsed": 23,
+              "resetsAt": "2026-03-04T10:00:00Z"
+            }
+          ]
+        },
+        "session": "session-a"
+      },
+      "exit": 0,
+      "out": {
+        "ok": true,
+        "guard": "on",
+        "account": "default",
+        "kept": [
+          "five_hour",
+          "seven_day"
+        ],
+        "ignored": [],
+        "refused": [],
+        "gate": {
+          "schema": 1,
+          "provider": "claude",
+          "account": "default",
+          "state": "NORMAL",
+          "block": false,
+          "launch": true,
+          "reason": "every limited window is below its limit",
+          "windows": [],
+          "suspension": null,
+          "resume": {
+            "suspension": "20260301T100000Z",
+            "by": "reset",
+            "ended_at": "2026-03-01T11:05:00Z",
+            "pending": [
+              "session-a",
+              "session-b"
+            ]
+          },
+          "restore": {
+            "sessions": {
+              "session-a": "2026-03-01T11:05:00Z"
+            },
+            "resumed": {},
+            "worked": {
+              "session-a": "2026-03-01T10:00:00Z"
+            },
+            "stopped": {
+              "session-a": "2026-03-01T10:00:10Z",
+              "session-b": "2026-03-01T10:00:20Z"
+            }
+          },
+          "updated_at": "2026-03-01T11:05:00Z",
+          "fresh_until": "2026-03-01T11:20:00Z"
+        }
+      }
+    },
+    {
+      "command": "claim",
+      "now": "2026-03-01T11:05:01Z",
+      "in": {
+        "provider": "claude",
+        "account": "default",
+        "holder": "watcher-a"
+      },
+      "exit": 0,
+      "out": {
+        "ok": true,
+        "guard": "on",
+        "claim": {
+          "suspension": "20260301T100000Z",
+          "by": "reset",
+          "ended_at": "2026-03-01T11:05:00Z",
+          "expires": "2026-03-01T11:07:01Z",
+          "sessions": [
+            {
+              "id": "session-a",
+              "project": "owner/repo",
+              "task": "t1",
+              "lane": "1"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "command": "claim",
+      "now": "2026-03-01T11:05:02Z",
+      "in": {
+        "provider": "claude",
+        "account": "default",
+        "holder": "watcher-b"
+      },
+      "exit": 4,
+      "out": {
+        "ok": false,
+        "reason": "claimed",
+        "detail": "watcher-a resumes claude/default until 2026-03-01T11:07:01Z"
+      }
+    },
+    {
+      "command": "take",
+      "now": "2026-03-01T11:05:03Z",
+      "in": {
+        "provider": "claude",
+        "account": "default",
+        "holder": "watcher-a",
+        "session": "session-a"
+      },
+      "exit": 0,
+      "out": {
+        "ok": true,
+        "guard": "on",
+        "send": true
+      }
+    },
+    {
+      "command": "take",
+      "now": "2026-03-01T11:05:04Z",
+      "in": {
+        "provider": "claude",
+        "account": "default",
+        "holder": "watcher-a",
+        "session": "session-a"
+      },
+      "exit": 0,
+      "out": {
+        "ok": true,
+        "guard": "on",
+        "send": false
+      }
+    },
+    {
+      "command": "claim",
+      "now": "2026-03-01T11:05:05Z",
+      "in": {
+        "provider": "claude",
+        "account": "default",
+        "holder": "watcher-a"
+      },
+      "exit": 0,
+      "out": {
+        "ok": true,
+        "guard": "on",
+        "claim": null
+      }
+    },
+    {
+      "command": "stopped",
+      "now": "2026-03-01T11:05:06Z",
+      "in": {
+        "provider": "claude"
+      },
+      "exit": 4,
+      "out": {
+        "ok": false,
+        "reason": "bad-message",
+        "detail": "no session"
+      }
+    }
+  ]
+}

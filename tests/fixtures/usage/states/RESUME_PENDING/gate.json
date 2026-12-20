@@ -11,6 +11,7 @@
   "resume": {
     "suspension": "20260301T100000Z",
     "by": "reset",
+    "ended_at": "2026-03-01T11:05:00Z",
     "pending": [
       "session-b"
     ]
@@ -22,6 +23,7 @@
     "resumed": {
       "session-a": "2026-03-01T11:05:02Z"
     },
+    "worked": {},
     "stopped": {
       "session-b": "2026-03-01T10:00:20Z"
     }
