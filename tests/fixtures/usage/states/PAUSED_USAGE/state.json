@@ -37,6 +37,7 @@
     }
   },
   "resume": null,
+  "resumed": {},
   "windows": {
     "five_hour": {
       "label": "5-hour limit",

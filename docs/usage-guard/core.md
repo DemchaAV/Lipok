@@ -53,6 +53,7 @@ called again, also with no change. An edit by hand takes effect at each account'
 | `windows` | the exhausted windows: `id`, `label`, `used_percent`, `limit`, `resets_at` |
 | `suspension` | null, or `id`, `since`, `ready` (only a resume by hand is missing), `sessions` {id: `stopping` or `stopped`} |
 | `resume` | null, or `suspension`, `by` and `pending`, the sessions still to resume |
+| `seen` | for the sessions named above, when each last published for this account |
 | `updated_at`, `fresh_until` | when it was written, and the last second it holds |
 
 **A reader of the file applies `fresh_until` itself**: when it is not null and has passed, the gate
@@ -149,7 +150,8 @@ goes out, so a crash can lose one message and never doubles one. A claim is free
 after its holder's last call. `paused(record)` gets the session's registry record and says whether its
 lane is paused by hand: that session, like one that has ended, is left alone. Both calls ask it. A
 session whose record cannot be read at that moment, or that now runs on another account that is
-suspended, stays pending; if that suspension stopped it too, it is left to that one. When a new suspension
+suspended, stays pending. A session that stopped on several accounts is resumed from the one where it
+stopped last, and from no other. When a new suspension
 starts first, the sessions not yet resumed go into it as stopped.
 
 ## Adding a provider

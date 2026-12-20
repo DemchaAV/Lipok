@@ -84,6 +84,7 @@ CLOCK_SKEW = 60         # seconds a reading's time may be ahead of `now`
 RESET_TOLERANCE = 60    # seconds two reset times may differ and still name one window
 HISTORY_LINES = 1000    # lines history.jsonl keeps
 SESSION_DAYS = 30       # days after its last reading that a session's account is remembered
+LONG_AGO = "2000-01-01T00:00:00Z"
 DEFAULT_ACCOUNT = "default"
 DEFAULT_PROVIDER = "claude"   # the provider of a session record that names none
 CLAIM_SECONDS = 120     # a resume claim with no sign of its holder for this long can be taken over
@@ -556,23 +557,27 @@ def session_account(provider, session, home=None):
 
 
 def _sessions_of(provider, account, home):
-    """The sessions of an account's state; when that cannot be used, those its gate.json names."""
+    """_named() of an account's state; when that cannot be used, of its gate.json."""
     try:
         state, _ = read_state(provider, account, home)
-        return state["sessions"] if state else _gate_sessions(_read_gate(provider, account, home))
     except (OSError, Refused):
-        try:
-            return _gate_sessions(_read_gate(provider, account, home))
-        except OSError:
-            return {}
+        state = None
+    if state:
+        return _named(state)
+    try:
+        gate = _read_gate(provider, account, home)
+    except OSError:
+        gate = None
+    ids = [*((gate["suspension"] or {}).get("sessions", ())), *((gate["resume"] or {}).get("pending", ()))] if gate else ()
+    return {**dict.fromkeys(ids, LONG_AGO), **(gate["seen"] if gate else {})}
 
 
-def _gate_sessions(gate):
-    """{session id: the gate's updated_at} of the sessions a gate stopped or left to resume."""
-    if gate is None:
-        return {}
-    ids = [*(gate["suspension"] or {"sessions": ()})["sessions"], *(gate["resume"] or {"pending": ()})["pending"]]
-    return dict.fromkeys(ids, gate["updated_at"])
+def _named(state):
+    """{session id: when it last published for this account}; LONG_AGO, less than any reading's time,
+    for one that only the suspension or the resume knows."""
+    r = (state["resume"] or {"sessions": {}})["sessions"]
+    held = [*(state["suspension"] or {"sessions": ()})["sessions"], *(i for i, e in r.items() if e["outcome"] is None)]
+    return {**dict.fromkeys(held, LONG_AGO), **state["sessions"]}
 
 
 def _account_of(session, known):
@@ -596,8 +601,9 @@ def new_state(provider, account):
                 `ready`: since when only resume() is missing, or null
     resume      null, or what the last suspension that ended left to resume: {suspension, by:
                 reset|limits|disable|manual, ended_at, claim: null | {holder, expires}, sessions
-                {id: {project, task, lane, outcome: null|sent|paused|ended|
-                moved, at}}}
+                {id: {project, task, lane, stopped, outcome: null|sent|
+                paused|ended|moved, at}}}, `stopped` when it last said it had stopped
+    resumed     {session id: when it was last sent its RESUME from this account}
     windows     {id: {label, resets_at, after, moved, named, readings: {source: {used_percent,
                 measured_at, resets_at}}}}: `resets_at` the window's reset time or null, `after` the
                 reset time of the window before it, or null, `moved` the measured_at of the reading
@@ -607,7 +613,7 @@ def new_state(provider, account):
     sessions    {session id: the measured_at of the newest reading it published}"""
     return {"schema": SCHEMA, "provider": provider, "account": account, "updated_at": None,
             "state": "UNKNOWN", "reason": "no reading yet", "fresh_until": None, "suspension": None,
-            "resume": None, "windows": {}, "sessions": {}}
+            "resume": None, "resumed": {}, "windows": {}, "sessions": {}}
 
 
 def _need(ok, what):
@@ -651,6 +657,7 @@ def _parse_state(text, provider, account):
     need(stamp(state.get("updated_at"), null=True), "bad updated_at")
     need(isinstance(state.get("sessions"), dict) and all(map(stamp, state["sessions"].values())),
          "bad sessions")
+    need(isinstance(state.get("resumed"), dict) and all(map(stamp, state["resumed"].values())), "bad resumed")
     need(state.get("state") in STATES and _text(state.get("reason"))
          and stamp(state.get("fresh_until", 0), null=True), "bad state")
     s, r = state.get("suspension", 0), state.get("resume", 0)
@@ -669,6 +676,7 @@ def _parse_state(text, provider, account):
         need(c is None or (isinstance(c, dict) and _text(c.get("holder")) and stamp(c.get("expires"))),
              "bad claim")
         _check_entries(r.get("sessions"), "outcome", (None, "sent", "paused", "ended", "moved"))
+        need(all(stamp(e.get("stopped")) for e in r["sessions"].values()), "bad stop time")
     need(isinstance(state.get("windows"), dict), "no windows")
     for wid, w in state["windows"].items():
         need(isinstance(w, dict) and isinstance(w.get("label"), str)
@@ -707,7 +715,7 @@ def _open_state(provider, account, now, home):
     gate = _read_gate(provider, account, home)
     if gate is None:
         return state, broken
-    state["sessions"] = _gate_sessions(gate)
+    state["sessions"] = dict(gate["seen"])
     nobody = {"project": None, "task": None, "lane": None}   # _sync fills them in
     if gate["suspension"]:
         s = gate["suspension"]
@@ -720,7 +728,8 @@ def _open_state(provider, account, now, home):
     elif gate["resume"]:
         r = gate["resume"]
         state["resume"] = {"suspension": r["suspension"], "by": r["by"], "ended_at": gate["updated_at"],
-                           "claim": None, "sessions": {i: {**nobody, "outcome": None, "at": iso(now)}
+                           "claim": None, "sessions": {i: {**nobody, "stopped": gate["updated_at"],
+                                                           "outcome": None, "at": iso(now)}
                                                        for i in r["pending"]}}
     return state, broken
 
@@ -854,7 +863,7 @@ def _merge(windows, w, source, measured, now):
         old = None if cur["resets_at"] is None else parse_time(cur["resets_at"])
         after = None if cur["after"] is None else parse_time(cur["after"])
         # What a new window notes as the end of the one before it: a time that has come, or none.
-        ended = cur["after"] if after is not None and after <= measured else None
+        ended = cur["after"] if after is not None and after <= measured + CLOCK_SKEW else None
         if resets is None:
             if (after is not None and measured < after
                     or cur["moved"] is not None and measured < parse_time(cur["moved"])):
@@ -878,7 +887,7 @@ def _merge(windows, w, source, measured, now):
                 return older()
         if starts:
             cur = {"label": w["label"], "resets_at": w["resets_at"],
-                   "after": cur["resets_at"] if old <= measured else ended,
+                   "after": cur["resets_at"] if old <= measured + CLOCK_SKEW else ended,
                    "moved": None, "named": cur["named"], "readings": {}}
         elif resets is not None and (old is None or resets > old):
             cur["resets_at"] = w["resets_at"]
@@ -1098,8 +1107,9 @@ def _registered(session, home):
 
 
 def _details(rec):
-    """Of a registry record, what is kept; text that UTF-8 cannot hold is escaped."""
-    return {k: rec[k] and _line(rec[k]) for k in ("project", "task", "lane")}
+    """Of a registry record, what is kept; a lone surrogate, which UTF-8 cannot hold, is escaped."""
+    return {k: rec[k] and rec[k].encode("utf-8", "backslashreplace").decode("utf-8")
+            for k in ("project", "task", "lane")}
 
 
 def _sync(state, now, home):
@@ -1107,7 +1117,7 @@ def _sync(state, now, home):
     every running session of this provider and account is in, one still "stopping" that is no
     longer such a session is out, and so is a stopped one that has ended."""
     provider, account, sessions = state["provider"], state["account"], state["suspension"]["sessions"]
-    known = {other: state["sessions"] if other == account else _sessions_of(provider, other, home)
+    known = {other: _named(state) if other == account else _sessions_of(provider, other, home)
              for other in accounts(provider, home)}
     records, skipped = lipok_state.list_sessions(home)
     registry = {r["id"]: r for r in records}
@@ -1141,7 +1151,8 @@ def _start(state, now, events):
         sid += f"-{int(n or 1) + 1}"
     state["suspension"] = {
         "id": sid, "since": iso(now), "ready": None, "windows": {},
-        "sessions": {i: {**{k: e[k] for k in ("project", "task", "lane")}, "status": "stopped", "at": e["at"]}
+        "sessions": {i: {**{k: e[k] for k in ("project", "task", "lane")}, "status": "stopped",
+                         "at": e["stopped"]}
                      for i, e in last["sessions"].items() if e["outcome"] is None}}
     state["resume"] = None
     events.append(("suspension.started", {"suspension": state["suspension"]["id"]}))
@@ -1153,7 +1164,8 @@ def _end(state, by, now, events):
     state["suspension"] = None
     state["resume"] = {
         "suspension": s["id"], "by": by, "ended_at": iso(now), "claim": None,
-        "sessions": {i: {**{k: e[k] for k in ("project", "task", "lane")}, "outcome": None, "at": iso(now)}
+        "sessions": {i: {**{k: e[k] for k in ("project", "task", "lane")}, "stopped": e["at"],
+                         "outcome": None, "at": iso(now)}
                      for i, e in s["sessions"].items() if e["status"] == "stopped"}}
     events.append(("suspension.ended", {"suspension": s["id"], "by": by,
                                         "to_resume": len(state["resume"]["sessions"])}))
@@ -1269,7 +1281,9 @@ def _gate(record, state):
     launch      new work may start: false from DRAINING on, where the provider's work can be refused
     windows     the exhausted windows [{id, label, used_percent, limit, resets_at}]
     suspension  null, or {id, since, ready, sessions: {id: stopping|stopped}}
-    resume      null, or {suspension, by, pending: [ids of the sessions not resumed yet]}"""
+    resume      null, or {suspension, by, pending: [ids of the sessions not resumed yet]}
+    seen        {session id: when it last published for this account}, of the sessions named above, so
+                that they are still found when state.json cannot be used"""
     s, r = state["suspension"], state["resume"]
     pending = [i for i, e in r["sessions"].items() if e["outcome"] is None] if r else []
     return {
@@ -1282,6 +1296,7 @@ def _gate(record, state):
         "suspension": {"id": s["id"], "since": s["since"], "ready": s["ready"] is not None,
                        "sessions": {i: e["status"] for i, e in s["sessions"].items()}} if s else None,
         "resume": {"suspension": r["suspension"], "by": r["by"], "pending": pending} if pending else None,
+        "seen": {i: state["sessions"][i] for i in [*(s["sessions"] if s else ()), *pending] if i in state["sessions"]},
         "updated_at": state["updated_at"], "fresh_until": state["fresh_until"]}
 
 
@@ -1302,6 +1317,7 @@ def _parse_gate(text, provider, account):
                         and all(v in ("stopping", "stopped") for v in s["sessions"].values())), "bad suspension")
     _need(r is None or (isinstance(r, dict) and _text(r.get("suspension")) and _text(r.get("by"))
                         and isinstance(r.get("pending"), list) and all(map(_text, r["pending"]))), "bad resume")
+    _need(isinstance(g.get("seen"), dict) and all(map(_stamp, g["seen"].values())), "bad seen")
     return g
 
 
@@ -1326,7 +1342,7 @@ def read_gate(provider, now, account=None, session=None, home=None):
         account_dir(DEFAULT_PROVIDER, account, home)
     gate = {"schema": SCHEMA, "provider": provider, "account": account, "state": "UNKNOWN",
             "block": False, "launch": True, "reason": "", "windows": [], "suspension": None,
-            "resume": None, "updated_at": None, "fresh_until": None}
+            "resume": None, "seen": {}, "updated_at": None, "fresh_until": None}
     now, found = int(now), None
     try:
         config = _settings(home)
@@ -1393,10 +1409,10 @@ def session_stopped(provider, session, now, account=None, home=None):
     with _changing(provider, account, now, home) as (record, state, events):
         s, r = state["suspension"], state["resume"]
         if s:
-            if s["sessions"].get(session, {}).get("status") != "stopped":
-                s["sessions"][session] = {**_details(rec), "status": "stopped", "at": iso(now)}
+            s["sessions"][session] = {**_details(rec), "status": "stopped", "at": iso(now)}
         elif r:
-            r["sessions"].setdefault(session, {**_details(rec), "outcome": None, "at": iso(now)})
+            r["sessions"].setdefault(session, {**_details(rec), "stopped": iso(now), "outcome": None,
+                                               "at": iso(now)})
         else:
             raise Refused("no-suspension", f"{provider}/{account} is not suspended")
         _evaluate(record, state, _settings(home), now, home, events)
@@ -1428,18 +1444,36 @@ def resume(provider, account, now, home=None):
 def _skip(state, session, paused, now, home):
     """Bring a session left to resume up to date with its record in the registry, read now. None
     when it may be resumed; or why not. For good: "ended" (or it has no record any more), "paused" by
-    hand, "moved" to an account whose own suspension has stopped it and will resume it. For now:
-    "unreadable", or "blocked" by the account it is on now."""
+    hand, "moved": it stopped on another account later, which resumes it, or was resumed from one since
+    it stopped here. For now: "unreadable", or "blocked" by the account it is on now."""
     rec, why = _registered(session, home)
     if rec is None:
         return "ended" if why == "missing" else "unreadable"
     state["resume"]["sessions"][session].update(_details(rec))
     if rec["ended"] is not None or paused(rec):
         return "paused" if rec["ended"] is None else "ended"
-    gate = session_gate(session, now, home)
-    if gate["suspension"] and gate["account"] != state["account"]:
-        return "moved" if gate["suspension"]["sessions"].get(session) == "stopped" else "blocked"
-    return None
+    provider, mine = state["provider"], state["account"]
+    stopped = state["resume"]["sessions"][session]["stopped"]
+    for other in accounts(provider, home):
+        if other == mine:
+            continue
+        try:
+            there, _ = read_state(provider, other, home)
+        except (OSError, Refused):
+            there = None
+        if there is None:
+            if session in _sessions_of(provider, other, home):
+                return "blocked"
+            continue
+        s, r = there["suspension"], there["resume"]
+        e, f = s and s["sessions"].get(session), r and r["sessions"].get(session)
+        at = (e["at"] if e and e["status"] == "stopped" else
+              f["stopped"] if f and f["outcome"] is None else None)
+        if (at is not None and (at, other) > (stopped, mine)
+                or there["resumed"].get(session, "") > stopped):
+            return "moved"
+    gate = read_gate(provider, now, session=session, home=home)
+    return "blocked" if gate["suspension"] and gate["account"] != mine else None
 
 
 _FOR_GOOD = ("ended", "paused", "moved")
@@ -1500,6 +1534,8 @@ def resume_take(provider, account, holder, session, now, paused, home=None):
         why = _skip(state, session, paused, now, home)
         if why is None:
             e.update(outcome="sent", at=iso(now))
+            state["resumed"] = {i: at for i, at in state["resumed"].items()
+                                if parse_time(at) >= now - SESSION_DAYS * 86400} | {session: iso(now)}
             events.append(("resume.sent", {"suspension": r["suspension"], "session": session, "by": holder}))
         elif why in _FOR_GOOD:
             _note_skipped(r, session, why, now, events)

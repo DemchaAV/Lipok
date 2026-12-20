@@ -121,13 +121,13 @@ jobs:
             echo "register.js and tests/guard.sh come together; one is missing"; exit 1
           fi
           if command -v cygpath >/dev/null 2>&1; then
-            JS=$(cygpath -w "$PWD/$M")
+            PY=$(cygpath -w "$PWD/$M")
             T=$(cygpath -m "$RUNNER_TEMP/lipok-guard-tests")
           else
-            JS="$PWD/$M"
+            PY="$PWD/$M"
             T="$RUNNER_TEMP/lipok-guard-tests"
           fi
-          rc=0; out=$(bash tests/guard.sh "$JS" "$T" 2>&1) || rc=$?; echo "$out"
+          rc=0; out=$(bash tests/guard.sh "$PY" "$T" 2>&1) || rc=$?; echo "$out"
           [ "$rc" = 0 ] && echo "$out" | tail -1 | grep -q ' FAIL=0$'
       - name: Dashboard tests
         run: |

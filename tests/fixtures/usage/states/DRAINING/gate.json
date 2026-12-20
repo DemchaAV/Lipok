@@ -9,6 +9,7 @@
   "windows": [],
   "suspension": null,
   "resume": null,
+  "seen": {},
   "updated_at": "2026-03-01T10:00:00Z",
   "fresh_until": "2026-03-01T10:15:00Z"
 }

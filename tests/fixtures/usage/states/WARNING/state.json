@@ -8,6 +8,7 @@
   "fresh_until": "2026-03-01T10:15:00Z",
   "suspension": null,
   "resume": null,
+  "resumed": {},
   "windows": {
     "five_hour": {
       "label": "5-hour limit",

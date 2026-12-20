@@ -532,7 +532,7 @@ elif check == "broken-state":
               edited(lambda d: d.pop("windows")), edited(lambda d: d.update(sessions={"s": 1})),
               edited(lambda d: d["windows"]["short"].pop("after")), edited(lambda d: d.update(state="RUNNING")),
               edited(lambda d: d["windows"]["short"].update(named={"a": {}})),
-              edited(lambda d: d.pop("suspension")), edited(lambda d: d.update(resume={})),
+              edited(lambda d: d.pop("suspension")), edited(lambda d: d.pop("resumed")), edited(lambda d: d.update(resume={})),
               edited(lambda d: d.update(suspension={"id": "x", "since": iso(T0), "ready": None, "windows": {}, "sessions": {}})),
               edited(lambda d: d["windows"]["short"].update(readings={})),
               edited(lambda d: d["windows"]["short"]["readings"]["a"].update(used_percent="5")),
@@ -629,7 +629,6 @@ elif check == "moved":   # a later reading of the same source that names an earl
     assert got(T0 + 60) == ("fresh", 3) and view(T0 + 60)["resets_at"] == iso(T0 + 2 * day)
     # What was read before the move does not bring the old window back, whoever read it.
     assert again(now=T0 + 61)["ignored"] == [["short", "older window"]]
-    assert pub(96, at=T0 + 30, resets=None, source="c", now=T0 + 61)["ignored"] == [["short", "older window"]]
     assert pub(96, at=T0 + 59, resets=T0 + 5 * day, source="b", now=T0 + 61)["ignored"] == [["short", "older window"]]
     assert pub(96, at=T0 + 60, resets=None, source="c")["kept"] == ["short"]
     # The suspension in force is not ended by it, nor by the new window's own reset before the noted one.
@@ -644,6 +643,12 @@ elif check == "moved":   # a later reading of the same source that names an earl
     assert pub(4, at=T0 + 61, resets=T0 + 5 * day, source="b", home=home)["kept"] == ["short"]
     g = pub(95, at=T0 + 120, resets=T0 + 2 * day, home=home)
     assert g["kept"] == ["short"] and g["gate"]["windows"][0]["used_percent"] == 95, g
+    home = H / "before"                                                  # also when it names no reset time
+    setup(home); again(home=home); pub(3, at=T0 + 60, resets=T0 + 2 * day, home=home)
+    assert pub(96, at=T0 + 30, resets=None, source="c", now=T0 + 61, home=home)["ignored"] == [["short", "older window"]]
+    home = H / "early"                                                   # a clock some seconds slow at the reset
+    setup(home); pub(5, at=T0, resets=R1, home=home); pub(3, at=R1 - 5, resets=R2, home=home)
+    assert pub(95, at=R1 - 100, resets=None, source="c", now=R1, home=home)["ignored"] == [["short", "older window"]]
     # Moved later, while the earlier time is still ahead: readings without a reset time go on to count.
     home = H / "later"
     setup(home); pub(5, at=T0, resets=T0 + 2 * day, home=home); pub(6, at=T0 + 60, resets=T0 + 5 * day, home=home)
@@ -793,7 +798,7 @@ elif check == "two-windows":   # one window resets while the other stays exhaust
     assert flags(g) == WAITING                                       # short yes, long's delay runs 100 s more
     assert flags(both(1, 1, at=R2 + 400, sr=R2 + 18000, lr=R2 + 99999, home=home)) == RUNS
 elif check == "limits-change":   # settings changed while it runs: judged at once, in every account
-    setup(); reg("s1")
+    setup()
     both(91, 10); both(50, 10, account="two"); both(50, 10, account="three")
     two = m.account_id("two")
     config_to(long=90)                                               # another limit, lowered: no way out
@@ -929,8 +934,9 @@ elif check == "sessions":   # many projects on one account, many accounts, many 
     (m.account_dir("simulated", two, H) / "state.json").write_text('{"schema": 2}', "utf-8")   # and so another account
     assert both(None, 10, at=T0 + 8)["suspension"]["sessions"] == {"a3": "stopped", "a4": "stopping"}
     home = H / "text"                                                                   # a record that is no text
-    setup(home); reg("s1", home, lane="\ud800")
+    setup(home); reg("s1", home, lane="\ud800"); reg("s2", home, lane=" ")
     assert both(91, 10, home=home)["block"] is True and state_of(home)["suspension"]["sessions"]["s1"]["lane"] == "\\ud800"
+    assert state_of(home)["suspension"]["sessions"]["s2"]["lane"] == " "
 elif check == "resume":   # one claim, one RESUME a session, none for what the user paused
     setup()
     for s in ("a", "b", "hand", "ends", "busy"):
@@ -1029,6 +1035,42 @@ elif check == "resume-moved":   # stopped on one account, then on another: not w
     for account, sid in ((one, "s2"), (two, "s1")):
         assert [s["id"] for s in m.resume_claim("simulated", account, "w", t, nobody, H)["sessions"]] == [sid]
         assert m.resume_take("simulated", account, "w", sid, t, nobody, H) is True
+    # Whichever account ends first, or both at once, and whoever asks first: one RESUME.
+    for n, (first, last) in enumerate((("one", "two"), ("two", "one"))):
+        for gap in (0, 1):
+            home = H / f"order-{n}-{gap}"
+            setup(home); reg("s1", home)
+            for k, name in enumerate(("one", "two")):                 # two is where it stopped last
+                both(91, 10, at=T0 + k, account=name, session="s1", home=home)
+                m.session_stopped("simulated", "s1", T0 + k, home=home)
+            took, t = [], R1 + 300
+            def end(name, at):
+                both(1, 10, at=at, sr=R2, account=name, source="z", home=home)
+            def ask(name, at):
+                x = ("simulated", m.account_id(name), name)
+                if m.resume_claim(*x, at, nobody, home):
+                    took.append((name, m.resume_take(*x, "s1", at, nobody, home)))
+            end(first, t); gap or end(last, t); ask(first, t + 1); gap and end(last, t + 2)
+            both(91, 10, at=t + 3, sr=R2, account="two", home=home) if gap and first == "two" else None
+            ask(last, t + 4)
+            assert took == [("two", True)], (first, gap, took)
+    # Woken from two, it stops on one again: that is a new stop, and gets its own.
+    home = H / "back"
+    setup(home); reg("s1", home)
+    for k, name in enumerate(("one", "two")):
+        both(91, 10, at=T0 + k, account=name, session="s1", home=home); m.session_stopped("simulated", "s1", T0 + k, home=home)
+    both(1, 10, at=R1 + 300, sr=R2, account="two", home=home)
+    m.resume_claim("simulated", two, "w", R1 + 301, nobody, home)
+    assert m.resume_take("simulated", two, "w", "s1", R1 + 301, nobody, home) is True
+    both(95, 10, at=R1 + 302, sr=R2, account="one", session="s1", home=home); m.session_stopped("simulated", "s1", R1 + 303, home=home)
+    both(1, 10, at=R2 + 300, sr=R2 + 18000, account="one", home=home)
+    assert m.resume_claim("simulated", one, "w", R2 + 301, nobody, home)["sessions"][0]["id"] == "s1"
+    other = m.account_dir("simulated", two, home)                     # two cannot be read, and its gate names s1
+    good = json.loads((other / "gate.json").read_text("utf-8"))
+    (other / "gate.json").write_text(json.dumps({**good, "resume": {"suspension": "x", "by": "reset", "pending": ["s1"]}}), "utf-8")
+    (other / "state.json").write_text('{"schema": 2}', "utf-8")
+    assert m.resume_take("simulated", one, "w", "s1", R2 + 302, nobody, home) is False
+    assert gate_of(home, account=one)["resume"]["pending"] == ["s1"]
 elif check == "write-order":   # a crash between the writes: state.json is first, the history last
     setup(); both(10, 10)
     real = m.lipok_state.write_atomic
@@ -1115,8 +1157,12 @@ elif check == "restore":   # a broken or lost state.json: the suspension gate.js
     g = both(None, 10, at=T0 + 4, account="one", session="s1", home=home)
     assert g["suspension"]["sessions"] == {"s1": "stopping", "s2": "stopping"}, g
     assert m.session_stopped("simulated", "s2", T0 + 5, home=home)["suspension"]["sessions"]["s2"] == "stopped"
+    both(10, 10, at=T0 + 6, account="two", session="s2", home=home)   # but a session's own reading counts more
+    both(None, 10, at=T0 + 20, account="one", session="s1", home=home)
+    at_one.write_text("{", "utf-8")
+    assert flags(m.session_gate("s2", T0 + 21, home)) == RUNS
     for change in (dict(schema=2), dict(state="X"), dict(block=1), dict(windows={}), dict(suspension={}), dict(resume=[]),
-                   dict(account="x"), dict(fresh_until=5), dict(suspension={"id": "x", "since": iso(T0), "ready": True, "sessions": {}})):
+                   dict(account="x"), dict(fresh_until=5), dict(seen=[]), dict(suspension={"id": "x", "since": iso(T0), "ready": True, "sessions": {}})):
         (folder / "gate.json").write_text(json.dumps({**good, **change}), "utf-8")
         assert m._read_gate("simulated", "default", H) is None, change
 elif check == "gate-reader":   # never an exception for what is missing or cannot be told
@@ -1138,6 +1184,8 @@ elif check == "gate-reader":   # never an exception for what is missing or canno
     g = m.read_gate("simulated", T0, session="s1", home=H)
     assert g["state"] == "UNKNOWN" and g["reason"] == "simulated has 2 accounts and this one is not known", g
     assert flags(m.read_gate("simulated", T0, session="s2", home=H)) == RUNS
+    reg("s1"); m.session_stopped("simulated", "s1", T0, account="default", home=H)        # it never published
+    assert flags(m.read_gate("simulated", T0, session="s1", home=H)) == WAITING
     try:
         m.read_gate("simulated", T0, account="who@example.com", home=H)
     except ValueError as e:
@@ -1150,7 +1198,7 @@ elif check == "gate-reader":   # never an exception for what is missing or canno
         (folder / "state.json").write_text(text, "utf-8")
         assert flags(m.read_gate("simulated", T0, account="default", home=H)) == ("UNKNOWN", False, True)
     keys = set(m.read_gate("gemini", T0, home=H))
-    assert keys == set(gate_of(account=m.account_id("two"))) and len(keys) == 12, keys
+    assert keys == set(gate_of(account=m.account_id("two"))) and len(keys) == 13, keys
 elif check == "scripted":   # the simulated provider from NORMAL to one resume, with no wait
     setup(); reg("s1")
     script = work / "scripted.json"
