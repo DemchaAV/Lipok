@@ -208,6 +208,15 @@ records count as not judged.)
             watchers + dashboard + hub); the hub's builds by project (builds_model: running and
             queued now, the runs of the last BUILDS_WINDOW_S from hub/history); and the free space
             of each local fixed drive (drives_model, list_drives: no process, no network drive)
+  usage     the usage guard's record, rec["usage"] (usage_model): from lipok_usage.py beside this
+            file (loaded by path) and only through its functions - the settings (load_config: an
+            error when they cannot be used, never "off"; off without a file or with enabled
+            false), and per account (all_accounts; its id, the folder's hash or "default") its gate
+            as a caller reads it at the page's clock (read_gate: state, reason, suspension, resume)
+            and each window of window_view with its limit and thresholds (usage_marks, the rule of
+            lipok_usage._level); the two remaining figures only from a fresh reading. Its resets,
+            each reading's last fresh second and the gate's fresh_until are wake turns. What the
+            next usage format adds is read in _usage_compat alone
 A log's torn, glued, invalid and other-schema lines are counted on the page and never stop it;
 a file that cannot be read is named in the page's notes. Of a report only its header's STATUS,
 KEY, TURN, PR, BRANCH/HEAD, CI, GATE and TESTS are shown, of a lane state the fields named above:
@@ -236,7 +245,13 @@ its state and what it waits for as pills of their own - "no data" where the file
 never shown as ended -, its current work, duration and last activity; the Unified Watcher
 apart; the sessions), Activity (the activity feed, newest first, with filters by project, task,
 agent and type on radio inputs and CSS; a choice of the filters on Overview, Projects or Activity
-that leaves the view nothing shows one "nothing matches this filter" line) and Resources (resources_html: the sample's state -
+that leaves the view nothing shows one "nothing matches this filter" line) and Resources (first the Subscription usage
+(usage_html): the guard off with how to turn it on, an error, or the limits in force; a panel per
+account with its state's pill (USAGE_STATE, one for each of the seven), reason, last measurement,
+auto-resume, suspension and sessions left to resume, and per window its freshness, reset countdown,
+a bar a fresh reading fills with the limit and thresholds marked, and the figures - a window not
+fresh shows its last reading marked old, never as current; Overview has one line linking there
+when an account is in another state than NORMAL or DISABLED, or the settings cannot be used; then resources_html: the sample's state -
 live, stale with its age, or "awaiting telemetry" -, CPU, memory, disk and Lipok's overhead as
 large tiles, the CPU and memory charts in inline SVG for the periods the history covers, chosen
 by radio inputs pe-<period> and CSS, a stretch with no sample a shaded band where the line
@@ -2644,10 +2659,201 @@ def resources_model(home, now, hub, machine, notes, memo=None, rows=None):
     return out
 
 
+# --- subscription usage (lipok_usage.py) ------------------------------------------------------
+
+USAGE_OFF_HINT = ("turn it on with `usage-guard set …`: usage_guard.enabled and a limit for each"
+                  " window, such as five_hour_limit and weekly_limit")
+
+
+def _usage_compat(gate, state, has_config):
+    """What lipok_usage's next format adds, read with today's fallbacks - the one place to change
+    when it lands: each exhausted window's `confirmed` (gate.json's window rows, today only in
+    state.json's suspension), the resume's `ended_at` (likewise), the windows the suspension
+    waits for (its reason, today its exhausted windows not confirmed yet), and "never set" against
+    "disabled" (today: whether config.json exists). Either of gate and state may be None."""
+    gate, state = gate or {}, state or {}
+    kept = (state.get("suspension") or {}).get("windows") or {}
+    confirmed = {}
+    for w in gate.get("windows") or []:
+        wid = w.get("id")
+        confirmed[wid] = w["confirmed"] if "confirmed" in w else (kept.get(wid) or {}).get("confirmed")
+    for wid, w in kept.items():
+        confirmed.setdefault(wid, w.get("confirmed"))
+    resume = gate.get("resume") or {}
+    ended = resume.get("ended_at") if "ended_at" in resume else (state.get("resume") or {}).get("ended_at")
+    waits = [wid for wid, c in confirmed.items() if not c] if gate.get("suspension") or state.get("suspension") else []
+    return {"confirmed": confirmed, "ended_at": ended, "waits_for": waits,
+            "off": "disabled" if has_config else "never set"}
+
+
+def usage_marks(limit, config):
+    """(warning, no new agents) of a window's limit: the used percent from which it reads WARNING
+    and DRAINING - lipok_usage._level's thresholds (limit - margin, never below 1)."""
+    return tuple(max(1, round(limit - config[k], 6)) for k in ("warning_margin", "stop_new_agents_margin"))
+
+
+def usage_window(um, record, row, limits, config, now, turns):
+    """One window of window_view's rows for the page: what it says, its limit and thresholds (`limits`
+    None: the settings cannot be used, so its limit is unknown), and the two remaining figures (only
+    from a fresh reading: never from an old one, never a guess)."""
+    declared = row["id"] in record["windows"]
+    limit = limits.get(row["id"]) if declared and limits is not None else None
+    w = {"id": row["id"], "label": row["label"] or row["id"], "declared": declared, "status": row["status"],
+         "limit_unknown": declared and limits is None,
+         "used": row["used_percent"] if row["status"] == "fresh" else None, "measured_at": row["measured_at"],
+         "limit": limit, "warn_at": None, "stop_at": None, "left": None, "before_suspend": None,
+         "resets_at": row["resets_at"], "reset_in": None, "last_used": None, "last_at": None, "age": None}
+    if limit is not None and config is not None:
+        w["warn_at"], w["stop_at"] = usage_marks(limit, config)
+    if row["last"]:   # the age of the figure shown: the fresh one's, else the newest reading's
+        w["last_used"], w["last_at"] = row["last"]["used_percent"], row["last"]["measured_at"]
+        at = um.parse_time(row["measured_at"] if w["used"] is not None else w["last_at"])
+        w["age"] = None if at is None else now - at
+    if w["used"] is not None:
+        w["left"] = max(0, 100 - w["used"])
+        if limit is not None:
+            w["before_suspend"] = limit - w["used"]
+    reset = um.parse_time(row["resets_at"])
+    if reset is not None:
+        w["reset_in"] = reset - now
+        turns.append(reset + 1)
+    return w
+
+
+def usage_turns(um, record, state, now):
+    """When a window of `state` changes its freshness with no file changing: each reading's last
+    second (provider's stale_seconds after it), a reading stamped ahead coming within the clock's
+    skew, and each reset time - a second past each (more turns than needed only cost a rebuild)."""
+    out = []
+    for w in (state or {}).get("windows", {}).values():
+        for r in w.get("readings", {}).values():
+            at = um.parse_time(r.get("measured_at"))
+            if at is not None:
+                out += [at + int(record["stale_seconds"]) + 1, at - um.CLOCK_SKEW]
+            reset = um.parse_time(r.get("resets_at") or w.get("resets_at"))
+            if reset is not None:
+                out.append(reset + 1)
+    return out
+
+
+def usage_account(um, provider, account, config, now, home, has_config):
+    """One account's record: its gate (read_gate, which ages it), state and reason, windows
+    (window_view, with the settings' limits), the last measurement, the suspension and the
+    sessions left to resume, auto-resume, and `turns` (when it changes with no file changing).
+    What cannot be read is its `error`, never a number."""
+    a = {"provider": provider, "account": account, "anchor": anchor("usage", provider, account),
+         "state": "UNKNOWN", "reason": "", "error": None, "windows": [], "last_at": None, "age": None,
+         "suspension": None, "resume": None, "auto_resume": None, "auto_why": None, "turns": [],
+         "fresh_until": None, "compat": _usage_compat(None, None, has_config)}
+    gate = um.read_gate(provider, now, account=account, home=home)
+    a.update(state=gate["state"], reason=gate["reason"], fresh_until=gate["fresh_until"])
+    if gate["fresh_until"] is not None and um.parse_time(gate["fresh_until"]) is not None:
+        a["turns"].append(um.parse_time(gate["fresh_until"]) + 1)
+    try:
+        record = um.get_provider(provider)
+    except um.Refused as e:
+        a["error"] = f"{provider}: {e}"
+        return a
+    try:
+        state, why = um.read_state(provider, account, home)
+    except (OSError, um.Refused) as e:
+        state, why = None, f"cannot be read: {e}"
+    if why is not None and why != "missing":
+        a["error"] = f"its state.json {why}"
+    limits = None if config is None else {}
+    if config is not None and config["enabled"]:
+        try:
+            limits = um.limits_for(config, record)
+        except um.ConfigError:   # usage_model names it as the settings' error
+            limits = None
+    cfg = config
+    a["windows"] = [usage_window(um, record, row, limits, cfg, now, a["turns"])
+                    for row in um.window_view(record, state, now)]
+    a["turns"] += usage_turns(um, record, state, now)
+    seen = [(um.parse_time(w["last_at"]), w["last_at"]) for w in a["windows"] if w["last_at"]]
+    seen = [x for x in seen if x[0] is not None]
+    if seen:
+        at, a["last_at"] = max(seen)
+        a["age"] = now - at
+    a["compat"] = _usage_compat(gate, state, has_config)
+    s = gate["suspension"]
+    if s:
+        sessions = s.get("sessions") or {}
+        labels = {w["id"]: w["label"] for w in gate["windows"]}
+        a["suspension"] = {"since": s["since"], "ready": s["ready"],
+                           "waits_for": [labels.get(i, i) for i in a["compat"]["waits_for"]],
+                           "windows": [dict(w, confirmed=a["compat"]["confirmed"].get(w["id"])) for w in gate["windows"]],
+                           "stopping": sum(v == "stopping" for v in sessions.values()),
+                           "stopped": sum(v == "stopped" for v in sessions.values())}
+    if gate["resume"]:
+        a["resume"] = {"by": gate["resume"]["by"], "pending": len(gate["resume"]["pending"]),
+                       "ended_at": a["compat"]["ended_at"]}
+    if cfg is not None and cfg["enabled"]:
+        auto = cfg["auto_resume"] and record["confirm_reset"] == "yes" and record["resume"] == "auto"
+        a["auto_resume"] = auto
+        a["auto_why"] = (None if auto else "off in the settings" if not cfg["auto_resume"] else
+                         f"{provider} cannot confirm a reset" if record["confirm_reset"] != "yes" else
+                         f"{provider} resumes by hand only")
+    return a
+
+
+def usage_model(home, now, notes):
+    """The Resources view's Subscription usage, from lipok_usage.py beside this file (loaded by
+    path; its functions only: load_config, all_accounts, read_gate, read_state, window_view,
+    get_provider, limits_for): {error (the module or the settings cannot be used: shown as an
+    error, never as off), config_error (it is the settings), has_config, settings (load_config's, or
+    None), limits [(provider, window label, percent)], off (no settings file, or
+    usage_guard.enabled false: why), accounts [usage_account], turns}. Reads only: no model, no
+    network, no file written."""
+    u = {"error": None, "config_error": False, "has_config": False, "settings": None, "limits": [],
+         "off": None, "accounts": [], "turns": []}
+    um, why = load_module("lipok_usage")
+    if um is None:
+        u["error"] = why
+        return u
+    home = pathlib.Path(home)
+    u["has_config"] = um.config_path(home).is_file()
+    try:
+        u["settings"] = um.load_config(home)
+    except um.ConfigError as e:
+        u["error"], u["config_error"] = f"the usage guard's settings cannot be used: {e}", True
+    if u["settings"] is not None and not u["settings"]["enabled"]:
+        u["off"] = _usage_compat(None, None, u["has_config"])["off"]
+    if u["settings"] is not None:   # the limits in force, by the windows' labels where known
+        for provider, windows in sorted(u["settings"]["limits"].items()):
+            try:
+                names = um.get_provider(provider)["windows"]
+            except um.Refused:
+                names = {}
+            u["limits"] += [(provider, names[w]["label"] if w in names else w, v) for w, v in sorted(windows.items())]
+    if u["settings"] is not None and u["settings"]["enabled"]:   # a limit on a window a provider lacks
+        for provider in sorted(u["settings"]["limits"]):
+            try:
+                um.limits_for(u["settings"], um.get_provider(provider))
+            except um.Refused:
+                pass   # a provider with no adapter: its accounts say so
+            except um.ConfigError as e:
+                u["error"], u["config_error"] = f"the usage guard's settings cannot be used: {e}", True
+                break
+    config = None if u["config_error"] else u["settings"]
+    for provider, account in um.all_accounts(home):
+        try:
+            a = usage_account(um, provider, account, config, now, home, u["has_config"])
+        except Exception as e:   # a file of a shape no check foresaw: this account only
+            notes.append(f"usage of {provider}/{account} cannot be read: {type(e).__name__}: {e}")
+            a = {"provider": provider, "account": account, "anchor": anchor("usage", provider, account),
+                 "state": "UNKNOWN", "reason": "", "error": f"cannot be read ({type(e).__name__})",
+                 "windows": [], "last_at": None, "age": None, "suspension": None, "resume": None,
+                 "auto_resume": None, "auto_why": None, "turns": [], "fresh_until": None}
+        u["accounts"].append(a)
+        u["turns"] += a.pop("turns")
+    return u
+
+
 def build(home, now, repo=None, task=None, hub=None, cache=None):
     """The page's record: {t, home, filters, notes, sessions, skipped, stale_min, needs,
     needs_groups, activity, wake,
-    summary, build_s, machine, watchers_model, projects [{folder, tasks}]}, each task with its
+    summary, build_s, machine, watchers_model, usage (usage_model), projects [{folder, tasks}]}, each task with its
     board fields (board_task) and its agents (agents_model). Reads only; with `cache` (the server's Cache) the task logs, plans, replays and
     session files come from it. Deterministic: the same files and `now` give the same record
     (build_s, the time the build took, and the liveness of the processes the lock, watcher and
@@ -2764,6 +2970,13 @@ def build(home, now, repo=None, task=None, hub=None, cache=None):
     at = parse_ts(None, machine["sample"].get("t")) if not machine["empty"] and isinstance(machine.get("sample"), dict) else None
     if at is not None:
         turns.append(at + SAMPLE_STALE_S + 1)
+    try:   # the subscription's usage (Resources), and when a window of it turns with no file changing
+        usage = usage_model(home, now, notes)
+    except Exception as e:   # a file of a shape no check foresaw: this section only
+        notes.append(f"the subscription's usage cannot be read: {type(e).__name__}: {e}")
+        usage = {"error": f"cannot be read ({type(e).__name__})", "config_error": False, "has_config": False,
+                 "settings": None, "limits": [], "off": None, "accounts": [], "turns": []}
+    turns += usage.pop("turns")
     # who works on each task (agents_model): after the board (its chips)
     for t in tasks:
         try:
@@ -2778,7 +2991,7 @@ def build(home, now, repo=None, task=None, hub=None, cache=None):
             "sessions": sessions, "skipped": skipped, "stale_min": stale_min, "needs": needs,
             "needs_groups": groups, "activity": activity, "wake": min((x for x in turns if x > now), default=None),
             "summary": summary_model(tasks, sessions, groups), "machine": machine,
-            "watchers_model": machine["watchers"],
+            "watchers_model": machine["watchers"], "usage": usage,
             "projects": projects, "build_s": time.perf_counter() - began}
 
 
@@ -3240,6 +3453,154 @@ def resources_html(m, now):
         out.append('<details class="tech" id="machine-watchers"><summary>Watchers</summary>' + "\n".join(w) + "</details>")
     out += machine_tech_html(m)
     return out
+
+
+# The usage guard's seven states as the page names them, with their pill: (label, class)
+USAGE_STATE = {"NORMAL": ("normal", "p-run"), "WARNING": ("warning", "p-warn"),
+               "DRAINING": ("draining: no new agents", "p-stop"),
+               "PAUSED_USAGE": ("paused: sessions stopping", "p-stop"),
+               "WAITING_RESET": ("suspended: waiting for the reset", "p-wait"),
+               "UNKNOWN": ("unknown", "p-nd"), "DISABLED": ("off", "p-idle")}
+USAGE_QUIET = ("NORMAL", "DISABLED")   # an account in any other state is on Overview's line
+USAGE_FRESH = {"fresh": "p-run", "stale": "p-warn", "expired": "p-warn", "none": "p-nd"}
+
+
+def upct(v):
+    return f"{v:g}%"
+
+
+def usage_ago(age):
+    """How long ago a reading was taken; one stamped ahead of the clock says so, never "0s ago"."""
+    return f"{ago(age)} ago" if age >= 0 else f"stamped {ago(-age)} ahead of this clock"
+
+
+def usage_reset(w):
+    """A window's reset as text: in how long and when, passed, or unknown."""
+    if w["reset_in"] is None:
+        return "reset time unknown"
+    if w["reset_in"] > 0:
+        return f"resets in {ago(w['reset_in'])} ({short_ts(w['resets_at'])} UTC)"
+    return f"its reset time passed {ago(-w['reset_in'])} ago ({short_ts(w['resets_at'])} UTC)"
+
+
+def usage_window_html(w):
+    """One window: its label, freshness, reset; a bar filled only by a fresh reading, with the
+    limit and its two thresholds marked; the figures. A window that is not fresh shows no figure
+    as current: its last reading is named old, with its age, and kept out of "left"."""
+    st = w["status"]
+    age = f" · last reading {usage_ago(w['age'])}" if w["age"] is not None and st != "fresh" else ""
+    fresh = {"fresh": "fresh", "stale": "stale", "expired": "expired", "none": "no reading yet"}[st]
+    head = (f'<div class="uwh"><b>{esc(w["label"])}</b><span class="pill {USAGE_FRESH[st]}">{esc(fresh)}</span>'
+            f'<span class="muted">{esc(age.lstrip(" ·") if age else "")}</span>'
+            f'<span class="muted ur">{esc(usage_reset(w))}</span></div>')
+    level = ("" if w["used"] is None or w["limit"] is None else " stop" if w["used"] >= w["limit"]
+             else " drain" if w["used"] >= w["stop_at"] else " warn" if w["used"] >= w["warn_at"] else "")
+    fill = (f'<i class="uf{level}" style="width:{min(100, max(0, w["used"])):g}%"></i>' if w["used"] is not None else "")
+    marks = "".join(f'<b class="mk {cls}" style="left:{min(100, at):g}%" title="{esc(what)} {esc(upct(at))}"></b>'
+                    for cls, at, what in (("mk-w", w["warn_at"], "warning at"), ("mk-s", w["stop_at"], "no new agents at"),
+                                          ("mk-l", w["limit"], "limit")) if at is not None)
+    bar = f'<div class="ubar">{fill}{marks}</div>'
+    if w["used"] is not None:
+        figs = [f'<b>{esc(upct(w["used"]))} used</b>', esc(f"{upct(w['left'])} of the provider's allowance left")]
+        if w["limit"] is not None:
+            b = w["before_suspend"]
+            figs.append(esc(f"{upct(b)} before the suspend (limit {upct(w['limit'])})") if b > 0 else
+                        f'<span class="bad">{esc(f"at or over its limit of {upct(w["limit"])}")}</span>')
+        figs.append(esc(f"measured {usage_ago(w['age'])}" if w["age"] is not None else "measured at an unreadable time"))
+    else:
+        figs = ['<span class="na">' + esc({"stale": "no current figure: the last reading is too old",
+                                           "expired": "no current figure: its reset has passed and no newer reading has come",
+                                           "none": "no current figure: nothing has been measured"}[st]) + "</span>"]
+        if w["last_used"] is not None:
+            figs.append(f'<span class="old">{esc(f"old: {upct(w["last_used"])} used at {short_ts(w["last_at"])} UTC")}</span>')
+        if w["limit"] is not None:
+            figs.append(esc(f"limit {upct(w['limit'])}"))
+    if not w["declared"]:
+        figs.append(esc("a window the provider does not declare: no limit applies"))
+    elif w["limit_unknown"]:
+        figs.append(esc("limit unknown: the settings cannot be used"))
+    elif w["limit"] is not None:
+        figs.append(esc(f"warning at {upct(w['warn_at'])}, no new agents at {upct(w['stop_at'])}"))
+    else:
+        figs.append(esc("no limit set"))
+    return f'<div class="uw">{head}{bar}<div class="ums">{" · ".join(figs)}</div></div>'
+
+
+def usage_account_html(a):
+    label, cls = USAGE_STATE.get(a["state"], (a["state"], "p-nd"))
+    head = (f'<div class="uah"><b>{esc(a["provider"])}</b><span class="mono">{esc(a["account"])}</span>'
+            f'<span class="pill {cls}">{esc(label)}</span><span class="mono">{esc(a["state"])}</span></div>')
+    out = [head]
+    if a["reason"]:
+        out.append(f'<div class="ad">{esc("why: " + a["reason"])}</div>')
+    if a["error"] and not (a["reason"] and (a["error"] in a["reason"] or a["reason"] in a["error"])):   # said once
+        out.append(f'<p class="bad small">{esc(a["error"])}</p>')
+    facts = [("last measured " + (f"{usage_ago(a['age'])} ({short_ts(a['last_at'])} UTC)" if a["age"] is not None
+                                  else short_ts(a["last_at"]))) if a["last_at"] else "never measured"]
+    if a["auto_resume"] is not None:
+        facts.append("auto-resume on" if a["auto_resume"] else f"auto-resume off: {a['auto_why']}")
+    out.append(f'<div class="am">{esc(" · ".join(facts))}</div>')
+    s = a["suspension"]
+    if s:
+        ws = "; ".join(f"{w['label']} {upct(w['used_percent'])} of {upct(w['limit'])}"
+                       + (", reset confirmed" if w.get("confirmed") else f", resets {short_ts(w['resets_at'])} UTC"
+                          if w["resets_at"] else ", reset time unknown") for w in s["windows"])
+        out.append('<div class="usus"><span class="pill p-stop">suspended</span> '
+                   + esc(f"since {short_ts(s['since'])} UTC · at its limit then: {ws} · {s['stopping']} stopping,"
+                         f" {s['stopped']} stopped of its sessions"
+                         + (f" · waits for the reset of: {', '.join(s['waits_for'])}" if s["waits_for"] else "")
+                         + (" · ready: only a resume by hand is missing" if s["ready"] else "")) + "</div>")
+    r = a["resume"]
+    if r:
+        out.append('<div class="usus"><span class="pill p-wait">resuming</span> '
+                   + esc(f"the suspension ended ({r['by']}" + (f", {short_ts(r['ended_at'])} UTC" if r["ended_at"] else "")
+                         + f"); {r['pending']} of its sessions still to resume") + "</div>")
+    out += [usage_window_html(w) for w in a["windows"]]
+    return f'<div class="panel uacc" id="{esc(a["anchor"])}">' + "".join(out) + "</div>"
+
+
+def usage_settings(u):
+    """The settings in force as one line."""
+    c = u["settings"]
+    lim = "; ".join(f"{p} {w} {upct(v)}" for p, w, v in u["limits"])
+    return (f"limits: {lim or 'none set'} · warning {c['warning_margin']:g} points below a limit,"
+            f" no new agents {c['stop_new_agents_margin']:g} below · auto-resume "
+            + (f"on, {c['resume_delay_minutes']:g} min after a reset" if c["auto_resume"] else "off"))
+
+
+def usage_html(u):
+    """Resources' Subscription usage (usage_model): the guard's state (an error when the module or
+    the settings cannot be used - never "off" -, off with how to turn it on, or the settings in
+    force), then a panel per account. Every time on it is the build's (`now`)."""
+    out = ['<h2 id="resources-usage">Subscription usage</h2>']
+    if u["error"]:
+        out.append(f'<p class="bad small">{esc(u["error"])}</p>')
+    elif u["off"]:
+        why = "no settings file" if u["off"] == "never set" else "usage_guard.enabled is false"
+        out.append(f'<p class="small"><span class="pill p-idle">off</span> '
+                   + esc(f"The usage guard is off ({why}); {USAGE_OFF_HINT}.") + "</p>")
+    elif u["settings"] is not None:
+        out.append(f'<p class="small muted">{esc(usage_settings(u))}</p>')
+    if not u["accounts"]:
+        if u["settings"] is not None and not u["off"]:
+            out.append(nodata("on, and no account has published a reading yet"))
+        return out
+    out.append('<div class="uaccs">' + "".join(usage_account_html(a) for a in u["accounts"]) + "</div>")
+    return out
+
+
+def usage_line(u):
+    """Overview's line when the guard needs a look: the settings cannot be used, or an account is in
+    a state other than NORMAL or DISABLED; else nothing."""
+    hot = [a for a in u["accounts"] if a["state"] not in USAGE_QUIET]
+    if not hot and not u["config_error"]:
+        return []
+    parts = [f"{a['provider']} {a['account']}: {USAGE_STATE.get(a['state'], (a['state'],))[0]}" for a in hot]
+    if u["config_error"]:
+        parts.insert(0, "the usage guard's settings cannot be used")
+    worst = "p-stop" if any(a["state"] in ("DRAINING", "PAUSED_USAGE", "WAITING_RESET") for a in hot) or u["config_error"] else "p-warn"
+    return [f'<div class="uline" id="usage-line"><span class="pill {worst}">usage</span> <span>{esc("; ".join(parts))}</span> '
+            + go("Subscription usage →", "resources-usage", "resources") + "</div>"]
 
 
 def categories_html(m, s, stale):
@@ -4501,6 +4862,19 @@ li.session{padding:6px 8px;border-left:3px solid transparent;margin:4px 0}
 li.session:target{background:var(--hl);border-left-color:var(--link)}
 ul.notes{color:var(--muted);margin:4px 0;padding-left:20px;font-size:13px}
 details.group>summary{cursor:pointer;padding:2px 0}
+.uaccs{display:grid;grid-template-columns:repeat(auto-fill,minmax(min(520px,100%),1fr));gap:12px;margin:0 0 8px}
+.uaccs>.panel{margin:0}.uah{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;font-size:14.5px;margin-bottom:4px}
+.uw{margin:12px 0 0}.uwh{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;font-size:13.5px}
+.uwh .ur{margin-left:auto;font-size:12px}
+.ubar{position:relative;height:10px;background:var(--bar);border-radius:99px;margin:7px 0 5px}
+.ubar .uf{position:absolute;left:0;top:0;bottom:0;background:var(--accent);border-radius:99px}
+.ubar .uf.warn{background:var(--warn)}.ubar .uf.drain,.ubar .uf.stop{background:var(--stop)}
+.ubar .mk{position:absolute;top:-3px;bottom:-3px;width:2px;margin-left:-1px;background:var(--ink)}
+.ubar .mk-w{background:var(--warn)}.ubar .mk-s{background:var(--stop)}
+.ums{font-size:12.5px;color:var(--muted);overflow-wrap:anywhere}.ums b{color:var(--ink);font-weight:600}
+.ums .na{font-style:italic}.ums .old{color:var(--warn)}.usus{font-size:13px;margin:8px 0 0;overflow-wrap:anywhere}
+.uline{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;font-size:13.5px;margin:16px 0 0;padding:9px 14px;
+border:1px solid var(--line);border-radius:10px;background:var(--panel)}
 @media (max-width:760px){.app{flex-direction:column}
 .side{position:sticky;top:0;z-index:2;height:auto;flex:none;flex-direction:row;align-items:center;
 overflow-x:auto;gap:2px;padding:6px 8px;border-right:0;border-bottom:1px solid var(--line)}
@@ -4517,7 +4891,8 @@ overflow-x:auto;gap:2px;padding:6px 8px;border-right:0;border-bottom:1px solid v
 .feed tr{display:flex;flex-wrap:wrap;align-items:center;gap:2px 8px;padding:8px 12px;border-bottom:1px solid var(--line)}
 .feed td{border:0;padding:0}.feed td:nth-child(5),.feed td:last-child{flex-basis:100%;min-width:0}
 .cols .plan,.aside{flex-basis:100%}.ib{padding-left:8px}details.item details.item{margin-left:12px}
-details.item>summary{flex-wrap:wrap}details.item>summary .r{flex-basis:100%;padding-left:24px;flex-wrap:wrap;white-space:normal}}
+details.item>summary{flex-wrap:wrap}details.item>summary .r{flex-basis:100%;padding-left:24px;flex-wrap:wrap;white-space:normal}
+.uaccs{grid-template-columns:minmax(0,1fr)}.uwh .ur{margin-left:0;flex-basis:100%}}
 """
 
 
@@ -4946,6 +5321,10 @@ def page(rec, live=False, gen=0):
     except Exception as e:   # a file of a shape no check foresaw: this panel only
         ov.append('<h2 id="needs">Needs you</h2>' + nodata(f"cannot be shown: {type(e).__name__}: {e}"))
     try:
+        ov += usage_line(rec["usage"])
+    except Exception as e:   # a record of a shape no check foresaw: this line only
+        ov.append(nodata(f"the subscription's usage cannot be shown: {type(e).__name__}: {e}"))
+    try:
         ov += strip_html(rec["machine"], rec["now"])
     except Exception as e:   # a file of a shape no check foresaw: this panel only
         ov.append('<h2 id="strip">Machine</h2>' + nodata(f"cannot be shown: {type(e).__name__}: {e}"))
@@ -4991,6 +5370,10 @@ def page(rec, live=False, gen=0):
         parts, act_inputs, act_css = act
         ac += parts
     rs = [head("Resources", "this machine and the hub")]
+    try:
+        rs += usage_html(rec["usage"])
+    except Exception as e:   # a record of a shape no check foresaw: this section only
+        rs.append('<h2 id="resources-usage">Subscription usage</h2>' + nodata(f"cannot be shown: {type(e).__name__}: {e}"))
     try:
         rs += resources_html(rec["machine"], rec["now"])
     except Exception as e:   # a file of a shape no check foresaw: this panel only
@@ -5282,7 +5665,8 @@ class Cache:
 
 class Watcher:
     """The watched files, one stat pass per poll: every entry of every file in sessions/ (ended
-    ones included), hub/ledger, hub/queue and hub/machine.json, the newest two day files of
+    ones included), hub/ledger, hub/queue and hub/machine.json, config.json and each usage
+    account's state.json and gate.json (usage/<provider>/<account>/), the newest two day files of
     hub/samples (the ones the page reads), the names of the watcher registry's records
     (watchers/*.json: a record is rewritten every minute or so, which alone reloads nothing),
     projects/ and each project's project.json and tasks/
@@ -5368,6 +5752,18 @@ class Watcher:
             top.append((str(mj), s.st_size, s.st_mtime_ns))
         except OSError:
             pass
+        # the usage guard's settings and each account's state and gate (Subscription usage)
+        usage = [self.home / "config.json"]
+        for prov in self.entries(self.home / "usage", []):
+            for acct in self.entries(self.home / "usage" / prov, []):
+                usage += [self.home / "usage" / prov / acct / n for n in ("state.json", "gate.json")]
+        for p in usage:
+            self.stats += 1
+            try:
+                s = os.stat(p)
+                top.append((str(p), s.st_size, s.st_mtime_ns))
+            except OSError:
+                pass
         try:   # samples: only the newest two day files, the ones the page reads
             days = sorted(n for n in os.listdir(self.home / "hub" / "samples") if SAMPLES_NAME.fullmatch(n))
         except OSError:
