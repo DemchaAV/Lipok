@@ -39,13 +39,13 @@ tested.
 
 ### The two usage sources
 
-`get_usage` was called as `$.mcp.call('ccd_session_mgmt', 'get_usage', {})`. The answer is JSON in a text
-block, with the windows under `plan.windows`.
+`get_usage` was called as `$.mcp.call('ccd_session_mgmt', 'get_usage', {})`. The answer is JSON in a
+text block, with the windows under `plan.windows` and a `plan.status`, `ok` in every call.
 
 | | `$.session.usage()` | `get_usage` (app tool) |
 |---|---|---|
 | Updated by | this session's own API responses | not known; it moved while this session had no response |
-| In an idle session | keeps the last value | moves |
+| In an idle session | keeps the last value | moved once, by a point |
 | Windows | `kind`: `five_hour`, `seven_day` | `label`: "5-hour limit", "Weekly · all models", "Weekly · \<model\>"; no `kind` |
 | Reset time | `resetsAt` | `resetsAt`, and `resetsIn` as text |
 | Time of the measurement | none | none |
@@ -64,11 +64,14 @@ block, with the windows under `plan.windows`.
   short text and `usage: null`. The engine asked again after each of the first three answers, and the
   fourth ended the subagent, all in about half a second. Why it asks again is not known. The
   subagent's end then started an ordinary main turn (`task-notification`), which called the model.
+- **The end reason.** The stopped subagent and the stopped main turn were both reported with the
+  reason `answer`, the same as a normal finish.
 - **A main turn.** One answer ended it. The limit percentages did not move, but **the session's cost
   estimate still grew by about 0.001 USD**. The ordinary main turns of the run, where the cost was
-  read again after the turn, show a similar rise after their last `turn.step`. So a
-  request that did not pass through the probe's `turn.step` hook was counted. It was not identified.
-  Docs: the estimate is no charge on a subscription, and it also counts other mods' model calls.
+  read again after the turn, show a similar rise after their last `turn.step`. So a request that did
+  not pass through the probe's `turn.step` hook was counted. It was not identified.
+  Docs: on a subscription the estimate is no charge; it counts mods' own model calls and, where
+  billed, auto mode's classifier, but not the engine's other side queries.
   Whether the request used any of the limit cannot be told from readings in whole points.
 
 ### Waking up
@@ -88,7 +91,8 @@ block, with the windows under `plan.windows`.
   Docs: timers do not survive a reload.
 - Foreground and nested subagents, and one stopped in the middle of a tool call.
 - The origin of a message typed on the computer.
-- `/reload-plugins` as a way to load the mod into a running session.
+- `/reload-plugins` as a way to load the mod into a running session. The probe was also loaded once by
+  another, older session; whether that one had been restarted was not recorded.
 - How old a `get_usage` answer can be.
 - Other plans, API-key sign-in, the command-line client, macOS and Linux.
 
@@ -101,9 +105,11 @@ block, with the windows under `plan.windows`.
   a rule that alternates between them would switch the state back and forth.
 - **Windows need a mapping.** `get_usage` names windows by label, and adds a weekly window for a model
   that `usage()` did not show. An unknown label must not be taken for a known window.
-- **No reading is a normal state.** `usage()` is empty until the first response.
-- **Answering `turn.step` must be repeatable.** One answer did not end a subagent, and its end starts a
-  main turn, which the guard must expect.
+- **No reading is a normal state.** `usage()` is empty until the first response and, per the docs,
+  always without a subscription. A `get_usage` call can fail, or be absent outside the app.
+- **Answering `turn.step` must be repeatable.** One answer did not end a subagent, and its end starts
+  a main turn, which the guard must expect.
+- **The guard must record what it stopped.** The engine's end reason does not show it.
 - **Do not start turns that will be blocked.** An answered main turn still added to the cost
   estimate, so a wake-up belongs after the reset, not before it.
 - **A block needs its own fallback.** Docs: a hook that throws is skipped and the work goes on,
