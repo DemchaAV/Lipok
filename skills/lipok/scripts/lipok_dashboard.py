@@ -215,7 +215,11 @@ records count as not judged.)
             as a caller reads it at the page's clock (read_gate: state, reason, suspension, resume)
             and each window of window_view with its limit and thresholds (usage_marks, the rule of
             lipok_usage._level); the two remaining figures only from a fresh reading. Its resets,
-            each reading's last fresh second and the gate's fresh_until are wake turns. What the
+            each reading's last fresh second and the gate's fresh_until are wake turns. The
+            sessions its suspension holds or left to resume (usage_affected: state.json's, with
+            their project, task and lane; gate.json's ids when state.json cannot be read), each
+            with its state now from the registry (usage_live), and its suspensions and resumes
+            from read_history (usage_history: newest first, the newest USAGE_HISTORY). What the
             next usage format adds is read in _usage_compat alone
 A log's torn, glued, invalid and other-schema lines are counted on the page and never stop it;
 a file that cannot be read is named in the page's notes. Of a report only its header's STATUS,
@@ -250,7 +254,9 @@ that leaves the view nothing shows one "nothing matches this filter" line) and R
 account with its state's pill (USAGE_STATE, one for each of the seven), reason, last measurement,
 auto-resume, suspension and sessions left to resume, and per window its freshness, reset countdown,
 a bar a fresh reading fills with the limit and thresholds marked, and the figures - a window not
-fresh shows its last reading marked old, never as current; Overview has one line linking there
+fresh shows its last reading marked old, never as current; then the sessions it affects, counted
+by distinct session and project and folded with their state now, and its suspensions and resumes,
+folded, newest first; Overview has one line linking there, with those counts,
 when an account is in another state than NORMAL or DISABLED, or the settings cannot be used; then resources_html: the sample's state -
 live, stale with its age, or "awaiting telemetry" -, CPU, memory, disk and Lipok's overhead as
 large tiles, the CPU and memory charts in inline SVG for the periods the history covers, chosen
@@ -2743,15 +2749,145 @@ def usage_turns(um, record, state, now):
     return out
 
 
+USAGE_HISTORY = 10       # history events shown per usage account, newest first
+USAGE_AFFECTED = 50      # sessions listed per usage account (all are counted)
+USAGE_EVENTS = ("suspension.", "window.", "reset.", "resume.")   # read_history's events of the suspensions and resumes
+USAGE_BY = {"reset": "its reset was confirmed", "limits": "a limit was raised or removed",
+            "disable": "the guard was turned off", "manual": "resumed by hand"}
+USAGE_SKIPPED = {"ended": "the session has ended", "paused": "its lane is paused by hand",
+                 "moved": "another account has resumed it"}
+
+
+def usage_counts(rows):
+    """The affected rows by distinct session and project: {sessions, projects [names], unknown (sessions
+    with no project)}."""
+    return {"sessions": len({x["id"] for x in rows}), "projects": sorted({x["project"] for x in rows if x["project"]}),
+            "unknown": len({x["id"] for x in rows if not x["project"]})}
+
+
+def usage_affected(state, gate):
+    """The sessions the suspension stops or has stopped, or that its end left to resume: state.json's,
+    with their project, task and lane (as lipok_usage last synced them from the registry); gate.json's
+    ids alone when state.json cannot be read. {rows [{id, project, task, lane, status: stopping |
+    stopped | to resume, live}], and usage_counts}, or None when there are none; `live` is "unknown"
+    until usage_live."""
+    rows = []
+    if state is not None:
+        s, r = state.get("suspension"), state.get("resume")
+        for sid, e in sorted(((s or {}).get("sessions") or {}).items()):
+            rows.append({"id": sid, **{k: text(e.get(k)) for k in ("project", "task", "lane")}, "status": e.get("status")})
+        for sid, e in sorted(((r or {}).get("sessions") or {}).items()):
+            if e.get("outcome") is None:
+                rows.append({"id": sid, **{k: text(e.get(k)) for k in ("project", "task", "lane")}, "status": "to resume"})
+    else:
+        nobody = {"project": None, "task": None, "lane": None}
+        rows += [{"id": sid, **nobody, "status": v} for sid, v in sorted(((gate.get("suspension") or {}).get("sessions") or {}).items())]
+        rows += [{"id": sid, **nobody, "status": "to resume"} for sid in sorted((gate.get("resume") or {}).get("pending") or [])]
+    if not rows:
+        return None
+    for x in rows:
+        x["live"] = "unknown"
+    return {"rows": rows, **usage_counts(rows)}
+
+
+def lane_file(home, s):
+    """The state.md of the lane a session record names, or None when it names none."""
+    project, task, lane = (s.get(k) for k in ("project", "task", "lane"))
+    if not (isinstance(project, str) and REPO_RE.fullmatch(project) and isinstance(task, str) and TASK_RE.fullmatch(task)
+            and isinstance(lane, str) and re.fullmatch(r"[A-Za-z0-9_-]+", lane)):
+        return None
+    return pathlib.Path(home) / "projects" / project.replace("/", "-") / "tasks" / task / "lanes" / lane / "state.md"
+
+
+def usage_live(usage, every, skipped, listed, home, now, stale_min):
+    """Fill in each affected session from the registry the page read (build's sessions, the filters
+    aside, and the files it skipped): its project, task and lane now (the guard's copy may be older),
+    and
+    `live`, its state now: its view on the page (view_of; for a session the filters left out, its
+    lane's paused flag is read here), "unreadable" when its file cannot be used, None when the
+    registry has no such session; "unknown" stays when the registry was not read (`listed` false).
+    Returns when an active one turns lost with no file changing."""
+    known, turns = {s["id"]: s for s in every}, []
+    bad = {x["file"][:-5] for x in skipped if x["file"].endswith(".json")}
+    for a in usage["accounts"]:
+        f = a.get("affected")
+        for x in f["rows"] if f and listed else ():
+            s = known.get(x["id"])
+            if s is None:
+                x["live"] = "unreadable" if x["id"] in bad else None
+                continue
+            if s["project"]:
+                x.update({k: s[k] for k in ("project", "task", "lane")})
+            path = None if s.get("view") else lane_file(home, s)
+            x["live"] = s.get("view") or view_of(s["state"], path is not None
+                                                 and key_values(read_head(path)).get("paused") == "yes")
+            if x["live"] == "active" and s["age"] is not None:
+                turns.append(now + stale_min * 60 - s["age"] + 1)
+        if f:
+            f.update(usage_counts(f["rows"]))
+    return turns
+
+
+def usage_event(e, labels):
+    """One history record in plain words; an event this page does not know by its name."""
+    ev, win = e["event"], labels.get(text(e.get("window"))) or text(e.get("window")) or "a window"
+    session = text(e.get("session")) or "a session"
+    if ev == "suspension.started":
+        return "suspended: a limit was reached"
+    if ev == "window.exhausted":
+        used, limit = e.get("used_percent"), e.get("limit")
+        return f"{win} reached" + (f": {used:g}% used, limit {limit:g}%" if num(used) and num(limit) else "")
+    if ev == "reset.confirmed":
+        return f"the reset of {win} confirmed by a reading"
+    if ev == "suspension.ready":
+        return "ready to resume: only a resume by hand is missing"
+    if ev == "suspension.ended":
+        n = e.get("to_resume")
+        return (f"the suspension ended: {USAGE_BY.get(text(e.get('by')), text(e.get('by')) or 'for a reason not given')}"
+                + ("" if type(n) is not int else "; no session to resume" if n == 0 else
+                   f"; {n} session{'' if n == 1 else 's'} to resume"))
+    if ev == "suspension.restored":
+        return "the suspension restored from gate.json (state.json was lost)"
+    if ev == "resume.sent":
+        return f"session {session} was sent its resume"
+    if ev == "resume.skipped":
+        why = text(e.get("why"))
+        return f"session {session} not resumed: {USAGE_SKIPPED.get(why, why or 'no reason given')}"
+    return ev
+
+
+def usage_history(um, events, labels, now):
+    """read_history's schema-1 records of the suspensions and resumes (USAGE_EVENTS): {rows [{at, age, what}]
+    newest first - the file's order reversed, so a clock set back reorders nothing -, at most
+    USAGE_HISTORY; total, all of them}; None when there is none."""
+    mine = [e for e in events if e.get("schema") == 1 and isinstance(e.get("event"), str)
+            and e["event"].startswith(USAGE_EVENTS)]   # another schema's line is not read as this one
+    if not mine:
+        return None
+    rows = []
+    for e in reversed(mine[-USAGE_HISTORY:]):
+        at = e.get("ts") if isinstance(e.get("ts"), str) else None
+        t = um.parse_time(at)
+        try:
+            what = usage_event(e, labels)
+        except Exception:   # a value of a shape no check foresaw: this record by its event's name only
+            what = e["event"]
+        rows.append({"at": at, "age": None if t is None else now - t, "what": what})
+    return {"rows": rows, "total": len(mine)}
+
+
 def usage_account(um, provider, account, config, now, home, has_config):
     """One account's record: its gate (read_gate, which ages it), state and reason, windows
     (window_view, with the settings' limits), the last measurement, the suspension and the
-    sessions left to resume, auto-resume, and `turns` (when it changes with no file changing).
+    sessions left to resume, auto-resume, the sessions it affects (usage_affected), its history
+    (usage_history; `history_error` when it cannot be read) and `turns` (when it changes with no
+    file changing).
     What cannot be read is its `error`, never a number."""
     a = {"provider": provider, "account": account, "anchor": anchor("usage", provider, account),
          "state": "UNKNOWN", "reason": "", "error": None, "windows": [], "last_at": None, "age": None,
          "suspension": None, "resume": None, "auto_resume": None, "auto_why": None, "turns": [],
-         "fresh_until": None, "compat": _usage_compat(None, None, has_config)}
+         "fresh_until": None, "compat": _usage_compat(None, None, has_config), "affected": None,
+         "history": None, "history_error": None}
     gate = um.read_gate(provider, now, account=account, home=home)
     a.update(state=gate["state"], reason=gate["reason"], fresh_until=gate["fresh_until"])
     if gate["fresh_until"] is not None and um.parse_time(gate["fresh_until"]) is not None:
@@ -2792,6 +2928,12 @@ def usage_account(um, provider, account, config, now, home, has_config):
     if gate["resume"]:
         a["resume"] = {"by": gate["resume"]["by"], "pending": len(gate["resume"]["pending"]),
                        "ended_at": a["compat"]["ended_at"]}
+    a["affected"] = usage_affected(state, gate)
+    try:   # its own error: the rest of the account stands
+        labels = {wid: w["label"] for wid, w in record["windows"].items()}
+        a["history"] = usage_history(um, um.read_history(provider, account, home), labels, now)
+    except Exception as e:   # a file that cannot be read, or a record of a shape no check foresaw
+        a["history_error"] = f"its history cannot be read: {type(e).__name__}: {e}"
     if cfg is not None and cfg["enabled"]:
         auto = cfg["auto_resume"] and record["confirm_reset"] == "yes" and record["resume"] == "auto"
         a["auto_resume"] = auto
@@ -2804,7 +2946,7 @@ def usage_account(um, provider, account, config, now, home, has_config):
 def usage_model(home, now, notes):
     """The Resources view's Subscription usage, from lipok_usage.py beside this file (loaded by
     path; its functions only: load_config, all_accounts, read_gate, read_state, window_view,
-    get_provider, limits_for): {error (the module or the settings cannot be used: shown as an
+    get_provider, limits_for, read_history): {error (the module or the settings cannot be used: shown as an
     error, never as off), config_error (it is the settings), has_config, settings (load_config's, or
     None), limits [(provider, window label, percent)], off (no settings file, or
     usage_guard.enabled false: why), accounts [usage_account], turns}. Reads only: no model, no
@@ -2848,7 +2990,8 @@ def usage_model(home, now, notes):
             a = {"provider": provider, "account": account, "anchor": anchor("usage", provider, account),
                  "state": "UNKNOWN", "reason": "", "error": f"cannot be read ({type(e).__name__})",
                  "windows": [], "last_at": None, "age": None, "suspension": None, "resume": None,
-                 "auto_resume": None, "auto_why": None, "turns": [], "fresh_until": None}
+                 "auto_resume": None, "auto_why": None, "turns": [], "fresh_until": None,
+                 "affected": None, "history": None, "history_error": None}
         u["accounts"].append(a)
         u["turns"] += a.pop("turns")
     return u
@@ -2876,7 +3019,9 @@ def build(home, now, repo=None, task=None, hub=None, cache=None):
     stale_min = getattr(hub, "SESSION_STALE_MIN", STALE_MIN)
     if type(stale_min) is not int or stale_min < 1:
         stale_min = STALE_MIN
+    noted = len(notes)
     sessions, skipped = sessions_model(st, home, now, stale_min, notes)
+    listed = st is not None and len(notes) == noted   # a registry that cannot be listed is noted there
     every = list(sessions)
     alive = prober(hub)
     try:
@@ -2981,6 +3126,10 @@ def build(home, now, repo=None, task=None, hub=None, cache=None):
         usage = {"error": f"cannot be read ({type(e).__name__})", "config_error": False, "has_config": False,
                  "settings": None, "limits": [], "off": None, "accounts": [], "turns": []}
     turns += usage.pop("turns")
+    try:   # each affected session's state now, from the registry read above
+        turns += usage_live(usage, every, skipped, listed, home, now, stale_min)
+    except Exception as e:   # a record of a shape no check foresaw: their live state stays "unknown"
+        notes.append(f"the usage guard's sessions cannot be matched to the registry: {type(e).__name__}: {e}")
     # who works on each task (agents_model): after the board (its chips)
     for t in tasks:
         try:
@@ -3562,7 +3711,61 @@ def usage_account_html(a):
                    + esc(f"the suspension ended ({r['by']}" + (f", {short_ts(r['ended_at'])} UTC" if r["ended_at"] else "")
                          + f"); {r['pending']} of its sessions still to resume") + "</div>")
     out += [usage_window_html(w) for w in a["windows"]]
+    out += usage_affected_html(a)
+    out += usage_history_html(a)
     return f'<div class="panel uacc" id="{esc(a["anchor"])}">' + "".join(out) + "</div>"
+
+
+def usage_count(f):
+    """An affected record's counts as words: sessions in distinct projects, those with none named."""
+    n, p = f["sessions"], len(f["projects"])
+    out = f"{n} session{'' if n == 1 else 's'}"
+    if p:
+        out += f" in {p} project{'' if p == 1 else 's'}"
+    if f["unknown"]:
+        out += f", {f['unknown']} with no project known"
+    return out
+
+
+def usage_ended(f):
+    """Whether an affected record is what an ended suspension left to resume: nothing holds it now."""
+    return all(x["status"] == "to resume" for x in f["rows"])
+
+
+USAGE_LIVE = {None: ("not in the registry", "muted"), "active": ("active", "ok"), "paused": ("paused", "warn"),
+              "lost": ("lost", "bad"), "ended": ("ended", "muted"), "unreadable": ("its file cannot be read", "warn"),
+              "unknown": ("unknown", "warn")}
+
+
+def usage_affected_html(a):
+    """The sessions the suspension holds or left to resume (usage_affected), counted, then folded:
+    each with its project, task and lane, what the guard says of it and its state now."""
+    f = a.get("affected")
+    if not f:
+        return []
+    rows = [(x["id"], x["project"] or "-", x["task"] or "-", x["lane"] or "-", x["status"],
+             USAGE_LIVE.get(x["live"], (x["live"], ""))) for x in f["rows"][:USAGE_AFFECTED]]
+    return [f'<details class="uaff" id="{esc(a["anchor"])}-affected"><summary>'
+            + esc(f"{'Still to resume' if usage_ended(f) else 'Affected'}: {usage_count(f)}" + (f" ({', '.join(f['projects'][:5])}"
+                                                    + (f" and {len(f['projects']) - 5} more" if len(f["projects"]) > 5 else "") + ")"
+                                                    if f["projects"] else ""))
+            + "</summary>" + table(("session", "project", "task", "lane", "usage guard", "now"), rows)
+            + more(min(len(f["rows"]), USAGE_AFFECTED), len(f["rows"]), "sessions") + "</details>"]
+
+
+def usage_history_html(a):
+    """The suspensions and resumes (usage_history), newest first, folded; how many are not shown."""
+    if a.get("history_error"):
+        return [f'<p class="bad small">{esc(a["history_error"])}</p>']
+    h = a.get("history")
+    if not h:
+        return []
+    rows = [((f"{short_ts(x['at'])} UTC" if x["at"] and TS_RE.fullmatch(x["at"]) else x["at"] or "-"),
+             "-" if x["age"] is None else usage_ago(x["age"]), x["what"]) for x in h["rows"]]
+    return [f'<details class="uhist" id="{esc(a["anchor"])}-history"><summary>'
+            + esc(f"Suspensions and resumes: {h['total']} event{'' if h['total'] == 1 else 's'}, newest first")
+            + "</summary>" + table(("when", "ago", "what"), rows)
+            + more(len(h["rows"]), h["total"], "events") + "</details>"]
 
 
 def usage_settings(u):
@@ -3599,11 +3802,13 @@ def usage_html(u):
 
 def usage_line(u):
     """Overview's line when the guard needs a look: the settings cannot be used, or an account is in
-    a state other than NORMAL or DISABLED; else nothing."""
+    a state other than NORMAL or DISABLED, with the sessions it affects counted; else nothing."""
     hot = [a for a in u["accounts"] if a["state"] not in USAGE_QUIET]
     if not hot and not u["config_error"]:
         return []
-    parts = [f"{a['provider']} {a['account']}: {USAGE_STATE.get(a['state'], (a['state'],))[0]}" for a in hot]
+    parts = [f"{a['provider']} {a['account']}: {USAGE_STATE.get(a['state'], (a['state'],))[0]}"
+             + ("" if not a.get("affected") else f", {usage_count(a['affected'])} still to resume" if usage_ended(a["affected"])
+                else f", affecting {usage_count(a['affected'])}") for a in hot]
     if u["config_error"]:
         parts.insert(0, "the usage guard's settings cannot be used")
     worst = "p-stop" if any(a["state"] in ("DRAINING", "PAUSED_USAGE", "WAITING_RESET") for a in hot) or u["config_error"] else "p-warn"
@@ -4883,6 +5088,7 @@ details.group>summary{cursor:pointer;padding:2px 0}
 .ums .na{font-style:italic}.ums .old{color:var(--warn)}.usus{font-size:13px;margin:8px 0 0;overflow-wrap:anywhere}
 .uline{display:flex;flex-wrap:wrap;align-items:center;gap:6px 10px;font-size:13.5px;margin:16px 0 0;padding:9px 14px;
 border:1px solid var(--line);border-radius:10px;background:var(--panel)}
+.uaff,.uhist{margin:10px 0 0;font-size:13px}.uaff>summary,.uhist>summary{cursor:pointer;color:var(--ink)}
 @media (max-width:760px){.app{flex-direction:column}
 .side{position:sticky;top:0;z-index:2;height:auto;flex:none;flex-direction:row;align-items:center;
 overflow-x:auto;gap:2px;padding:6px 8px;border-right:0;border-bottom:1px solid var(--line)}
@@ -5674,7 +5880,7 @@ class Cache:
 class Watcher:
     """The watched files, one stat pass per poll: every entry of every file in sessions/ (ended
     ones included), hub/ledger, hub/queue and hub/machine.json, config.json and each usage
-    account's state.json and gate.json (usage/<provider>/<account>/), the newest two day files of
+    account's state.json, gate.json and history.jsonl (usage/<provider>/<account>/), the newest two day files of
     hub/samples (the ones the page reads), the names of the watcher registry's records
     (watchers/*.json: a record is rewritten every minute or so, which alone reloads nothing),
     projects/ and each project's project.json and tasks/
@@ -5682,7 +5888,8 @@ class Watcher:
     chunks/<K>/reports/ - on every poll for a hot task (a file of it changed within HOT_SEC, or
     an open session file names it), on every COLD_EVERY-th poll for the others. A folder counts
     by its name only: a write inside one the page does not read (a chunk's work/ or notes/)
-    changes nothing. A file counts by (size, mtime_ns), stat'ed by path (a directory listing's
+    changes nothing. With --repo or --task and a usage account, also the lane state.md of every open
+    session (an affected session may be outside the filter). A file counts by (size, mtime_ns), stat'ed by path (a directory listing's
     cached size can lag behind a write on Windows). Reads no file but the session files that
     changed (through the cache, to know the open sessions). `stats` counts the stat calls (for
     tests)."""
@@ -5692,6 +5899,7 @@ class Watcher:
         self.parts = None      # the last look: {"": top entries, <task folder>: its entries}
         self.newest = {}       # task folder -> newest mtime of its files (seconds)
         self.open_tasks = set()
+        self.lane_files = []   # with a filter: the open sessions' lanes' state.md (usage_live reads them)
         self.tick = 0
         self.stats = 0
         self.samples_only = False
@@ -5735,6 +5943,9 @@ class Watcher:
             records, _ = self.cache.list_sessions(self.home)
         except Exception:   # an unreadable folder: no task is hot by its sessions
             return set()
+        if self.repo is not None or self.task is not None:
+            files = {lane_file(self.home, r) for r in records if r.get("ended") is None}
+            self.lane_files = sorted(str(p) for p in files if p is not None)
         return {str(self.home / "projects" / r["project"].replace("/", "-") / "tasks" / r["task"])
                 for r in records if r.get("ended") is None and isinstance(r.get("task"), str)}
 
@@ -5760,11 +5971,11 @@ class Watcher:
             top.append((str(mj), s.st_size, s.st_mtime_ns))
         except OSError:
             pass
-        # the usage guard's settings and each account's state and gate (Subscription usage)
+        # the usage guard's settings and each account's state, gate and history (Subscription usage)
         usage = [self.home / "config.json"]
         for prov in self.entries(self.home / "usage", []):
             for acct in self.entries(self.home / "usage" / prov, []):
-                usage += [self.home / "usage" / prov / acct / n for n in ("state.json", "gate.json")]
+                usage += [self.home / "usage" / prov / acct / n for n in ("state.json", "gate.json", "history.jsonl")]
         for p in usage:
             self.stats += 1
             try:
@@ -5808,6 +6019,15 @@ class Watcher:
         parts["samples"] = tuple(samples)
         if old.get("") != parts[""]:
             self.open_tasks = self.find_open()
+        lanes = []   # after find_open: its list changes only with a session file, itself a change
+        for p in self.lane_files if len(usage) > 1 else ():
+            self.stats += 1
+            try:
+                s = os.stat(p)
+                lanes.append((p, s.st_size, s.st_mtime_ns))
+            except OSError:
+                pass
+        parts["lanes"] = tuple(lanes)
         changed = self.parts is not None and parts != self.parts
         self.samples_only = changed and {k for k in set(parts) | set(old) if parts.get(k) != old.get(k)} == {"samples"}
         self.parts = parts

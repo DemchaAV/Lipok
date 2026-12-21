@@ -5456,7 +5456,12 @@ t serve-home-unchanged-2 0 "" -- test "$before" = "$(snap "$SH/home")"
 # from a fresh reading, a stale or expired window never a current figure, an undeclared window with
 # no limit, several accounts (a hashed one, another provider, one not supported), the guard off with
 # how to turn it on, settings that cannot be used an error and never "off", auto-resume, the wake
-# turns and the served page's watcher; no network, no process and no file written while it builds
+# turns and the served page's watcher; the sessions a suspension holds or left to resume, counted by
+# distinct session and project, with their state now from the registry (the state fixtures' home);
+# the suspensions and resumes from history.jsonl in plain words, newest first, capped; the section's
+# CSS in the three themes' custom properties and its phone rules in the one 760 px block; off, the
+# rest of the page byte for byte what it is without the section; no network, no process and no
+# file written while it builds
 cat > "$T/usage.py" <<'PYEOF'
 import importlib.util, json, os, re, shutil, socket, subprocess, sys
 sys.dont_write_bytecode = True
@@ -5734,6 +5739,227 @@ elif check == "wake":   # the served page wakes when a window turns, and its wat
     w.poll()
     open(os.path.join(h, "usage", "claude", "0123456789ab", "gate.json"), "w").write("{}")
     assert w.poll() is True, "a new account's gate.json not seen"
+    with open(os.path.join(h, "usage", "claude", "default", "history.jsonl"), "a", encoding="utf-8") as f:
+        f.write("{}\n")
+    assert w.poll() is True, "a history.jsonl change not seen"
+elif check == "affected":   # the sessions a suspension holds or left to resume: counted by distinct session and project, their state now
+    FX = sys.argv[5]
+    def with_registry(name, fixture):
+        h = home_of(name, "90-95", fixture)
+        shutil.copytree(FX, h, dirs_exist_ok=True)   # the state fixtures' registry: local_wk1 ended, local_wk2 open, local_thin no project
+        return h
+    h = with_registry("aff", "PAUSED_USAGE")
+    sp = os.path.join(h, "usage", "claude", "default", "state.json")
+    st = json.load(open(sp, encoding="utf-8"))
+    e = lambda p, t, l, s: {"project": p, "task": t, "lane": l, "status": s, "at": "2026-03-01T10:00:00Z"}
+    st["suspension"]["sessions"] = {"local_wk1": e("acme/widgets", "t1", "1", "stopped"),
+                                    "local_wk2": e("old/repo", "t7", "1", "stopping"),   # since moved: the registry's lane counts
+                                    "local_gone": e("other/repo", "t9", None, "stopped"),
+                                    "local_thin": e(None, None, None, "stopping"),
+                                    "local_mgr": e(None, None, None, "stopped")}
+    open(sp, "w", encoding="utf-8").write(json.dumps(st))
+    r, p = built(h, T0 + 60)
+    [a] = r["usage"]["accounts"]
+    f = a["affected"]
+    assert (f["sessions"], f["projects"], f["unknown"]) == (5, ["acme/widgets", "other/repo"], 1), f   # local_mgr's project from the registry
+    live = {x["id"]: (x["status"], x["live"]) for x in f["rows"]}
+    assert live == {"local_gone": ("stopped", None), "local_thin": ("stopping", "unreadable"), "local_mgr": ("stopped", "active"),
+                    "local_wk1": ("stopped", "ended"), "local_wk2": ("stopping", "active")}, live
+    sec, txt = section(p), plain(section(p))
+    assert "Affected: 5 sessions in 2 projects, 1 with no project known (acme/widgets, other/repo)" in txt, txt
+    for row in ("local_gone other/repo t9 - stopped not in the registry", "local_thin - - - stopping its file cannot be read",
+                "local_mgr acme/widgets t1 - stopped active",
+                "local_wk1 acme/widgets t1 1 stopped ended", "local_wk2 acme/widgets t1 2 stopping active"):
+        assert row in txt, (row, txt)
+    assert '<details class="uaff" id="usage-' in sec and '-affected"><summary>' in sec, sec
+    assert "claude default: paused: sessions stopping, affecting 5 sessions in 2 projects, 1 with no project known" in plain(overview(p)), plain(overview(p))
+    # the page filtered to a project: the live state still from the whole registry
+    r = m.build(h, T0 + 60, repo="other/repo")
+    assert {x["id"]: x["live"] for x in r["usage"]["accounts"][0]["affected"]["rows"]}["local_wk2"] == "active"
+    # its lane paused by hand: paused, whether or not a filter leaves its task off the page
+    lane = os.path.join(h, "projects", "acme-widgets", "tasks", "t1", "lanes", "2")
+    os.makedirs(lane); open(os.path.join(lane, "state.md"), "w").write("paused: yes\n")
+    for kw in ({}, {"repo": "other/repo"}, {"task": "t9"}):
+        r = m.build(h, T0 + 60, **kw)
+        live = {x["id"]: x["live"] for x in r["usage"]["accounts"][0]["affected"]["rows"]}
+        assert (live["local_wk2"], live["local_wk1"], live["local_mgr"]) == ("paused", "ended", "active"), (kw, live)
+    # a filtered page left open: it wakes when an affected session turns lost, and sees its lane paused or not
+    f = os.path.join(h, "sessions", "local_wk2.json")
+    d = json.load(open(f, encoding="utf-8")); d["last_seen"] = "2026-03-01T10:00:00Z"
+    open(f, "w", encoding="utf-8").write(json.dumps(d))
+    os.remove(os.path.join(lane, "state.md"))
+    for kw in ({"repo": "other/repo"}, {"task": "t9"}):
+        r = m.build(h, T0 + 60, **kw)
+        due = T0 + r["stale_min"] * 60 + 1
+        r = m.build(h, due - 5, **kw)   # every earlier turn (the 5-hour reset) has passed
+        assert r["wake"] == due, (kw, r["wake"], due)
+        r = m.build(h, due, **kw)
+        assert {x["id"]: x["live"] for x in r["usage"]["accounts"][0]["affected"]["rows"]}["local_wk2"] == "lost", kw
+        w = m.Watcher(h, cache=m.Cache(m.load_module("lipok_state")[0]), **kw)
+        w.poll()
+        assert w.poll() is False
+        open(os.path.join(lane, "state.md"), "w").write("paused: yes\n")
+        assert w.poll() is True, "a filtered-out lane paused, not seen"
+        os.remove(os.path.join(lane, "state.md"))
+    # a registry that cannot be listed: unknown, never "not in the registry"
+    shutil.rmtree(os.path.join(h, "sessions")); open(os.path.join(h, "sessions"), "w").close()
+    lst = m.load_module("lipok_state")[0]
+    keep, lst.list_sessions = lst.list_sessions, lambda home=None: (_ for _ in ()).throw(OSError("denied"))
+    try:
+        r, p = built(h, T0 + 60)
+    finally:
+        lst.list_sessions = keep
+    assert {x["live"] for x in r["usage"]["accounts"][0]["affected"]["rows"]} == {"unknown"} and "not in the registry" not in section(p)
+    # a resume pending: only the sessions not resumed yet (session-a was sent its resume)
+    r, p = built(with_registry("aff-resume", "RESUME_PENDING"), T0 + 3700)
+    f = r["usage"]["accounts"][0]["affected"]
+    assert [(x["id"], x["status"], x["live"]) for x in f["rows"]] == [("session-b", "to resume", None)] and f["sessions"] == 1, f
+    assert "Still to resume: 1 session in 1 project (owner/repo)" in plain(section(p)) and "session-a" not in section(p)
+    assert "claude default: unknown, 1 session in 1 project still to resume" in plain(overview(p)), plain(overview(p))
+    # state.json broken: the gate's ids alone, no project claimed
+    h = home_of("aff-broken", "90-95", "PAUSED_USAGE")
+    open(os.path.join(h, "usage", "claude", "default", "state.json"), "w").write("{")
+    r, p = built(h, T0 + 60)
+    f = r["usage"]["accounts"][0]["affected"]
+    assert [(x["id"], x["project"], x["status"]) for x in f["rows"]] == [("session-a", None, "stopped"), ("session-b", None, "stopping")], f
+    assert "Affected: 2 sessions, 2 with no project known" in plain(section(p)), plain(section(p))
+    # none: no line, no count
+    r, p = built(home_of("aff-none", "90-95", "NORMAL"), T0 + 60)
+    assert r["usage"]["accounts"][0]["affected"] is None and "Affected" not in p and "affecting" not in p
+    # many: every one counted, the first USAGE_AFFECTED listed
+    h = home_of("aff-many", "90-95", "WAITING_RESET")
+    sp = os.path.join(h, "usage", "claude", "default", "state.json")
+    st = json.load(open(sp, encoding="utf-8"))
+    st["suspension"]["sessions"] = {f"s{i:03d}": e(f"o/p{i % 7}", "t1", None, "stopped") for i in range(m.USAGE_AFFECTED + 7)}
+    open(sp, "w", encoding="utf-8").write(json.dumps(st))
+    r, p = built(h, T0 + 60)
+    n = m.USAGE_AFFECTED + 7
+    assert f"Affected: {n} sessions in 7 projects (o/p0, o/p1, o/p2, o/p3, o/p4 and 2 more)" in plain(section(p))
+    assert section(p).count("<tr><td>s0") == m.USAGE_AFFECTED and f"{m.USAGE_AFFECTED} of {n} sessions shown, 7 more not shown" in section(p)
+elif check == "history":   # the suspensions and resumes in plain words, newest first, capped; nothing else of the history
+    h = home_of("hist-real", "90-95")
+    def pub(at, used, reset):
+        um.publish("claude", "a", at, {"rateLimits": [{"kind": "five_hour", "percentUsed": used, "resetsAt": reset},
+                                                      {"kind": "seven_day", "percentUsed": 10, "resetsAt": "2026-03-05T00:00:00Z"}]},
+                   um.parse_time(at), home=h)
+    pub("2026-03-01T10:00:00Z", 91, "2026-03-01T11:00:00Z")
+    pub("2026-03-01T11:06:00Z", 2, "2026-03-01T16:00:00Z")
+    assert "state.changed" in {x["event"] for x in um.read_history("claude", "default", h)}
+    r, p = built(h, um.parse_time("2026-03-01T11:07:00Z"))
+    hist = r["usage"]["accounts"][0]["history"]
+    assert [x["what"] for x in hist["rows"]] == [
+        "the suspension ended: its reset was confirmed; no session to resume", "the reset of 5-hour limit confirmed by a reading",
+        "5-hour limit reached: 91% used, limit 90%", "suspended: a limit was reached"] and hist["total"] == 4, hist
+    txt = plain(section(p))
+    assert ("Suspensions and resumes: 4 events, newest first when ago what 03-01 11:06 UTC 1m ago the suspension ended: its reset"
+            " was confirmed; no session to resume 03-01 11:06 UTC 1m ago the reset of 5-hour limit confirmed by a reading"
+            " 03-01 10:00 UTC 1h07m ago 5-hour limit reached: 91% used, limit 90% 03-01 10:00 UTC 1h07m ago suspended: a limit was reached") in txt, txt
+    assert "every limited window is below its limit 03" not in txt and "WAITING_RESET 03" not in txt, "a state.changed line shown"
+    assert '<details class="uhist" id="usage-' in section(p)
+    # by hand: every event in words, an unknown one by its name, a bad line skipped, a clock set back keeps the file's order
+    h = home_of("hist-hand", "90-95", "NORMAL")
+    lines = [{"event": "resume.sent", "session": "s1", "by": "w"}, {"event": "resume.skipped", "session": "s2", "why": "moved"},
+             {"event": "resume.skipped", "session": "s3", "why": "paused"}, {"event": "resume.skipped", "session": "s4", "why": "ended"},
+             {"event": "suspension.ready"}, {"event": "suspension.restored"}, {"event": "suspension.ended", "by": "manual", "to_resume": 1},
+             {"event": "suspension.ended", "by": "limits", "to_resume": 3}, {"event": "suspension.ended", "by": "disable"},
+             {"event": "suspension.later-kind"}, {"event": "config.changed", "changed": ["x"]}, {"event": "state.set-aside"}]
+    out = []
+    for i, x in enumerate(lines):
+        out.append(json.dumps({"schema": 1, "ts": "2026-03-01T09:%02d:00Z" % (50 - i), **x}))   # each older than the one before
+    out.insert(3, "{torn")
+    out.append(json.dumps({"schema": 1, "ts": "never", "event": "window.exhausted", "window": "seven_day"}))
+    open(os.path.join(h, "usage", "claude", "default", "history.jsonl"), "w", encoding="utf-8").write("\n".join(out) + "\n")
+    r, p = built(h, T0 + 60)
+    hist = r["usage"]["accounts"][0]["history"]
+    assert hist["total"] == 11 and len(hist["rows"]) == m.USAGE_HISTORY == 10, hist
+    assert [x["what"] for x in hist["rows"]] == [
+        "Weekly limit reached", "suspension.later-kind", "the suspension ended: the guard was turned off",
+        "the suspension ended: a limit was raised or removed; 3 sessions to resume", "the suspension ended: resumed by hand; 1 session to resume",
+        "the suspension restored from gate.json (state.json was lost)", "ready to resume: only a resume by hand is missing",
+        "session s4 not resumed: the session has ended", "session s3 not resumed: its lane is paused by hand",
+        "session s2 not resumed: another account has resumed it"], hist["rows"]
+    assert hist["rows"][0]["at"] == "never" and hist["rows"][0]["age"] is None and hist["rows"][1]["age"] == 20 * 60, hist["rows"][:2]
+    sec = section(p)
+    assert "<tr><td>never</td><td>-</td><td>Weekly limit reached</td></tr>" in sec, sec
+    assert "10 of 11 events shown, 1 more not shown" in sec and "session s1 was sent" not in sec and m.usage_event(lines[0], {}) == "session s1 was sent its resume"
+    # fields of the wrong shape: worded, never the account's end; another schema's line not read as this one
+    h = home_of("hist-odd", "90-95", "PAUSED_USAGE")
+    odd = [{"schema": 1, "ts": "2026-03-01T09:00:00Z", "event": "window.exhausted", "window": ["x"], "used_percent": "9", "limit": None},
+           {"schema": 1, "ts": "2026-03-01T09:00:30Z", "event": "window.exhausted", "window": "five_hour", "used_percent": 10 ** 400, "limit": 90},
+           {"schema": 1, "ts": "2026-03-01T09:01:00Z", "event": "suspension.ended", "by": {"x": 1}, "to_resume": True},
+           {"schema": 1, "ts": "2026-03-01T09:02:00Z", "event": "resume.skipped", "session": ["s"], "why": ["moved"]},
+           {"schema": 2, "ts": "2026-03-01T09:03:00Z", "event": "suspension.ended", "by": "reset"},
+           {"ts": "2026-03-01T09:04:00Z", "event": "suspension.started"}]
+    open(os.path.join(h, "usage", "claude", "default", "history.jsonl"), "w", encoding="utf-8").write(
+        "\n".join(json.dumps(x) for x in odd) + "\n")
+    r, p = built(h, T0 + 60)
+    a = r["usage"]["accounts"][0]
+    assert a["state"] == "PAUSED_USAGE" and a["affected"] and not a["history_error"] and not r["notes"], (a, r["notes"])
+    assert [x["what"] for x in a["history"]["rows"]] == [
+        "session a session not resumed: no reason given", "the suspension ended: for a reason not given",
+        "window.exhausted", "a window reached"] and a["history"]["total"] == 4, a["history"]
+    # none: nothing; one that cannot be read: said, the rest of the account shown
+    r, p = built(home_of("hist-none", "90-95", "WARNING"), T0 + 60)
+    assert r["usage"]["accounts"][0]["history"] is None and "uhist" not in section(p)
+    h = home_of("hist-dir", "90-95", "WARNING")
+    os.makedirs(os.path.join(h, "usage", "claude", "default", "history.jsonl"))
+    r, p = built(h, T0 + 60)
+    a = r["usage"]["accounts"][0]
+    assert (a["history_error"] or "").startswith("its history cannot be read: ") and a["state"] == "WARNING" and a["windows"], a
+    assert '<p class="bad small">its history cannot be read: ' in section(p) and not r["notes"], r["notes"]
+    keep = um.read_history   # a failure of any other kind: this account's history only
+    def boom(*a, **k):
+        raise RuntimeError("odd")
+    um.read_history = boom
+    try:
+        r, p = built(home_of("hist-boom", "90-95", "WARNING"), T0 + 60)
+    finally:
+        um.read_history = keep
+    a = r["usage"]["accounts"][0]
+    assert a["history_error"] == "its history cannot be read: RuntimeError: odd" and a["state"] == "WARNING" and not r["notes"], (a, r["notes"])
+elif check == "css":   # the section's CSS: colours only from the theme's custom properties, each defined by all three themes; its phone rules in the one 760 px block
+    css = m.CSS
+    rules = re.findall(r"([^{}]*\.u(?:accs|ah|w|wh|bar|ms|sus|line|aff|hist)\b[^{}]*)\{([^{}]*)\}", css)
+    assert len(rules) >= 15, rules
+    used = set()
+    for sel, body in rules:
+        assert not re.search(r"#[0-9a-fA-F]{3,8}\b|rgba?\(|hsla?\(|\b(?:white|black)\b", body), (sel, body)
+        for prop, val in re.findall(r"([a-z-]+):([^;]+)", body):
+            if re.search(r"color|background|border|shadow|outline|fill|stroke", prop) and "radius" not in prop:
+                rest = re.sub(r"var\(--[a-z0-9-]+\)|-?[0-9.]+(?:px|em|rem|%)?|\b(?:solid|dashed|dotted|none|transparent|inset)\b", "", val)
+                assert not rest.strip(), (sel, prop, val, rest)   # a colour by name (red, gray, ...) or any other fixed one
+        used |= set(re.findall(r"var\((--[a-z0-9-]+)\)", body))
+    assert {"--ink", "--muted", "--warn", "--stop", "--bar", "--accent", "--line", "--panel"} <= used, used
+    dark = re.search(r"#th-dark:checked~\.app\{([^}]*)\}", css).group(1)
+    light = re.search(r"#th-light:checked~\.app\{([^}]*)\}", css).group(1)
+    sysl = re.search(r"@media \(prefers-color-scheme: light\)\{\.app\{([^}]*)\}", css).group(1)
+    sysd = re.search(r"(?:^|\n)\.app\{(--bg[^}]*)\}", css).group(1)
+    for name, block in (("dark", dark), ("light", light), ("system light", sysl), ("system dark", sysd)):
+        missing = [v for v in used if v + ":" not in block]
+        assert not missing, (name, missing)
+    assert css.count("@media (max-width:760px){") == 1 and css.count("@media (max-width") == 1, re.findall(r"@media[^{]*", css)
+    phone = css[css.index("@media (max-width:760px){"):]
+    assert ".uaccs{grid-template-columns:minmax(0,1fr)}" in phone and ".uwh .ur{margin-left:0;flex-basis:100%}" in phone
+    assert phone.rstrip().endswith("}}"), "the phone block is not the last rule"
+elif check == "offeq":   # off (no config.json, no usage/): every other part of the page byte for byte what it is without the section
+    FX = sys.argv[5]
+    h = home_of("offeq", None)
+    shutil.copytree(FX, h, dirs_exist_ok=True)
+    assert not os.path.exists(os.path.join(h, "config.json")) and not os.path.exists(os.path.join(h, "usage"))
+    r, p = built(h, T0)
+    sec = "\n".join(m.usage_html(r["usage"])) + "\n"
+    assert p.count(sec) == 1 and "The usage guard is off" in sec, sec
+    keep = m.usage_model, m.usage_html, m.usage_line
+    m.usage_model = lambda home, now, notes: {"turns": [], "accounts": []}
+    m.usage_html = m.usage_line = lambda u: []
+    try:
+        bare = m.page(dict(r, usage={"off": None, "error": None, "accounts": []}))   # the same record, no usage in it
+        r2 = m.build(h, T0)   # and a build with no usage model at all: the same wake and notes
+    finally:
+        m.usage_model, m.usage_html, m.usage_line = keep
+    assert p.replace(sec, "", 1) == bare, "the page differs beyond the section"
+    assert (r["wake"], r["notes"], r["summary"]) == (r2["wake"], r2["notes"], r2["summary"]), "the build differs beyond its usage"
+    assert r["projects"] and "acme" in bare, "an empty page proves little"
 else:
     print("unknown check " + check); sys.exit(1)
 print("OK")
@@ -5741,8 +5967,8 @@ PYEOF
 FXU="$(cd "$(dirname "$0")/fixtures/usage" && pwd)"
 if command -v cygpath >/dev/null 2>&1; then FXU=$(cygpath -m "$FXU"); fi
 mkdir -p "$T/usage"
-for c in states stale thresholds off broken accounts ages auto nomodule wake; do
-  t "usage-$c" 0 "OK" -- python -I "$T/usage.py" "$c" "$T/a b/lipok_dashboard.py" "$FXU" "$T/usage"
+for c in states stale thresholds off broken accounts ages auto nomodule wake affected history css offeq; do
+  t "usage-$c" 0 "OK" -- python -I "$T/usage.py" "$c" "$T/a b/lipok_dashboard.py" "$FXU" "$T/usage" "$FX"
 done
 t usage-unknown-check 1 "unknown check nothing" -- python -I "$T/usage.py" nothing "$T/a b/lipok_dashboard.py" "$FXU" "$T/usage"
 
