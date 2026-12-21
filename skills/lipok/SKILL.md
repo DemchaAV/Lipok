@@ -50,7 +50,7 @@ absolute path. Always pass absolute paths: a worktree has none of the main check
 - `lipok.py` — task folders, both lane states, keys, locks, checks. `$A` alone prints every
   command with its flags. Exit codes: 0 done, 1 a file unreadable, 2 usage, 3 not found, 4
   refused, 5 held by the usage guard (`chunk`, `item`, `bump` only: one line `REFUSED usage-guard:
-  …` naming the windows and their resets, nothing written, `--force` does not pass it; `hub run`'s
+  …` naming the windows and their resets where known, nothing written, `--force` does not pass it; `hub run`'s
   own 5 is `TIMEOUT`). Paths it prints use forward slashes (`C:/…` on Windows, which Git Bash
   accepts) — quote them. Writers of one file are serialised; values are one line. A `STATE <what>: <reason>` line
   on stderr is the task log's complaint; the command's result and exit code stand.

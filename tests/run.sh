@@ -1286,11 +1286,23 @@ ok phrase-guard-cannot has 'a request already sent passes the limit a little, an
 ok phrase-guard-cannot-wake has 'nor is a session of which only a subagent was stopped' "$RF/manager.md"
 ok phrase-guard-status has '"usage status" → `$A usage-guard status --json`' "$RF/manager.md"
 ok phrase-guard-wait has "while sleep 60 && \$A usage-guard status --json | grep -qE '\"ok\": false|\"state\": \"(DRAINING|PAUSED_USAGE|WAITING_RESET)\"'; do :; done" "$RF/manager.md"
+# the wait in manager.md, as written there, matches a held account in `usage-guard status --json` and lets go once it is not
+guard_wait_grep() {
+  local h re rc=1; h=$(mktemp -d) || return 1
+  re=$(grep -o "status --json | grep -qE '[^']*'" "$RF/manager.md" | head -1 | sed "s/^status --json | grep -qE '//; s/'\$//")
+  if [ -n "$re" ] && LIPOK_HOME="$h" $A usage-guard set --5h 90 --weekly 95 --now 2030-01-01T10:00:00Z > /dev/null &&
+     printf '%s' '{"provider":"claude","source":"usage","measured_at":"2030-01-01T10:00:00Z","raw":{"rateLimits":[{"kind":"five_hour","percentUsed":89,"resetsAt":"2030-01-01T12:00:00Z"},{"kind":"seven_day","percentUsed":10,"resetsAt":"2030-01-05T10:00:00Z"}]}}' |
+       LIPOK_HOME="$h" $A usage-guard publish --now 2030-01-01T10:00:00Z > /dev/null &&
+     LIPOK_HOME="$h" $A usage-guard status --json --now 2030-01-01T10:01:00Z | grep -qE "$re" &&
+     ! LIPOK_HOME="$h" $A usage-guard status --json --now 2030-01-01T10:16:00Z | grep -qE "$re"; then rc=0; fi
+  rm -rf "$h"; return $rc
+}
+ok phrase-guard-wait-works guard_wait_grep
 ok phrase-guard-wait-pending has '`$A set $L pending="usage <background task id>"`' "$RF/manager.md"
 ok phrase-guard-by-hand has 'and only `$A usage-guard resume` ends it' "$RF/manager.md"
 ok phrase-guard-pause-first has '`$A set $L paused=yes` first (the usage guard then wakes none of its sessions), then `PAUSE <ck>`' "$RF/manager.md"
 ok phrase-guard-pause-old hasnt '(`lane.md`, "Stopping the watcher"); `set paused=yes`' "$RF/manager.md"
-ok phrase-guard-pending-resume has '`pending="usage …"` → start the wait again ("Usage limits") and send no `RESUME` to a lane it holds' "$RF/manager.md"
+ok phrase-guard-pending-resume has 'but `pending="usage …"` → start the wait again ("Usage limits"), name the new one in `pending`, and send no `RESUME` to a lane it holds' "$RF/manager.md"
 ok phrase-guard-worker-own-msg has 'unless you are at work or wait for an answer (`PLAN`, `DECISION`, `BLOCKED`): then change nothing' "$RF/worker.md"
 ok phrase-guard-resume-last has '`set paused=no`, last.' "$RF/manager.md"
 ok phrase-guard-not-resume has 'The usage guard'"'"'s automatic message to this session after a reset is not "resume"' "$RF/manager.md"
