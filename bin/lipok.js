@@ -114,11 +114,13 @@ function inside(a, b) {
 
 // Refuses a target where the command would replace or remove the package's own files (2026-11-15
 // audit): the package's skills folder, one inside it, or a folder in `held` that the package lies
-// in. Called before anything is created or removed.
+// in - its root, its skills folder or one skill, each of which may be a link to somewhere else.
+// Called before anything is created or removed.
 function guardPackage(action, dest, held) {
-  const own = realPath(path.join(ROOT, "skills"));
-  if (inside(realPath(dest), own)) throw new Error(`refusing to ${action} the package itself: ${dest}`);
-  const holder = held.find((d) => inside(own, realPath(d)));
+  const own = path.join(ROOT, "skills");
+  if (inside(realPath(dest), realPath(own))) throw new Error(`refusing to ${action} the package itself: ${dest}`);
+  const mine = [ROOT, own, ...SKILLS.map((s) => path.join(own, s))].map(realPath);
+  const holder = held.find((d) => mine.some((m) => inside(m, realPath(d))));
   if (holder) throw new Error(`refusing to ${action} a folder that holds the package: ${holder}`);
 }
 

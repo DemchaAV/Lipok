@@ -41,7 +41,7 @@ refused() {
 P="$W/pkg"; mkpkg "$P"
 link "$P/skills" "$W/to-skills"
 link "$P" "$W/to-pkg"
-link "$P/skills/lipok" "$W/to-skill"
+link "$P/skills/lipok/references" "$W/to-skill"
 t links-made 0 "" -- is_link "$W/to-skills"
 refused plain "$P" "$P/skills"
 refused link-to-skills "$P" "$W/to-skills"
@@ -55,6 +55,16 @@ refused package-through-link "$W/to-pkg" "$P/skills"
 # the package lies where a target skill would go: installing or removing that skill deletes it
 mkdir -p "$W/holder"; mkpkg "$W/holder/lipok"; link "$W/holder" "$W/to-holder"
 refused holds-package "$W/holder/lipok" "$W/to-holder"
+
+# only a part of the package lies there: its root, while `skills` is a link to elsewhere; or one
+# skill, while the package links to it
+mkdir -p "$W/root-in"; mkpkg "$W/root-in/lipok"; mv "$W/root-in/lipok/skills" "$W/moved-skills"
+link "$W/moved-skills" "$W/root-in/lipok/skills"
+refused holds-root "$W/root-in/lipok" "$W/root-in"
+mkdir -p "$W/skill-in"; mkpkg "$W/pkg-of-links"; mv "$W/pkg-of-links/skills/lipok" "$W/skill-in/lipok"
+link "$W/skill-in/lipok" "$W/pkg-of-links/skills/lipok"; before=$(sum "$W/skill-in")
+refused holds-skill "$W/pkg-of-links" "$W/skill-in"
+eq holds-skill-content "$before" "$(sum "$W/skill-in")"
 
 # the package lies beside the skills: an install there is refused as before, an uninstall only
 # removes the two skills

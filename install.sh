@@ -3,7 +3,8 @@
 # Replaces only the folders it installs (lipok, lipok-task); everything else there is left alone.
 set -eu
 unset CDPATH   # with it set, `cd` may go elsewhere and print where
-SRC="$(cd "$(dirname "$0")" && pwd -P)/skills"
+ROOT="$(cd "$(dirname "$0")" && pwd -P)"
+SKILLS="lipok lipok-task"
 DEST="${CLAUDE_SKILLS_DIR:-$HOME/.claude/skills}"
 
 # real_path <path>: where it really is, links followed; the part that does not exist yet is kept
@@ -37,13 +38,17 @@ inside() {
 
 # Installing into the package's own skills folder (or a folder inside it, or one that contains
 # it) would replace or remove the package's own files (2026-11-15 audit). Checked before the
-# target is created.
-SRC="$(real_path "$SRC")"
+# target is created. "Contains it" is asked of the package's root, its skills folder and each
+# skill: any of them may be a link to somewhere else.
+SRC="$(real_path "$ROOT/skills")"
 DEST="$(real_path "$DEST")"
 if inside "$DEST" "$SRC"; then echo "refusing to install into the package itself: $DEST"; exit 1; fi
-if inside "$SRC" "$DEST"; then echo "refusing to install into a folder that holds the package: $DEST"; exit 1; fi
+for m in . skills $(printf 'skills/%s ' $SKILLS); do
+  m="$(real_path "$ROOT/$m")"
+  if inside "$m" "$DEST"; then echo "refusing to install into a folder that holds the package: $DEST"; exit 1; fi
+done
 mkdir -p "$DEST"
-for s in lipok lipok-task; do
+for s in $SKILLS; do
   [ -f "$SRC/$s/SKILL.md" ] || { echo "missing $SRC/$s"; exit 1; }
   TMP="$DEST/.$s.installing-$$"
   rm -rf "$TMP"
