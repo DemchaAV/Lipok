@@ -11,18 +11,20 @@ export const NOT_WOKEN = 'Lipok usage guard: usage is available again, but the m
   + 'was not taken. Write to it to go on.'
 
 const goesOn = (gate) => (gate?.suspension?.ready
-  ? 'The reset is confirmed, and the resume waits to be given by hand.'
+  ? 'It goes on when you resume it: `lipok.py usage-guard resume`.'
   : 'Once the reset is confirmed the work goes on by itself, unless automatic resuming is switched off.')
 
-const time = (iso) => `${new Date(iso).toISOString().slice(0, 16).replace('T', ' ')} UTC`
+const time = (iso) => (Number.isNaN(Date.parse(iso)) ? 'not known'
+  : `${new Date(iso).toISOString().slice(0, 16).replace('T', ' ')} UTC`)
 
 /** Why there is a stop. The figures of a suspended gate are those of the reading that was at the limit,
  *  not of now, so none is given; a reset time is, where the core has one that is not confirmed yet. */
 function why({ reason, gate }) {
   if (!gate?.suspension) return reason
-  const open = (gate.windows ?? []).filter((w) => w.confirmed === null)
+  if (gate.suspension.ready) return 'A usage limit was reached, and its reset is confirmed'
+  const open = Array.isArray(gate.windows) ? gate.windows.filter((w) => w?.confirmed === null) : []
   if (open.length === 0) return 'A usage limit was reached. Its reset is confirmed, and the core still waits for a reading of every limit'
-  return `A usage limit was reached: ${open.map((w) => `${w.label}, reset time ${w.resets_at ? time(w.resets_at) : 'not known'}`).join('; ')}`
+  return `A usage limit was reached: ${open.map((w) => `${w.label}, reset time ${time(w.resets_at)}`).join('; ')}`
 }
 
 /** The answer to a request that is not sent. */
@@ -74,12 +76,14 @@ function windowLines(text, now) {
 function sessionLine(gate, us, isHalted, stoppedOn) {
   if (us === null) return 'Lipok does not run this session, so the guard never stops it.'
   if (gate?.suspension) {
+    const passes = us.role === 'manager' ? ' A turn that you start here is let through.' : ''
+    if (isHalted) return `This session is not woken after the reset, since its last turn was stopped: write to it.${passes}`
     return gate.suspension.sessions?.[us.id] === 'stopped'
-      ? `This session is stopped. ${goesOn(gate)}`
-      : 'This session is stopped at its next request.'
+      ? `This session is stopped. ${goesOn(gate)}${passes}`
+      : `This session is stopped at its next request.${passes}`
   }
   if (gate?.resume?.pending?.includes(us.id)) return isHalted ? HALTED : 'This session is about to be woken.'
-  if (stoppedOn && stoppedOn !== gate?.account) return 'This session stopped on another account, and wakes when the suspension there has ended.'
+  if (stoppedOn && stoppedOn !== gate?.account && !isHalted) return 'This session stopped on another account, and wakes when the suspension there has ended.'
   return 'This session is not stopped.'
 }
 

@@ -16,7 +16,8 @@ export const isPerson = (e) => PERSON.includes(e.origin?.kind) && e.isMeta !== t
 
 /** Notes the prompt `e` in `prompts`, and returns the note. */
 export function addPrompt(prompts, e) {
-  const prompt = { text: e.text.trim(), isPerson: isPerson(e), suspension: null, isEntering: false }
+  const prompt = { text: e.text.trim(), isPerson: isPerson(e), suspension: null, isEntering: false,
+    hasOtherText: e.command !== undefined || (e.attachments?.length ?? 0) > 0 }
   prompts.push(prompt)
   if (prompts.length > KEPT) prompts.shift()
   return prompt
@@ -24,14 +25,15 @@ export function addPrompt(prompts, e) {
 
 /** The person's prompt that a turn with `text` starts with, taken out of `prompts`; null when there is
  *  none, or when another sender's prompt says the same. A prompt sent while nothing ran starts its turn
- *  before its `next` resolves (`isEntering`): when no other sender's does so too, the turn is its own also
- *  where the text was changed on the way, as a slash command's may be, or both have none, as an image has. */
+ *  before its `next` resolves (`isEntering`): when no other sender's does so too, that is enough for a slash
+ *  command, whose turn may have another text, and for an image, which has none. */
 export function takePrompt(prompts, text) {
   const said = text.trim()
   let same = said === '' ? [] : prompts.filter((p) => p.text === said)
   if (same.length === 0) {
     same = prompts.filter((p) => p.isEntering)
-    if (same.length === 0 || (said === '' && same.some((p) => p.text !== ''))) return null
+    if (same.length === 0 || same.some((p) => p.isPerson && !p.hasOtherText)
+      || (said === '' && same.some((p) => p.text !== ''))) return null
   }
   const isClear = same.every((p) => p.isPerson)
   for (const p of isClear ? [same.at(-1)] : same) prompts.splice(prompts.indexOf(p), 1)

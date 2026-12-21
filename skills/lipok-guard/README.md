@@ -17,7 +17,7 @@ Lipok's installer does not install this folder yet.
 |---|---|
 | always | after an answer of the model, the same figures at most once a minute, and every 4 minutes while idle, it tells the core how much is spent |
 | close to a limit (`DRAINING`) | no new subagent starts; work under way goes on |
-| at a limit | the next request of the session, and of each running subagent, is not sent: the mod answers it with a short text that says why, and when the limit resets if that is known. Nor is the conversation compacted, which is a request too |
+| at a limit | the next request of the session, and of each running subagent, is not sent: the mod answers it with a short text that says why, and when the limit resets if that is known. Nor is the conversation compacted, which is a request too, unless you type `/compact` in the Manager's session |
 | after the reset | the session gets one automatic message and goes on |
 | it cannot act | a status line says why. What it does not know to be at a limit goes on |
 
@@ -36,6 +36,9 @@ matches the two by the text, also for a prompt that waited behind a running turn
 nothing ran is also known by the moment its turn starts, so a slash command or an image passes too. In doubt
 the turn does not pass: when another sender's prompt has the same text, or, for a prompt that waited, when it
 has no text, was changed on the way or was joined with others into one turn. Then send it again.
+
+Such a turn of yours is not the session's own work: when the limit has reset, the Manager is still woken to go
+on with that.
 
 *Unverified:* the origin of a message typed in the desktop app. The origins that count as yours are
 `composer` (the terminal), `bridge` (a phone or the web, seen live) and `sdk` (a program that hosts the
@@ -60,10 +63,11 @@ Manager to look at its lanes; a paused task or lane stays paused.
 
 **If you stopped the last turn** (Stop, Esc), the session is not woken: Claude Code takes no prompt from a
 mod then. A status line tells you to write to the session, and its message stays unused. This is remembered
-over a reload or a restart. It ends when you write, or when the model answers a later turn. A Stop from another
-session or from the app counts the same, and so does a turn that another plugin ended or that ended at a
-refused permission, which may look the same to the mod. A message you send in place of the running turn is no
-such stop: your new turn lifts it.
+over a reload or a restart. It ends when you write, or when the model answers a later turn (that Claude Code
+then takes a mod's prompt again is *unverified*). A Stop from another session or from the app counts the same,
+and so does a turn that another plugin ended or that ended at a refused permission, which may look the same to
+the mod. A message you send in place of the running turn is no such stop: your new turn lifts it. A Stop
+pressed while no turn runs is not seen; if Claude Code then refuses the message, the status line says so.
 
 ## The command
 
@@ -80,7 +84,7 @@ and costs nothing. In a session that is not Lipok's it shows the same and says t
 - Claude Code's own usage figures, and the desktop app's `get_usage` tool. No request to a model, no network
   of its own.
 - Claude Code's store for mods holds, for a session, a stop that the core has not heard of yet, the account it
-  stopped on, and that its last turn was stopped.
+  stopped on, that its last turn was stopped, and that its message was asked for and no answer has come.
 - The account's id goes to `publish` on its standard input and nowhere else. Files hold only a hash of it.
 
 ## What is not covered
@@ -90,6 +94,8 @@ and costs nothing. In a session that is not Lipok's it shows the same and says t
   by about 0.001 USD ([spike.md](../../docs/usage-guard/spike.md)). Do not set a limit at 100.
 - **Close to a limit that is never reached**, a session whose subagent was refused may end its turn. It did
   not stop because of a limit, so nothing wakes it.
+- **A lost answer.** If the command that hands out the message is cut off, or the process ends right after it, the
+  message is not sent a second time. The status line asks you to write to the session.
 - **Sessions with no running process** wake when their process starts again.
 - **Where the app's `get_usage` is missing**, as in a terminal, an idle session learns nothing new. If no other
   session does, the suspension stays until you end it: `lipok.py usage-guard resume`

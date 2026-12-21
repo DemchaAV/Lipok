@@ -48,7 +48,8 @@ let resumeAt = 0        // no claim before this time
 // What must outlive this copy of the mod, in the engine's store. `report`: { account, suspension }, a
 // stop the core has not heard of yet. `stoppedOn`: the account of the last one it has heard of, until
 // nothing waits there: after a switch of accounts it is not this session's any more. `isHalted`: the
-// last main turn was stopped, and not by the guard.
+// last main turn was stopped, and not by the guard. `isTaking`: `take` was asked, and its answer has
+// not come: the message may be used up.
 let kept = {}
 let keptFor = null      // the id of the session they belong to
 let isRecalled = false  // the store has been read
@@ -111,6 +112,10 @@ async function lipokSession($) {
       if (keptFor !== null) {
         kept = {}
         isRecalled = false
+        latest = published = worked = null
+        waiting.clear()
+        resumeAt = 0
+        say($, null)
       }
       keptFor = us.id
     }
@@ -167,13 +172,13 @@ const storeKey = () => `session ${us.id}`
 async function recall($) {
   if (isRecalled) return
   const stored = await $.store.get(storeKey())
-  kept = { report: null, stoppedOn: null, isHalted: false, ...stored, ...kept }   // what this copy has learned is newer
+  kept = { report: null, stoppedOn: null, isHalted: false, isTaking: false, ...stored, ...kept }   // what this copy has learned is newer
   isRecalled = true
 }
 
 async function save($) {
   await recall($)
-  if (kept.report === null && kept.stoppedOn === null && !kept.isHalted) await $.store.delete(storeKey())
+  if (kept.report === null && kept.stoppedOn === null && !kept.isHalted && !kept.isTaking) await $.store.delete(storeKey())
   else await $.store.set(storeKey(), { ...kept })
   isSaved = true
 }
@@ -225,8 +230,11 @@ async function work($) {
       await recall($).catch(() => {})
       if (!isSaved) await keep($, {})
       const [reading] = waiting.values()
-      const step = kept.report ? report : reading !== undefined ? publish : resume
-      if (!(await step($, session, reading))) return
+      let hasMore
+      if (kept.report) hasMore = await report($, session)
+      else if (reading !== undefined) hasMore = await publish($, session, reading)
+      else hasMore = await resume($, session)
+      if (!hasMore) return
     }
   } catch { /* the next response or tick tries again */ } finally {
     running = false
@@ -280,6 +288,7 @@ async function resume($, session) {
   const now = await pendingGate($)
   if (now === null) {
     if (notice === HALTED) say($, null)
+    if (kept.isTaking && !last.block) await lose($)
     return false
   }
   // A running turn may be the user's own: when it ends, its reading tells the core that no message is
@@ -309,19 +318,32 @@ async function resume($, session) {
   }
   if (!claimed.claim?.sessions.some(({ id }) => id === session.id)) return notNow($)
   if (turn !== null || kept.isHalted) return false   // since it was asked
+  const isAgain = kept.isTaking
+  if (!isAgain) await keep($, { isTaking: true })
   const taken = await usageGuard($, 'take', { ...who, session: session.id }, home)
+  if (taken.reason === 'locked' && !isAgain) await keep($, { isTaking: false })   // nothing was marked
   if (!isAnswered($, taken)) return false
-  if (taken.send !== true) return notNow($)
+  if (taken.send !== true) {
+    if (!isAgain) await keep($, { isTaking: false })
+    return notNow($)
+  }
   // The message is used up now. A new suspension would only stop it: then this is a stop again.
   const after = await ownGate($)
   if (after.block) {
-    await keep($, { report: stopOf(after) })
+    await keep($, { report: stopOf(after), isTaking: false })
     return true
   }
   // not awaited: it waits for the session to be idle
   $.prompt.submit({ text: resumeText(session.role) }).then(
     (result) => { if (result?.drop !== undefined) say($, NOT_WOKEN) }, () => say($, NOT_WOKEN))
+  await keep($, { isTaking: false })
   return false
+}
+
+/** The answer of a `take` was lost, and with it the message: the user is the one who can wake this. */
+async function lose($) {
+  say($, NOT_WOKEN)
+  await keep($, { isTaking: false })
 }
 
 /** The core has no message for this session now, though it is named as waiting: asked again later. */
@@ -377,10 +399,10 @@ function halt($) {
   if (us !== null && kept.isHalted !== true) void keep($, { isHalted: true })
 }
 
-/** The user has written, or the model has answered: that stop is over. */
+/** The user has written, or the model has answered: that stop is over, and a lost message is not missed. */
 function workGoesOn($) {
   say($, null)
-  if (us !== null && kept.isHalted !== false) void keep($, { isHalted: false })
+  if (us !== null && (kept.isHalted !== false || kept.isTaking !== false)) void keep($, { isHalted: false, isTaking: false })
 }
 
 /** Publishes one reading; whether to go on with the next. */
@@ -430,14 +452,15 @@ async function tick($) {
 /** After a response to a request of this session's own, a subagent's too: what it said of the limits.
  *  `began` is when it began, which is when the limits come. Of two at once, `usage()` holds what the
  *  one that began last said; if that one has not ended yet, the time given here is too early, which
- *  does less harm than one too late. */
-async function responded($, began) {
+ *  does less harm than one too late. `isWork`: false in the turn that passes for the user during a
+ *  suspension. The session's own work still waits then, and must not count as gone on. */
+async function responded($, began, isWork) {
   responseAt = Math.max(responseAt, began ?? 0)
   const at = responseAt
   const raw = fromUsage(await $.session.usage())
   if (raw === null || at === 0) return
   const account = await $.env.get('CLAUDE_CODE_ACCOUNT_UUID')
-  latest = { source: 'usage', at, raw, account, worked: true }
+  latest = { source: 'usage', at, raw, account, worked: isWork }
   if (!isDue()) return
   waiting.set('usage', latest)
   if (failures === 0) soon($)   // else the retry or the timer takes it along
@@ -481,10 +504,15 @@ export function register(on) {
     }
     if (prompt.isPerson && e.command?.name !== COMMAND) workGoesOn($)
     prompt.isEntering = e.turnId === undefined
-    const result = await next(e)
-    prompt.isEntering = false
-    if (result.drop !== undefined && prompts.includes(prompt)) prompts.splice(prompts.indexOf(prompt), 1)
-    return result
+    let hasEntered = false
+    try {
+      const result = await next(e)
+      hasEntered = result.drop === undefined
+      return result
+    } finally {
+      prompt.isEntering = false
+      if (!hasEntered && prompts.includes(prompt)) prompts.splice(prompts.indexOf(prompt), 1)
+    }
   })
 
   on('turn.start', ($, e, next) => {
@@ -503,11 +531,6 @@ export function register(on) {
       if (e.isAborted) halt($)
       else if (worked === e.turnId) workGoesOn($)
     }
-    return next(e)
-  })
-
-  on('session.stop', ($, e, next) => {
-    halt($)
     return next(e)
   })
 
@@ -547,12 +570,13 @@ export function register(on) {
     const response = await stream.result
     // without usage it was no answer of the model: a failed request, or one another mod answered
     if (response.usage) {
+      const isWork = us.role !== 'manager' || e.agentId !== undefined || passing?.turn !== e.turnId
       if (e.agentId === undefined) {
         worked = e.turnId
         // at work again, and not only for the user during a suspension: no message is needed
-        if (kept.report && passing?.turn !== e.turnId) await keep($, { report: null })
+        if (kept.report && isWork) await keep($, { report: null })
       }
-      await responded($, await began).catch(() => {})
+      await responded($, await began, isWork).catch(() => {})
     }
     return response
   }).catch(async function* ($, e, next) {

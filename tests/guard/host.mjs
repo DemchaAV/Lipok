@@ -249,12 +249,14 @@ export async function host(opts) {
    *  `begins`: the text its turn starts with, where that is another, null for no turn. */
   h.prompt = (text, kind, { drop, begins, ...more } = {}) => raise('prompt.submit',
     { text, wait: false, origin: { kind }, ...(h.turnId ? { turnId: h.turnId } : {}), ...more }, async (e) => {
+      if (drop instanceof Error) throw drop
       if (drop) return { drop }
       if (begins === null) return { text: e.text }
       if (h.turnId === null) await h.begin(begins ?? e.text); else h.queue.push(e.text)
       return { text: e.text, origin: e.origin }
     })
-  h.stop = (source = 'user') => raise('session.stop', { isTurnRunning: h.turnId !== null, source }, (e) => ({ isTurnRunning: e.isTurnRunning }))
+  /** A turn that the user stops. */
+  h.stop = async () => { if (h.turnId === null) await h.begin(''); await h.end('aborted') }
   h.compact = (trigger, agentId) => raise('session.compact', { trigger, messages: [], ...(agentId ? { agentId } : {}) }, () => ({ messages: [] }))
   h.spawn = () => raise('agent.spawn', { tool_use_id: 'x', prompt: 'p', description: 'd', subagentType: 'general-purpose' }, () => ({ model: 'm', agentId: 'agent-1' }))
   h.command = (name) => {

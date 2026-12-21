@@ -725,7 +725,6 @@ await t('not Lipok\'s, on the same suspended account: nothing is stopped, denied
   await other.prompt('hello', 'composer')
   assert.deepEqual(await other.step(), { isSame: true, seen: ['a', 'b'] })
   assert.deepEqual(await other.spawn(), { model: 'm', agentId: 'agent-1' })
-  await other.stop()
   await other.end('aborted')
   await other.advance(10 * MIN)
   assert.deepEqual([other.commands.length, other.store.size, other.shown, other.count('process.run')], [0, 0, [], 0])
@@ -820,7 +819,8 @@ await t('a prompt and its turn: only a match without doubt is the user\'s', () =
   assert.equal(takePrompt(list, 'hi'), null)   // whose of the two it is, is not known
   assert.equal(takePrompt(list, 'hi'), null)
   addPrompt(list, typed('')); assert.equal(takePrompt(list, ''), null)
-  addPrompt(list, typed('/x')).isEntering = true
+  const command = { ...typed('/x'), command: { name: 'x', args: '' } }
+  addPrompt(list, command).isEntering = true
   assert.equal(takePrompt(list, ''), null)   // a turn that goes on by itself
   addPrompt(list, typed('news', 'peer')).isEntering = true
   assert.equal(takePrompt(list, 'the text of x'), null)   // which of the two, is not known
@@ -838,7 +838,7 @@ await t('Manager: a slash command and an image pass too, whose turn has another 
   await h.prompt('', 'bridge', { attachments: [{ type: 'image' }] })
   assert.equal(await h.isSent(), true)
   await h.end()
-  await h.prompt('waits', 'composer', { begins: null })
+  await h.prompt('/waits', 'composer', { command: { name: 'waits', args: '' }, begins: null })
   await h.begin('the text of another')   // that prompt is no longer on its way
   assert.equal(await h.isSent(), false)
 })
@@ -860,6 +860,13 @@ await t('a prompt that was dropped leaves no pass behind', async () => {
   const h = await stopped({ role: 'manager' })
   assert.deepEqual(await h.prompt('hello', 'composer', { drop: 'no' }), { drop: 'no' })
   await h.begin('hello')
+  assert.equal(await h.isSent(), false)
+  await h.end()
+  await h.prompt('/x', 'composer', { command: { name: 'x', args: '' }, drop: new Error('failed beneath') }).catch(() => {})
+  await h.begin('/x')
+  assert.equal(await h.isSent(), false)
+  await h.end()
+  await h.prompt('hello', 'composer', { begins: 'changed on the way' })
   assert.equal(await h.isSent(), false)
 })
 
@@ -912,6 +919,21 @@ await t('stopped, refused for another reason: not sent again', async () => {
   assert.equal(only(h, 'stopped').length, 1)
   assert.match(h.store.get('session local_a'), /"report":null/)
 })
+await t('a report that is still kept when the user\'s own turn passes in the Manager\'s session goes out later', async () => {
+  const h = await suspended({ role: 'manager' })
+  h.onCommand = (c) => (c.argv.at(-1) === 'stopped' ? line({ ok: false, reason: 'locked', detail: 'x' }) : undefined)
+  assert.equal(await h.isSent(), false)
+  await h.end()
+  await h.prompt('status?', 'composer')
+  assert.match(h.store.get('session local_a'), /"report":\{/)
+  assert.equal(await h.isSent(), true)
+  await h.settle()
+  assert.match(h.store.get('session local_a'), /"report":\{/)
+  await h.end()
+  h.onCommand = undefined
+  await h.advance(5 * MIN)
+  assert.equal(h.gate().suspension.sessions.local_a, 'stopped')
+})
 await t('a store that is locked: the request is still not sent, the report goes out, and is written later', async () => {
   const h = await suspended()
   h.storeFails = true
@@ -949,6 +971,7 @@ for (const [role, words] of [['worker', /make the tree safe/], ['manager', /Leav
     await h.advance(20 * MIN)
     assert.equal(h.woken.length, 1)
     assert.equal(only(h, 'claim').length, 1)
+    assert.equal(h.shown.filter(Boolean).length, 0)
   })
 }
 /** Two stopped sessions of one account; `b`, at its next tick, ends the suspension and wakes. */
@@ -990,7 +1013,9 @@ await t('a response the core has not heard of goes to it before the claim: then 
   await h.prompt('hello', 'composer')
   await respond(h)   // it ends the suspension
   assert.deepEqual(h.gate().resume.pending, ['local_a'])
+  await h.end()
   h.now += 5000
+  await h.prompt('go on', 'composer')
   await respond(h)   // the same values: held back
   await h.end()
   await h.advance(MIN)
@@ -1021,6 +1046,46 @@ await t('after a switch of accounts: woken when the first one\'s suspension ends
   await h.advance(MIN)
   assert.deepEqual([h.woken.length, h.store.size], [1, 0])
 })
+for (const steps of [1, 3]) {
+  await t(`Manager: the user's own turn during the suspension is not its work, ${steps} steps: woken after it`, async () => {
+    const h = await stopped({ role: 'manager' })
+    await h.prompt('status?', 'composer')
+    h.now = T0 + 66 * MIN
+    for (let i = 0; i < steps; i++) {
+      h.rates = [{ ...five(3 + i), resetsAt: NEXT5 }, seven(23)]
+      await respond(h)
+      h.now += 20_000
+    }
+    await h.end()
+    assert.equal(h.gate().block, false)
+    await h.advance(MIN)
+    assert.equal(h.woken.length, 1)
+  })
+}
+for (const [name, lost] of Object.entries({ 'no answer': () => new Error('killed'), failed: () => line({ ok: false, reason: 'failed', detail: 'x' }) })) {
+  await t(`take marked the message, but ${name}: no second message, and the user is told; also after a restart`, async () => {
+    for (const [isRestarted, isWritten] of [[false], [true], [false, true]]) {
+      const h = await stopped()
+      h.onCommand = (c) => {
+        if (c.argv.at(-1) !== 'take' || only(h, 'take').length > 1) return undefined
+        py('lipok_usage', 'm.resume_take("claude", "default", "lipok-guard", "local_a", float(sys.argv[3]) / 1000, lambda r: False, sys.argv[2])', h.home, String(h.now))
+        return lost()
+      }
+      h.app = () => appAnswer(app5(3, NEXT5), app7(24))
+      h.now = T0 + 66 * MIN
+      await h.advance(1)
+      for (let i = 0; i < 9 && only(h, 'take').length === 0; i++) await h.advance(30_000)
+      assert.equal(only(h, 'take').length, 1)
+      if (isRestarted) { await h.load(); await h.start() }
+      if (isWritten) { await h.prompt('go on', 'composer'); await respond(h); await h.end() }
+      await h.advance(MIN)
+      assert.equal(h.woken.length, 0)
+      if (isWritten) assert.doesNotMatch(h.shown.at(-1) ?? '', /was not taken/)
+      else assert.match(h.shown.at(-1), /was not taken. Write to it/)
+      assert.equal(JSON.parse(h.store.get('session local_a') ?? '{}').isTaking ?? false, false)
+    }
+  })
+}
 await t('a process that starts after the end wakes its session', async () => {
   const h = await stopped()
   await h.load()
@@ -1096,34 +1161,29 @@ await t('a turn that runs when the suspension has ended: no message comes on top
 
 // ---- the user's Stop
 
-for (const [name, act] of Object.entries({
-  'a turn that ended as aborted': (h) => h.end('aborted'),
-  'a Stop with no turn running': async (h) => { await h.end(); await h.stop() },
-})) {
-  await t(`${name}: neither claim nor take, a notice, and the message stays; also after a restart`, async () => {
-    const h = await suspended()
-    await respond(h)
-    await act(h)
-    await h.settle()
-    await h.load()
-    await h.start()
-    await reset(h)
-    await h.advance(10 * MIN)
-    assert.deepEqual([only(h, 'claim').length, only(h, 'take').length, h.woken.length], [0, 0, 0])
-    assert.deepEqual(h.gate().resume.pending, ['local_a'])
-    assert.match(h.shown.at(-1), /stopped before that.*Write to it to go on/)
-    assert.match((await h.command('lipok-usage')).text, /stopped before that/)
-    await h.prompt('go on', 'composer')
-    assert.equal(h.shown.at(-1), undefined)
-    h.rates = [{ ...five(4), resetsAt: NEXT5 }, seven(24)]
-    assert.equal(await h.isSent(), true)
-    await h.advance(1)
-    await h.end()
-    await h.advance(5 * MIN)
-    assert.equal(h.woken.length, 0)
-    assert.equal(h.store.size, 0)
-  })
-}
+await t('a turn that ended as aborted: neither claim nor take, a notice, and the message stays; also after a restart', async () => {
+  const h = await suspended()
+  await respond(h)
+  await h.end('aborted')
+  await h.settle()
+  await h.load()
+  await h.start()
+  await reset(h)
+  await h.advance(10 * MIN)
+  assert.deepEqual([only(h, 'claim').length, only(h, 'take').length, h.woken.length], [0, 0, 0])
+  assert.deepEqual(h.gate().resume.pending, ['local_a'])
+  assert.match(h.shown.at(-1), /stopped before that.*Write to it to go on/)
+  assert.match((await h.command('lipok-usage')).text, /stopped before that/)
+  await h.prompt('go on', 'composer')
+  assert.equal(h.shown.at(-1), undefined)
+  h.rates = [{ ...five(4), resetsAt: NEXT5 }, seven(24)]
+  assert.equal(await h.isSent(), true)
+  await h.advance(1)
+  await h.end()
+  await h.advance(5 * MIN)
+  assert.equal(h.woken.length, 0)
+  assert.equal(h.store.size, 0)
+})
 await t('after a Stop: a turn the guard answered does not lift it, one the model answered does', async () => {
   const h = await suspended()
   await respond(h)
@@ -1177,11 +1237,20 @@ await t('the notice goes when the session has ended', async () => {
   assert.equal(h.shown.at(-1), undefined)
 })
 await t('another conversation in the same process keeps nothing of the one before', async () => {
+  const late = await lipok()
+  await respond(late)
+  late.now += 5000
+  await respond(late)   // held back: it is of this conversation
+  late.env.CLAUDE_CODE_HOST_SESSION_ID = 'local_c'
+  late.register('local_c')
+  await late.advance(5 * MIN)
+  assert.ok(late.commands.every((c) => c.stdin.session !== 'local_c' || !c.stdin.worked_at))
   const h = await stopped()
   await h.stop()
   await h.settle()
   h.env.CLAUDE_CODE_HOST_SESSION_ID = 'local_c'
   h.register('local_c')
+  await h.begin('Another Claude session sent a message: x')
   await h.step()
   await h.advance(1)
   await h.end()
@@ -1252,7 +1321,11 @@ await t('no time is made up when the core gives none', () => {
   const g = readGate(JSON.stringify(gate), T0)
   for (const text of [stopText(g, false), stopText(g, true), denyText(g)]) assert.doesNotMatch(text, /\d\d:\d\d|minute|\d%/)
   gate.suspension.ready = true
-  assert.match(stopText(readGate(JSON.stringify(gate), T0), false), /by hand/)
+  assert.match(stopText(readGate(JSON.stringify(gate), T0), false), /its reset is confirmed\. It goes on when you resume it/)
+  gate.suspension.ready = false
+  for (const windows of ['x', [null], [{ label: 'l', confirmed: null, resets_at: 'soon' }]]) {
+    assert.doesNotMatch(stopText({ ...g, gate: { ...gate, windows } }, false), /\d/)
+  }
   for (const role of ['worker', 'manager']) assert.match(resumeText(role), /already at work.*change nothing/)
 })
 
