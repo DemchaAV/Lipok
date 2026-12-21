@@ -440,6 +440,10 @@ ITEM_EVENTS = 20        # events shown per plan item, newest first
 # edges of its durations (LogAgg.spans)
 STATUS_EVENTS = frozenset(("item.handed_out", "item.started", "item.ready", "item.merged", "item.blocked",
                            "item.decision", "item.answered", "item.dropped", "pr.merged"))
+# the events the execution timeline is drawn from (LogAgg.flow, timeline_model)
+FLOW_EVENTS = STATUS_EVENTS | {"pr.verified", "pr.merged", "gate.passed", "gate.failed", "chunk.handed_out", "chunk.done"}
+FLOW_ROWS = 6000        # of those events, the newest a timeline is drawn from
+RUN_ROWS = 400          # runs drawn on a task's timeline, the newest
 STALL_H = 3             # lipok.py stall-check's default window (hours without a progress line)
 MAX_ATTEMPTS = 3        # lipok.py stall-check's default attempts before an item counts as a loop
 NEEDS_STALE_H = 72      # a task quiet for longer than this (hours: no event, lane line, chunk turn or
@@ -796,6 +800,9 @@ class LogAgg:
                 part after item:) -> its item.started records (one per plan item it started)
       last_started  item id -> its last item.started
       handed    chunk -> this task's last chunk.handed_out naming it
+      flow      what the execution timeline is drawn from (timeline_model): one tuple (seconds,
+                event, id, lane, chunk, attempt, pr, sha, key) per record of this task whose event
+                is one of FLOW_EVENTS and whose ts is a time, in file order
     `count` is the number of records it covers; `walked` the records it has walked (for tests)."""
 
     def __init__(self, tid):
@@ -804,6 +811,7 @@ class LogAgg:
         self.gates, self.verified, self.title, self.stamped = {}, {}, None, []
         self.spans, self.bad_ts = {}, 0
         self.keys, self.last_started, self.handed = {}, {}, {}
+        self.flow = []
 
     def span(self, st, r, ev, iid):
         """One status event `r` (`ev`) of item `iid` into its spans."""
@@ -861,6 +869,13 @@ class LogAgg:
                 self.stamped.append(i)
             if not isinstance(ev, str):   # replay reads only this task's
                 continue
+            if ev in FLOW_EVENTS:
+                x = parse_ts(st, ts)
+                if x is not None:
+                    n, pr = r.get("attempt"), r.get("pr")
+                    self.flow.append((x, ev, text(iid), text(r.get("lane")), text(r.get("chunk")),
+                                      n if type(n) is int and n > 0 else None, pr if type(pr) is int else None,
+                                      text(r.get("sha")), text(r.get("key"))))
             if isinstance(iid, str) and ev.startswith(("item.", "pr.", "gate.")):
                 self.by_item.setdefault(iid, []).append(i)
                 if ev in STATUS_EVENTS:
@@ -937,9 +952,11 @@ def task_model(st, home, folder, tid, sessions, notes, every=(), now=0, rule=DEF
                       if parse_ts(st, records[i].get("ts")) is not None), None)
                 for idx in (agg.stamped, reversed(agg.stamped))]
         bad_ts = agg.bad_ts
+        t["flow"], t["flow_total"] = agg.flow[-FLOW_ROWS:], len(agg.flow)   # for timeline_model, which takes it off
         t["agent_src"] = {"keys": {k: [start(i) for i in agg.keys[k]] for k in lane_keys if k in agg.keys},
                           "starts": {k: start(agg.last_started[k]) for k in active if k in agg.last_started},
                           "handed": {k: text(records[i].get("ts")) for k, i in agg.handed.items()}}
+    t["run_reports"] = [a for a in reports if a["key"]]   # for timeline_model, likewise
     t["agent_src"]["reports"] = {a["key"]: a for a in reports if a["key"]}   # every report, uncut by ATTEMPT_ROWS
     t["item_durations"], t["durations"] = durations_model(spans, ends, bad_ts, now)
     if not t["title"] and title:   # a task.json without a title: the log's task.created names it
@@ -1972,6 +1989,216 @@ def agents_model(st, t, every, locks, queue, watchers, watchers_why, now):
                                            and r["project"].replace("/", "-") == t["folder"] and r.get("task") == t["id"]]
     t["agents"] = {"manager": manager, "workers": workers, "loose": loose, "watchers": rows_,
                    "watchers_why": watchers_why if watchers is None else None}
+
+
+RUN_KEY_RE = re.compile(r"(?:item:)?((?:\S+/)?L([0-9]+)/(\S+?)/(\S+?))#([0-9]+)")   # <task>/L<lane>/<chunk>/<slug>#<n>
+GATE_KEY_RE = re.compile(r"gate:j-([0-9]{8})-([0-9]{6})-\S+")   # a gate's job id: when it began, UTC
+# a lane's chip state (STATES) as a run's: what its open run is doing now
+RUN_STATE = {"Running": "running", "Waiting for CI": "waiting", "Waiting for resources": "waiting",
+             "Waiting for review": "review", "Blocked": "decision", "Stalled": "stalled", "Stale": "stalled",
+             "Idle": "idle", "Unknown": "unknown"}
+RUN_ATTENTION = ("decision", "review", "stalled")
+
+
+def timeline_model(st, t, now):
+    """t's execution timeline, from what its log (LogAgg.flow) and its chunk reports record:
+    {start, end (seconds; the log's first event and now, or the last event of a closed task), live
+    (now is on it), quiet_s, lanes, split, runs, gates, merges, loose (merges no run is known for),
+    dropped_runs (older ones left out), waited_s, worked_s}. Nothing is guessed silently:
+      a run    one executor item on one lane, from its first item.started to its merge: {n (its
+               place), name (the slug of its key, else the item's id), title, ids (its plan items), lane, chunk,
+               attempts, start, end (None: still open), state (merged, dropped, or RUN_STATE of
+               its lane; "open" when the log never ended it and its lane is not on it), waits [[a,
+               b, kind]] (review: ready to merge; decision, blocked: until answered), gates [[at,
+               passed]], pr, pr_url, est (its start is not in the log: a run known only from its
+               report is drawn from its chunk's hand-out or the lane's previous run's end), needs
+               and unblocks (places of the runs of the items its plan items wait for, by the
+               plan's own deps - nothing when the plan records none)}
+      a gate   [began (from its job id, else None), ended, passed, the run it is of or None]: by
+               the commit it ran on, which a pr.verified or item.ready of the run names
+      a lane   {lane, state (RUN_STATE), stage, why, since (its open run's start, else its last run's
+               end), run (its open run's place), runs (how many)}
+    More than MANY_LANES lanes are ordered by what they need: awaiting a decision and stalled ones,
+    then running and waiting ones, then the idle; `split` is how many stand above main."""
+    flow = t.get("flow") or []
+    out = {"start": None, "end": None, "live": False, "quiet_s": None, "lanes": [], "split": 0, "runs": [],
+           "gates": [], "merges": [], "loose": 0, "dropped_runs": 0, "waited_s": 0.0, "worked_s": 0.0, "cut": t.get("flow_total", 0) > len(flow)}
+    chips = {c["lane"]: c for c in t.get("chips") or []}
+    repo = t["repo"] if t["repo"] and REPO_RE.fullmatch(t["repo"]) else None
+    flow = [e for e in flow if e[0] <= now + FUTURE_S]
+    runs, cur, owner, by_pr, handed, shas, gates, orphans = [], {}, {}, {}, {}, {}, [], []
+
+    def close(r, x, state):
+        if r["wait"]:
+            r["waits"].append([r["wait"][0], max(x, r["wait"][0]), r["wait"][1]])
+            r["wait"] = None
+        if state:
+            r["end"], r["state"] = max(x, r["start"]), state
+
+    def new(base, name, lane, chunk, x, est=False):
+        r = {"name": name, "ids": [], "lane": lane, "chunk": chunk, "attempts": 1, "start": x, "end": None,
+             "state": "open", "waits": [], "wait": None, "gates": [], "pr": None, "est": est, "base": base, "last": x}
+        runs.append(r)
+        cur[base] = r
+        return r
+    for x, ev, iid, lane, chunk, n, pr, sha, key in flow:
+        r = owner.get(iid) if iid else None
+        if ev == "chunk.handed_out" and lane:
+            handed.setdefault((lane, chunk), x)
+        elif ev == "item.started":
+            m = RUN_KEY_RE.fullmatch(key) if key else None
+            base = m[1] if m else f"{lane}/{chunk}/{iid}"
+            r = cur.get(base)
+            if r is None or r["end"] is not None:
+                r = new(base, m[4] if m else iid or "?", lane or (m and m[2]) or None, chunk or (m and m[3]) or None, x)
+            else:
+                close(r, x, None)
+            if iid:
+                owner[iid] = r
+                if iid not in r["ids"]:
+                    r["ids"].append(iid)
+            r["attempts"] = max(r["attempts"], n or (int(m[5]) if m else 1))
+        elif ev in ("item.ready", "item.blocked", "item.decision") and r and r["end"] is None:
+            close(r, x, None)
+            r["wait"] = (x, "review" if ev == "item.ready" else ev[5:])
+        elif ev == "item.answered" and r and r["end"] is None:
+            close(r, x, None)
+        elif ev in ("item.merged", "item.dropped") and r and r["end"] is None:
+            if ev == "item.merged" and pr is not None and r["pr"] is None:
+                r["pr"] = pr
+                by_pr[pr] = r
+            close(r, x, "merged" if ev == "item.merged" else "dropped")
+        elif ev in ("gate.passed", "gate.failed"):
+            m = GATE_KEY_RE.fullmatch(key) if key else None
+            began = parse_ts(st, "{}-{}-{}T{}:{}:{}Z".format(m[1][:4], m[1][4:6], m[1][6:], m[2][:2], m[2][2:4], m[2][4:])) if m else None
+            gates.append([began if began is not None and began <= x else None, x, ev == "gate.passed", sha])
+        if r:
+            r["last"] = max(r["last"], x)
+        if ev in ("item.ready", "pr.verified"):
+            if sha:
+                shas[sha] = (r, pr)
+            if r and pr is not None and r["pr"] is None:
+                r["pr"] = pr
+                by_pr[pr] = r
+        elif ev == "pr.merged" and pr is not None:
+            r = by_pr.get(pr)
+            if r is not None and r["end"] is None:
+                close(r, x, "merged")
+            out["merges"].append([x, pr, r])
+            if r is None:
+                orphans.append(out["merges"][-1])
+    # a PR no item.* event names: the chunk report that names it says whose it was
+    reports = {}
+    for a in t.get("run_reports") or []:
+        if a["pr"] is not None and RUN_KEY_RE.fullmatch(a["key"]):
+            reports.setdefault(a["pr"], a)
+    for m_ in orphans:
+        x, pr, _ = m_
+        a = reports.get(pr)
+        r = by_pr.get(pr)
+        if r is None and a is not None:
+            k = RUN_KEY_RE.fullmatch(a["key"])
+            r = cur.get(k[1])
+            if r is None:
+                begun = max([v for (ln, c), v in handed.items() if ln == k[2] and c == k[3] and v <= x]
+                            + [q["end"] for q in runs if q["lane"] == k[2] and q["end"] is not None and q["end"] <= x],
+                            default=None)
+                if begun is not None:
+                    r = new(k[1], k[4], k[2], k[3], begun, est=True)
+                    r["attempts"] = int(k[5])
+            if r is not None and r["end"] is None:
+                r["pr"] = pr
+                by_pr[pr] = r
+                close(r, x, "merged")
+        m_[2] = r
+    for g in gates:
+        r, pr = shas.get(g[3]) or (None, None)
+        r = r or by_pr.get(pr)
+        if r is not None and g[1] >= r["start"]:
+            r["gates"].append([g[1], g[2]])
+        else:
+            r = None
+        out["gates"].append([g[0], g[1], g[2], r])
+    # the runs still open: each lane's newest is what the lane is on now, when it holds a chunk
+    closed = t["status"] == "closed"
+    newest_open = {}
+    for r in runs:
+        if r["end"] is None:
+            newest_open[r["lane"]] = r
+    for r in runs:
+        if r["end"] is not None:
+            continue
+        c = chips.get(r["lane"])
+        held = not closed and c is not None and c["held"] and newest_open[r["lane"]] is r and (not c["chunk"] or not r["chunk"] or c["chunk"] == r["chunk"])
+        if held:
+            r["state"] = RUN_STATE.get(c["state"], "unknown")
+            r["open"] = True
+        else:   # the log never ended it and nothing works on it: drawn to its last event
+            close(r, r["last"], None)
+            r["end"] = r["last"]
+    if flow:
+        first, last = min(e[0] for e in flow), max(e[0] for e in flow)
+        live = not closed and (any(r.get("open") for r in runs) or now - last <= NEEDS_STALE_H * 3600)
+        out.update(start=first, end=now if live else last, live=live, quiet_s=max(0.0, now - last))
+        for m_ in [r for r in runs if r["est"]]:
+            out["start"] = min(out["start"], m_["start"])
+    runs.sort(key=lambda r: (r["start"], r["end"] is None, r["end"] or 0))
+    if len(runs) > RUN_ROWS:
+        keep = [r for r in runs[:-RUN_ROWS] if r["end"] is None] + runs[-RUN_ROWS:]
+        out["dropped_runs"], runs = len(runs) - len(keep), keep
+    items = {n["id"]: n for n in t.get("tree") or []}
+    place = {}
+    for i, r in enumerate(runs):
+        r["n"] = i
+        for iid in r["ids"]:
+            place.setdefault(iid, []).append(i)
+    for r in runs:
+        end = now if r["end"] is None else r["end"]
+        if r["wait"]:
+            r["waits"].append([r["wait"][0], end, r["wait"][1]])
+        w = sum(b - a for a, b, _ in r["waits"])
+        r["waited_s"], r["worked_s"] = w, max(0.0, end - r["start"] - w)
+        out["waited_s"] += w
+        out["worked_s"] += r["worked_s"]
+        r["pr_url"] = pr_url(repo, r["pr"])
+        r["needs"] = sorted({i for iid in r["ids"] for d in (items.get(iid) or {}).get("deps", ()) for i in place.get(d, ())} - {r["n"]})
+        r["unblocks"] = []
+        n = items.get(r["ids"][0]) if r["ids"] else None
+        r["title"] = n["title"] if n else None
+    for r in runs:
+        for i in r["needs"]:
+            runs[i]["unblocks"].append(r["n"])
+    kept = {id(r) for r in runs}
+    names = {ln["lane"] for ln in t["lanes"]} | {r["lane"] for r in runs if r["lane"]}
+    lanes = []
+    for name in sorted(names, key=natural):
+        mine = [r for r in runs if r["lane"] == name]
+        c, op = chips.get(name), next((r for r in mine if r["end"] is None), None)
+        state = "idle" if closed or c is None or not c["held"] else RUN_STATE.get(c["state"], "unknown")
+        lanes.append({"lane": name, "state": state, "stage": c["stage"] if c else "not in the task's lanes",
+                      "why": c["why"] if c else None, "run": op["n"] if op else None, "runs": len(mine),
+                      "since": op["start"] if op else max((r["end"] for r in mine if r["end"] is not None), default=None)})
+    up = -(-len(lanes) // 2)
+    if len(lanes) > MANY_LANES:
+        rank = lambda ln: 0 if ln["state"] in RUN_ATTENTION else 2 if ln["state"] in ("idle",) else 1
+        lanes.sort(key=rank)
+        busy = sum(rank(ln) < 2 for ln in lanes)
+        up = busy if 1 < busy < len(lanes) - 1 else up
+    out["lanes"], out["split"] = lanes, up
+    for m_ in out["merges"]:
+        m_[2] = m_[2]["n"] if m_[2] is not None and id(m_[2]) in kept else None
+    out["loose"] = sum(m_[2] is None for m_ in out["merges"])
+    for g in out["gates"]:
+        g[3] = g[3]["n"] if g[3] is not None and id(g[3]) in kept else None
+    for r in runs:
+        for k in ("wait", "base", "last"):
+            r.pop(k)
+        r["open"] = r.get("open", False)
+    out["runs"] = runs
+    return out
+
+
+MANY_LANES = 6          # more lanes than this: ordered by what they need, in tighter rows
 
 
 def event_row(r):
@@ -3194,6 +3421,13 @@ def build(home, now, repo=None, task=None, hub=None, cache=None):
             t.pop("agent_src", None)
             t["agents"] = {"manager": None, "workers": [], "loose": [], "watchers": None,
                            "watchers_why": f"cannot be told ({type(e).__name__})"}
+        try:   # its execution timeline: after the board (its chips) too
+            t["timeline"] = timeline_model(st, t, now)
+        except Exception as e:   # a file of a shape no check foresaw: this task's timeline only
+            notes.append(f"{t['folder']} {t['id']}: its timeline cannot be drawn: {type(e).__name__}: {e}")
+            t["timeline"] = {"error": f"cannot be drawn ({type(e).__name__})", "runs": [], "lanes": []}
+        t.pop("flow", None)
+        t.pop("run_reports", None)
     return {"t": datetime.fromtimestamp(now, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
             "now": now, "home": str(home), "repo": repo, "task": task, "notes": notes,
             "sessions": sessions, "skipped": skipped, "stale_min": stale_min, "needs": needs,
