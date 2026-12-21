@@ -10,10 +10,11 @@ DEST="${CLAUDE_SKILLS_DIR:-$HOME/.claude/skills}"
 # real_path <path>: where it really is, links followed; the part that does not exist yet is kept
 # as given, under the deepest folder that does. Creates nothing. Every step that can fail says
 # `|| return 1`: set -e is off inside $(...), and an empty path would become another folder.
-# Git Bash's own `cd` reads C:\... and C:/... in any locale; cygpath garbles non-ASCII names in C.
+# Git Bash's own `cd` reads C:/... in any locale; cygpath garbles non-ASCII names in the C locale.
 real_path() {
   local d="$1" rest="" part
   case "$OSTYPE" in msys*|cygwin*)
+    case "$d" in '\\'*) ;; '\'*) echo "not a full path: $1" >&2; return 1 ;; esac   # \name: which drive?
     d="${d//\\//}"
     case "$d" in [A-Za-z]:|[A-Za-z]:[!/]*) echo "not a full path: $1" >&2; return 1 ;; esac ;;
   esac
@@ -67,32 +68,38 @@ replace_skill() {
   rm -rf "$tmp"
   if ! cp -R "$src" "$tmp"; then drop "$tmp"; stop "could not copy to $tmp; $to is as it was"; fi
   if there "$to"; then
-    before="$(names "$to")"
+    before="$(names "$to")"      # undo compares by it, so it cannot do without
+    if [ -z "$before" ]; then drop "$tmp"; stop "could not list $to (is find missing?); it is as it was"; fi
     if [ -L "$to" ]; then link="$(readlink "$to")"; fi
     if ! mv "$to" "$old"; then
-      put_back "$to" "$old" "$before"; drop "$tmp"
-      stop "could not move the old skill aside (is something in it open or running?); $to is as it was"
+      undo "could not move the old skill aside (is something in it open or running?)" "$to" "$old" "$tmp" "$before"
     fi
   fi
   if ! mv "$tmp" "$to"; then       # nothing is at `to` now, so mv cannot put the copy inside it
-    rm -rf "$to" || stop "could not move the new skill in; $to is unfinished, and the old skill, if there was one, is in $old"
-    put_back "$to" "$old" "$before"; drop "$tmp"   # first the old skill: the copy may be held open
-    stop "could not move the new skill in; $to is as it was"
+    if ! rm -rf "$to"; then
+      drop "$tmp"; stop "could not move the new skill in; $to is unfinished, and the old skill, if there was one, is in $old"
+    fi
+    undo "could not move the new skill in" "$to" "$old" "$tmp" "$before"
   fi
   if [ -n "$link" ]; then echo "replaced the link $to (it pointed to $link, which is left as it was)"; fi
   echo "installed $to"
   UPDATED="$UPDATED $to"
   rm -rf "$old" || echo "warning: $to is the new skill, but the old copy could not be removed: delete $old by hand" >&2
 }
-# put_back <place> <old> <names before>: undoes the move aside. Where a rename is not possible (a
-# lower layer of a container's disk) mv copies and then deletes, so either side may be in part.
-put_back() {
-  if ! there "$2"; then return 0; fi
-  if [ "$(names "$1")" != "$3" ]; then
-    if there "$1"; then cp -Rp "$2/." "$1/" || :; else mv "$2" "$1" || :; fi
+# undo <what failed> <place> <old> <copy> <names before>: puts the old skill back, removes the copy
+# and stops. The old skill first: the copy may be held open. Where a rename is not possible (a lower
+# layer of a container's disk) mv copies and then deletes, so place and old may each be in part.
+undo() {
+  local state="$2 is as it was"
+  if there "$3"; then
+    if [ "$(names "$2")" != "$5" ]; then
+      if there "$2"; then cp -Rp "$3/." "$2/" || :; else mv "$3" "$2" || :; fi
+    fi
+    if [ "$(names "$2")" = "$5" ]; then drop "$3"
+    else state="the old skill could not be put back; it is in $3"; fi
   fi
-  if [ "$(names "$1")" != "$3" ]; then stop "the update failed and the old skill could not be put back; it is in $2"; fi
-  drop "$2"
+  drop "$4"
+  stop "$1; $state"
 }
 
 # Installing into the package's own skills folder (or a folder inside it, or one that contains

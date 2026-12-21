@@ -4,8 +4,8 @@
 # case or a short name. Checked: the package's own folder is refused however it is spelled, before
 # anything is created or removed; a skill folder that is itself a link is replaced or removed as a
 # link, and what it points to stays whole; an install that fails leaves the old skill as it was and
-# nothing else behind; install.sh finds a non-ASCII path in any locale. Everything happens on copies of the package in the
-# case's folder, always with an explicit target: these commands delete folders.
+# nothing else behind; install.sh finds a non-ASCII path in any locale. Everything happens on copies
+# of the package in the case's folder, always with an explicit target: these commands delete folders.
 . "$(dirname "$0")/../lib.sh"
 ROOT="$(cd "$ACC/../.." && pwd)"
 W="$CASE_DIR/w"; mkdir -p "$W"
@@ -129,9 +129,10 @@ if command -v cygpath >/dev/null 2>&1; then
   if [ -n "$d" ]; then t lost-drive 1 "no such drive" -- lost "$d:\\new\\skills"
   else skip lost-drive "every drive letter is in use"; fi
   t lost-half-path 1 "not a full path" -- lost "C:new"
+  t lost-no-drive 1 "not a full path" -- lost "\\new\\skills"
   t lost-volume 1 "cannot create directory" -- lost "\\\\?\\Volume{none}\\new"
   eq lost-cwd "" "$(ls -A "$W/cwd")"
-else for n in lost-drive lost-half-path lost-volume lost-cwd; do skip "$n" "a Windows spelling"; done; fi
+else for n in lost-drive lost-half-path lost-no-drive lost-volume lost-cwd; do skip "$n" "a Windows spelling"; done; fi
 mkdir -p "$W/locked"; chmod 000 "$W/locked"
 if (cd "$W/locked") 2>/dev/null; then skip lost-locked "this user can enter a folder with no rights"
 else
@@ -246,16 +247,16 @@ chmod 755 "$D"
 # cannot rename the old folder and a delete that stops in the middle, `half-copy` that disk and a
 # copy that stops, `copied` that disk alone;
 # `half-in` stops while the new skill moves in; `in-held` and `half-held` are `in` and `half` when
-# the copy cannot be deleted either; `old-stays` cannot delete the old copy.
+# the copy cannot be deleted either; `stuck` is `in` when the old skill cannot go back; `old-stays` cannot delete the old copy.
 mkdir -p "$W/fail"
 cat > "$W/fail/mv" <<'S'
 #!/bin/sh
 case "$BREAK:$1:$2" in
-  aside:*:*/.lipok.old-*|in*:*/.lipok.installing-*:*) echo "mv: refused" >&2; exit 1 ;;
+  aside:*:*/.lipok.old-*|in*:*/.lipok.installing-*:*|stuck:*/.lipok.*:*) echo "mv: refused" >&2; exit 1 ;;
   half:*:*/.lipok.old-*|half-held:*:*/.lipok.old-*) cp -R "$1" "$2"; /bin/rm -r "$1/sub" "$1/old-file"; exit 1 ;;
   half-copy:*:*/.lipok.old-*) mkdir "$2"; cp "$1/SKILL.md" "$2/"; exit 1 ;;
   copied:*:*/.lipok.old-*) cp -R "$1" "$2" && /bin/rm -r "$1"; exit ;;
-  half-in:*/.lipok.installing-*:*) mkdir "$2"; cp "$1/SKILL.md" "$2/"; exit 1 ;;
+  half-in:*/.lipok.installing-*:*) mkdir "$2"; cp "$1/SKILL.md" "$2/new-only"; exit 1 ;;
 esac
 exec /bin/mv "$@"
 S
@@ -266,7 +267,8 @@ case "$BREAK:$*" in old-stays:*/.lipok.old-*|half-held:*/.lipok.old-*|in-held:*/
 esac
 exec /bin/rm "$@"
 S
-chmod +x "$W/fail/mv" "$W/fail/rm"
+mkdir -p "$W/no-find"; printf '#!/bin/sh\nexit 127\n' > "$W/no-find/find"
+chmod +x "$W/fail/mv" "$W/fail/rm" "$W/no-find/find"
 cat > "$W/fail/fs.cjs" <<'S'
 const fs = require("fs"), path = require("path"), B = process.env.BREAK;
 const { renameSync, rmSync, cpSync } = fs;
@@ -274,7 +276,8 @@ const no = (code) => { throw Object.assign(new Error(`${code}: refused`), { code
 const is = (p, what) => path.basename(p).startsWith(`.lipok.${what}-`);
 fs.renameSync = (a, b) => {
   if (is(b, "old")) { if (B === "aside") no("EPERM"); if (/^(half|half-copy|half-held|copied)$/.test(B)) no("EXDEV"); }
-  if (is(a, "installing") && /^(in|half-in|in-held)$/.test(B)) no("EPERM");
+  if (is(a, "installing") && /^(in|half-in|in-held|stuck)$/.test(B)) no("EPERM");
+  if (is(a, "old") && B === "stuck") no("EPERM");
   return renameSync(a, b);
 };
 fs.cpSync = (a, b, o) => {
@@ -302,6 +305,10 @@ for way in node sh; do
     t "$n" 1 "lipok is as it was; delete " -- "broken_$way" "$b" "$P" "$D"
     eq "$n-whole" "$before" "$(sum "$D/lipok")"
   done
+  n="fail-stuck-$way"; D="$W/$n"; older "$D"; before=$(sum "$D/lipok")
+  t "$n" 1 "could not be put back; it is in " -- "broken_$way" stuck "$P" "$D"
+  eq "$n-kept" "$before" "$(sum "$D"/.lipok.old-*)"
+  eq "$n-copy-gone" "" "$(ls -A "$D" | grep installing)"
   D="$W/fail-first-$way"   # no older skill there: nothing at all is left
   t "fail-first-$way" 1 "could not move the new skill in" -- "broken_$way" in "$P" "$D"
   eq "fail-first-$way-empty" "" "$(ls -A "$D")"
@@ -318,6 +325,12 @@ for way in node sh; do
   t "fail-old-stays-$way-there" 0 "" -- installed "$D"
   eq "fail-old-stays-$way-kept" "$before" "$(sum "$D"/.lipok.old-*)"
 done
+# without find install.sh could not tell whether the old skill came back: it does not begin
+D="$W/no-find-there"; older "$D"; before=$(sum "$D"); NOFIND="$W/no-find"
+command -v cygpath >/dev/null 2>&1 && NOFIND=$(cygpath -u "$NOFIND")
+t no-find 1 "could not list" -- env PATH="$NOFIND:$PATH" CLAUDE_SKILLS_DIR="$D" bash "$P/install.sh"
+eq no-find-whole "$before" "$(sum "$D")"
+
 # an old copy with the name this run would use is not deleted: it may be the only one
 D="$W/in-the-way"; older "$D"
 t in-the-way-sh 1 "is in the way" -- env CLAUDE_SKILLS_DIR="$D" bash -c 'mkdir "$1/.lipok.old-$$"; echo kept > "$1/.lipok.old-$$/file"; exec bash "$2/install.sh"' - "$D" "$P"
