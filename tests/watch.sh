@@ -59,11 +59,11 @@ t() {
 }
 SRC="$(cd "$(dirname "$PY")" && pwd)"
 if command -v cygpath >/dev/null 2>&1; then SRC=$(cygpath -m "$SRC"); fi
-# The module runs from a copy beside its two helpers, in a folder whose name has a space; "alone"
+# The module runs from a copy beside the scripts it loads, in a folder whose name has a space; "alone"
 # holds the module only.
 mkdir -p "$T/a b" "$T/alone"
 cp "$PY" "$T/a b/lipok_watch.py"
-for f in lipok_state.py lipok_runner.py lipok_hub.py; do cp "$SRC/$f" "$T/a b/$f"; done
+for f in lipok_state.py lipok_runner.py lipok_hub.py lipok_usage.py lipok.py; do cp "$SRC/$f" "$T/a b/$f"; done
 cp "$PY" "$T/alone/lipok_watch.py"
 M="$T/a b/lipok_watch.py"
 W=(python -I "$M")
@@ -214,11 +214,11 @@ assert isinstance(r["cpu_s"], (int, float)) and r["cpu_s"] >= 0, r
 print("OK")
 PYEOF
 t rec-fields 0 "OK" -- python -I "$T/fields.py" "$AREC" "$APID"
-W1=$(jget "$AREC" counters.record_writes); P1=$(jget "$AREC" counters.polls)
-sleep 3.5
-W2=$(jget "$AREC" counters.record_writes); P2=$(jget "$AREC" counters.polls)
-# rewritten about once a second (--record-every 1), never once per loop pass
-if [ "$W2" -gt "$W1" ] && [ "$W2" -le $((W1+5)) ] && [ "$P2" -gt "$P1" ]; then ok; else no rec-ticks "writes $W1->$W2 polls $P1->$P2"; fi
+# rewritten once a second (--record-every 1), never once per loop pass or poll: on a clock of its own
+# (clocked.py), polls every 0.25 s; the record of the 10th second holds 41 polls and 12 writes, the
+# first two of them at the start
+CK=(python -I "$(dirname "$FG")/clocked.py" "$M")
+t rec-ticks 0 "polls=41 writes=12" -- env LIPOK_WATCH_SAMPLE=0 "${CK[@]}" 10.4 watch --repo o/r --task t1 --session s-ticks --every 0.25 --record-every 1
 t list-live 0 "WATCHERS 1 live=1 dead=0" -- "${W[@]}" list
 t list-line 0 "$AID live pid=$APID project=o/r task=t1 session=s1 lanes=1,2 seq=0 *" -- sh -c '"$@" | grep "^$0 "' "$AID" "${W[@]}" list
 
@@ -1014,11 +1014,13 @@ t local-gate-live 0 "WATCH END once" -- lw -- --once
 # a gate run writing under another chunk's work folder is not this lane's
 scene gate-other; lane 1 progress-line=ago:11000; lstate gate-run=b1x2y3z4; mkdir -p "$TD/chunks/K1/work/x" "$TD/chunks/K2/work/x/gate-7"; echo run > "$TD/chunks/K2/work/x/gate-7/gate.txt"
 t local-gate-other-chunk 0 "WATCH 0 lane1:STALL-QUIET 20*Z" -- lw -- --once
-lx age "$TD/chunks/K1/work/x/gate-7/gate.txt" 3000
+# its own gate.txt, written to no longer: no live reason (a scene of its own: a pending line would
+# only be printed again)
+gate_old() { mkdir -p "$TD/chunks/K1/work/x/gate-7"; echo run > "$TD/chunks/K1/work/x/gate-7/gate.txt"; lx age "$TD/chunks/K1/work/x/gate-7/gate.txt" 3000; }
+scene gate-old; lane 1 progress-line=ago:11000; lstate gate-run=b1x2y3z4; gate_old
 t local-gate-old 0 "WATCH 0 lane1:STALL-QUIET 20*Z" -- lw -- --once
 # a gate under gate_resources that prints nothing: its lock run (holder gate-run/<job>) or that
 # run's ticket in the lock's queue is the live reason, while the lane-state says gate-run
-gate_old() { mkdir -p "$TD/chunks/K1/work/x/gate-7"; echo run > "$TD/chunks/K1/work/x/gate-7/gate.txt"; lx age "$TD/chunks/K1/work/x/gate-7/gate.txt" 3000; }
 scene gate-lock; lane 1 progress-line=ago:11000; lstate gate-run=b1x2y3z4; gate_old; lx lock "$H" gate "o/r:gate-run/j-1" "$LPID" "$LSTART"
 t local-gate-silent-lock 0 "WATCH END once" -- lw -- --once
 scene gate-lock-dead; lane 1 progress-line=ago:11000; lstate gate-run=b1x2y3z4; gate_old; lx lock "$H" gate "o/r:gate-run/j-1" "$DPID" "$DSTART"
@@ -1169,13 +1171,15 @@ read -r XP XS < <(bw "$SC/w.out" "${GE[@]}" LIPOK_WATCH_GH_FAST_S=100 -- --every
 t gh-cli-cache-stop 0 "STOPPED 1 reclaimed=0" -- bstop
 t gh-cli-cache 0 "WATCH END stopped" -- lastline "$SC/w.out"
 t gh-cli-cache-calls 0 "1" -- sh -c 'tr -d "\r" < "$0" | wc -l | tr -d " "' "$SC/calls.log"
-# ...and one per interval when it is short (0.5 s: 3 to 6 calls in about 2 s, never one per poll)
-scene gh-fast; lane 1 pr=7 pr-status=READY; lstate; gcase '{}'; GE=(FAKE_GH_CASE="$SC/case.json" FAKE_GH_LOG="$SC/calls.log")
-read -r XP XS < <(bw "$SC/w.out" "${GE[@]}" LIPOK_WATCH_GH_FAST_S=0.5 -- --every 0.2 --hours 0.0006); pause 2.2
-t gh-cli-fast-stop 0 "STOPPED 1 reclaimed=0" -- bstop
-t gh-cli-fast 0 "WATCH END stopped" -- lastline "$SC/w.out"
-N=$(gcalls | wc -l | tr -d ' ')
-if [ "$N" -ge 3 ] && [ "$N" -le 6 ]; then ok; else no gh-cli-fast-calls "$N calls"; fi
+# ...and one per interval when it is short, never one per poll: in 2.1 s of a clock of its own
+# (clocked.py) polls every 0.2 s with an interval of 0.5 s call at 0, 0.6, 1.2 and 1.8 s; the record
+# of the 2nd second holds 10 polls
+scene gh-fast; lane 1 pr=7 pr-status=READY; lstate; gcase '{}'
+env LIPOK_HOME="$H" LIPOK_PROJECTS_DIR="$PJ" FAKE_GH_CASE="$SC/case.json" FAKE_GH_LOG="$SC/calls.log" LIPOK_WATCH_GH_FAST_S=0.5 LIPOK_WATCH_SAMPLE=0 \
+  "${CK[@]}" 2.1 watch --repo o/r --task t1 --session m --every 0.2 --hours 0.0004 --record-every 1 > "$SC/w.out" 2>&1
+t gh-cli-fast 0 "WATCH END stopped" -- head -1 "$SC/w.out"
+t gh-cli-fast-polls 0 "polls=10 writes=4" -- lastline "$SC/w.out"
+t gh-cli-fast-calls 0 "4" -- sh -c 'tr -d "\r" < "$0" | wc -l | tr -d " "' "$SC/calls.log"
 # a merge of a READY PR, seen within the fast interval + one poll (+ start-up)
 scene gh-merge; lane 1 pr=7 pr-status=READY; lstate; gcase "{\"prs\": {\"7\": {\"checks\": $RUNC}}}"   # CI running: no event before the merge
 read -r GPID GSTART < <(pp start "$T/gh-merge.out" -- python -I -c 'import sys, time, json
@@ -1353,6 +1357,31 @@ t arm-reused-note 0 "WATCH reclaimed w-arm-reused pid=$ZPID (not running)" -- ta
 t arm-reused-alive 0 "yes" -- "${P[@]}" alive "$ZPID" "$ZSTART"
 t arm-reused-end 0 "ended" -- "${P[@]}" end "$ZPID" "$ZSTART"
 
+
+# --- the usage guard: no wake while the Manager's account is suspended, one after it ---------------
+# tests/fixtures/watch/usage.py: each scene on a clock of its own, with the states the real
+# lipok_usage.py writes; it can be run alone, one scene or all. Then the command line on the real clock.
+UG="$(dirname "$FG")/usage.py"
+UN=$(python -I "$UG" names | tr -d '\r')
+t usage-scenes 0 "21" -- sh -c 'echo $#' _ $UN
+for s in $UN; do t "usage-$s" 0 "OK *" -- python -I "$UG" run "$M" "$T/U" "$s"; done
+G=(python -I "$T/a b/lipok.py" usage-guard)
+scene usage-cli; lane 1 worker-dir=wk1; lstate; lx transcript "$PJ/wk1" error s1 300 >/dev/null
+t usage-cli-set 0 "*" -- env LIPOK_HOME="$H" "${G[@]}" set --5h 90
+python -I -c 'import json, time
+at = lambda s: time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + s))
+print(json.dumps({"provider": "claude", "source": "test", "measured_at": at(0), "session": "m",
+                  "raw": {"rateLimits": [{"kind": "five_hour", "percentUsed": 95, "resetsAt": at(3600)}]}}))' > "$SC/reading.json"
+t usage-cli-limit 0 '*"suspension": {*' -- sh -c '"$@" < "$0"' "$SC/reading.json" env LIPOK_HOME="$H" "${G[@]}" publish
+t usage-cli-held 0 "WATCH END once" -- lw -- --once
+t usage-cli-kept 0 '{"held": {"account": "default", "provider": "claude"}}' -- jget "$H/watchers/o-r.t1.m.cursor" usage
+t usage-cli-off 0 "*" -- env LIPOK_HOME="$H" "${G[@]}" disable
+t usage-cli-told 0 "WATCH 0 lane1:SESSION-ERROR s1@*" -- lw -- --once
+t usage-docs 0 "OK" -- python -I -c 'import sys
+s = open(sys.argv[1], encoding="utf-8").read().split("\"\"\"")[1]
+for w in ("USAGE-RESUME", "USAGE_WAIT_S", "USAGE_RETRY_S", "ended_at", "lane_paused", "after-intent", "after-take", "after-taken"):
+    assert w in s, w
+print("OK")' "$M"
 
 # --- machine samples: one per period per machine, counted in the record, never raised ------------
 # A running watch calls lipok_hub.sample_once on its own clock (LIPOK_WATCH_SAMPLE_S, test-only,
