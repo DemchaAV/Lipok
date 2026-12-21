@@ -98,7 +98,10 @@ undo() {
       cp -Rpn "$3/." "$2/" 2>/dev/null || :                 # some versions fail when they skip a file
       if diff -r "$3" "$2" >/dev/null 2>&1; then drop "$3"
       else state="the old skill could not be put together again; its files are in $3 and $2"; fi
-    elif ! mv "$3" "$2"; then state="the old skill could not be put back; it is in $3"; fi
+    elif ! mv "$3" "$2"; then
+      state="the old skill could not be put back; it is in $3"
+      if there "$2"; then state="$state and $2, one of them in part"; fi
+    fi
   fi
   drop "$4"
   stop "$1; $state"

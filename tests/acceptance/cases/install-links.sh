@@ -256,6 +256,9 @@ case "$BREAK:$1:$2" in
   aside:*:*/.lipok.old-*|in*:*/.lipok.installing-*:*|stuck:*/.lipok.*:*) echo "mv: refused" >&2; exit 1 ;;
   half:*:*/.lipok.old-*|half-full:*:*/.lipok.old-*|half-held:*:*/.lipok.old-*) cp -R "$1" "$2"; /bin/rm -r "$1/sub" "$1/old-file"; exit 1 ;;
   half-copy:*:*/.lipok.old-*) mkdir "$2"; cp "$1/SKILL.md" "$2/"; exit 1 ;;
+  grown:*:*/.lipok.old-*) mkdir "$2"; echo part > "$2/SKILL.md"; : > "$1/added"; exit 1 ;;
+  back-copied:*/.lipok.installing-*:*) exit 1 ;;
+  back-copied:*/.lipok.old-*:*) cp -R "$1" "$2"; /bin/rm "$1/SKILL.md"; exit 1 ;;
   copied:*:*/.lipok.old-*) cp -R "$1" "$2" && /bin/rm -r "$1"; exit ;;
   half-in:*/.lipok.installing-*:*) mkdir "$2"; cp "$1/SKILL.md" "$2/new-only"; exit 1 ;;
 esac
@@ -335,6 +338,15 @@ for way in node sh; do
   t "fail-old-stays-$way-there" 0 "" -- installed "$D"
   eq "fail-old-stays-$way-kept" "$before" "$(sum "$D"/.lipok.old-*)"
 done
+# mv that copies, in install.sh only: a file appears in the skill while the copy aside fails, and
+# the part that was copied is not written over the whole; the way back is a copy that stops
+D="$W/fail-grown"; older "$D"
+t fail-grown 1 "could not be put together again" -- broken_sh grown "$P" "$D"
+eq fail-grown-kept "old lipok SKILL.md" "$(cat "$D/lipok/SKILL.md")"
+D="$W/fail-back-copied"; older "$D"; before=$(sum "$D/lipok")
+t fail-back-copied 1 "one of them in part" -- broken_sh back-copied "$P" "$D"
+eq fail-back-copied-kept "$before" "$(sum "$D/lipok")"
+
 # without find install.sh could not tell whether the old skill came back: it does not begin
 D="$W/no-find-there"; older "$D"; before=$(sum "$D"); NOFIND="$W/no-find"
 command -v cygpath >/dev/null 2>&1 && NOFIND=$(cygpath -u "$NOFIND")
