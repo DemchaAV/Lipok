@@ -67,7 +67,10 @@ called again, also with no change. An edit by hand takes effect at each account'
 
 While suspended, `reason` says of each exhausted window when it resets, that its reset is confirmed, or
 that its reset time had passed and no reading had confirmed it yet; and when only another limited
-window without a fresh reading holds the suspension, it names that window.
+window without a fresh reading holds the suspension, it names that window. Its figures, and
+`used_percent` and `limit` in `windows`, are those of the last reading that was at the limit and the
+limit of then. `updated_at` is not their time, since a change of settings or a report renews it: do not
+show them as the use or the limit of now.
 
 `restore` names every session that published in the last 30 days, so the file grows with them: about
 55 KB at 400 sessions that also reported work.

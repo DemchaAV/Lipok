@@ -35,7 +35,12 @@ lipok.py usage-guard enable
 lipok.py usage-guard disable
 ```
 
-`disable` keeps the limits. It also ends a suspension, and says which, with the sessions left to resume. `enable` with no limits set says that nothing is limited yet.
+`disable` keeps the limits. It also ends a suspension, and says which, with the sessions left to resume.
+`enable` with no limits set says that nothing is limited yet.
+
+A limit holds only while something measures the use. Where the guard is on and a limited provider has no
+fresh reading, the last line says so: `GUARD on, but claude has no fresh reading: no limit is enforced
+now`.
 
 ## Where things stand
 
@@ -46,7 +51,9 @@ lipok.py usage-guard status --json
 
 `status` only reads. For each account it shows its state and why, each window's use, limit and reset time
 and how old the reading is, and the sessions still stopping, stopped, or waiting to be resumed. A figure
-too old to count is shown as "not known now", with what it was and when. It also says when:
+too old to count is shown as "not known now", with what it was and when; the limit shown is always the
+one in the settings now. "As judged ... ago" is when the account was last written, which a change of settings
+does too: it is not the age of a figure. It also says when:
 
 - the settings file cannot be used, and why;
 - the settings name a provider that nothing supports, or something that is not a setting;
@@ -55,9 +62,13 @@ too old to count is shown as "not known now", with what it was and when. It also
 - a suspension may need you: the reading it waits for has not come (as after a switch to another
   account), its reset time is not known yet, or it does not resume by itself. The line ends with the
   command to type. It is not shown while that command would be refused: a fresh reading is at a
-  limit, or the settings cannot be used.
+  limit, or the settings cannot be used;
+- a stopped session was last heard on another account, as after a switch of accounts. That says where it
+  is, not that it works. The command to type is then shown at once, with the time from which it is not
+  refused.
 
-An account is shown as `claude/default` or `claude/` and 12 characters made from its id, never the id itself.
+An account is shown as `claude/default` or `claude/` and 12 characters made from its id, never the id
+itself.
 
 | State | Meaning |
 |---|---|
@@ -76,10 +87,14 @@ lipok.py usage-guard resume
 lipok.py usage-guard resume claude/default
 ```
 
-This ends a suspension at once, for when nothing else will. If a reset is still ahead and its limit
-is in force, it says so: the next reading at the limit suspends the account again. With one suspended account it needs no name; with several
-it lists them and asks for one. It is refused while a fresh reading is at or over a limit: raise the
-limit or turn the guard off instead.
+This ends a suspension at once, for when nothing else will. If a reset is still ahead or its time is not
+known, and its limit is in force, it says so: the next reading at the limit suspends the account again.
+With one suspended account it needs no name; with several it lists them and asks for one.
+
+It is refused while a fresh reading is at or over a limit: raise the limit or turn the guard off instead.
+After a switch of accounts neither is needed: the answer names the time from which the old account's last
+reading is too old to count (`claude`: 15 minutes after it), and the command works then. It ends the
+suspension for every session, so also for one that is still on the old account.
 
 It lists the sessions that wait to be resumed and sends them no message: the part of Lipok that resumes
 sessions does that, and it is not there yet, so tell them yourself to go on. A session whose lane you
@@ -96,8 +111,8 @@ lipok.py config set usage_guard.warning_margin 1 usage_guard.stop_new_agents_mar
 
 `show` prints each setting in force and whether it is set, the default, or not set. The settings and their
 ranges are listed in [core.md](core.md#settings). `set` takes one or more pairs of a path and a value and
-changes all of them or none. The value `none` removes a limit. `config set` never turns the guard on by
-itself: only `config set usage_guard.enabled true` does, which is `usage-guard enable`.
+changes all of them or none. The value `none` (or `null`) removes a limit. `config set` never turns the
+guard on by itself: only `config set usage_guard.enabled true` does, which is `usage-guard enable`.
 
 The file is `~/.lipok/config.json`. Fields that Lipok does not know are kept when a command changes it, but
 a path that is no setting is refused. A file that cannot be read is never overwritten: correct it, or
@@ -107,19 +122,26 @@ others of that provider unusable too; `config set` with its path and `none` remo
 ## What a command answers
 
 Every command that changes something prints what changed for each account and which are still suspended,
-then the settings now in force. The last line of a command that was done is the guard: `GUARD on`, `off`, `unset` (nobody has
-turned it on or off) or `unusable`, with a few words where there is something to do. An account whose
-files were busy is named as `NOT APPLIED YET`.
+then the settings now in force. The last line of a command that was done is the guard: `GUARD on`, `off`,
+`unset` (nobody has turned it on or off) or `unusable`, with a few words where there is something to do
+or to know. A command waits up to 10 seconds for each file that another one holds. An account whose files
+were busy for longer is named as `NOT APPLIED YET`; for the settings file the answer is `REFUSED locked`.
 
 | Exit | Meaning | Last line |
 |---|---|---|
 | 0 | done | `GUARD ...` |
-| 1 | a file cannot be read or written, or the settings as a whole cannot be used | `ERROR ...` |
+| 1 | a file cannot be read or written, or the settings as a whole cannot be used; see below | `ERROR ...` |
 | 2 | the command line is wrong | `USAGE ...` |
 | 4 | refused, and nothing was changed | `REFUSED reason: ...` |
 
+Exit 1 does not say that nothing was changed. When the settings were written, or the suspension had
+ended, before the failure, the line says so and names what is in force, so the guard can be on after it;
+`status` shows where things stand.
+
 `status` answers 0 also when the settings cannot be used, and says so. `status --json` prints one line:
 `ok`, `guard`, `config` (the file), `problem`, `settings` (null when they cannot be used), `unused`,
-`unsupported`, `broken` and `accounts`; the fields are listed at `overview` and `_read_settings` in
-`skills/lipok/scripts/lipok_usage.py`. A window's `used_percent` is null unless its reading is fresh;
-`last` is the newest reading, however old. On an error it prints `ok: false` with `reason` and `detail`.
+`unsupported`, `broken`, `not_read` (the limits not enforced for want of a reading) and `accounts`; the
+fields are listed at `overview` and `_read_settings` in `skills/lipok/scripts/lipok_usage.py`. A
+window's `used_percent` is null unless its reading is fresh; `last` is the newest reading, however old,
+with its `measured_at`. An account's `reason` holds no figure, and its `judged_at` is not the time of
+any. On an error it prints `ok: false` with `reason` and `detail`.

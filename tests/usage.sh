@@ -873,7 +873,9 @@ elif check == "missed":   # an account set_config could not reach is reported an
 elif check == "manual":
     setup(); reg("s1"); both(91, 10); m.session_stopped("simulated", "s1", T0, home=H)
     why = refused("over-limit", m.resume, "simulated", "default", T0 + 1, H)
-    assert "Short window: 91% used, limit 90%: raise the limit, or disable the guard" in why, why
+    assert f"Short window: 91% used, limit 90%; read less than a minute ago; resets {iso(R1)}, in 59 min. Raise the limit, or disable the guard; after a switch of accounts wait until {iso(T0 + 601)}, when" in why, why
+    # The clock has fractions; the last second in which the reading counts is whole.
+    refused("over-limit", m.resume, "simulated", "default", T0 + 600.9, H)
     before = state_of()
     for text in ("{", guard(enabled=True, providers={"simulated": {"limits": {"shrot": 5}}})):
         put(text)
@@ -1834,6 +1836,7 @@ elif check == "typed-settings":   # config show|set and usage-guard set|enable|d
         return text.split("\n")
     def kept(home=H):
         return json.loads(m.config_path(home).read_text("utf-8"))["usage_guard"]
+    unread = "GUARD on, but claude has no fresh reading: no limit is enforced now"
     fields = lambda lines: dict(x.strip().split(" = ") for x in lines if " = " in x)
     out = say("config", "show")
     assert "(no such file: the defaults)" in out[0] and out[-1].startswith("GUARD unset: "), out
@@ -1848,7 +1851,7 @@ elif check == "typed-settings":   # config show|set and usage-guard set|enable|d
     out = say("usage-guard", "set", "--weekly", "none")
     assert kept() == {"five_hour_limit": 90} and out[-1].startswith("GUARD unset"), out
     out = say("usage-guard", "set", "--weekly", "95")
-    assert kept() == {"five_hour_limit": 90, "enabled": True, "weekly_limit": 95} and out[-1] == "GUARD on", out
+    assert kept() == {"five_hour_limit": 90, "enabled": True, "weekly_limit": 95} and out[-1] == unread, out
     assert fields(out)["usage_guard.enabled"] == "true  (set)", out
     say("usage-guard", "set", "--weekly", "85")
     assert kept()["weekly_limit"] == 85 and kept()["five_hour_limit"] == 90
@@ -1860,7 +1863,7 @@ elif check == "typed-settings":   # config show|set and usage-guard set|enable|d
     out = say("usage-guard", "set", "--5h", "70.5")
     assert out[-1].startswith("GUARD off: no limit is applied; ") and "enable" in out[-1], out
     assert kept() == {"five_hour_limit": 70.5, "enabled": False, "weekly_limit": 100}
-    assert say("usage-guard", "enable")[-1] == "GUARD on" and kept()["enabled"] is True
+    assert say("usage-guard", "enable")[-1] == unread and kept()["enabled"] is True
     out = say("usage-guard", "set", "--5h", "none", "--weekly", "none")
     assert kept() == {"enabled": True}, kept()
     assert out[-1] == ("GUARD on: nothing is limited yet; `lipok.py usage-guard set --5h PERCENT --weekly PERCENT` "
@@ -1890,7 +1893,7 @@ elif check == "typed-settings":   # config show|set and usage-guard set|enable|d
     put(text)
     for words, ex, part in (
             (("config", "set", "usage_guard.weekly_limit", "0"), 4, "bad-value: usage_guard.weekly_limit must be a number from 1 to 100"),
-            (("config", "set", "usage_guard.weekly_limit", "ninety"), 4, "from 1 to 100"),
+            (("config", "set", "usage_guard.weekly_limit", "ninety"), 4, 'from 1 to 100; given: "ninety"; nothing was changed'),
             (("config", "set", "usage_guard.weekly_limit", "[" * 5000), 4, "from 1 to 100"),
             (("config", "set", "usage_guard.weekly_limit", "NaN"), 4, "from 1 to 100"),
             (("config", "set", "usage_guard.enabled", "none"), 4, "must be true or false"),
@@ -1934,7 +1937,28 @@ elif check == "typed-settings":   # config show|set and usage-guard set|enable|d
     put(guard(enabled=True, five_hour_limit=None))                   # a null where a limit was is removed too
     assert say("usage-guard", "set", "--5h", "none")[-1].startswith("GUARD on") and kept() == {"enabled": True}
     put(guard(enabled=True, weekly_limit=150))                       # but a command can mend a bad value
-    assert say("usage-guard", "set", "--weekly", "95")[-1] == "GUARD on"
+    assert say("usage-guard", "set", "--weekly", "95")[-1] == unread
+    # A limit on one window that has no reading, and config show; with a fresh reading of each, all is on.
+    home = H / "read"
+    setup(home); pub(5, home=home)
+    assert say("config", "show", home=home)[-1] == "GUARD on, but simulated has no fresh reading of Long window: not enforced now"
+    both(5, 5, home=home)
+    assert say("config", "show", home=home)[-1] == say("usage-guard", "enable", home=home)[-1] == "GUARD on"
+    both(5, 5, home=home, account="old", at=T0 - 5000)               # another account's old reading takes nothing away
+    assert say("config", "show", home=home)[-1] == "GUARD on"
+    assert say("config", "show", home=home, now=T0 + 901)[-1] == unread.replace("claude", "simulated")
+    # A failure after the write says what was written.
+    home = H / "file"; home.mkdir(); (home / "usage").mkdir()
+    def broken(*a):
+        raise NotADirectoryError("usage")
+    for name in ("all_accounts", "_read_settings"):
+        real = getattr(m, name); setattr(m, name, broken)
+        out = say("usage-guard", "set", "--5h", "90", ex=1, home=home)
+        setattr(m, name, real)
+        assert out[0].startswith("ERROR these settings are written and in force: usage_guard.enabled = true, "
+                                 "usage_guard.five_hour_limit = 90; but what follows") and "NotADirectoryError" in out[0], out
+        assert kept(home) == {"enabled": True, "five_hour_limit": 90}
+        m.config_path(home).unlink()
     # turn_on is decided under the settings' lock, not before it.
     home, real = H / "turn", m._read_config
     put(guard(enabled=False), home)
@@ -1954,7 +1978,8 @@ elif check == "typed-effects":   # what a change does to accounts is said, and w
         return text
     setup(); reg("s1"); reg("s2"); both(85, 10, session="s1"); both(10, 10, account="two")
     out = say("set", "--provider", "simulated", "--short", "85")
-    assert "simulated/default: suspended now\n" in out and "simulated/default: WARNING -> PAUSED_USAGE: Short window: 85% used" in out, out
+    assert "simulated/default: suspended now\n" in out and "simulated/default: WARNING -> PAUSED_USAGE: Short window: reached the limit, resets " in out, out
+    assert "\n  Short window: 85% used, limit 85%; read less than a minute ago; " in out, out
     assert "simulated/" + m.account_id("two") + ":" not in out and "two" not in out, out     # nothing changed there
     assert "still suspended" not in out, out                          # said once
     m.session_stopped("simulated", "s1", T0, account="default", home=H)
@@ -1981,6 +2006,52 @@ elif check == "typed-effects":   # what a change does to accounts is said, and w
     out = say("set", "--provider", "simulated", "--short", "95", home=far, now=T0 + 1800)
     assert "simulated/default: still suspended: " in out and "`lipok.py usage-guard resume simulated/default`" in out, out
     assert "still suspended" not in say("set", "--provider", "simulated", "--short", "96", home=far)
+    # What it was at, and the limit of then, never read as those of now: not in the change that left it
+    # suspended, not in one that touches no limit, not after a stop report.
+    old = H / "old"
+    setup(old); reg("s1", old); both(91, 10, session="s1", home=old)
+    def told(out, used=91, limit=98, ago="2 h 0 min"):
+        assert "% used" not in out and "limit 90%" not in out, out
+        assert f"the last reading is too old; it was {used}% {ago} ago); limit {limit}%; " in out, out
+    out = say("set", "--provider", "simulated", "--short", "98", home=old, now=T0 + 7200)
+    told(out.replace("too old", "x").replace("its reset time has passed and no newer reading has come", "the last reading is too old"))
+    assert "still suspended: Short window: reached the limit it had then, raised or removed since, " in out, out
+    later = H / "later"
+    setup(later); reg("s1", later); both(91, 10, sr=R2, session="s1", home=later)
+    for t, change in ((1800, lambda: say("set", "--provider", "simulated", "--short", "98", home=later, now=T0 + 1800)),
+                      (3600, lambda: say("config", "set", "usage_guard.warning_margin", "4", home=later, now=T0 + 3600)),
+                      (5400, lambda: say("enable", home=later, now=T0 + 5400)),
+                      (7200, lambda: m.session_stopped("simulated", "s1", T0 + 7200, home=later) and "")):
+        out = change()
+        ago = m._span(t)
+        if out:
+            told(out, ago=ago)
+        else:
+            assert "91% used, limit 90%" in gate_of(later)["reason"]      # the machine's reason is as it was
+        text, line = say("status", home=later, now=T0 + t), say("status", "--json", home=later, now=T0 + t)
+        told(text, ago=ago)
+        a = json.loads(line)["accounts"][0]
+        assert a["judged_at"] == iso(T0 + t) and "%" not in a["reason"] and a["suspension"]["windows"] == ["short"], a
+        w = a["windows"][0]
+        assert (w["used_percent"], w["last"]["measured_at"], w["limit"]) == (None, iso(T0), 98), w
+    assert "waits for a reading of Short window: the last reading is too old" in a["reason"], a
+    text = say("status", home=later, now=T0 + 7200)
+    assert text.endswith("GUARD on, but simulated has no fresh reading: no limit is enforced now, only the suspension in force holds"), text
+    out = say("resume", home=later, now=T0 + 7200)
+    told(out)
+    assert "simulated has no fresh reading, so nothing that could resume them seems to be at work: tell each one" in out, out
+    out = say("set", "--provider", "simulated", "--short", "none", home=old, now=T0 + 7300)
+    assert "it was 91% 2 h 1 min ago); no limit; " in out, out        # the window that suspended it, without its limit
+    # Near a limit the figure has the age of its reading too, however new the judgement is.
+    near = H / "near"
+    setup(near); both(86, 10, home=near)
+    out = say("set", "--provider", "simulated", "--short", "88", home=near, now=T0 + 600)
+    assert ("simulated/default: WARNING -> DRAINING: Short window: so near its limit that no new work should start\n"
+            "  Short window: 86% used, limit 88%; read 10 min ago; ") in out, out
+    text = say("status", home=near, now=T0 + 600)
+    assert "DRAINING, as judged less than a minute ago: Short window: so near" in text and text.count("86%") == 1, text
+    setup(near, short=99)
+    assert "DRAINING, as judged less than a minute ago: near a limit when it was judged\n" in say("status", home=near, now=T0 + 600)
     # An account that could not be judged is named, and the settings are changed.
     folder = m.account_dir("simulated", "default", H)
     text = (folder / "state.json").read_text("utf-8")
@@ -2083,7 +2154,7 @@ elif check == "typed-status":
     home = H / "no-reset"
     setup(home); both(91, 10, sr=None, home=home)
     assert by_hand(T0, home, "default") is None                          # a resume would be refused now
-    m.people("resume", [], T0, nobody, home)
+    assert m.people("resume", [], T0, nobody, home)[1].startswith("REFUSED over-limit: Short window: 91% used, limit 90%; read ")
     assert "its reset time is not known yet" in by_hand(T0 + 3600, home, "default")
     # A reset confirmed, but another limited window is not read any more; and one whose limit went.
     other = H / "other"
@@ -2099,6 +2170,52 @@ elif check == "typed-status":
     assert "Short window: the limit was raised or removed since" in text and "usage-guard resume simulated/default" in text, text
     setup(other, short=99, long=None)
     assert "Short window: the limit was raised or removed since" in by_hand(T0 + 60, other, "default")
+    # A stopped session that was heard later on another account: said, with the way out, at once.
+    other = H / "moved"
+    setup(other); reg("s1", other); reg("s2", other)
+    for s in ("s1", "s2"):
+        both(91, 10, session=s, home=other); m.session_stopped("simulated", s, T0 + 1, home=other)
+    here = lambda v: next(a for a in v["accounts"] if a["account"] == "default")
+    both(5, 10, at=T0 + 1, now=T0 + 1, session="s1", account="new", home=other)
+    assert [s["on"] for s in here(status(T0 + 1, other)[1])["sessions"]] == [None, None]   # not later than its stop
+    both(5, 10, at=T0 + 60, session="s1", account="new", home=other)
+    new, (text, v) = m.account_id("new"), status(T0 + 60, other)
+    a = here(v)
+    assert {(s["id"], s["status"], s["on"], s["note"]) for s in a["sessions"]} == {("s1", "stopped", new, None), ("s2", "stopped", None, None)}, a
+    assert f"session s1 (owner/repo, task t1, lane 1); last heard later, on simulated/{new}\n" in text and "worked" not in text, text
+    assert a["by_hand_from"] == iso(T0 + 601) and "last heard on another account" in a["by_hand"], a
+    assert f"`lipok.py usage-guard resume simulated/default`, from {iso(T0 + 601)} on: before that" in text, text
+    say = lambda now: m.people("resume", [], now, nobody, other)
+    code, text = say(T0 + 600)
+    assert code == 4 and "91% used, limit 90%; read 10 min ago; " in text and "Raise the limit" not in text, text
+    assert f"Stopped here and last heard on another account: 1; for them type this again from {iso(T0 + 601)}" in text, text
+    assert "Raise" not in text and text.endswith("also frees those last heard on this account: 1; for them raise the limit, or disable the guard"), text
+    text = m.people("resume", [], T0 + 600, lambda rec: True, other)[1]   # as status: a paused one is not freed
+    assert "Raise the limit, or disable the guard; after a switch" in text and "for them" not in text, text
+    a = here(status(T0 + 601, other)[1])
+    assert a["by_hand"] and a["by_hand_from"] is None, a
+    a = here(status(T0 + 601, other, paused=lambda rec: True)[1])    # nobody whom it would free
+    assert a["by_hand"] is None and {s["note"] for s in a["sessions"]} == {"paused"}, a
+    a = here(status(T0 + 601, other, paused=lambda rec: None)[1])
+    assert a["by_hand"] is None and {s["note"] for s in a["sessions"]} == {"unreadable"}, a
+    reg("s1", other, ended=iso(T0 + 602)); a = here(status(T0 + 602, other)[1]); reg("s1", other)
+    assert a["by_hand"] is None and {s["note"] for s in a["sessions"]} == {"ended", None}, a
+    both(92, 10, at=T0 + 605, session="s1", account="new", home=other)
+    a = here(status(T0 + 605, other)[1])                             # there it would only wait
+    assert a["by_hand"] is None and {s["note"] for s in a["sessions"]} == {"blocked", None}, a
+    both(5, 10, at=R1 + 400, sr=R2, session="s1", account="new", home=other)
+    code, text = say(R1 + 401)
+    assert code == 0 and "waits to be resumed: session s1 " in text and f"last heard later, on simulated/{new}" in text, text
+    ready = H / "moved-ready"                                        # the true reason goes first
+    setup(ready, auto_resume=False); reg("s1", ready); both(91, 10, session="s1", home=ready)
+    m.session_stopped("simulated", "s1", T0 + 1, home=ready); both(5, 10, at=T0 + 60, session="s1", account="new", home=ready)
+    both(3, 10, at=R1 + 400, sr=R2, home=ready)
+    assert here(status(R1 + 410, ready)[1])["by_hand"] == "its reset is confirmed, and it does not resume by itself"
+    # A publish there is no work; a model turn after the end of the suspension is.
+    notes = lambda now: {s["id"]: s["note"] for s in here(status(now, other)[1])["sessions"]}
+    both(5, 10, at=R1 + 500, sr=R2, session="s1", account="new", home=other); assert notes(R1 + 500)["s1"] is None
+    both(5, 10, at=R1 + 600, sr=R2, session="s1", account="new", home=other, worked_at=iso(R1 + 401)); assert notes(R1 + 600)["s1"] is None
+    both(5, 10, at=R1 + 700, sr=R2, session="s1", account="new", home=other, worked_at=iso(R1 + 402)); assert notes(R1 + 700)["s1"] == "worked"
     # The settings changed by an edit of the file.
     other = H / "limit"
     setup(other, short=None, long=None); both(60, 10, home=other); setup(other, short=50)
@@ -2141,7 +2258,7 @@ elif check == "typed-status":
         assert not v["accounts"][0]["limits_known"] and "limit not known, the settings cannot be used" in text, text
         assert v["accounts"][0]["by_hand"] is None and "no limit" not in text.replace("no limit is", "").replace("no new limit", ""), text
         assert "goes on while the settings cannot be used: correct them first" in text, text
-        assert "auto-resume" not in text and text.split("\n")[-1].startswith("GUARD unusable"), text
+        assert "raised or removed" not in text and "auto-resume" not in text and text.split("\n")[-1].startswith("GUARD unusable"), text
     put(guard(enabled=True, providers={"simulated": {"limits": {"shrot": 50}}}), home)
     text, v = status(T0 + 7200, home)
     assert "simulated has the windows short, long" in text and v["broken"] == ["simulated"], text
@@ -2178,10 +2295,10 @@ elif check == "typed-resume":
         out = say(raw, ex=4)
         assert out.startswith("REFUSED bad-account: name it as") and raw + " " not in out, out
     assert say("claude/default", ex=4).startswith("REFUSED no-account: ")
-    assert say(two, ex=4, now=T0).startswith("REFUSED over-limit: Short window: 91% used, limit 90%: raise the limit")
+    assert say(two, ex=4, now=T0).startswith("REFUSED over-limit: Short window: 91% used, limit 90%; read less than a minute ago; ")
     out = say(two)                                                  # c had not stopped: nobody to resume
     assert f"{two}: its suspension has ended by hand; it is UNKNOWN now: " in out, out
-    assert "no stopped session is left to resume" in out and out.endswith("GUARD on"), out
+    assert "no stopped session is left to resume" in out and "\nGUARD on, but simulated has no" in out, out
     assert "  usage_guard.providers.simulated.limits.short = 90  (set)\n" in out, out
     assert say(two, ex=4).startswith("REFUSED no-suspension: ")
     for s in "ab":
@@ -2191,10 +2308,50 @@ elif check == "typed-resume":
     assert "waits to be resumed: session a (owner/repo, task t1, lane 1)\n" in out and m._WHO_RESUMES in out, out
     assert "session b (owner/repo, task t1, lane 2); its lane is paused by hand: the guard does not resume it" in out, out
     # It sent nothing: the claim gives out a, and never the one paused by hand.
-    assert "is still ahead" not in out, out
+    assert "is still ahead" not in out and "is not known; a" not in out, out
     early = H / "early"
     setup(early); both(91, 10, home=early)
     assert f"Short window: its reset time {iso(R1)} is still ahead; a reading" in say(now=T0 + 1200, home=early)
+    unknown = H / "unknown"
+    setup(unknown); both(91, 10, sr=None, home=unknown)
+    assert "Short window: its reset time is not known; a reading at its limit suspends" in say(now=T0 + 1200, home=unknown)
+    # Freed with those that moved: a session still on the exhausted account is told apart.
+    mixed = H / "mixed"
+    setup(mixed)
+    for s in ("a", "b"):
+        reg(s, mixed); both(91, 10, session=s, home=mixed); m.session_stopped("simulated", s, T0 + 1, home=mixed)
+    both(5, 10, at=T0 + 60, session="a", account="new", home=mixed)
+    line = "are still on this account: they would use it"
+    assert line in say(now=T0 + 1200, home=mixed)
+    both(91, 10, at=T0 + 1300, home=mixed); both(5, 10, at=T0 + 1360, session="b", account="new", home=mixed)
+    assert line not in say(now=T0 + 2500, home=mixed)
+    # A failure after the suspension has ended says that it has.
+    setup(unknown); both(91, 10, at=T0 + 2000, home=unknown); real = m._read_settings
+    def broken(home):
+        raise OSError("gone")
+    m._read_settings = broken
+    out = say(now=T0 + 3000, home=unknown, ex=1)
+    m._read_settings = real
+    assert out.startswith("ERROR the suspension of simulated/default has ended by hand; but what follows") and state_of(unknown)["suspension"] is None, out
+    # So does one between state.json and gate.json, with the way to have the gate written; not one before both.
+    write = m.lipok_state.write_atomic
+    for name in ("gate.json", "state.json"):
+        setup(unknown); both(91, 10, at=T0 + 4000, sr=R2, home=unknown)
+        def fails(path, text):
+            if path.name == name:
+                raise PermissionError(name)
+            write(path, text)
+        m.lipok_state.write_atomic = fails
+        out = say(now=T0 + 5000, home=unknown, ex=1)
+        m.lipok_state.write_atomic = write
+        if name == "gate.json":
+            assert "simulated/default has ended by hand, and whoever reads gate.json" in out and "`lipok.py usage-guard enable`" in out, out
+            a = m.overview(T0 + 5000, nobody, unknown)["accounts"][0]
+            assert "gate.json was not written then" in a["problem"] and a["by_hand"] is None, a
+            assert gate_of(unknown)["suspension"] and m.people("enable", [], T0 + 5000, nobody, unknown)[0] == 0
+            assert gate_of(unknown)["suspension"] is None
+        else:
+            assert "ended" not in out and state_of(unknown)["suspension"], out
     for kw in ({"enabled": False}, {"short": None}):                 # nothing to suspend it again
         both(95, 10, at=T0 + 1300, home=early, now=T0 + 1300); setup(early, **kw)
         out = say(now=T0 + 3000, home=early); setup(early)
@@ -2220,7 +2377,7 @@ elif check == "typed-entry":   # the same through lipok.py: the clock, paused la
     at = ("--now", iso(T0 + 100))
     assert run("config", "show").endswith("enable` does") and not H.exists()
     run("usage-guard", "status"); assert not H.exists()
-    assert run("usage-guard", "set", "--5h", "90", "--weekly", "95").endswith("\nGUARD on")
+    assert run("usage-guard", "set", "--5h", "90", "--weekly", "95").endswith("\nGUARD on, but claude has no fresh reading: no limit is enforced now")
     assert m.load_config(H)["limits"] == {"claude": {"five_hour": 90, "seven_day": 95}}
     assert run("config", "set", "usage_guard.weekly_limit", "0", ex=4).startswith("REFUSED bad-value")
     assert run("config", "set", "usage_guard.weekly_limit", ex=2).startswith("USAGE config show")

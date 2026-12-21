@@ -491,6 +491,24 @@ def _setting(path, value):
     raise Refused("bad-setting", f"no setting {path}")
 
 
+class Unfinished(Exception):
+    """A change is made and in force, but what follows it failed; the text says both."""
+
+
+def _shown(value):
+    return "none" if value is None else json.dumps(value)
+
+
+def _unfinished(done, e):
+    return Unfinished(f"{done}; but what follows it could not be finished: {type(e).__name__}: {_line(e)}")
+
+
+def _in_force(changes, config):
+    """What a change of settings left in force: the paths it named, and `enabled`."""
+    now = {f"{ROOT}.enabled": config["enabled"], **changes}
+    return "these settings are written and in force: " + ", ".join(f"{p} = {_shown(v)}" for p, v in now.items())
+
+
 def set_config(changes, now, home=None, turn_on=False, report=None):
     """Change settings: {"usage_guard.enabled": True, ...}; None removes a limit. One write under
     the lock, so writers at once lose no field; unknown fields stay, and the order of all of them.
@@ -506,7 +524,7 @@ def set_config(changes, now, home=None, turn_on=False, report=None):
     a list, gets (provider, account, events) for each account judged again, events as in _changing.
 
     Refused for an unknown setting or a bad value, ConfigError for a file that cannot be read:
-    nothing is written."""
+    nothing is written. Unfinished when the accounts cannot be listed: the settings are written."""
     paths = {path: _setting(path, value) for path, value in changes.items()}
     target = config_path(home)
     missed = []
@@ -544,7 +562,11 @@ def set_config(changes, now, home=None, turn_on=False, report=None):
             raise Refused("bad-value", str(e))
         if changed:
             lipok_state.write_atomic(target, text)
-    for name, account in all_accounts(home):
+    try:
+        found = all_accounts(home)
+    except OSError as e:
+        raise _unfinished(_in_force(changes, after), e)
+    for name, account in found:
         try:
             with _changing(name, account, now, home) as (record, state, events):
                 if changed:
@@ -631,6 +653,21 @@ def _usable(provider, account, home):
 def _sessions_of(provider, account, home):
     state = _usable(provider, account, home)
     return _named(state) if state else {}
+
+
+def _elsewhere(provider, account, sessions, home):
+    """{session: (the other account it was last heard on, whether that one is suspended)} for those of
+    `sessions` that published or stopped there later than here. It says where a session is, not that
+    it has worked: a stopped one may publish from a timer."""
+    states = {a: _usable(provider, a, home) for a in accounts(provider, home)} if sessions else {}
+    known = {a: _named(state) for a, state in states.items() if state}
+    out = {}
+    for sid in sessions:
+        at, other = max(((seen[sid], a) for a, seen in known.items() if a != account and sid in seen),
+                        default=("", None))
+        if at > known.get(account, {}).get(sid, ""):
+            out[sid] = other, states[other]["suspension"] is not None
+    return out
 
 
 def _named(state):
@@ -1167,6 +1204,24 @@ def _judge(record, limits, config, rows, state, now):
     return top, "; ".join(j[1] for j in mine), None if top == "UNKNOWN" else iso(max(j[2] for j in mine))
 
 
+def _over_until(record, limits, config, state, now):
+    """The last second at which a fresh reading at or over its limit counts; None without one."""
+    return max((until for wid, limit in limits.items() if wid in state["windows"]
+                for r, _, until in _aged(record, state["windows"][wid], now)
+                if _is_fresh(r, until, now) and _level(r["used_percent"], limit, config) == "PAUSED_USAGE"),
+               default=None)
+
+
+def _unread(limits, rows):
+    """[(label, why)] of the limited windows without a fresh reading; `rows` {id: window_view's row}."""
+    return [(rows[w]["label"], _NOT_FRESH[rows[w]["status"]]) for w in limits if rows[w]["status"] != "fresh"]
+
+
+def _raised(noted, limit):
+    """Whether the limit that a suspension noted for a window was raised, or removed (None), since."""
+    return limit is None or limit > noted["limit"]
+
+
 def _registered(session, home):
     """(record, why) of a session in the registry, as lipok_state.read_session, but a file that
     Windows refuses for an instant while it is being replaced is read again. (None, "missing") for
@@ -1301,12 +1356,11 @@ def _try_end(record, state, limits, config, rows, now, events):
     reset it ends by itself only where the settings and the provider allow that; else it is ready.
     Returns [(label, why)] of the limited windows without a fresh reading when they alone hold it."""
     s = state["suspension"]
-    by_limit = [w not in limits or limits[w] > x["limit"] for w, x in s["windows"].items()]
+    by_limit = [_raised(x, limits.get(w)) for w, x in s["windows"].items()]
     if not all(raised or x["confirmed"] for raised, x in zip(by_limit, s["windows"].values())):
         s["ready"] = None
         return []
-    unread = [(rows[w]["label"], _NOT_FRESH[rows[w]["status"]])
-              for w in limits if rows[w]["status"] != "fresh"]
+    unread = _unread(limits, rows)
     if unread:   # of the others none is at its limit: _exhausted
         return unread
     by = "limits" if all(by_limit) else "reset"
@@ -1357,17 +1411,21 @@ def _evaluate(record, state, config, now, home, events):
         state.update(state=name, reason=reason, fresh_until=until)
 
 
-def _suspended(state, now, unread, problem):
-    """The state and reason of an account with a suspension in force; `unread` is _try_end's."""
-    s = state["suspension"]
+def _reset_text(w, now):
+    """The reset of a suspension's window, in words."""
+    if w["confirmed"]:
+        return "reset confirmed"
+    if w["resets_at"] and parse_time(w["resets_at"]) <= now:
+        return f"reset time {w['resets_at']} has passed, waits for a reading that confirms it"
+    return f"resets {w['resets_at'] or 'at an unknown time'}"
 
-    def reset(w):
-        if w["confirmed"]:
-            return "reset confirmed"
-        if w["resets_at"] and parse_time(w["resets_at"]) <= now:
-            return f"reset time {w['resets_at']} has passed, waits for a reading that confirms it"
-        return f"resets {w['resets_at'] or 'at an unknown time'}"
-    parts = [f"{w['label']}: {w['used_percent']:g}% used, limit {w['limit']:g}%, {reset(w)}"
+
+def _suspended(state, now, unread, problem):
+    """The state and reason of an account with a suspension in force; `unread` is _try_end's. The
+    figures in the reason are those noted when each window was last seen at its limit, and nothing
+    in it says when that was: people get _account_row's reason instead."""
+    s = state["suspension"]
+    parts = [f"{w['label']}: {w['used_percent']:g}% used, limit {w['limit']:g}%, {_reset_text(w, now)}"
              for w in s["windows"].values()]
     if s["ready"]:
         parts.append("ready to resume by hand")
@@ -1545,23 +1603,28 @@ def session_stopped(provider, session, now, account=None, home=None):
     return _gate(record, state)
 
 
+_OVER_LIMIT = ". Raise the limit, or disable the guard"
+
+
 def resume(provider, account, now, home=None):
     """End the suspension by hand, when nothing confirms the reset. Returns gate.json's object.
     Refused: "no-suspension"; "over-limit" when a fresh reading is at or over a limit, which would
-    only start it again: raise the limit, or disable the guard. ConfigError when the settings cannot
-    be used."""
+    only start it again: raise the limit, or disable the guard, or wait until that reading is too old
+    to count. ConfigError when the settings cannot be used."""
+    now = int(now)   # as window_view and _evaluate, which must see the same readings as fresh
     _known_account(provider, account, home)
     with _changing(provider, account, now, home) as (record, state, events):
         if not state["suspension"]:
             raise Refused("no-suspension", f"{provider}/{account} is not suspended")
         config = load_config(home)
         limits = limits_for(config, record)
-        over = [f"{r['label']}: {r['used_percent']:g}% used, limit {limits[r['id']]:g}%"
-                for r in window_view(record, state, now) if config["enabled"]
-                and r["status"] == "fresh" and r["id"] in limits
-                and _level(r["used_percent"], limits[r["id"]], config) == "PAUSED_USAGE"]
-        if over:
-            raise Refused("over-limit", "; ".join(over) + ": raise the limit, or disable the guard")
+        until = _over_until(record, limits, config, state, now) if config["enabled"] else None
+        if until is not None:
+            over = [_window_text({**r, "limit": limits[r["id"]]}, True, now)
+                    for r in window_view(record, state, now) if r["status"] == "fresh" and r["id"] in limits
+                    and _level(r["used_percent"], limits[r["id"]], config) == "PAUSED_USAGE"]
+            raise Refused("over-limit", " | ".join(over) + _OVER_LIMIT + f"; after a switch of accounts wait until "
+                          f"{iso(until + 1)}, when no reading at a limit counts here any more")
         _end(state, "manual", now, events)
         _evaluate(record, state, config, now, home, events)
     return _gate(record, state)
@@ -1781,6 +1844,8 @@ def people(command, args, now, paused, home=None):
         code, reason, detail = 4, e.reason, _line(e.detail)
         if reason == "locked":
             detail += "; try again: a lock that a killed command left is taken over after 120 seconds"
+    except Unfinished as e:
+        code, reason, detail = 1, "failed", _line(e)
     except ConfigError as e:
         code, reason, detail, file = 1, "failed", _line(e), config_path(home).as_posix()
         detail = detail if file in detail else f"{file}: {detail}"
@@ -1872,8 +1937,36 @@ def _settings_notes(s):
             + ([f"cannot be used: {s['problem']}"] if s["problem"] else []))
 
 
-def _guard_line(s):
-    """The last line of a command: what the guard is."""
+def _heard(name, now, home):
+    """({ids of the provider's windows with a fresh reading on any account}, whether an account is
+    suspended); what cannot be read is not fresh."""
+    record, fresh, suspended = get_provider(name), set(), False
+    with contextlib.suppress(OSError):
+        for account in accounts(name, home):
+            state = _usable(name, account, home)
+            if state:
+                fresh |= {r["id"] for r in window_view(record, state, now) if r["status"] == "fresh"}
+                suspended = suspended or state["suspension"] is not None
+    return fresh, suspended
+
+
+def _not_read(s, now, home):
+    """Where the guard is on and a limit is not enforced now, since nothing measures it: [{provider,
+    windows (the labels of the limited windows without a fresh reading), all (these are all its
+    limited ones), suspended (a suspension of the provider is in force and still holds)}]"""
+    out = []
+    for name, limits in s["settings"]["limits"].items() if s["guard"] == "on" else ():
+        if limits and _supported(name) and name not in s["broken"]:
+            fresh, suspended = _heard(name, now, home)
+            missing = [get_provider(name)["windows"][w]["label"] for w in limits if w not in fresh]
+            if missing:
+                out.append({"provider": name, "windows": missing, "all": len(missing) == len(limits),
+                            "suspended": suspended})
+    return out
+
+
+def _guard_line(s, not_read):
+    """The last line of a command: what the guard is, and which limits are not enforced (_not_read)."""
     if s["guard"] == "unusable":
         return "GUARD unusable: the settings cannot be used, so no new limit is applied"
     if s["guard"] == "unset":
@@ -1883,21 +1976,32 @@ def _guard_line(s):
     without = {name for name, _ in s["unsupported"]}
     if not any(v and k not in without for k, v in s["settings"]["limits"].items()):
         return f"GUARD on: nothing is limited yet; {_set_example()} sets the limits"
-    if s["broken"]:
-        return f"GUARD on, but not for {', '.join(s['broken'])}: a setting there cannot be used"
-    return "GUARD on"
+    but = [f"not for {', '.join(s['broken'])}: a setting there cannot be used"] if s["broken"] else []
+    for u in not_read:
+        but.append(f"{u['provider']} has no fresh reading" + (
+            ": no limit is enforced now" if u["all"] else f" of {', '.join(u['windows'])}: not enforced now")
+            + (", only the suspension in force holds" if u["suspended"] else ""))
+    return "GUARD on" + (", but " + "; ".join(but) if but else "")
 
 
-_WHO_RESUMES = ("This command sent them no message. The part of Lipok that resumes sessions takes them with "
-                "`usage-guard claim`; where none is installed, tell each one yourself to go on, but for those "
-                "marked as paused by hand or ended.")
+_NO_MESSAGE = "This command sent them no message. "
+_BY_YOU = "tell each one yourself to go on, but for those marked as paused by hand or ended."
+_WHO_RESUMES = (_NO_MESSAGE + "The part of Lipok that resumes sessions takes them with `usage-guard claim`; where "
+                "none is installed, " + _BY_YOU)
+
+
+def _who_resumes(name, now, home):
+    """Who tells the sessions to go on. A provider that nothing measures has nothing installed that
+    is at work, so nobody is to be expected."""
+    return _WHO_RESUMES if _heard(name, now, home)[0] else (
+        f"{_NO_MESSAGE}{name} has no fresh reading, so nothing that could resume them seems to be at work: {_BY_YOU}")
 
 
 def _to_resume(name, account, gate, paused, now, home):
     """Lines: the sessions that an ended suspension left to resume, and who does that."""
     rows = [r for r in _session_rows(name, account, gate, paused, now, home) if r["status"] == "waiting"]
-    return ([f"  {_session_text(r)}" for r in rows]
-            + [_WHO_RESUMES if any(r["note"] in (None, "unreadable", "blocked") for r in rows)
+    return ([f"  {_session_text(r, name)}" for r in rows]
+            + [_who_resumes(name, now, home) if any(r["note"] in (None, "unreadable", "blocked") for r in rows)
                else "  no stopped session is left to resume"])
 
 
@@ -1910,10 +2014,31 @@ def _supported(name):
 
 def _change(changes, now, paused, home, turn_on=False):
     """set_config, and the lines that say what it did to each account and the settings after it."""
-    report, lines = [], []
-    _, _, missed = set_config(changes, now, home, turn_on, report)
+    report = []
+    try:
+        _, after, missed = set_config(changes, now, home, turn_on, report)
+    except Refused as e:
+        if e.reason != "bad-value":
+            raise
+        given = [_shown(v) for p, v in changes.items() if e.detail.startswith(p + " ")]
+        raise Refused(e.reason, e.detail + "".join(f"; given: {v[:40]}" for v in given) + "; nothing was changed")
+    try:
+        return _change_lines(report, missed, int(now), paused, home)
+    except Exception as e:
+        raise _unfinished(_in_force(changes, after), e)
+
+
+def _figures(a, now):
+    """What is known of the windows that matter to overview's account `a`, as status shows them."""
+    named = a["suspension"]["windows"] if a["suspension"] else []
+    return [f"  {_window_text(w, a['limits_known'], now)}" for w in a["windows"]
+            if a["state"] != "DISABLED" and (w["limit"] is not None or w["id"] in named)]
+
+
+def _change_lines(report, missed, now, paused, home):
+    s, lines = _read_settings(home), []
     for name, account, events in report:
-        who = f"{name}/{account}"
+        who, a, names = f"{name}/{account}", _account_row(name, account, s, now, paused, home), [x for x, _ in events]
         for event, e in events:
             if event == "suspension.started":
                 lines.append(f"{who}: suspended now")
@@ -1924,17 +2049,22 @@ def _change(changes, now, paused, home, turn_on=False):
             elif event == "suspension.ready":
                 lines.append(f"{who}: its reset is confirmed; `lipok.py usage-guard resume {who}` ends the suspension")
             elif event == "state.changed":
-                lines.append(f"{who}: {e['from']} -> {e['to']}: {e['reason']}")
+                lines.append(f"{who}: {e['from']} -> {a['state']}: {a['reason']}")
+        held = a["suspension"] and "suspension.started" not in names   # what this change did not end
+        if held:
+            lines.append(f"{who}: still suspended" + ("" if "state.changed" in names else f": {a['reason']}"))
+        if held or "state.changed" in names:
+            lines += _figures(a, now)
+        if held:
+            lines += _held_lines(a)
     lines += [f"NOT APPLIED YET to {name}/{account}: {_line(why)}; its next reading applies the settings, and so "
               "does this command typed again" if _supported(name) else
               f"NOT APPLIED to {name}/{account}: {_line(why)}" for name, account, why in missed]
-    s = _read_settings(home)
-    for name, account, events in report:   # what this change did not end
-        if not any(event == "suspension.started" for event, _ in events):
-            a = _account_row(name, account, s, int(now), paused, home)
-            if a["suspension"]:
-                lines += [f"{name}/{account}: still suspended: {a['reason']}"] + _held_lines(a)
-    return lines + (_settings_lines(s) if s["settings"] else _settings_notes(s)) + [_guard_line(s)]
+    return lines + _settings_end(s, now, home)
+
+
+def _settings_end(s, now, home):
+    return (_settings_lines(s) if s["settings"] else _settings_notes(s)) + [_guard_line(s, _not_read(s, now, home))]
 
 
 def _value(word):
@@ -1953,7 +2083,7 @@ def _config(command, args, now, paused, home):
         s = _read_settings(home)
         if s["settings"] is None:
             raise ConfigError(s["problem"])
-        return _settings_lines(s) + [_guard_line(s)]
+        return _settings_end(s, now, home)
     if not args or args[0] != "set" or len(args) < 3 or len(args) % 2 == 0:
         raise _Usage("")
     paths = args[1::2]
@@ -2008,25 +2138,74 @@ def _resume(command, args, now, paused, home):
                                            + ", ".join(f"{p}/{a}" for p, a in held))
         name, account = held[0]
     before = (_usable(name, account, home) or {}).get("suspension") or {"windows": {}}
-    gate = resume(name, account, now, home)
-    lines = [f"{name}/{account}: its suspension has ended by hand; it is {gate['state']} now: {gate['reason']}"]
-    s = _read_settings(home)
-    limits = s["settings"]["limits"].get(name, {}) if s["guard"] == "on" else {}
-    lines += [f"  {w['label']}: its reset time {w['resets_at']} is still ahead; a reading at its limit suspends the "
-              "account again" for wid, w in before["windows"].items()
-              if wid in limits and not w["confirmed"] and w["resets_at"] and parse_time(w["resets_at"]) > now]
-    return (lines + _to_resume(name, account, gate, paused, now, home)
-            + (_settings_lines(s) if s["settings"] else _settings_notes(s)) + [_guard_line(s)])
+    who = f"{name}/{account}"
+    try:
+        gate = resume(name, account, now, home)
+    except Refused as e:
+        if e.reason == "over-limit":
+            a = _account_row(name, account, _read_settings(home), int(now), paused, home)
+            if a["by_hand_from"]:
+                raise Refused(e.reason, e.detail.partition(_OVER_LIMIT)[0] + _moved_advice(a))
+        raise
+    except OSError as e:
+        # state.json is written before gate.json: the suspension can have ended all the same.
+        with contextlib.suppress(OSError, Refused):
+            state, _ = read_state(name, account, home)
+            if state and before["windows"] and not state["suspension"]:
+                again = {"on": "enable", "off": "disable"}.get(_read_settings(home)["guard"])
+                raise _unfinished(f"the suspension of {who} has ended by hand, and whoever reads gate.json sees that "
+                                  "after the account's next reading" + (f" or `lipok.py usage-guard {again}`" if again
+                                                                        else ""), e)
+        raise
+    try:
+        return _resumed_lines(who, before["windows"], gate, int(now), paused, home)
+    except Exception as e:
+        raise _unfinished(f"the suspension of {who} has ended by hand", e)
+
+
+def _moved_advice(a):
+    """What to do when resume is refused for overview's account `a`, where sessions that stopped were
+    last heard on another."""
+    rows = [r for r in a["sessions"] if r["status"] == "stopped" and r["note"] is None]
+    here = sum(not r["on"] for r in rows)
+    return (f". Stopped here and last heard on another account: {len(rows) - here}; for them type this "
+            f"again from {a['by_hand_from']}, when no reading at a limit counts here any more, unless a newer one comes"
+            + (f". That also frees those last heard on this account: {here}; for them raise the limit, or "
+               "disable the guard" if here else ""))
+
+
+def _resumed_lines(who, windows, gate, now, paused, home):
+    """What resume() did; `windows` are those of the suspension it ended."""
+    s, (name, account) = _read_settings(home), who.split("/")
+    a = _account_row(name, account, s, now, paused, home)
+    lines = [f"{who}: its suspension has ended by hand; it is {a['state']} now: {a['reason']}"] + _figures(a, now)
+    limits, first = s["settings"]["limits"].get(name, {}) if s["guard"] == "on" else {}, len(lines)
+    for wid, w in windows.items():
+        if wid not in limits or w["confirmed"] or (w["resets_at"] and parse_time(w["resets_at"]) <= now):
+            continue
+        reset = f"its reset time {w['resets_at']} is still ahead" if w["resets_at"] else "its reset time is not known"
+        lines.append(f"  {w['label']}: {reset}; a reading at its limit suspends the account again")
+    on = [r["on"] for r in a["sessions"] if r["status"] == "waiting" and r["note"] is None]
+    if len(lines) > first and any(on) and not all(on):
+        lines.append("  the sessions below without \"last heard later\" are still on this account: they would use it")
+    return lines + _to_resume(name, account, gate, paused, now, home) + _settings_end(s, now, home)
 
 
 def _session_rows(provider, account, gate, paused, now, home):
-    """The sessions a gate names: [{id, project, task, lane, status: stopping|stopped|waiting, note}].
+    """The sessions a gate names: [{id, project, task, lane, status: stopping|stopped|waiting, note, on}].
     waiting: its suspension has ended and it is still to be resumed. `note` says why a stopped or
-    waiting one is not resumed, or not now: _skip's word, or null."""
-    rows = []
-    for sid, status in (gate["suspension"]["sessions"] if gate["suspension"] else {}).items():
+    waiting one is not resumed, or not now: _skip's word, or null. `on`: the other account it was last
+    heard on, after this one, or null; that alone does not say that it works there."""
+    rows, held = [], gate["suspension"]["sessions"] if gate["suspension"] else {}
+    gone = _elsewhere(provider, account, [*held, *(gate["resume"]["pending"] if gate["resume"] else [])], home)
+    for sid, status in held.items():
         rec, _ = _registered(sid, home)
-        rows.append((sid, status, "paused" if status == "stopped" and rec and paused(rec) else None, rec))
+        note = None
+        if status == "stopped" and rec:
+            by_hand = paused(rec)
+            note = ("ended" if rec["ended"] is not None else "paused" if by_hand else "unreadable" if by_hand is None
+                    else "blocked" if sid in gone and gone[sid][1] else None)
+        rows.append((sid, status, note, rec))
     if gate["resume"]:
         state = _usable(provider, account, home)
         for sid in gate["resume"]["pending"]:
@@ -2035,7 +2214,8 @@ def _session_rows(provider, account, gate, paused, now, home):
             rows.append((sid, "waiting", _skip(state, sid, paused, now, home) if known else None,
                          _registered(sid, home)[0]))
     nobody = {"project": None, "task": None, "lane": None}
-    return [{"id": sid, **(_details(rec) if rec else nobody), "status": status, "note": note}
+    return [{"id": sid, **(_details(rec) if rec else nobody), "status": status, "note": note,
+             "on": gone[sid][0] if sid in gone else None}
             for sid, status, note, rec in rows]
 
 
@@ -2046,31 +2226,44 @@ _NOTES = {"paused": "its lane is paused by hand: the guard does not resume it",
           "blocked": "the account it is on now is suspended, so it waits for that one"}
 
 
-def _session_text(row):
+def _session_text(row, provider):
     where = ", ".join(row[k] if k == "project" else f"{k} {row[k]}" for k in ("project", "task", "lane") if row[k])
     status = {"stopping": "still stopping", "stopped": "stopped", "waiting": "waits to be resumed"}[row["status"]]
     return (f"{status}: session {_own(row['id'])}" + (f" ({_own(where)})" if where else "")
+            + (f"; last heard later, on {provider}/{row['on']}" if row["on"] else "")
             + (f"; {_NOTES[row['note']]}" if row["note"] else ""))
 
 
 def overview(now, paused, home=None):
     """What `usage-guard status` shows; it reads only. _read_settings's guard, config, problem,
-    settings, unused, unsupported and broken, and `accounts`: every account, and each supported provider that
-    has limits but no account, with account null (the default provider when there is nothing else):
-    {provider, account, supported, state, reason, judged_at (read_gate's, judged_at its updated_at:
-    the reason of a suspension names figures of that time), outdated (the settings changed
-    since, and the account was not judged again under them), limits_known (false when the settings cannot be used
-    for it), windows [window_view's rows, each with its `limit`, null when it has none or limits_known
-    is false], suspension null | {id, since, ready}, resume null |
-    {by, ended_at}, sessions (_session_rows), problem (why its state.json cannot be used, or null), left
-    (suspended although the guard is not on), by_hand (why only a resume by hand may end its
-    suspension, or null; null too while that would be refused)}."""
+    settings, unused, unsupported and broken, `not_read` (_not_read), and `accounts`: every account,
+    and each supported provider that has limits but no account, with account null (the default provider
+    when there is nothing else):
+    provider, account, supported
+    state         read_gate's
+    reason        why, in words without a figure: gate.json's reason names those noted when a limit was
+                  reached, and the limit of then. The figures are in `windows`, with their time
+    judged_at     when the account was last written. A change of settings, a stop report or a claim
+                  renews it without a reading: it is not the time of any figure
+    outdated      the settings changed since, and the account was not judged again under them
+    limits_known  false when the settings cannot be used for it
+    windows       window_view's rows, each with its `limit` in the settings now, null when it has none or
+                  limits_known is false
+    suspension    null | {id, since, ready, windows: [the ids of those that reached their limit]}
+    resume        null | {by, ended_at}
+    sessions      _session_rows
+    problem       why its state.json cannot be used, or null
+    left          suspended although the guard is not on
+    by_hand       why only a resume by hand may end its suspension, or null; null too while that would be
+                  refused, but for sessions last heard on another account
+    by_hand_from  then the time from which it is not refused, unless a newer reading comes; else null"""
     s, now = _read_settings(home), int(now)
     found = all_accounts(home)
     names, supported = {name for name, _ in found}, provider_names()
     found += [(name, None) for name, limits in (s["settings"] or {"limits": {}})["limits"].items()
               if limits and name in supported and name not in names]
     return {**{k: s[k] for k in ("guard", "config", "problem", "settings", "unused", "unsupported", "broken")},
+            "not_read": _not_read(s, now, home),
             "accounts": [_account_row(name, account, s, now, paused, home)
                          for name, account in found or [(DEFAULT_PROVIDER, None)]]}
 
@@ -2080,7 +2273,8 @@ def _account_row(name, account, s, now, paused, home):
     row = {"provider": name, "account": account, "supported": True, "state": gate["state"],
            "reason": gate["reason"], "judged_at": gate["updated_at"], "outdated": False,
            "limits_known": False, "windows": [], "suspension": None,
-           "resume": None, "sessions": [], "problem": None, "left": False, "by_hand": None}
+           "resume": None, "sessions": [], "problem": None, "left": False, "by_hand": None,
+           "by_hand_from": None}
     try:
         record = get_provider(name)
     except Refused as e:
@@ -2097,11 +2291,24 @@ def _account_row(name, account, s, now, paused, home):
             limits = limits_for(s["settings"], record)
             row["limits_known"] = True
     row["windows"] = [{**w, "limit": limits.get(w["id"])} for w in window_view(record, state, now)]
+    if account is not None:
+        row["sessions"] = _session_rows(name, account, gate, paused, now, home)
     if gate["suspension"]:
-        row.update(suspension={k: gate["suspension"][k] for k in ("id", "since", "ready")},
+        row.update(suspension={**{k: gate["suspension"][k] for k in ("id", "since", "ready")},
+                               "windows": [w["id"] for w in gate["windows"]]},
                    left=s["guard"] in ("off", "unset"))
-        if row["limits_known"]:   # else resume() refuses
-            row["by_hand"] = _only_by_hand(gate, row["windows"], s["settings"], now)
+        row["reason"] = _held_reason(gate, row, now)
+        if state and not state["suspension"]:   # a write that failed between the two files
+            row["problem"] = ("this suspension has ended, but gate.json was not written then: the account's next "
+                              "reading or any change of settings writes it")
+        elif row["limits_known"]:   # else resume() refuses
+            until = _over_until(record, limits, s["settings"], state, now) if state else None
+            gone = any(r["status"] == "stopped" and r["on"] and r["note"] is None for r in row["sessions"])
+            if until is None:
+                row["by_hand"] = (_only_by_hand(gate, row["windows"], s["settings"], now)
+                                  or (_MOVED if gone else None))
+            elif gone:
+                row.update(by_hand=_MOVED, by_hand_from=iso(until + 1))
     elif state and row["limits_known"] and row["judged_at"]:
         # The same readings at the same time, under the settings of now, in a copy that nobody writes.
         # A later write can have moved that time, so a reading that only grew old is no sign of a change.
@@ -2114,25 +2321,45 @@ def _account_row(name, account, s, now, paused, home):
                            or again["state"] != state["state"] and not aged)
     if gate["resume"]:
         row["resume"] = {k: gate["resume"][k] for k in ("by", "ended_at")}
-    if account is not None:
-        row["sessions"] = _session_rows(name, account, gate, paused, now, home)
+    if row["state"] in _NEAR:
+        near = [w["label"] for w in row["windows"] if w["limit"] is not None and w["status"] == "fresh"
+                and _level(w["used_percent"], w["limit"], s["settings"]) == row["state"]]
+        row["reason"] = f"{', '.join(near)}: {_NEAR[row['state']]}" if near else "near a limit when it was judged"
     return row
 
 
+_NEAR = {"WARNING": "near its limit", "DRAINING": "so near its limit that no new work should start"}
+_MOVED = "a session that stopped here was last heard on another account"
+
+
+def _held_reason(gate, row, now):
+    """Why the account of `row` is suspended, with no figure: what was noted when a limit was reached is
+    old by now, and the limit may be another."""
+    rows, parts = {w["id"]: w for w in row["windows"]}, []
+    known, free = row["limits_known"] and not row["left"], True
+    limits = {i: w["limit"] for i, w in rows.items() if w["limit"] is not None}
+    for w in gate["windows"]:
+        raised = known and _raised(w, limits.get(w["id"]))
+        free = free and bool(raised or w["confirmed"])
+        parts.append(f"{w['label']}: reached the limit" + (" it had then, raised or removed since" if raised else "")
+                     + f", {_reset_text(w, now)}")
+    if gate["suspension"]["ready"]:
+        parts.append("ready to resume by hand")
+    elif known and free:
+        parts += [f"waits for a reading of {label}: {why}" for label, why in _unread(limits, rows)]
+    return "; ".join(parts)
+
+
 def _only_by_hand(gate, windows, config, now):
-    """Why a suspension may need a resume by hand; None while the next reading can still end it, or
-    while a fresh one is at a limit: resume() refuses then."""
+    """Why a suspension may need a resume by hand; None while the next reading can still end it. Not
+    asked while a fresh one is at a limit: resume() refuses then."""
     limited = [w for w in windows if w["limit"] is not None]
     limits = {w["id"]: w["limit"] for w in limited}
-    if any(w["status"] == "fresh" and _level(w["used_percent"], w["limit"], config) == "PAUSED_USAGE"
-           for w in limited):
-        return None
     if gate["suspension"]["ready"]:
         return "its reset is confirmed, and it does not resume by itself"
     none_since = "; after a switch to another account none may come any more"
     for w in gate["windows"]:
-        limit = limits.get(w["id"])
-        if w["confirmed"] or limit is None or limit > w["limit"]:   # as _try_end: this one holds nothing
+        if w["confirmed"] or _raised(w, limits.get(w["id"])):   # as _try_end: this one holds nothing
             continue
         if w["resets_at"] is None:
             return f"{w['label']}: its reset time is not known yet, and until it is no reading confirms the reset"
@@ -2187,7 +2414,9 @@ def _held_lines(a):
     if a["suspension"] and not a["limits_known"]:
         return ["  this suspension goes on while the settings cannot be used: correct them first"]
     if a["by_hand"]:
-        return [f"  {a['by_hand']}. To end the suspension by hand: `lipok.py usage-guard resume {who}`"]
+        return [f"  {a['by_hand']}. To end the suspension by hand: `lipok.py usage-guard resume {who}`"
+                + (f", from {a['by_hand_from']} on: before that a reading at a limit still counts here, and it is "
+                   "refused" if a["by_hand_from"] else "")]
     return []
 
 
@@ -2211,9 +2440,9 @@ def _status_lines(view, now):
             lines.append(f"  suspended since {a['suspension']['since']}")
         if a["resume"]:
             lines.append(f"  its last suspension ended {a['resume']['ended_at']} (by: {a['resume']['by']})")
-        lines += [f"  {_session_text(r)}" for r in a["sessions"]]
+        lines += [f"  {_session_text(r, a['provider'])}" for r in a["sessions"]]
         lines += _held_lines(a)
-    return lines + ["", _guard_line(view)]
+    return lines + ["", _guard_line(view, view["not_read"])]
 
 
 # ---------------------------------------------------------------- command line
@@ -2307,7 +2536,7 @@ def main(argv):
     except Refused as e:
         lipok_state._out(f"REFUSED {e}\n")
         return 4
-    except (OSError, ValueError) as e:   # ConfigError is a ValueError
+    except (OSError, ValueError, Unfinished) as e:   # ConfigError is a ValueError
         lipok_state._out(f"ERROR {e}\n")
         return 1
 
