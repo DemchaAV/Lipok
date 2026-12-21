@@ -59,6 +59,18 @@ while [ $# -gt 0 ]; do
     *) echo "unknown argument: $1"; exit 2 ;;
   esac
 done
+# capture <command...>: its stdout in OUT and its exit code; ERR is what to show when it failed (its
+# stderr, then its stdout). The two stay apart because a command that succeeds may write to stderr
+# too: gh 2.106.0 prints a hint there for an open PR, which was read as its state (2026-12-21).
+capture() {
+  local f rc
+  OUT=""
+  f=$(mktemp) || { ERR="cannot create a temporary file"; return 1; }
+  OUT=$("$@" 2>"$f"); rc=$?
+  ERR=$(cat "$f"); rm -f "$f"
+  [ -n "$OUT" ] && ERR="${ERR:+$ERR }$OUT"
+  return "$rc"
+}
 if [ -z "$REPO" ]; then echo "ERROR no --repo and no LIPOK_REPO"; exit 2; fi
 # Numbers are read as decimal ($((10#…)) above): "09" used to be an invalid octal (2026-11-15).
 if [ "$EVERY" -lt 1 ]; then echo "usage: --every must be at least 1"; exit 2; fi
@@ -72,11 +84,11 @@ if [ "$REQUIRE_SET" -eq 0 ]; then
   if [ -z "$PYBIN" ]; then
     echo "ERROR no python to read the profile's required_checks (or pass --require)"; exit 1
   fi
-  RC=$("$PYBIN" -I "$HERE/lipok.py" required-checks --repo "$REPO" 2>&1); RCX=$?
+  capture "$PYBIN" -I "$HERE/lipok.py" required-checks --repo "$REPO"; RCX=$?
   if [ "$RCX" -eq 0 ]; then
-    REQUIRE=$(printf '%s\n' "$RC" | tr -d '\r' | sed -e '/^$/d' -e 's/;/,/g' | paste -sd ';' -)
+    REQUIRE=$(printf '%s\n' "$OUT" | tr -d '\r' | sed -e '/^$/d' -e 's/;/,/g' | paste -sd ';' -)
   elif [ "$RCX" -ne 3 ]; then   # 3 = the repository has no profile: no required checks
-    echo "ERROR cannot read the required checks: $(printf '%s' "$RC" | tr '\n' ' ' | cut -c1-200)"
+    echo "ERROR cannot read the required checks: $(printf '%s' "$ERR" | tr '\n' ' ' | cut -c1-200)"
     exit 1
   fi
 fi
@@ -105,9 +117,9 @@ QUERY='.state + "|" + (if .mergeCommit then .mergeCommit.oid else "" end) + "|" 
 END=$(( $(date +%s) + H * 3600 ))
 FAILS=0
 while [ "$(date +%s)" -lt "$END" ]; do
-  if LINE=$(gh pr view "$N" --repo "$REPO" --json state,mergeCommit,headRefOid,statusCheckRollup -q "$QUERY" 2>&1); then
+  if capture gh pr view "$N" --repo "$REPO" --json state,mergeCommit,headRefOid,statusCheckRollup -q "$QUERY"; then
     FAILS=0
-    IFS='|' read -r STATE SHA HEAD CHECKS PENDING FAILED RUNS NAMES <<< "$LINE"
+    IFS='|' read -r STATE SHA HEAD CHECKS PENDING FAILED RUNS NAMES <<< "$OUT"
     [ -z "$RUNS" ] && RUNS="-"
     MISSING=""
     for R in "${REQ[@]+"${REQ[@]}"}"; do
@@ -143,12 +155,12 @@ while [ "$(date +%s)" -lt "$END" ]; do
       fi
     fi
   else
-    if [ "$ONCE" -eq 1 ]; then echo "ERROR $LINE"; exit 1; fi
-    case "$LINE" in
-      *"Could not resolve to a PullRequest"*|*"Could not resolve to a Repository"*) echo "ERROR $LINE"; exit 1 ;;
+    if [ "$ONCE" -eq 1 ]; then echo "ERROR $ERR"; exit 1; fi
+    case "$ERR" in
+      *"Could not resolve to a PullRequest"*|*"Could not resolve to a Repository"*) echo "ERROR $ERR"; exit 1 ;;
     esac
     FAILS=$((FAILS + 1))
-    if [ "$FAILS" -ge 10 ]; then echo "ERROR $LINE"; exit 1; fi
+    if [ "$FAILS" -ge 10 ]; then echo "ERROR $ERR"; exit 1; fi
   fi
   sleep "$EVERY"
 done

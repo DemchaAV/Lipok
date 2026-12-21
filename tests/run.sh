@@ -193,6 +193,8 @@ SKD=$(dirname "$PY")
 FB="$T/fakebin"; mkdir -p "$FB"
 cat > "$FB/gh" <<'EOF'
 #!/bin/bash
+[ -n "${FAKE_WAIT_ERR:-}" ] && printf '%s\n' "$FAKE_WAIT_ERR" >&2
+[ -n "${FAKE_WAIT_RC:-}" ] && exit "$FAKE_WAIT_RC"
 echo "$FAKE_WAIT_LINE"
 EOF
 chmod +x "$FB/gh"
@@ -209,6 +211,31 @@ t wp-fail-beats-missing 0 "CI-FAIL abc1234de - test" -- W 7 --repo o/r --require
 t wp-once-missing 0 "missing=[deploy: x]" -- W 7 --repo o/r --require "test;deploy: x" --once
 python -I -c "import json,sys;p=sys.argv[1];d=json.load(open(p));d['required_checks']=['test','deploy'];json.dump(d,open(p,'w'))" "$P"
 t wp-profile-req 0 "missing=[deploy]" -- env LIPOK_HOME="$LIPOK_HOME" bash -c "PATH='$FB:'\"\$PATH\" bash '$SKD/wait-pr.sh' 7 --repo o/r --once"
+# what a successful command prints on stderr is no data: gh 2.106.0 hints there on every read of an
+# open PR when an agent runs it, and the hint was read as the PR's state (2026-12-21)
+export FAKE_WAIT_ERR="hint: to wait for this pull request, use this instead of polling:
+    gh event listen --resource https://github.com/o/r/pull/7"
+WT() { PATH="$FB:$PATH" timeout 20 bash "$SKD/wait-pr.sh" 7 --repo o/r --require test --every 1 "$@"; }
+export FAKE_WAIT_LINE="OPEN||abc1234def|1|0|||test"
+t wp-hint-green 0 "CI-GREEN abc1234de" -- WT
+t wp-hint-once 0 "state=OPEN head=abc1234de checks=1" -- WT --once
+export FAKE_WAIT_LINE="OPEN||abc1234def|1|0|test||test"
+t wp-hint-fail 0 "CI-FAIL abc1234de - test" -- WT
+export FAKE_WAIT_LINE="MERGED|fedcba98|abc1234def|1|0|||test"
+t wp-hint-merged 0 "MERGED fedcba98" -- WT
+export FAKE_WAIT_LINE="CLOSED||abc1234def|1|0|||test"
+t wp-hint-closed 0 "CLOSED" -- WT
+# a gh that fails still has its error text shown
+export FAKE_WAIT_RC=1 FAKE_WAIT_ERR="GraphQL: Could not resolve to a PullRequest with the number of 7."
+t wp-gh-error 1 "ERROR GraphQL: Could not resolve to a PullRequest" -- WT
+export FAKE_WAIT_ERR="HTTP 502: Bad Gateway"
+t wp-gh-error-once 1 "ERROR HTTP 502: Bad Gateway" -- WT --once
+unset FAKE_WAIT_RC FAKE_WAIT_ERR
+# the same for the python that reads the profile: its stderr is no required check
+NOISY="$FB/noisy"; mkdir -p "$NOISY"
+printf '#!/bin/bash\necho "noise: from python" >&2\nexec "%s" "$@"\n' "$(command -v python)" > "$NOISY/python"; chmod +x "$NOISY/python"
+export FAKE_WAIT_LINE="OPEN||abc1234def|1|0|||test"
+t wp-profile-noise 0 "missing=[deploy]" -- env PATH="$NOISY:$FB:$PATH" timeout 20 bash "$SKD/wait-pr.sh" 7 --repo o/r --once
 cp "$T/profile.bak" "$P"
 unset FAKE_WAIT_LINE
 
