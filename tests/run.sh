@@ -3179,6 +3179,393 @@ t wl-close-stop-fails 0 "WL OK fail" -- python -I "$WL/wl.py" "$PY" "$WL" fail
 t wl-close-module-raises 0 "WL OK raise" -- python -I "$WL/wl.py" "$PY" "$WL" raise
 t wl-close-lazy 0 "WL OK lazy" -- python -I "$WL/wl.py" "$PY" "$WL" lazy
 
+# --- the usage guard's gate on chunk, item and bump ("launch rules" in lipok.py) -----------------
+# lg.py makes every setting and gate through the real lipok_usage.py, at the real clock, in a
+# LIPOK_HOME of its own for each scene.
+LG="$T/home/lg"; rm -rf "$LG"; mkdir -p "$LG"
+cat > "$LG/lg.py" <<'P'
+import datetime, importlib.util, json, os, pathlib, re, shutil, subprocess, sys, time
+sys.dont_write_bytecode = True
+lipok, base, repo, case = pathlib.Path(sys.argv[1]).resolve(), pathlib.Path(sys.argv[2]), pathlib.Path(sys.argv[3]), sys.argv[4]
+scripts = lipok.parent
+spec = importlib.util.spec_from_file_location("lipok_usage", scripts / "lipok_usage.py")
+U = importlib.util.module_from_spec(spec); sys.modules["lipok_usage"] = U; spec.loader.exec_module(U)
+base = base / case; shutil.rmtree(base, ignore_errors=True); base.mkdir()
+NOW = int(time.time())
+def z(delta):
+    return U.iso(NOW + delta)
+LATER, WEEK = z(3000), z(300000)     # the reset times of the two windows
+
+class Scene:
+    """A home with a task: lane 1 of worker w1 holds chunk K1 and its item a (attempt 1); lane 2 of
+    worker w2 is free for a chunk, and so is chunk K2 of lane 1 for an item."""
+    def __init__(self, name, lipok=lipok):
+        self.home, self.lipok = base / name, lipok
+        self.td = self.home / "projects" / "o-r" / "tasks" / "t1"
+        made = base.parent / "made"                   # the first scene of a run makes it, the others copy it
+        if made.is_dir():
+            shutil.copytree(made, self.home)
+            for f in (*self.td.glob("lanes/*/state.md"), *self.td.glob("chunks/*/lane-state.md")):
+                f.write_text(f.read_text(encoding="utf-8").replace("@HOME@", self.home.as_posix()), encoding="utf-8")
+            return
+        p = self.home / "projects" / "o-r"; p.mkdir(parents=True)
+        shutil.copy(base.parent.parent / "projects" / "o-r" / "project.json", p)
+        self.ok("task-new", "--repo", "o/r", "--title", "T", "--lanes", "4")
+        for n in (1, 2, 3):
+            self.ok("set", self.lane(n), f"worker=w{n}", f"worker-dir=C:/w{n}")
+        self.ok("chunk", self.lane(1), "--chunk", "K1")
+        self.ok("item", self.ls(1), "--chunk", "K1", "--slug", "a", "--item", "one")
+        self.ok("chunk", self.lane(3), "--chunk", "K3")
+        shutil.copytree(self.home, made)
+        for f in made.rglob("*state.md"):
+            f.write_text(f.read_text(encoding="utf-8").replace(self.home.as_posix(), "@HOME@"), encoding="utf-8")
+    def lane(self, n):
+        return self.td / "lanes" / str(n) / "state.md"
+    def ls(self, k):
+        return self.td / "chunks" / f"K{k}" / "lane-state.md"
+    def run(self, *args):
+        r = subprocess.run([sys.executable, "-I", str(self.lipok), *map(str, args)], capture_output=True, cwd=base,
+                           env=dict(os.environ, LIPOK_HOME=str(self.home), LIPOK_GH="false"))
+        return r.returncode, r.stdout.decode("utf-8"), r.stderr.decode("utf-8", "replace")
+    def ok(self, *args):
+        rc, out, err = self.run(*args)
+        assert rc == 0, (args, rc, out, err)
+        return out
+    def config(self, **settings):
+        self.raw({"usage_guard": {"enabled": True, "five_hour_limit": 90, **settings}})
+    def raw(self, value):
+        (self.home / "config.json").write_text(value if isinstance(value, str) else json.dumps(value), encoding="utf-8")
+    def read(self, five=None, week=None, at=0, resets=LATER, now=None, **more):
+        """Publish a reading of claude's windows measured `at` seconds from now."""
+        rows = [{"kind": k, "percentUsed": v, **({"resetsAt": r} if r else {})}
+                for k, v, r in (("five_hour", five, resets), ("seven_day", week, WEEK)) if v is not None]
+        return U.publish("claude", "usage", z(at), {"rateLimits": rows}, NOW + (at if now is None else now),
+                         home=self.home, **more)["gate"]
+    def provider(self, session, name):
+        f = self.home / "sessions" / f"{session}.json"
+        rec = json.loads(f.read_text(encoding="utf-8")); rec["provider"] = name
+        f.write_text(json.dumps(rec), encoding="utf-8")
+    def files(self):
+        return {p.relative_to(self.home).as_posix(): (p.stat().st_mtime_ns, p.read_bytes() if p.is_file() else None)
+                for p in self.home.rglob("*")}
+    def launch(self, what="bump"):
+        return self.run(*{"chunk": ("chunk", self.lane(2), "--chunk", "K2"),
+                          "item": ("item", self.ls(3), "--chunk", "K3", "--slug", "c", "--item", "three"),
+                          "bump": ("bump", self.ls(1))}[what])
+    def refused(self, *parts, what="bump", command=None, lack=()):
+        """The refusal: one line on stdout with `parts`, exit 5, no figure, and no file changed."""
+        before = self.files()
+        rc, out, err = self.run(*command) if command else self.launch(what)
+        assert rc == 5 and err == "", (what, rc, out, err)
+        assert re.fullmatch(r"REFUSED usage-guard: [^\r\n]+\r?\n", out), out
+        for p in (*parts, "Finished work can still be reported and merged", "--force does not pass this"):
+            assert p in out, (p, out)
+        for p in ("%", *lack):
+            assert p not in out, (p, out)
+        assert self.files() == before, "a refused launch changed a file"
+        return out
+    def goes(self, warning=None, what="bump"):
+        """The launch goes on; `warning` is what its one stderr line holds, None for no line."""
+        rc, out, err = self.launch(what)
+        want = {"chunk": "CHUNK-KEY t1/L2/K2", "item": "KEY t1/L3/K3/c#1", "bump": "KEY t1/L1/K1/a#"}[what]
+        assert rc == 0 and out.splitlines()[-1].startswith(want) and "usage-guard:" not in out, (rc, out, err)
+        if warning is None:
+            assert err == "", err
+        else:
+            assert re.fullmatch(r"WARNING usage-guard: [^\r\n]+; the guard does not stop this launch\r?\n", err) and warning in err, err
+def copy_scripts(name):
+    d = base / name; d.mkdir()
+    for f in scripts.glob("lipok*.py"):
+        shutil.copy(f, d / f.name)
+    return d
+
+def inert():
+    # guard absent, off or unset: what a script without the gate prints and writes, byte for byte;
+    # with no config.json lipok_usage.py is not even loaded
+    d, mark = copy_scripts("scripts"), base / "mark"
+    text = lipok.read_text(encoding="utf-8")
+    calls = re.findall(r"^    launch_gate\(.*\)\n", text, re.M)
+    assert len(calls) == 3, calls
+    (d / "ungated.py").write_text(re.sub(r"^    launch_gate\(.*\)\n", "", text, flags=re.M), encoding="utf-8")
+    real = (d / "lipok_usage.py").read_text(encoding="utf-8")
+    head, rest = real.split("import contextlib\n", 1)
+    (d / "lipok_usage.py").write_text(f"{head}open({str(mark)!r}, 'a').close()\nimport contextlib\n{rest}", encoding="utf-8")
+    def runs(sc, script):
+        sc.lipok = d / script
+        out = [sc.launch(w) for w in ("chunk", "item", "bump")]
+        out.append(sc.launch("chunk"))                                     # the command's own refusal
+        out.append(sc.run("bump", sc.home / "none" / "lane-state.md"))      # and NO STATE FILE
+        out.append(sc.run("item", sc.ls(1)))                               # and USAGE
+        def norm(b):
+            return b and re.sub(rb"\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d(\.\d+)?", b"<time>", b)
+        return out, {k: norm(v[1]) for k, v in sc.files().items()}
+    for name, loaded in (("absent", False), ("folder", False), ("unset", True), ("off", True)):
+        sc = Scene(name)
+        if name != "absent":
+            sc.config(); sc.read(95)
+            assert not sc.read(95)["launch"]
+            {"folder": lambda: (sc.home / "config.json").unlink(), "unset": lambda: sc.raw({"other": 1}),
+             "off": lambda: sc.config(enabled=False)}[name]()
+        kept = base / "kept"; shutil.rmtree(kept, ignore_errors=True); shutil.copytree(sc.home, kept)
+        mark.unlink(missing_ok=True)
+        gated = runs(sc, "lipok.py")
+        assert mark.exists() == loaded, (name, "loaded", mark.exists())
+        shutil.rmtree(sc.home); shutil.copytree(kept, sc.home)
+        plain = runs(sc, "ungated.py")
+        assert [r[0] for r in plain[0]] == [0, 0, 0, 4, 3, 2], plain[0]
+        assert gated == plain, (name, [k for k in plain[1] if gated[1].get(k) != plain[1][k]], gated[0], plain[0])
+
+def states():
+    sc = Scene("s"); sc.config(weekly_limit=100)
+    sc.goes("the usage is not known: 5-hour limit: no reading yet")        # no account folder at all
+    for five, week, state in ((10, 10, "NORMAL"), (86, 10, "WARNING"), (10, 96, "WARNING")):
+        assert sc.read(five, week)["state"] == state
+        sc.goes()
+    assert sc.read(88, 10)["state"] == "DRAINING"
+    sc.refused(f"claude/default: 5-hour limit: nearly reached, resets {LATER}", lack=("Weekly", "resume"))
+    assert sc.read(88, 98)["state"] == "DRAINING"
+    sc.refused("5-hour limit: nearly reached", f"Weekly limit: nearly reached, resets {WEEK}")
+    gate = sc.read(90, 10, session="w1")
+    assert gate["state"] == "PAUSED_USAGE", gate
+    sc.refused(f"5-hour limit: reached, resets {LATER}.", "(usage-guard resume claude/default)", lack=("Weekly",))
+    U.session_stopped("claude", "w1", NOW, home=sc.home); U.session_stopped("claude", "w2", NOW, home=sc.home)
+    assert U.session_stopped("claude", "w3", NOW, home=sc.home)["state"] == "WAITING_RESET"
+    sc.refused("5-hour limit: reached")
+    sc.read(90, 100)
+    sc.refused("5-hour limit: reached", "Weekly limit: reached")
+    sc = Scene("old"); sc.config(); sc.read(88, at=-1200)
+    sc.goes("the last reading is too old (it was DRAINING)")
+    # of the windows only a limited one with a fresh reading is named
+    sc = Scene("part"); sc.config(weekly_limit=90)
+    assert sc.read(88)["state"] == "DRAINING"
+    sc.refused("5-hour limit: nearly reached", lack=("Weekly",))
+    sc.config(); assert sc.read(88, 99)["state"] == "DRAINING"
+    sc.refused("5-hour limit: nearly reached", lack=("Weekly",))
+    sc.config(five_hour_limit=88)                                     # edited by hand since the gate was written
+    sc.refused(f"5-hour limit: nearly reached, resets {LATER}")
+    sc = Scene("nolimit"); sc.raw({"usage_guard": {"enabled": True}})
+    sc.goes()
+    # the states the contract's fixtures hold, copied as they are
+    fixtures = repo / "tests" / "fixtures" / "usage" / "states"
+    for name in ("PAUSED_USAGE", "WAITING_RESET", "DISABLED"):
+        sc = Scene(name); sc.config()
+        shutil.copytree(fixtures / name, sc.home / "usage" / "claude" / "default")
+        sc.goes() if name == "DISABLED" else sc.refused("5-hour limit: reached")
+
+def edges():
+    # equality counts, and a margin moves its own threshold only
+    sc = Scene("e")
+    for margins, five, state in (({}, 84.9, "NORMAL"), ({}, 85, "WARNING"), ({}, 87.9, "WARNING"), ({}, 88, "DRAINING"),
+                                 ({}, 89.9, "DRAINING"), ({}, 90, "WAITING"),
+                                 ({"warning_margin": 20, "stop_new_agents_margin": 10}, 79.9, "WARNING"),
+                                 ({"warning_margin": 20, "stop_new_agents_margin": 10}, 80, "DRAINING"),
+                                 ({"stop_new_agents_margin": 0}, 89.9, "WARNING")):
+        shutil.rmtree(sc.home / "usage", ignore_errors=True); sc.config(**margins)
+        assert sc.read(five)["state"].startswith(("PAUSED", "WAITING") if state == "WAITING" else state), (five, state)
+        if state in ("NORMAL", "WARNING"):
+            sc.goes()
+        else:
+            sc.refused("5-hour limit: nearly reached" if state == "DRAINING" else "5-hour limit: reached")
+
+def commands():
+    # each of the three is refused, with --force too, and goes on after a resume
+    for what in ("chunk", "item", "bump"):
+        sc = Scene(what); sc.config(); sc.read(95, at=-1200)
+        out = sc.refused("5-hour limit: reached", what=what)
+        if what != "bump":
+            args = {"chunk": ("chunk", sc.lane(1), "--chunk", "K9", "--force"),
+                    "item": ("item", sc.ls(1), "--chunk", "K1", "--slug", "z", "--item", "z", "--force")}[what]
+            assert sc.refused(command=args) == out
+        k1 = ("item", sc.ls(1), "--chunk", "K1", "--item", "z", "--slug")
+        for args in {"chunk": (("chunk", sc.lane(1), "--chunk", "zz"), ("chunk", sc.ls(1), "--chunk", "K9")),
+                     "item": ((*k1, "BAD!"), (*k1, "z", "--attempts", "0"), ("item", sc.lane(1), *k1[2:], "z")),
+                     "bump": (("bump", sc.ls(1), "x"),)}[what] + ((what,),):
+            assert sc.run(*args)[0] == 2, args                        # the arguments are checked first
+        name = "state.md" if what == "chunk" else "lane-state.md"
+        more = {"chunk": ("--chunk", "K1"), "item": ("--chunk", "K1", "--slug", "z", "--item", "z"), "bump": ()}[what]
+        rc, out, err = sc.run(what, sc.home / "none" / "x" / name, *more)
+        assert rc == 3 and out.startswith("NO STATE FILE") and err == "", (rc, out, err)
+        U.resume("claude", "default", NOW, home=sc.home)
+        assert sc.read(10)["state"] == "NORMAL"
+        sc.goes(what=what)
+    # a task from before the log existed: a refused launch does not migrate it
+    sc = Scene("old"); sc.config(); sc.read(95)
+    for f in ("events.jsonl", "plan.json"):
+        (sc.td / f).unlink()
+    for what in ("chunk", "item", "bump"):
+        sc.refused(what=what)
+    sc.config(enabled=False)
+    assert sc.launch()[0] == 0 and (sc.td / "plan.json").exists()
+
+def resets():
+    sc = Scene("unknown"); sc.config(); sc.read(95, resets=None)
+    sc.refused("5-hour limit: reached, resets at an unknown time")
+    sc = Scene("passed"); sc.config(); sc.read(95, at=-3600, resets=z(-600))
+    sc.refused(f"5-hour limit: reached, reset time {z(-600)} has passed, waits for a reading that confirms it.")
+    sc = Scene("ready"); sc.config(auto_resume=False); sc.read(95, at=-3600, resets=z(-600))
+    assert sc.read(5)["suspension"]["ready"]
+    sc.refused("5-hour limit: reached, reset confirmed; waits only for the resume by hand.")
+    sc = Scene("raised"); sc.config(auto_resume=False, weekly_limit=90); sc.read(95, 95, at=-3600, resets=z(-600))
+    sc.config(auto_resume=False, weekly_limit=99); assert sc.read(5, 95)["suspension"]["ready"]
+    sc.refused(f"Weekly limit: reached, its limit was raised or removed since; waits only for the resume by hand.")
+    sc = Scene("unread"); sc.config(weekly_limit=90); sc.read(95, at=-3600, resets=z(-600))
+    assert not sc.read(5)["suspension"]["ready"]
+    sc.refused("5-hour limit: reached, reset confirmed; the suspension is judged again at the account's next reading.",
+               lack=("only for",))
+    assert sc.read(5, 5)["suspension"] is None
+    sc.goes()
+    # a limit raised while a limited window has no fresh reading: the line says that it is over
+    for name, more in (("raised-unread", {"weekly_limit": 90}), ("raised-old", {})):
+        sc = Scene(name); sc.config(**more); sc.read(95, at=-1200)
+        U.set_config({"usage_guard.five_hour_limit": 99}, NOW, home=sc.home)
+        sc.refused("5-hour limit: reached, its limit was raised or removed since; the suspension is judged again at")
+    sc = Scene("both"); sc.config(weekly_limit=90); sc.read(95, 95, at=-3600, resets=z(-600)); sc.read(5, 95)
+    sc.refused("5-hour limit: reached, reset confirmed; Weekly limit: reached, resets", lack=("judged again", "only for"))
+
+def settings():
+    # settings that cannot be used: a suspension still refuses, anything else warns
+    broken = ("{", "[]", {"usage_guard": {"enabled": True, "five_hour_limit": 500}},
+              {"usage_guard": {"enabled": True, "providers": {"claude": {"limits": {"hourly": 90}}}}})
+    for n, (five, refuse) in enumerate(((95, True), (88, False), (10, False))):
+        sc = Scene(f"b{n}"); sc.config(); sc.read(five)
+        for text in broken:
+            sc.raw(text)
+            sc.refused("5-hour limit: reached", "correct the settings first, they cannot be used: ",
+                       lack=("usage-guard set", "disable")) if refuse else sc.goes("the settings cannot be used: ")
+    sc = Scene("line"); sc.config(); sc.read(95, at=-3600, resets=z(-600)); sc.config(weekly_limit=90)
+    sc.read(5); sc.raw({"usage_guard": {"enabled": True, "providers": {"a\nb": []}}})
+    sc.refused("reset confirmed", "they cannot be used: ", lack=("judged again",))
+    sc = Scene("bare"); sc.raw("{")                                    # and with no usage/ folder
+    sc.goes("the settings cannot be used: ")
+    sc = Scene("dir"); (sc.home / "config.json").mkdir()
+    sc.goes("the settings cannot be used: ")
+
+def files():
+    # gate.json missing or broken: state.json answers; both broken: a warning
+    for name, five in (("hold", 95), ("drain", 88)):
+        sc = Scene(name); sc.config(); sc.read(five); d = sc.home / "usage" / "claude" / "default"
+        for text in ("{", '{"schema": 2}', None):
+            (d / "gate.json").unlink() if text is None else (d / "gate.json").write_text(text)
+            sc.refused("5-hour limit: ")
+        (d / "gate.json").write_text("{"); (d / "state.json").write_text("{")
+        sc.goes("the usage is not known: the state of claude/default is broken")
+    # the state cannot be read, the gate can: refused, with no window named
+    for text in ("{", '{"schema": 2}'):
+        sc = Scene(f"draining{len(text)}"); sc.config(); sc.read(88)
+        (sc.home / "usage" / "claude" / "default" / "state.json").write_text(text)
+        sc.refused("claude/default: a limit is nearly reached.")
+    sc = Scene("folder"); sc.config(); sc.read(88)
+    f = sc.home / "usage" / "claude" / "default" / "state.json"; f.unlink(); f.mkdir()
+    sc.refused("claude/default: a limit is nearly reached.")
+
+def whose():
+    # the lane's worker decides whose gate it is; item and bump find it through their lane's number
+    sc = Scene("two"); sc.config()
+    a = U.account_id("a@x")
+    sc.read(95, account="a@x", session="w1"); sc.read(10, account="b@x", session="w2"); sc.read(10, account="b@x", session="w3")
+    sc.refused(f"no new work on claude/{a}: 5-hour limit: reached")
+    sc.goes(what="chunk"); sc.goes(what="item")
+    sc.ok("set", sc.lane(1), "worker=w9")
+    sc.goes("claude has 2 accounts and this one is not known")
+    sc = Scene("chunk"); sc.config()
+    sc.read(95, account="a@x", session="w2"); sc.read(10, account="b@x", session="w1")
+    sc.refused(f"claude/{a}", what="chunk"); sc.goes()
+    # no worker yet, or one without a record: claude's only account
+    sc = Scene("none"); sc.config(); sc.read(95)
+    for w in ("none", "", "w9"):
+        sc.ok("set", sc.lane(1), f"worker={w}", "worker-dir=none")
+        sc.refused("claude/default: 5-hour limit: reached")
+    sc.refused(command=("chunk", sc.lane(4), "--chunk", "K4"))
+    # another provider: claude's suspension is not its own, and its own is not claude's
+    sc = Scene("other"); sc.config(); sc.read(95); sc.provider("w1", "simulated")
+    sc.goes(); sc.refused("claude/default", what="item")
+    sc.config(providers={"simulated": {"limits": {"short": 80}}})
+    sc.goes("Short window: no reading yet")
+    U.publish("simulated", "s", z(0), {"windows": [{"id": "short", "label": "Short window", "used_percent": 79,
+                                                    "resets_at": LATER}]}, NOW, home=sc.home)
+    sc.refused("simulated/default: Short window: nearly reached")
+    shutil.rmtree(sc.home / "usage" / "claude"); sc.read(10); sc.goes(what="item")
+    sc.provider("w1", "nobody"); sc.goes("the usage is not known: no")
+    # block: launch-only refuses new work, none never does
+    d = copy_scripts("scripts")
+    for name, block in (("soft", "launch-only"), ("free", "none")):
+        (d / f"lipok_usage_{name}.py").write_text(
+            f"PROVIDER = dict(name={name!r}, measure='push', block={block!r}, confirm_reset='yes', resume='auto',\n"
+            "    stale_seconds=900, windows=[{'id': 'w', 'label': 'Day'}], normalize=lambda raw: raw['windows'])\n")
+        sc = Scene(name, d / "lipok.py"); sc.config(providers={name: {"limits": {"w": 80}}}); sc.provider("w1", name)
+        msg = {"provider": name, "source": "s", "measured_at": z(0),
+               "raw": {"windows": [{"id": "w", "label": "Day", "used_percent": 95, "resets_at": LATER}]}}
+        r = subprocess.run([sys.executable, "-I", str(d / "lipok.py"), "usage-guard", "publish"], capture_output=True,
+                           input=json.dumps(msg).encode(), env=dict(os.environ, LIPOK_HOME=str(sc.home)))
+        gate = json.loads(r.stdout)["gate"]
+        assert gate["suspension"] and gate["launch"] == (block == "none"), gate
+        sc.refused(f"{name}/default: Day: reached") if block == "launch-only" else sc.goes()
+
+def fault():
+    # lipok_usage.py that cannot be loaded or raises: the launch goes on, with a warning only when
+    # there are settings
+    d = copy_scripts("scripts"); real = (d / "lipok_usage.py").read_text(encoding="utf-8")
+    for n, text in enumerate(("raise RuntimeError('no\\nmodule')\n", "def broken(:\n", None, "raise SystemExit(0)\n",
+                              real + "\ndef session_gate(*a, **k):\n    raise KeyError('x')\n")):
+        (d / "lipok_usage.py").unlink(missing_ok=True) if text is None else (d / "lipok_usage.py").write_text(text, encoding="utf-8")
+        sc = Scene(f"f{n}", d / "lipok.py"); sc.config(); sc.read(95)
+        for what in ("chunk", "item", "bump"):
+            sc.goes("it could not be asked: ", what=what)
+        # a stderr that is closed or cannot be written neither moves the line to stdout nor stops the launch
+        for broken in ("None", "type('E', (), {'write': lambda *a: open(''), 'flush': lambda *a: None})()"):
+            code = f"import runpy, sys; sys.argv = sys.argv[1:]; sys.stderr = {broken}; runpy.run_path(sys.argv[0], run_name='__main__')"
+            r = subprocess.run([sys.executable, "-I", "-c", code, str(sc.lipok), "bump", str(sc.ls(1))], capture_output=True,
+                               env=dict(os.environ, LIPOK_HOME=str(sc.home)))
+            assert r.returncode == 0 and r.stdout.startswith(b"KEY ") and len(r.stdout.splitlines()) == 1, r
+        (sc.home / "config.json").unlink(); sc.goes()
+    # a config.json that is there but refuses its stat is not "no settings"
+    sc = Scene("stat"); sc.config(); sc.read(95)
+    code = """import pathlib, runpy, sys
+sys.argv = sys.argv[1:]; real = pathlib.Path.stat
+def stat(self, **k):
+    if self.name == "config.json":
+        raise PermissionError(13, "no")
+    return real(self, **k)
+pathlib.Path.stat = stat; runpy.run_path(sys.argv[0], run_name="__main__")"""
+    r = subprocess.run([sys.executable, "-I", "-c", code, str(lipok), "bump", str(sc.ls(1))], capture_output=True,
+                       env=dict(os.environ, LIPOK_HOME=str(sc.home)))
+    assert r.returncode == 5 and r.stdout.startswith(b"REFUSED usage-guard: "), r
+
+def others():
+    # everything that is not a launch works during a suspension as it does without one
+    subprocess.run(["git", "init", "-q", str(base)], check=True)   # for gate-run: a tree that is not clean
+    (base / "plan.md").write_text("# P\n## Progress\n- [ ] 1. One\n", encoding="utf-8")
+    out = []
+    for name in ("free", "held"):
+        sc = Scene(name)
+        if name == "held":
+            sc.config(); sc.read(95); sc.refused()
+        got = [sc.run(*args) for args in (
+            ("plan", "import", "--repo", "o/r", "--plan", base / "plan.md"), ("plan", "show", "--repo", "o/r"),
+            ("plan", "add", "--repo", "o/r", "--parent", "-", "Two"), ("plan", "set", "--repo", "o/r", "1", "working"),
+            ("get", sc.lane(1), "chunk"), ("set", sc.ls(1), "status=REVIEWED"), ("show", sc.ls(1)),
+            ("line", sc.lane(1), "READY", "t1/L1/K1/a#1"), ("stall-check", sc.lane(1), "--repo", "o/r"),
+            ("verify-pr", "7", "--repo", "o/r", "--report", base / "none.md", "--lane", sc.lane(1)),
+            ("merge", "7", "--repo", "o/r", "--report", base / "none.md", "--lane", sc.lane(1), "--sha", "a" * 40),
+            ("task-set", "--repo", "o/r", "title=V"), ("lane-env", "--repo", "o/r", "--lane", "1"),
+            ("required-checks", "--repo", "o/r"), ("gate-run", "--repo", "o/r", "--out", base / "out"),
+            ("book", sc.lane(1), "7", "--repo", "o/r"), ("line", sc.lane(1), "CHUNK_DONE", "t1/L1/K1"),
+            ("lock", "run", "r", "--holder", "h", "--repo", "o/r", "--", sys.executable, "-c", "pass"),
+            ("lock", "acquire", "r", "--holder", "h", "--repo", "o/r"), ("lock", "release", "r", "--holder", "h", "--repo", "o/r"),
+            ("task-new", "--repo", "o/r", "--title", "U"), ("task-close", "--repo", "o/r"))]
+        assert all("usage-guard:" not in o + e and rc != 5 for rc, o, e in got), got
+        out.append([(rc, re.sub(r"\d{4}-\d\d-\d\dT[\d:.]+Z", "<time>", (o + e).replace(sc.home.as_posix(), "H")
+                                .replace(str(sc.home), "H"))) for rc, o, e in got])
+    assert out[0] == out[1], [x for x in zip(*out) if x[0] != x[1]]
+
+{f.__name__: f for f in (inert, states, edges, commands, resets, settings, files, whose, fault, others)}[case]()
+print("LG OK", case)
+P
+for c in ${LG_CASES:-inert states edges commands resets settings files whose fault others}; do
+  t "lg-$c" 0 "LG OK $c" -- python -I "$LG/lg.py" "$PY" "$LG" "$(dirname "$0")/.." "$c"
+done
+# --- end of the usage guard's gate ---
+
 # the reset list names every path this script creates in the test dir, so a rerun starts clean
 # (paths are always written "$T/<literal name>", never "$T/$var")
 USED=$(grep -oE '\$\{?T\}?"?/[A-Za-z0-9_.-]*' "$0" | sed -E 's|^\$\{?T\}?"?/||; /^$/d; /^\.lipok-tests$/d' | LC_ALL=C sort -u | tr '\n' ' ')
