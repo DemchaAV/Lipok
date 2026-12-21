@@ -41,8 +41,8 @@ At the `--hours` limit a watch whose task still has open work - a lane that is n
 the stall rule's idle test (below), or a PR a lane names that the Manager has not booked - starts
 its clock again and goes on (its record and counters are written as before), and asks again when
 the next `--hours` have passed: `WATCH END hours` comes only when nothing is open, so it never
-wakes a Manager whose lanes still work. A second token that is not a number marks an end line,
-never a batch. An error is
+wakes a Manager whose lanes still work; nor does it while the usage guard holds the watch (below).
+A second token that is not a number marks an end line, never a batch. An error is
 
   ERROR <named reason>                                                   exit 2
 
@@ -91,14 +91,16 @@ judged by process identity, is the cursor's lock, so a watcher killed mid-write 
 to wait out (within one pid space: a record from another machine sharing the folder is
 `unknown`, neither a rival nor reclaimed, so such sharing is not supported): next_seq, acked (the last acknowledged seq), pending (the notification not
 acknowledged yet: seq and batch), notified (the last notified state of each subject: its
-[event, ref] pairs), carry (parts a truncated batch left out), sources (each named source's own
+[event, ref] pairs), carry (parts a truncated batch or the usage guard's hold left out), usage (only
+while the usage guard has something to keep, below), sources (each named source's own
 state, e.g. a file source's {path: {size, offset}}) and log (where the watcher stopped reading
 the task log: lipok_state.read_events_from's end, tail and segment starts, so it goes on across
 segments). Every watcher process of that session and task resumes it:
 
 - On start the watcher reads the task log from that point and takes in its own `watch.notified`
   and `watch.acked` records (a record the cursor missed because the process died before writing
-  it). A pending notification is then printed again, the same seq and text, instead of watching.
+  it). A pending notification is then printed again, the same seq and text, instead of watching
+  (while the usage guard holds the watch, once that ends).
 - Level-triggered: every poll, the first one at start included, compares what the sources report
   now with `notified`, pair by pair: an [event, ref] a subject reports that is not among its
   notified pairs is in the batch; a pair reported as before is never notified again; a pair (or
@@ -265,6 +267,54 @@ GH_SLOW_S + the same. Test-only variables replace these windows: LIPOK_WATCH_GH_
 LIPOK_WATCH_GH_SLOW_S, LIPOK_WATCH_GH_BACKOFF_MAX_S, LIPOK_WATCH_GH_SETTLE_S,
 LIPOK_WATCH_GH_MISSING_S.
 
+The usage guard (lipok_usage.py, docs/usage-guard/core.md) - while the account that the Manager's
+session (`--session`) runs on has a suspension, waking the Manager would spend what is not there, so
+the watch HOLDS. A lane suspended on another provider or account holds nothing. Without a config.json
+and without a usage/ folder none of this exists: a few stats a poll, lipok_usage.py is not loaded.
+
+- The hold starts and ends only by a file really read: it ends on a gate that has no suspension (the
+  Manager's account again, or the one it has moved to), or when the guard is off, which is asked
+  first, since a gate on disk outlives the switch. No time ends it, and no file that is missing, broken
+  or locked, nor settings that cannot be used: what was known last stands, held or not. The hold is
+  in the cursor (`usage`: held {provider, account}), so a re-arm goes on with it.
+- While it holds no batch goes out, no `WATCH END hours` (the clock starts again), and a pending
+  notification is not printed again. The sources are polled as ever: a standing state is read
+  again when the hold ends, so one that came and went meanwhile is not told; an occurrence waits in
+  the carry; a source that raises is tried again on the next poll and does not end the watch.
+  `stopped`, `once` and `closed` end the watch as ever.
+- A notification that was pending goes out first when the hold ends, the same seq and text.
+- Then one batch: what was held back, and who was resumed. It waits until no session of this task is
+  left to resume in any account's gate, since the sessions may come back by themselves, and at most until
+  USAGE_WAIT_S (10 minutes) after the suspension's `ended_at` (`usage`: ended). Meanwhile the
+  watch is as quiet as in the hold. The end alone is no event: with nothing held back and nobody
+  resumed here nothing is printed and the watch goes on.
+- A session of this task still to be resumed USAGE_WAIT_S after the suspension of its account ended,
+  the Manager's or another, is resumed here, whether or not this watch held: `claim` under this
+  watcher's own holder, then `take`, for this task's sessions only (the registry's project and
+  task, and the Manager itself). Each one the core gives out is an occurrence
+
+    USAGE-RESUME [<session id>]  the Manager is to tell this session to go on (subject `lane<N>`, its
+        lane, or `usage` for the Manager's own and one without a numbered lane).
+
+  A lane paused by hand (lipok.py's lane_paused), a session that ended and one that has worked since
+  are left out by the core. `claimed` (another caller resumes them) and `locked` are asked again on
+  the next poll; a session that must wait, after USAGE_RETRY_S (5 minutes). `take` uses a session's
+  one message up, so the cursor gets the intent first (`usage`: intents), and the taken session goes
+  to the carry in the write that drops the intent. After a crash between the two the core's history
+  says whether `take` had marked it as sent to this watcher (its state, when the history lost the
+  line): then it is told, unless the task log says it was; else it is still to be resumed. So it is
+  told once.
+- Time spent suspended is no silence: for SESSION-QUIET and STALL-QUIET the clock starts at the
+  `ended_at` of the last suspension of the lane's account, when that is later than what they count from. It
+  is read when an alarm is due, from the state of the account the lane's worker session (state.md's
+  `worker`) last published or stopped on, of its own provider - so a lane on another account than the
+  Manager's has its own clock, and one whose account is not known (several, and it never published)
+  has none. An `ended_at` in the future counts as the moment it was read. Nothing else in the alarms
+  changes: a lane whose account is suspended while the Manager's is not is still reported as quiet.
+
+The files are statted each poll and read when one has changed (each poll while one cannot be used).
+A fault of the guard is a `WATCH usage-guard: ...` line on stderr, each text once, never an end of the watch.
+
 Machine samples - while a watch runs it also keeps the Resource Hub's machine record: it calls
 lipok_hub.sample_once(<LIPOK_HOME>, min_interval_s=<29/30 of the period>, categories=True) (lipok_hub.py
 loaded by path from this file's folder, as lipok_state is) once every SAMPLE_EVERY_S (300 s) on
@@ -288,7 +338,8 @@ turns sampling off (for tests and constrained machines; 1, empty or unset: on; a
 Test-only: LIPOK_WATCH_SAMPLE_S=<seconds> replaces the period (the floor stays 29/30 of it).
 
 Test-only: LIPOK_WATCH_CRASH=<point> ends the process with os._exit(70) at one point of the steps
-above - before-emit, after-emit, after-cursor, after-print (the line flushed) or after-ack-emit -
+above - before-emit, after-emit, after-cursor, after-print (the line flushed) or after-ack-emit, and
+of a resume after-intent, after-take or after-taken (the carry written) -
 to prove that each crash leads to exactly one delivery. Nothing else reads it.
 
 `stop` stops the task's watchers: for each record of the project and task, a live one is asked to
@@ -317,8 +368,9 @@ local source: a lane not idle; the GitHub source: a PR a lane names that is not 
 ones included until the lane clears its `pr`); a source without it has none.
 
 Importing this module is safe on every OS and under `python -I`: it imports only the standard
-library modules every platform has. lipok_state.py, lipok_runner.py and lipok_hub.py are loaded by
-absolute path from this file's folder on first use; ctypes and resource only inside the functions that measure.
+library modules every platform has. lipok_state.py, lipok_runner.py, lipok_hub.py, lipok_usage.py
+and, for a claim, lipok.py are loaded by absolute path from this file's folder on first use; ctypes
+and resource only inside the functions that measure.
 """
 import argparse
 import datetime
@@ -355,7 +407,8 @@ PART_RE = re.compile(r"([A-Za-z0-9_-]+):([A-Za-z0-9_-]+) ([^\s·]+)(?: report=([
 SEP = " · "
 CRASH_ENV = "LIPOK_WATCH_CRASH"   # test-only: the point where the process ends itself
 CRASH_EXIT = 70
-CRASH_POINTS = ("before-emit", "after-emit", "after-cursor", "after-print", "after-ack-emit")
+CRASH_POINTS = ("before-emit", "after-emit", "after-cursor", "after-print", "after-ack-emit",
+                "after-intent", "after-take", "after-taken")
 MIN_EVERY_S = 0.1           # the floor of --every
 MIN_RECORD_EVERY_S = 1.0    # the floor of --record-every
 NA = "n/a"
@@ -376,7 +429,7 @@ class Running(Exception):
 # --- the modules this one uses, loaded by path ---------------------------------------------------
 
 def _load(name):
-    """lipok_state / lipok_runner / lipok_hub from this file's folder, loaded by path on first use (`python
+    """The script <name>.py from this file's folder, loaded by path on first use (`python
     -I` leaves the folder off sys.path) and registered in sys.modules, as lipok_hub loads them;
     no bytecode is written beside them."""
     import importlib.util
@@ -830,7 +883,8 @@ class Cursor:
                       and isinstance(d["pending"].get("batch"), str)))
                   and isinstance(d.get("notified"), dict) and isinstance(d.get("carry"), list)
                   and isinstance(d.get("sources"), dict) and isinstance(d.get("log"), dict)
-                  and type(d["log"].get("end")) is int)
+                  and type(d["log"].get("end")) is int
+                  and _usage_ok(d.get("usage", {})))
         except ValueError:
             ok = False
         if not ok:
@@ -1001,6 +1055,20 @@ class Cursor:
             if isinstance(name, str) and NAME_RE.fullmatch(name) and hasattr(s, "save"):
                 self.data["sources"][name] = s.save()
 
+    def keep_quiet(self, new, kept, occurrences, sources, failed):
+        """A poll that may not notify (the module text, "The usage guard"): the new parts that are
+        occurrences wait in the carry, what is no longer reported is forgotten as on any poll - but
+        not when a source failed, whose standing states are then only unread. True when it changed: the
+        caller writes it."""
+        occ = {tuple(p[:3]) for p in occurrences}
+        carry = [list(p) for p in new if tuple(p[:3]) in occ]
+        kept = self.data["notified"] if failed else kept
+        changed = carry != self.data["carry"] or kept != self.data["notified"]
+        if changed:
+            self.data.update(carry=carry, notified=kept)
+            self.keep_sources(sources)
+        return changed
+
     def give_sources(self, sources):
         for s in sources:
             name = getattr(s, "name", None)
@@ -1125,6 +1193,7 @@ def watch(home, repo, task, session, lanes=(), every=DEFAULT_EVERY_S, hours=DEFA
     notification is the line at once; otherwise the sources are watched. The stop signals are
     caught from before the record exists until after `emit(line)` ran (when given), so a stop that
     crosses the watcher's own exit neither leaves its record nor kills it before its line is out.
+    While the usage guard holds the watch, a pending notification waits too.
     `arm`: the task-wide guard (register); a live watcher of the task raises Running."""
     runner = _runner()
     period = sample_period()
@@ -1144,12 +1213,14 @@ def watch(home, repo, task, session, lanes=(), every=DEFAULT_EVERY_S, hours=DEFA
                 cur.ack(ack)
             rec["seq"] = cur.data["next_seq"]
             w.write()
-            if cur.data["pending"] is not None:
+            hold = UsageHold(home, repo, task, session, cur)
+            hold.quiet(time.time())
+            if cur.data["pending"] is not None and not hold.held:
                 code, line = 0, cur.line()
             else:
                 cur.give_sources(sources)
                 sampler = _Sampler(home, rec) if rec["sampling"]["on"] else None
-                code, line = _loop(w, rec, cur, sources, every, hours, once, record_every,
+                code, line = _loop(w, rec, cur, sources, every, hours, once, record_every, hold,
                                    closed=TaskClosed(home, repo, task), sampler=sampler)
         finally:
             try:
@@ -1271,7 +1342,7 @@ class _Sampler:
         return status
 
 
-def _loop(w, rec, cur, sources, every, hours, once, record_every, coalesce=None, closed=None,
+def _loop(w, rec, cur, sources, every, hours, once, record_every, hold, coalesce=None, closed=None,
           sampler=None):
     t0 = time.monotonic()
     next_poll, next_write = t0, t0 + record_every
@@ -1283,16 +1354,27 @@ def _loop(w, rec, cur, sources, every, hours, once, record_every, coalesce=None,
         if w.stop_requested():
             return _end(cur, sources, "WATCH END stopped", held)
         if now - t0 >= hours * 3600:
-            if not _open_work(sources):
+            if not (hold.waits or hold.quiet(time.time())) and not _open_work(sources):
                 return _end(cur, sources, f"WATCH END hours {hours:g}", held)
-            t0 = now   # work is still open: the clock starts again, the watch goes on
+            t0 = now   # quiet, or work is still open: the clock starts again, the watch goes on
         if now >= next_poll:
             if closed is not None and closed():   # the task is over: nothing left to watch
                 return _end(cur, sources, "WATCH END closed", held)
             rec["counters"]["polls"] += 1
-            events, occurrences = [], [tuple(c) for c in cur.data["carry"]]
+            quiet = hold.quiet(time.time())
+            if cur.data["pending"] is not None and not hold.held:
+                return 0, cur.line()   # from before the hold: it goes out first
+            hold.settle(time.time(), quiet)
+            events, occurrences, failed = [], [tuple(c) for c in cur.data["carry"]], False
             for s in sources:
-                got = list(s.poll(time.time()))
+                try:
+                    got = list(s.poll(time.time()))
+                except Exception as e:
+                    if not quiet:
+                        raise
+                    failed = True   # an ERROR line would wake the Manager: tried again next poll
+                    hold.note(f"a source failed, it is tried again: {type(e).__name__}: {e}")
+                    continue
                 events.extend(got)
                 if getattr(s, "occurrences", False) is True:
                     occurrences.extend(got)
@@ -1300,14 +1382,19 @@ def _loop(w, rec, cur, sources, every, hours, once, record_every, coalesce=None,
                 events += [p for p in held if p not in events]
                 occurrences += [p for p in held if p not in occurrences]
             new, kept = cur.changes(events)
-            if new and held is None and coalesce > 0 and not once:
+            if new and held is None and coalesce > 0 and not once and not quiet:
                 # Coalesce: what else turns up within `coalesce` seconds goes out in this batch.
                 held = [tuple(p) for p in occurrences]
                 next_poll = now + coalesce
                 continue
             held = None
-            dirty = kept != cur.data["notified"] or bool(cur.data["carry"])
-            cur.data["notified"] = kept
+            if quiet:
+                hold.unsaved |= cur.keep_quiet(new, kept, occurrences, sources, failed)
+                hold.save()
+                new = dirty = False
+            else:
+                dirty = kept != cur.data["notified"] or bool(cur.data["carry"])
+                cur.data["notified"] = kept
             if new:
                 rec["counters"]["events"] += len(new)
                 rec["counters"]["batches"] += 1
@@ -1333,6 +1420,391 @@ def _loop(w, rec, cur, sources, every, hours, once, record_every, coalesce=None,
             next_write = now + record_every
         time.sleep(max(0.0, min(SLICE_S, next_poll - time.monotonic(),
                                 next_write - time.monotonic())) or 0.05)
+
+
+# --- the usage guard -----------------------------------------------------------------------------
+
+USAGE_WAIT_S = 600.0        # after a suspension ends: how long its sessions may come back by themselves
+USAGE_RETRY_S = 300.0       # between two claims that leave the same sessions of this task pending
+
+
+def _usage_ok(u):
+    """Whether `u` is the cursor's `usage` object (UsageHold)."""
+    def texts(x, keys):
+        return isinstance(x, dict) and all(isinstance(x.get(k), str) and x[k] for k in keys)
+    return (isinstance(u, dict) and ("held" not in u or texts(u["held"], ("provider", "account")))
+            and ("ended" not in u or type(u["ended"]) in (int, float))
+            and isinstance(u.get("intents", []), list)
+            and all(texts(i, ("provider", "account", "suspension", "session", "subject", "at"))
+                    and NAME_RE.fullmatch(i["subject"]) and TOKEN_RE.fullmatch(i["session"])
+                    for i in u.get("intents", [])))
+
+
+def _sig(path):
+    """(mtime, size, inode) of a file, None when there is none; an object equal to nothing when the OS does
+    not say, so that it counts as changed."""
+    try:
+        st = os.stat(path)
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    except OSError:
+        return object()
+    return st.st_mtime_ns, st.st_size, st.st_ino
+
+
+class UsageGuard:
+    """What the usage guard's files say (docs/usage-guard/core.md), through lipok_usage.py, which is
+    loaded only when there is a config.json or a usage/ folder. Each look() stats the files and reads
+    them only when one changed; while one cannot be used they are read each time. It writes nothing
+    and raises nothing: `error` says what went wrong in the last look(), and what was known stays."""
+
+    def __init__(self, home):
+        self.home = pathlib.Path(home)
+        self.seen = None
+        self.on = False        # the switch; settings that cannot be used count as on: they end nothing
+        self.gates = {}        # {(provider, account): gate}, only those really read
+        self.unread = set()    # the accounts whose files are there and give no gate
+        self.ends = {}         # {(provider, account): (when its last suspension ended as written, the
+                               # same but not later than when it was first read here)}
+        self.accounts, self.records = {}, {}
+        self.known = {}        # {session: whose() when it could last be told}
+        self.error = None
+
+    def _files(self):
+        """{file: its _sig} of config.json and each account's two files; None without either."""
+        config, folder = self.home / "config.json", self.home / "usage"
+        out = {"config": _sig(config)}
+        try:
+            with os.scandir(folder) as it:
+                providers = [e.path for e in it if e.is_dir()]
+        except (FileNotFoundError, NotADirectoryError):
+            return out if out["config"] is not None else None
+        for provider in providers:
+            with os.scandir(provider) as it:
+                for e in it:
+                    if e.is_dir():
+                        for name in ("state.json", "gate.json"):
+                            out[e.path, name] = _sig(os.path.join(e.path, name))
+        return out
+
+    def look(self, now):
+        self.error = None
+        try:
+            files = self._files()
+            if files is None:
+                self.seen, self.on = None, False
+                self.gates, self.unread, self.ends, self.accounts = {}, set(), {}, {}
+            elif files != self.seen:
+                self._read(files, now)
+        except (Exception, SystemExit) as e:   # SystemExit: from the code of a provider's file
+            self.seen, self.error = None, f"{type(e).__name__}: {e}"
+
+    def _read(self, files, now):
+        usage = _load("lipok_usage")
+        whole = True
+        try:
+            on = bool(usage.guard_switch(self.home))
+        except usage.ConfigError:
+            on, whole = True, False
+        gates, unread, ends = {}, set(), {}
+        for key in usage.all_accounts(self.home):
+            gate = usage.read_gate(key[0], now, account=key[1], home=self.home)
+            if gate["updated_at"] is None:   # made up, not read
+                folder = usage.account_dir(*key, self.home)
+                if any((folder / name).exists() for name in ("state.json", "gate.json")):
+                    unread.add(key)
+                    ends[key] = self.ends.get(key)
+                continue
+            gates[key] = gate
+            try:
+                state = usage.read_state(*key, self.home)[0]
+            except (OSError, usage.Refused):
+                state = None
+            resume, before = state["resume"] if state else gate["resume"], self.ends.get(key)
+            if resume:
+                end = usage.parse_time(resume["ended_at"])
+                ends[key] = before if before and before[0] == end else (end, min(end, now))
+            elif state is None:   # gate.json names an end only while a session is still to resume
+                ends[key] = before
+        self.on, self.gates, self.unread, self.accounts = on, gates, unread, {}
+        self.ends = {key: end for key, end in ends.items() if end}
+        self.seen = files if whole and not unread else None
+
+    def record(self, session):
+        """(its record in the registry or None, whether that is certain)."""
+        st = _state()
+        try:
+            path = st.session_path(session, self.home)
+        except ValueError:   # no session id: it has none
+            return None, True
+        sig = _sig(path)
+        hit = self.records.get(session)
+        if hit is None or hit[0] != sig:
+            rec, why = st.read_session(path)
+            hit = self.records[session] = (sig, rec, rec is not None or why == "missing")
+            if not hit[2]:
+                del self.records[session]
+        return hit[1:]
+
+    def whose(self, session, provider=None):
+        """(provider, account) the session runs on; the account None when it is not known, and None
+        for both while a file that would tell cannot be read. `provider` is for a session without a
+        record (None: the core's default)."""
+        usage = _load("lipok_usage")
+        rec, sure = self.record(session)
+        if not sure:
+            return None
+        if rec is not None or provider is None:
+            provider = usage.session_provider(rec or {})
+        if any(p == provider for p, _ in self.unread):
+            return None
+        if (provider, session) not in self.accounts:
+            self.accounts[provider, session] = usage.session_account(provider, session, self.home)
+        self.known[session] = provider, self.accounts[provider, session]
+        return self.known[session]
+
+    def end(self, account):
+        """When the last suspension of the account (provider, id) ended; None when that is not known."""
+        return self.ends.get(account, (None, None))[1]
+
+    def last_end(self, session, now):
+        """end() of the account the session runs on."""
+        self.look(now)
+        try:
+            return self.end(self.whose(session) or self.known.get(session)) if self.ends else None
+        except (Exception, SystemExit):
+            return None
+
+
+class UsageHold:
+    """The hold of one watch (the module text, "The usage guard"). What it must not forget is the
+    cursor's `usage`, which is there only while it says something: `held` {provider, account}, the
+    suspended account the Manager runs on; `ended`, when that hold ended, until what waited for it may
+    go out; `intents`, the sessions resume_take is being asked for."""
+
+    def __init__(self, home, repo, task, session, cur):
+        self.home, self.repo, self.task, self.session, self.cur = home, repo, task, session, cur
+        self.guard = UsageGuard(home)
+        self.holder = f"lipok-watch {cur.watcher}"
+        self.unsaved = False
+        self.asked = {}    # {(account's key, suspension, sessions): when to claim again}
+        self.said = set()
+
+    @property
+    def data(self):
+        return self.cur.data.get("usage", {})
+
+    @property
+    def held(self):
+        return "held" in self.data
+
+    @property
+    def waits(self):
+        """Whether the last look left something that waits: a hold, or what follows its end."""
+        return "held" in self.data or "ended" in self.data
+
+    def note(self, text):
+        """A line for a person on stderr, each once."""
+        if text not in self.said:
+            self.said.add(text)
+            print(f"WATCH usage-guard: {text}", file=sys.stderr)
+
+    def _set(self, **fields):
+        """Change `usage` (None removes a field) and write the cursor; False when it cannot be written,
+        which the next poll tries again."""
+        data = {k: v for k, v in {**self.data, **fields}.items() if v is not None and v != []}
+        if data != self.data:
+            self.cur.data["usage"] = data
+            self.unsaved = True
+        if not data:
+            self.cur.data.pop("usage", None)
+        return self.save()
+
+    def save(self):
+        if self.unsaved:
+            try:
+                self.cur.save()
+                self.unsaved = False
+            except OSError as e:
+                self.note(f"cannot write {self.cur.path.as_posix()}: {e}")
+        return not self.unsaved
+
+    def quiet(self, now):
+        """Whether nothing may be notified now: held, or the sessions of a hold that ended may still
+        come back by themselves."""
+        self.guard.look(now)
+        try:
+            self._judge(now)
+        except (Exception, SystemExit) as e:   # what was known stays
+            self.guard.error = self.guard.error or f"{type(e).__name__}: {e}"
+        if self.guard.error:
+            self.note(f"it could not be read, what was known stays: {self.guard.error}")
+        for provider, account in sorted(self.guard.unread):
+            self.note(f"the files of {provider}/{account} cannot be used, what was known stays")
+        self.save()
+        if self.held:
+            return True
+        if "ended" not in self.data:
+            return False
+        guard = self.guard
+        left = guard.error or guard.unread or any(self._ours(g) and not self._due(key, now)
+                                                  for key, g in guard.gates.items())
+        if left and now < self.data["ended"] + USAGE_WAIT_S:
+            return True
+        self._set(ended=None)
+        return False
+
+    def _judge(self, now):
+        """Start or end the hold by the gate of the Manager's account."""
+        guard, held = self.guard, self.data.get("held")
+        if guard.error:
+            return
+        if not guard.on:
+            if held:
+                self._end(held, now)
+            return
+        whose = guard.whose(self.session, held and held["provider"])
+        if whose is None:
+            return
+        gate = guard.gates.get(whose)
+        if gate and gate["suspension"]:
+            self._set(held={"provider": whose[0], "account": whose[1]}, ended=None)
+        elif held:
+            before = guard.gates.get((held["provider"], held["account"]))
+            # the held account must have been read too: with its files gone the Manager would only
+            # seem to run on another one. An account that is not known ends nothing by itself.
+            if before and (gate or not before["suspension"]):
+                self._end(held, now)
+
+    def _end(self, held, now):
+        key = held["provider"], held["account"]
+        gate, end = self.guard.gates.get(key), None
+        if gate and not gate["suspension"]:
+            end = self.guard.end(key)
+        self._set(held=None, ended=now if end is None else end)
+
+    def _due(self, key, now):
+        """Whether the sessions of the account had their time to come back by themselves."""
+        return now >= (self.guard.end(key) or now) + USAGE_WAIT_S
+
+    def _is_ours(self, sid, rec):
+        return sid == self.session or (rec["project"], rec["task"]) == (self.repo, self.task)
+
+    def _ours(self, gate):
+        """The sessions of this task that the gate still names as to be resumed; one whose record
+        cannot be read now counts."""
+        out = []
+        for sid in gate["resume"]["pending"] if gate["resume"] else ():
+            rec, sure = self.guard.record(sid)
+            if not sure or rec and self._is_ours(sid, rec):
+                out.append(sid)
+        return out
+
+    def settle(self, now, quiet):
+        """Bring the carry up to date with the resumes: the intents a crash left, then, unless
+        `quiet`, the sessions of this task whose suspension ended USAGE_WAIT_S ago and that nobody
+        has resumed."""
+        try:
+            if self.data.get("intents"):
+                self._recall()
+            for key, gate in () if quiet else self.guard.gates.items():
+                if self.data.get("intents"):
+                    break   # one is open (another account's too): the next poll settles it first
+                ours = self._ours(gate)
+                if ours and self._due(key, now):
+                    ask = key, gate["resume"]["suspension"], tuple(ours)
+                    if now >= self.asked.get(ask, 0):
+                        self._resume(key, ask, now)
+        except (Exception, SystemExit) as e:
+            self.note(f"the sessions to resume could not be asked for: {type(e).__name__}: {e}")
+
+    def _answer(self, command, key, now, **more):
+        """lipok_usage.answer, which waits only seconds for a lock and raises nothing."""
+        usage, lipok = _load("lipok_usage"), _load("lipok")
+        lipok.HOME = pathlib.Path(self.home)
+        message = {"provider": key[0], "account": key[1], "holder": self.holder, **more}
+        return usage.answer(command, json.dumps(message).encode(), now, lipok.lane_paused, self.home)
+
+    def _resume(self, key, ask, now):
+        self.asked[ask] = now + USAGE_RETRY_S
+        code, got = self._answer("claim", key, now)
+        if code:
+            del self.asked[ask]   # claimed or locked: the next poll
+            if got["reason"] not in ("claimed", "locked"):
+                self.note(f"claim: {got['reason']}: {got['detail']}")
+            return
+        claim = got["claim"] or {"sessions": []}
+        same = {"provider": key[0], "account": key[1], "at": _load("lipok_usage").iso(now)}
+        intents = [{**same, "suspension": claim["suspension"], "session": s["id"], "subject": self._subject(s)}
+                   for s in claim["sessions"] if self._is_ours(s["id"], s)]
+        if not intents:
+            return
+        # The pair of an earlier resume of the same session is no longer notified, or this one would
+        # be no news; and one that is notified while an intent is open was told for it.
+        for i in intents:
+            self._forget(i)
+        if not self._set(intents=intents):   # settle: there are no others
+            self._set(intents=None)
+            del self.asked[ask]
+            return   # nothing was taken: it would be lost with this process
+        _crash("after-intent")
+        sent, open_ = [], []
+        for i in intents:
+            code, got = self._answer("take", key, now, session=i["session"])
+            if code == 1:      # it may be marked: _recall
+                open_.append(i)
+            elif code:         # locked, or the claim has passed to another: the next poll
+                self.asked.pop(ask, None)
+            elif got["send"]:
+                sent.append(i)
+        _crash("after-take")
+        self._carry(sent, open_)
+        _crash("after-taken")
+
+    def _subject(self, s):
+        if s["id"] != self.session and re.fullmatch(r"[0-9]{1,9}", s["lane"] or ""):
+            return f"lane{s['lane']}"
+        return "usage"
+
+    def _carry(self, sent, left):
+        """The sessions taken go to the carry, in the same write that drops their intents."""
+        self.cur.data["carry"] += [[i["subject"], "USAGE-RESUME", i["session"]] for i in sent]
+        self.unsaved = True
+        self._set(intents=left)
+
+    def _forget(self, i):
+        notified = self.cur.data["notified"]
+        pairs = [p for p in notified.pop(i["subject"], []) if p != ["USAGE-RESUME", i["session"]]]
+        if pairs:
+            notified[i["subject"]] = pairs
+
+    def _recall(self):
+        """The intents that were open when a process died, or whose take did not answer: those the
+        core has marked as sent to this watcher go to the carry, the others were not taken. One the
+        task log says was told (the cursor could not be written since) is among the notified pairs,
+        so it is no news."""
+        usage = _load("lipok_usage")
+        sent, left = [], []
+        for i in self.data["intents"]:
+            key = i["provider"], i["account"]
+            try:
+                want = "resume.sent", i["suspension"], i["session"]
+                marks = [h.get("by") for h in usage.read_history(*key, self.home)
+                         if (h.get("event"), h.get("suspension"), h.get("session")) == want]
+                if marks:
+                    mine = self.holder in marks
+                else:   # a line the core could not write is dropped: its state says when it was sent
+                    state, why = usage.read_state(*key, self.home)
+                    if state is None and why != "missing":
+                        raise OSError(why)
+                    mine = bool(state) and state["resumed"].get(i["session"], "") >= i["at"]
+            except (OSError, usage.Refused) as e:
+                self.note(f"whether {i['session']} was resumed cannot be read yet: {e}")
+                left.append(i)
+                continue
+            if mine:
+                sent.append(i)
+        self._carry(sent, left)
 
 
 # --- the local sources ---------------------------------------------------------------------------
@@ -1536,6 +2008,7 @@ class LocalSource:
 
     def __init__(self, home, repo, task, lanes=(), runner=None):
         self.home, self.repo, self.task = pathlib.Path(home), repo, task
+        self.guard = UsageGuard(home)
         self.lanes = list(lanes)
         self.tdir = self.home / "projects" / repo.replace("/", "-") / "tasks" / task
         self.armed = time.time()
@@ -1684,7 +2157,7 @@ class LocalSource:
             ref_t = parse_stamp(last)
             if ref_t is None:
                 return ("QUIET", "unreadable-progress-line")
-        if now - ref_t > progress_s:
+        if now - ref_t > progress_s and now - max(ref_t, self._resumed(f, now)) > progress_s:
             return ("QUIET", last if TOKEN_RE.fullmatch(last) and len(last) <= REF_MAX else "unreadable-progress-line")
         return ("OK", None)
 
@@ -1751,8 +2224,15 @@ class LocalSource:
         if still >= self.w["error_still"] and rec.get("error") in ("LIMIT", "ERROR"):
             return ("SESSION-" + rec["error"], self._ref(f"{path.stem}@{rec.get('at')}"))
         if now - active >= quiet_s:
+            active = max(active, self._resumed(f, now))
+        if now - active >= quiet_s:
             return ("SESSION-QUIET", self._ref(f"{path.stem}@{int(active)}"))
         return None
+
+    def _resumed(self, f, now):
+        """When the last suspension of the account of the lane's worker ended (its clocks start
+        there), 0 when there was none or it cannot be told."""
+        return self.guard.last_end(None if _none(f.get("worker")) else f["worker"], now) or 0
 
     @staticmethod
     def _ref(text):
