@@ -362,8 +362,9 @@ hash cannot be rebuilt. A record found decides alone. A file with no record besi
 rule (its last line is GATE PASS and it is newer than the head commit) while the profile's
 gate_record is "optional" (the default); with "required" it fails.
 
-Exit codes: 0 done, 1 a file could not be read or written, 2 usage, 3 not found, 4 refused, 5 the usage
-guard allows no new work now (only chunk, item and bump: "launch rules"); lock run returns its own command's code.
+Exit codes: 0 done, 1 a file could not be read or written, 2 usage, 3 not found, 4 refused, 5 the
+usage guard allows no new work now (only chunk, item and bump: "launch rules"). lock run and hub
+return codes of their own (hub run: 5 is TIMEOUT).
 """
 import hashlib
 import json
@@ -3451,7 +3452,7 @@ def held_text(usage, gate, config, limits, problem, at):
         if gate["suspension"]["ready"]:
             text += "; waits only for the resume by hand"
         elif not problem and len(free) == len(windows):
-            text += "; the resume waits for a fresh reading of every limited window"
+            text += "; the suspension is judged again at the account's next reading"
     way = (f"correct the settings first, they cannot be used: {problem}" if problem else
            f"change the limit (usage-guard set){by_hand} or turn the guard off (usage-guard disable)")
     return (f"REFUSED usage-guard: no new work on {whose}: {text}. Finished work can still be reported and "

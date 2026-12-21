@@ -3268,7 +3268,7 @@ class Scene:
         """The launch goes on; `warning` is what its one stderr line holds, None for no line."""
         rc, out, err = self.launch(what)
         want = {"chunk": "CHUNK-KEY t1/L2/K2", "item": "KEY t1/L3/K3/c#1", "bump": "KEY t1/L1/K1/a#"}[what]
-        assert rc == 0 and out.splitlines()[-1].startswith(want) and "usage" not in out, (rc, out, err)
+        assert rc == 0 and out.splitlines()[-1].startswith(want) and "usage-guard:" not in out, (rc, out, err)
         if warning is None:
             assert err == "", err
         else:
@@ -3410,17 +3410,17 @@ def resets():
     sc.refused(f"Weekly limit: reached, its limit was raised or removed since; waits only for the resume by hand.")
     sc = Scene("unread"); sc.config(weekly_limit=90); sc.read(95, at=-3600, resets=z(-600))
     assert not sc.read(5)["suspension"]["ready"]
-    sc.refused("5-hour limit: reached, reset confirmed; the resume waits for a fresh reading of every limited window.",
+    sc.refused("5-hour limit: reached, reset confirmed; the suspension is judged again at the account's next reading.",
                lack=("only for",))
     assert sc.read(5, 5)["suspension"] is None
     sc.goes()
-    # a limit raised while a limited window has no fresh reading: the line says what it waits for
+    # a limit raised while a limited window has no fresh reading: the line says that it is over
     for name, more in (("raised-unread", {"weekly_limit": 90}), ("raised-old", {})):
         sc = Scene(name); sc.config(**more); sc.read(95, at=-1200)
         U.set_config({"usage_guard.five_hour_limit": 99}, NOW, home=sc.home)
-        sc.refused("5-hour limit: reached, its limit was raised or removed since; the resume waits for a fresh")
+        sc.refused("5-hour limit: reached, its limit was raised or removed since; the suspension is judged again at")
     sc = Scene("both"); sc.config(weekly_limit=90); sc.read(95, 95, at=-3600, resets=z(-600)); sc.read(5, 95)
-    sc.refused("5-hour limit: reached, reset confirmed; Weekly limit: reached, resets", lack=("the resume waits", "only for"))
+    sc.refused("5-hour limit: reached, reset confirmed; Weekly limit: reached, resets", lack=("judged again", "only for"))
 
 def settings():
     # settings that cannot be used: a suspension still refuses, anything else warns
@@ -3434,7 +3434,7 @@ def settings():
                        lack=("usage-guard set", "disable")) if refuse else sc.goes("the settings cannot be used: ")
     sc = Scene("line"); sc.config(); sc.read(95, at=-3600, resets=z(-600)); sc.config(weekly_limit=90)
     sc.read(5); sc.raw({"usage_guard": {"enabled": True, "providers": {"a\nb": []}}})
-    sc.refused("reset confirmed", "they cannot be used: ", lack=("the resume waits",))
+    sc.refused("reset confirmed", "they cannot be used: ", lack=("judged again",))
     sc = Scene("bare"); sc.raw("{")                                    # and with no usage/ folder
     sc.goes("the settings cannot be used: ")
     sc = Scene("dir"); (sc.home / "config.json").mkdir()
@@ -3553,7 +3553,7 @@ def others():
             ("lock", "run", "r", "--holder", "h", "--repo", "o/r", "--", sys.executable, "-c", "pass"),
             ("lock", "acquire", "r", "--holder", "h", "--repo", "o/r"), ("lock", "release", "r", "--holder", "h", "--repo", "o/r"),
             ("task-new", "--repo", "o/r", "--title", "U"), ("task-close", "--repo", "o/r"))]
-        assert all("usage-guard" not in o + e and rc != 5 for rc, o, e in got), got
+        assert all("usage-guard:" not in o + e and rc != 5 for rc, o, e in got), got
         out.append([(rc, re.sub(r"\d{4}-\d\d-\d\dT[\d:.]+Z", "<time>", (o + e).replace(sc.home.as_posix(), "H")
                                 .replace(str(sc.home), "H"))) for rc, o, e in got])
     assert out[0] == out[1], [x for x in zip(*out) if x[0] != x[1]]
