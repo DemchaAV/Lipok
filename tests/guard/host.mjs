@@ -129,6 +129,10 @@ export async function host(opts) {
   $.prompt = { submit: call('prompt.submit', async ({ text }) => {
     h.woken.push(text)
     const made = await h.onWake?.()
+    if (made === 'waits') {   // for good: not a call that settle() should wait for
+      flying -= 1
+      return new Promise(() => {})
+    }
     if (made) return made
     const framed = `The lipok-guard plugin sent a message: ${text}`
     if (h.turnId === null) await h.begin(framed); else h.queue.push(framed)

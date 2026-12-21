@@ -45,11 +45,12 @@ let passing = null      // { turn, suspension }: the turn the user started durin
 const prompts = []      // those submitted whose turn has not started
 let origin = null       // where the last one came from
 let resumeAt = 0        // no claim before this time
+let submitting = null   // the message on its way into the conversation
 // What must outlive this copy of the mod, in the engine's store. `report`: { account, suspension }, a
 // stop the core has not heard of yet. `stoppedOn`: the account of the last one it has heard of, until
 // nothing waits there: after a switch of accounts it is not this session's any more. `isHalted`: the
-// last main turn was stopped, and not by the guard. `isTaking`: `take` was asked, and its answer has
-// not come: the message may be used up.
+// last main turn was stopped, and not by the guard. `isTaking`: `take` was asked, and
+// the message has not entered the conversation: it may be used up. Until the user writes, that is said.
 let kept = {}
 let keptFor = null      // the id of the session they belong to
 let isRecalled = false  // the store has been read
@@ -115,6 +116,7 @@ async function lipokSession($) {
         latest = published = worked = null
         waiting.clear()
         resumeAt = 0
+        submitting = null
         say($, null)
       }
       keptFor = us.id
@@ -287,8 +289,7 @@ async function pendingGate($) {
 async function resume($, session) {
   const now = await pendingGate($)
   if (now === null) {
-    if (notice === HALTED) say($, null)
-    if (kept.isTaking && !last.block) await lose($)
+    say($, kept.isTaking && submitting === null && !last.block ? NOT_WOKEN : null)
     return false
   }
   // A running turn may be the user's own: when it ends, its reading tells the core that no message is
@@ -334,16 +335,15 @@ async function resume($, session) {
     return true
   }
   // not awaited: it waits for the session to be idle
-  $.prompt.submit({ text: resumeText(session.role) }).then(
-    (result) => { if (result?.drop !== undefined) say($, NOT_WOKEN) }, () => say($, NOT_WOKEN))
-  await keep($, { isTaking: false })
+  const mine = submitting = {}
+  $.prompt.submit({ text: resumeText(session.role) }).then((result) => result?.drop === undefined, () => false)
+    .then((hasEntered) => {
+      if (submitting !== mine) return   // another conversation since
+      submitting = null
+      if (hasEntered) void keep($, { isTaking: false })
+      else say($, NOT_WOKEN)
+    })
   return false
-}
-
-/** The answer of a `take` was lost, and with it the message: the user is the one who can wake this. */
-async function lose($) {
-  say($, NOT_WOKEN)
-  await keep($, { isTaking: false })
 }
 
 /** The core has no message for this session now, though it is named as waiting: asked again later. */
@@ -570,7 +570,8 @@ export function register(on) {
     const response = await stream.result
     // without usage it was no answer of the model: a failed request, or one another mod answered
     if (response.usage) {
-      const isWork = us.role !== 'manager' || e.agentId !== undefined || passing?.turn !== e.turnId
+      // a subagent in the Manager's session may be of the turn that passes, or outlive it
+      const isWork = us.role !== 'manager' || (e.agentId === undefined && passing?.turn !== e.turnId)
       if (e.agentId === undefined) {
         worked = e.turnId
         // at work again, and not only for the user during a suspension: no message is needed

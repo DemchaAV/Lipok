@@ -32,13 +32,13 @@ is stopped: a turn that was already running when the limit was reached, also one
 other sessions, notices, scheduled prompts, and every turn in a worker's session.
 
 Claude Code says where a prompt came from when it is submitted, but not when its turn starts. The mod
-matches the two by the text, also for a prompt that waited behind a running turn; a prompt sent while
-nothing ran is also known by the moment its turn starts, so a slash command or an image passes too. In doubt
-the turn does not pass: when another sender's prompt has the same text, or, for a prompt that waited, when it
-has no text, was changed on the way or was joined with others into one turn. Then send it again.
+matches the two by the text, also for a prompt that waited behind a running turn. A slash command or an image
+sent while nothing ran is also known by the moment its turn starts. In doubt the turn does not pass: when
+another sender's prompt has the same text, when yours was changed on the way or joined with others into one
+turn, or when an image or a slash command waited. Then send it again.
 
-Such a turn of yours is not the session's own work: when the limit has reset, the Manager is still woken to go
-on with that.
+Such a turn of yours is not the session's own work: a Manager that was stopped before it is still woken when the
+limit has reset, to go on with that.
 
 *Unverified:* the origin of a message typed in the desktop app. The origins that count as yours are
 `composer` (the terminal), `bridge` (a phone or the web, seen live) and `sdk` (a program that hosts the
@@ -84,7 +84,7 @@ and costs nothing. In a session that is not Lipok's it shows the same and says t
 - Claude Code's own usage figures, and the desktop app's `get_usage` tool. No request to a model, no network
   of its own.
 - Claude Code's store for mods holds, for a session, a stop that the core has not heard of yet, the account it
-  stopped on, that its last turn was stopped, and that its message was asked for and no answer has come.
+  stopped on, that its last turn was stopped, and that its message was asked for and has not arrived.
 - The account's id goes to `publish` on its standard input and nowhere else. Files hold only a hash of it.
 
 ## What is not covered
@@ -94,8 +94,13 @@ and costs nothing. In a session that is not Lipok's it shows the same and says t
   by about 0.001 USD ([spike.md](../../docs/usage-guard/spike.md)). Do not set a limit at 100.
 - **Close to a limit that is never reached**, a session whose subagent was refused may end its turn. It did
   not stop because of a limit, so nothing wakes it.
-- **A lost answer.** If the command that hands out the message is cut off, or the process ends right after it, the
-  message is not sent a second time. The status line asks you to write to the session.
+- **Only a subagent was stopped.** A session counts as stopped once a request of its main conversation was not
+  sent. If only a subagent's was, or a new subagent was refused in a turn of yours that passed, and nothing else
+  came to the session until the reset, nothing wakes it.
+- **Claude's own limit.** A turn that fails there, before the guard has seen a reading, was not stopped by the
+  guard, so that alone wakes nothing.
+- **A lost message.** If the command that hands out the message is cut off, or the process ends right after it,
+  the message is not sent a second time. The status line asks you to write to the session.
 - **Sessions with no running process** wake when their process starts again.
 - **Where the app's `get_usage` is missing**, as in a terminal, an idle session learns nothing new. If no other
   session does, the suspension stays until you end it: `lipok.py usage-guard resume`

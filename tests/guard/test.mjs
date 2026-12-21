@@ -1046,14 +1046,14 @@ await t('after a switch of accounts: woken when the first one\'s suspension ends
   await h.advance(MIN)
   assert.deepEqual([h.woken.length, h.store.size], [1, 0])
 })
-for (const steps of [1, 3]) {
-  await t(`Manager: the user's own turn during the suspension is not its work, ${steps} steps: woken after it`, async () => {
+for (const [steps, agentId] of [[1], [3], [3, 'agent-1']]) {
+  await t(`Manager: the user's own turn during the suspension is not its work, ${steps} steps${agentId ? ' and a subagent' : ''}: woken after it`, async () => {
     const h = await stopped({ role: 'manager' })
     await h.prompt('status?', 'composer')
     h.now = T0 + 66 * MIN
     for (let i = 0; i < steps; i++) {
       h.rates = [{ ...five(3 + i), resetsAt: NEXT5 }, seven(23)]
-      await respond(h)
+      await respond(h, i > 0 ? { agentId } : {})
       h.now += 20_000
     }
     await h.end()
@@ -1082,7 +1082,7 @@ for (const [name, lost] of Object.entries({ 'no answer': () => new Error('killed
       assert.equal(h.woken.length, 0)
       if (isWritten) assert.doesNotMatch(h.shown.at(-1) ?? '', /was not taken/)
       else assert.match(h.shown.at(-1), /was not taken. Write to it/)
-      assert.equal(JSON.parse(h.store.get('session local_a') ?? '{}').isTaking ?? false, false)
+      assert.equal(JSON.parse(h.store.get('session local_a') ?? '{}').isTaking ?? false, !isWritten)
     }
   })
 }
@@ -1140,8 +1140,16 @@ for (const [name, made] of Object.entries({ dropped: () => ({ drop: 'a Stop stan
     await h.advance(10 * MIN)
     assert.equal(h.woken.length, 1)
     assert.match(h.shown.at(-1), /Write to it to go on/)
+    h.shown.length = 0
+    await h.load()
+    await h.start()
+    await h.advance(MIN)
+    assert.equal(h.woken.length, 1)
+    assert.match(h.shown.at(-1), /Write to it to go on/)
     await h.prompt('go on', 'composer')
+    await h.settle()
     assert.equal(h.shown.at(-1), undefined)
+    assert.equal(h.store.has('session local_a'), false)
   })
 }
 await t('a turn that runs when the suspension has ended: no message comes on top of it', async () => {
@@ -1157,6 +1165,19 @@ await t('a turn that runs when the suspension has ended: no message comes on top
   await h.end()
   await h.advance(5 * MIN)
   assert.deepEqual([h.woken.length, only(h, 'take').length], [0, 0])   // it has worked by itself
+})
+
+await t('the message waits for the session to be idle: nothing is said meanwhile, but after a restart', async () => {
+  const h = await stopped()
+  h.onWake = () => 'waits'
+  await reset(h)
+  await h.advance(5 * MIN)
+  assert.deepEqual([h.woken.length, h.shown.filter(Boolean).length], [1, 0])
+  await h.load()
+  await h.start()
+  await h.advance(MIN)
+  assert.equal(h.woken.length, 1)
+  assert.match(h.shown.at(-1), /Write to it to go on/)
 })
 
 // ---- the user's Stop
@@ -1226,6 +1247,16 @@ await t('a message sent in place of the running turn is no Stop; asking /lipok-u
   await other.prompt('/lipok-usage', 'composer', { command: { name: 'lipok-usage', args: '' }, drop: 'it starts no turn' })
   await reset(other)
   assert.equal(other.woken.length, 0)
+})
+await t('after a Stop: the notice goes when the core has nothing for the session any more', async () => {
+  const h = await stopped()
+  await h.stop()
+  await reset(h)
+  assert.match(h.shown.at(-1), /was stopped before that/)
+  fs.writeFileSync(`${h.home}/usage/claude/default/gate.json`, JSON.stringify({ ...h.gate(), resume: null }))
+  h.onCommand = () => line({ ok: true, guard: 'on' })
+  await h.advance(5 * MIN)
+  assert.equal(h.shown.at(-1), undefined)
 })
 await t('the notice goes when the session has ended', async () => {
   const h = await stopped()
