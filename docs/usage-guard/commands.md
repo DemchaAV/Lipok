@@ -76,8 +76,8 @@ lipok.py usage-guard resume
 lipok.py usage-guard resume claude/default
 ```
 
-This ends a suspension at once, for when nothing else will. If a reset is still ahead it says so: the next
-reading at the limit suspends the account again. With one suspended account it needs no name; with several
+This ends a suspension at once, for when nothing else will. If a reset is still ahead and its limit
+is in force, it says so: the next reading at the limit suspends the account again. With one suspended account it needs no name; with several
 it lists them and asks for one. It is refused while a fresh reading is at or over a limit: raise the
 limit or turn the guard off instead.
 
@@ -106,8 +106,8 @@ others of that provider unusable too; `config set` with its path and `none` remo
 
 ## What a command answers
 
-Every command that changes something prints what changed for each account, then the settings now in
-force. The last line of a command that was done is the guard: `GUARD on`, `off`, `unset` (nobody has
+Every command that changes something prints what changed for each account and which are still suspended,
+then the settings now in force. The last line of a command that was done is the guard: `GUARD on`, `off`, `unset` (nobody has
 turned it on or off) or `unusable`, with a few words where there is something to do. An account whose
 files were busy is named as `NOT APPLIED YET`.
 

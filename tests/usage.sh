@@ -1956,6 +1956,7 @@ elif check == "typed-effects":   # what a change does to accounts is said, and w
     out = say("set", "--provider", "simulated", "--short", "85")
     assert "simulated/default: suspended now\n" in out and "simulated/default: WARNING -> PAUSED_USAGE: Short window: 85% used" in out, out
     assert "simulated/" + m.account_id("two") + ":" not in out and "two" not in out, out     # nothing changed there
+    assert "still suspended" not in out, out                          # said once
     m.session_stopped("simulated", "s1", T0, account="default", home=H)
     out = say("disable")
     assert "simulated/default: its suspension has ended\n  waits to be resumed: session s1 (" in out, out
@@ -1974,6 +1975,12 @@ elif check == "typed-effects":   # what a change does to accounts is said, and w
     both(1, 10, at=R1 + 300, sr=R2)
     out = say("config", "set", "usage_guard.resume_delay_minutes", "5", now=R1 + 300)
     assert "simulated/default: its reset is confirmed; `lipok.py usage-guard resume simulated/default` ends" in out, out
+    # A limit raised with no fresh reading ends nothing: that is said, with the way out.
+    far = H / "far"
+    setup(far); both(91, 10, home=far)
+    out = say("set", "--provider", "simulated", "--short", "95", home=far, now=T0 + 1800)
+    assert "simulated/default: still suspended: " in out and "`lipok.py usage-guard resume simulated/default`" in out, out
+    assert "still suspended" not in say("set", "--provider", "simulated", "--short", "96", home=far)
     # An account that could not be judged is named, and the settings are changed.
     folder = m.account_dir("simulated", "default", H)
     text = (folder / "state.json").read_text("utf-8")
@@ -2089,15 +2096,23 @@ elif check == "typed-status":
     other = H / "removed"
     setup(other, long=None); both(91, None, home=other); setup(other, short=None, long=None)
     text, v = status(R1 + 30000, other)
-    assert "its limit was raised or removed since" in text and "usage-guard resume simulated/default" in text, text
+    assert "Short window: the limit was raised or removed since" in text and "usage-guard resume simulated/default" in text, text
     setup(other, short=99, long=None)
-    assert "its limit was raised or removed since" in by_hand(T0 + 60, other, "default")
+    assert "Short window: the limit was raised or removed since" in by_hand(T0 + 60, other, "default")
     # The settings changed by an edit of the file.
     other = H / "limit"
     setup(other, short=None, long=None); both(60, 10, home=other); setup(other, short=50)
     assert "NORMAL" in status(T0, other)[0] and status(T0, other)[1]["accounts"][0]["outdated"]
     assert status(T0 + 7200, other)[1]["accounts"][0]["outdated"]         # judged as of then, not as of now
     setup(other, short=90); assert not status(T0, other)[1]["accounts"][0]["outdated"]
+    for before, after, state in (                                        # from UNKNOWN and to UNKNOWN too
+            ({}, {"enabled": False}, "UNKNOWN"), ({"warning_margin": -1}, {}, "UNKNOWN"),
+            ({"long": None}, {}, "NORMAL"), ({"warning_margin": -1, "long": 95}, {"short": 95}, "UNKNOWN")):
+        other = H / f"unknown-{before}-{after}".translate({ord(c): "_" for c in "{}': ,"})
+        setup(other, **before); pub(20, home=other); setup(other, **after)
+        a0 = status(T0, other)[1]["accounts"][0]
+        assert a0["outdated"] and a0["state"] == state, (before, after, a0)
+        setup(other, **before); assert not status(T0, other)[1]["accounts"][0]["outdated"]
     # A claim moves the time of the last write, not that of the judgement.
     other = H / "claimed"
     setup(other); reg("s1", other); both(91, 10, home=other)
@@ -2180,6 +2195,10 @@ elif check == "typed-resume":
     early = H / "early"
     setup(early); both(91, 10, home=early)
     assert f"Short window: its reset time {iso(R1)} is still ahead; a reading" in say(now=T0 + 1200, home=early)
+    for kw in ({"enabled": False}, {"short": None}):                 # nothing to suspend it again
+        both(95, 10, at=T0 + 1300, home=early, now=T0 + 1300); setup(early, **kw)
+        out = say(now=T0 + 3000, home=early); setup(early)
+        assert "has ended by hand" in out and "is still ahead" not in out, out
     c = m.resume_claim("simulated", "default", "w", T0 + 101, lambda rec: rec["lane"] == "2", H)
     assert [s["id"] for s in c["sessions"]] == ["a"] and c["by"] == "manual", c
     # With the settings unusable it is an error; with the guard off it still ends.
