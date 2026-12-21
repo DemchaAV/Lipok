@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # install.sh — copy the Lipok skills into Claude Code's skills folder (no Node needed).
-# Replaces only the folders it installs (lipok, lipok-task); everything else there is left alone.
+# Replaces only the folders it installs (lipok, lipok-task, lipok-guard); everything else there is
+# left alone.
 set -eu
 unset CDPATH   # with it set, `cd` may go elsewhere and print where
 ROOT="$(cd "$(dirname "$0")" && pwd -P)"
-SKILLS="lipok lipok-task"
+# lipok-guard is a Claude Code mod, not a skill, and calls lipok's scripts beside it: it goes in last
+SKILLS="lipok lipok-task lipok-guard"
 DEST="${CLAUDE_SKILLS_DIR:-$HOME/.claude/skills}"
 
 # real_path <path>: where it really is, links followed; the part that does not exist yet is kept
@@ -49,6 +51,8 @@ inside() {
 there() { [ -e "$1" ] || [ -L "$1" ]; }                       # a link to nothing is there too
 names() { find "$1" 2>/dev/null | LC_ALL=C sort; }            # every name in a folder; a link is one name
 
+mark() { case "$1" in lipok-guard) echo .claude-plugin/plugin.json ;; *) echo SKILL.md ;; esac; }   # what makes it whole
+
 UPDATED=""; LEFT=""
 drop() { rm -rf "$1" || LEFT="$LEFT; delete $1 by hand"; }    # what cannot go is named by stop
 stop() {
@@ -58,33 +62,41 @@ stop() {
 }
 
 # replace_skill <source> <place> <side>: puts a copy of source at place. The copy is made first and
-# the old skill (or link) is moved aside, both under names of their own in the folder `side`, which
-# is on the same disk; the old one is deleted only when the new one is in place. When a step before
-# that fails, the old skill is put back and the copies are removed; what cannot be is named.
+# the old skill (or link) is moved aside, both in the folder `side`, which is on the same disk; the
+# old one is deleted only when the new one is in place. When a step before that fails, the old skill
+# is put back and the copies are removed; what cannot be is named.
 replace_skill() {
   local src="$1" to="$2" side="$3" name tmp old before="" link=""
   name="$(basename -- "$to")"; tmp="$side/.$name.installing-$$"; old="$side/.$name.old-$$"
-  if there "$old"; then stop "$old is in the way (an earlier run may have left the old skill there)"; fi
-  rm -rf "$tmp"
   if ! cp -R "$src" "$tmp"; then drop "$tmp"; stop "could not copy to $tmp; $to is as it was"; fi
   if there "$to"; then
     before="$(names "$to")"      # undo compares by it, so it cannot do without
     if [ -z "$before" ]; then drop "$tmp"; stop "could not list $to (is find missing?); it is as it was"; fi
     if [ -L "$to" ]; then link="$(readlink "$to")"; fi
     if ! mv "$to" "$old"; then
-      undo "could not move the old skill aside (is something in it open or running?)" "$to" "$old" "$tmp" "$before"
+      undo "could not move the old skill aside (is something in it open or running, or a program's current folder in it?)" "$to" "$old" "$tmp" "$before"
     fi
   fi
-  if ! mv "$tmp" "$to"; then       # nothing is at `to` now, so mv cannot put the copy inside it
-    if ! rm -rf "$to"; then
-      drop "$tmp"; stop "could not move the new skill in; $to is unfinished, and the old skill, if there was one, is in $old"
-    fi
+  if there "$to"; then taken "$to" "$old" "$tmp"; fi
+  if ! mv "$tmp" "$to"; then
+    if there "$to"; then taken "$to" "$old" "$tmp" ", or a part of the new skill,"; fi
     undo "could not move the new skill in" "$to" "$old" "$tmp" "$before"
   fi
+  # mv puts the copy inside a folder that appeared in the last moment
+  if there "$to/${tmp##*/}" || [ ! -f "$to/$(mark "$name")" ]; then taken "$to" "$old" "$tmp"; fi
   if [ -n "$link" ]; then echo "replaced the link $to (it pointed to $link, which is left as it was)"; fi
   echo "installed $to"
   UPDATED="$UPDATED $to"
   rm -rf "$old" || echo "warning: $to is the new skill, but the old copy could not be removed: delete $old by hand" >&2
+}
+# taken <place> <old> <copy> [<or what>]: something else appeared at the place after the old skill left it, such
+# as another run's skill. It is not ours: only our copy goes, and the old skill stays where it is.
+taken() {
+  local old=""
+  if there "$2"; then old="; the old skill is in $2"; fi
+  if there "$3"; then drop "$3"; fi
+  if there "$1/${3##*/}"; then drop "$1/${3##*/}"; fi
+  stop "could not move the new skill in: something else${4:-} appeared at $1 and was left alone$old"
 }
 # undo <what failed> <place> <old> <copy> <names before>: puts the old skill back, removes the copy
 # and stops. The old skill first: the copy may be held open. Where a rename is not possible (a lower
@@ -101,6 +113,7 @@ undo() {
     elif ! mv "$3" "$2"; then
       state="the old skill could not be put back; it is in $3"
       if there "$2"; then state="$state and $2, one of them in part"; fi
+    elif there "$2/${3##*/}"; then state="something else appeared at $2; the old skill is in $2/${3##*/}"
     fi
   fi
   drop "$4"
@@ -122,8 +135,21 @@ while IFS= read -r m; do
   m="$(real_path "$m")"
   if inside "$m" "$DEST"; then echo "refusing to install into a folder that holds the package: $DEST"; exit 1; fi
 done < <(parts)
+for s in $SKILLS; do [ -f "$SRC/$s/$(mark "$s")" ] || stop "missing $SRC/$s"; done
 mkdir -p "$DEST"
-for s in $SKILLS; do
-  [ -f "$SRC/$s/SKILL.md" ] || stop "missing $SRC/$s"
-  replace_skill "$SRC/$s" "$DEST/$s" "$DEST"
+# What a killed run left may be the only copy of the old skill, or belong to a run that is still
+# going: named, never deleted. Older versions kept their copies directly in the skills folder.
+# An empty one is not worth a line.
+for p in "$DEST"/.lipok-tmp-[0-9]* "$DEST"/.lipok.old-[0-9]* "$DEST"/.lipok-task.old-[0-9]* \
+         "$DEST"/.lipok.installing-[0-9]* "$DEST"/.lipok-task.installing-[0-9]*; do
+  case "${p##*-}" in *[!0-9]*) continue ;; esac      # not a process id: not ours
+  if [ -n "$(ls -A "$p" 2>/dev/null)" ]; then echo "warning: $p belongs to another run of this command. If none is running, that run was stopped: the old skill may be in there, so look before you delete it" >&2; fi
 done
+# This run's own folder for the copies on their way in or out: on the same disk, and one level too
+# deep for Claude Code, which would load a half-copied mod that lies directly in the skills folder.
+SIDE="$DEST/.lipok-tmp-$$"
+if there "$SIDE"; then stop "$SIDE is in the way (an earlier run may have left the old skill there)"; fi
+mkdir "$SIDE" || stop "could not make $SIDE; $DEST is as it was"
+trap 'rmdir "$SIDE" 2>/dev/null || :' EXIT     # stays when something is still in it, which was then named
+for s in $SKILLS; do replace_skill "$SRC/$s" "$DEST/$s" "$SIDE"; done
+echo "lipok-guard is a Claude Code mod: sessions that are already open load it after a restart, or after /reload-plugins typed in them. It does nothing until the usage guard is turned on."
