@@ -12,7 +12,8 @@
       "label": "5-hour limit",
       "used_percent": 91,
       "limit": 90,
-      "resets_at": "2026-03-01T11:00:00Z"
+      "resets_at": "2026-03-01T11:00:00Z",
+      "confirmed": null
     }
   ],
   "suspension": {
@@ -30,6 +31,7 @@
       "session-a": "2026-03-01T10:00:00Z"
     },
     "resumed": {},
+    "worked": {},
     "stopped": {
       "session-a": "2026-03-01T10:00:10Z"
     }

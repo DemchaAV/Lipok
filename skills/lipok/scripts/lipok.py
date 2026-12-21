@@ -108,6 +108,13 @@ Commands (each prints its result; the last line is the one to read):
                                                is task.json created..closed (or now); workers are
                                                every lane's worker-dir and earlier workers of the
                                                lane; the Manager counts only with --manager
+  usage-guard publish|stopped|claim|take [--now TIME]
+                                               the usage guard for callers outside Python: one
+                                               JSON object on stdin, one JSON line on stdout, also
+                                               for a refusal or an error (docs/usage-guard/core.md,
+                                               "Commands"); a busy lock is waited for 2 s, then
+                                               refused `locked`; not `usage`, which reads transcripts;
+                                               --now: a clock for tests
   gate-run --repo R --out DIR [--dirty]       run the profile's gate in this worktree as a process
                                                tree the job runner (lipok_runner.py) owns, under
                                                lock run on the profile's gate_resources (none: no
@@ -505,8 +512,13 @@ def read_fields(path, must_exist=True):
         if must_exist:
             raise NotFound(f"NO STATE FILE {show_path(p)}")
         return {}
+    return fields_in(read_text(p))
+
+
+def fields_in(text):
+    """The `key: value` lines of a lane state file's text."""
     fields = {}
-    for line in read_text(p).splitlines():
+    for line in text.splitlines():
         if not line.strip() or line.lstrip().startswith("#"):
             continue
         k, sep, v = line.partition(":")
@@ -3281,6 +3293,53 @@ def cmd_usage(args):
           f"weights in=1 cache-write=1.25 cache-read=0.1 out=5)")
 
 
+GUARD_COMMANDS = ("publish", "stopped", "claim", "take")
+
+
+def lane_paused(rec):
+    """Whether the lane of a session's record is paused by hand: `paused: yes` in the Manager's state
+    of the lane. False without a lane or a file of it; None when the file cannot be read now."""
+    lane = rec["lane"]
+    if rec["task"] is None or lane is None or not re.fullmatch(r"[A-Za-z0-9_-]+", lane):
+        return False
+    try:
+        tdir = load_state().task_dir(rec["project"], rec["task"], HOME)
+    except ValueError:   # not a project or a task of Lipok's
+        return False
+    path = tdir / "lanes" / lane / "state.md"
+    for _ in range(3):   # not read_text, which waits 5 s: this runs under the account's lock
+        try:
+            return fields_in(path.read_text(encoding="utf-8-sig")).get("paused") == "yes"
+        except (FileNotFoundError, NotADirectoryError):
+            return False
+        except PermissionError:   # Windows, for an instant while the file is replaced
+            time.sleep(0.05)
+        except (OSError, UnicodeDecodeError):
+            return None
+    return None
+
+
+def cmd_usage_guard(args):
+    """lipok_usage.answer on stdin. Once the command is known, stdout is one JSON line whatever
+    happens."""
+    if not args or args[0] not in GUARD_COMMANDS:
+        raise Usage(f"usage-guard {'|'.join(GUARD_COMMANDS)} [--now TIME], one JSON object on stdin")
+    command, rest, at = args[0], args[1:], time.time()
+    try:
+        usage = load_beside("lipok_usage")
+        if len(rest) == 2 and rest[0] == "--now":
+            rest, at = [], usage.parse_time(rest[1])
+        if rest or at is None:
+            code, out = 2, {"ok": False, "reason": "usage",
+                            "detail": f"usage-guard {command} [--now TIME], one JSON object on stdin"}
+        else:
+            code, out = usage.answer(command, sys.stdin.buffer.read(), at, lane_paused, HOME)
+    except Exception as e:   # lipok_usage.py cannot be loaded, or stdin cannot be read
+        code, out = 1, {"ok": False, "reason": "failed", "detail": f"{type(e).__name__}: {e}"}
+    print(json.dumps(out))
+    return code
+
+
 # --- gate-run: the profile's gate as an owned job, and its result record ----------------------
 
 GATE_SUCCESS_LINE = "GATE PASS"   # the line a passing gate ends with; verify-pr reads the same one
@@ -4612,7 +4671,8 @@ def cmd_plan(args):
 
 COMMANDS = {
     "plan": cmd_plan,
-    "usage": cmd_usage, "cut-check": cmd_cut_check, "profile-set": cmd_profile_set,
+    "usage": cmd_usage, "usage-guard": cmd_usage_guard, "cut-check": cmd_cut_check,
+    "profile-set": cmd_profile_set,
     "root": cmd_root, "profile": cmd_profile, "task-new": cmd_task_new,
     "task-active": cmd_task_active, "task-set": cmd_task_set, "task-close": cmd_task_close,
     "item": cmd_item, "bump": cmd_bump, "get": cmd_get, "set": cmd_set, "show": cmd_show,

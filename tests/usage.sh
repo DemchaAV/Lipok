@@ -12,8 +12,10 @@
 # strongest window, what ends a suspension and what does not, the sessions it stopped and their one
 # resume, the gate and its readers, a suspension that outlives a broken file, a whole scripted run.
 # The examples in tests/fixtures/usage/, which other components read: written and read exactly. The
-# command line.
-# The clock is passed in: no test waits for one.
+# command line. `lipok.py usage-guard`, the entry for callers outside Python: what it answers with no
+# settings, its refusals and errors, lanes paused by hand, how long it waits for a busy lock, and that
+# `lipok.py usage` is as it was.
+# The clock is passed in: no test waits for one, but `busy`, which waits for a lock (about 15 s).
 # Usage: bash tests/usage.sh <path to lipok_usage.py> <empty test dir>
 # (on Windows the test dir in drive-letter form, `cygpath -m`)
 set -u
@@ -34,6 +36,10 @@ A="$T/a lone"; B="$T/adapters"
 mkdir -p "$A" "$B"
 cp "$SRC" "$STATE" "$A/"; cp "$SRC" "$STATE" "$B/"
 U=(python -I "$A/lipok_usage.py")
+# And the two beside lipok.py; D is a lipok.py without them.
+C="$T/entry"; D="$T/bare"
+mkdir -p "$C" "$D"
+cp "$SRC" "$STATE" "$(dirname "$SRC")/lipok.py" "$C/"; cp "$(dirname "$SRC")/lipok.py" "$D/"
 
 cat > "$B/lipok_usage_orbit.py" <<'PYEOF'
 def normalize(raw):
@@ -125,11 +131,11 @@ def both(short, long, at=T0, sr=R1, lr=R2 + 99999, source="a", home=H, now=None,
                      **kw)["gate"]
 
 
-def reg(sid, home=H, ended=None, provider="simulated", project="owner/repo", lane="1"):
+def reg(sid, home=H, ended=None, provider="simulated", project="owner/repo", lane="1", seen=T0):
     p = m.lipok_state.session_path(sid, home)
     p.parent.mkdir(parents=True, exist_ok=True)
     rec = {"schema": 1, "id": sid, "role": "worker", "project": project, "task": "t1", "lane": lane,
-           "folder": "/work", "registered": iso(T0), "last_seen": iso(T0), "ended": ended, "provider": provider}
+           "folder": "/work", "registered": iso(T0), "last_seen": iso(seen), "ended": ended, "provider": provider}
     if provider is None:
         del rec["provider"]
     p.write_text(json.dumps(rec), "utf-8")
@@ -634,7 +640,7 @@ elif check == "moved":   # a later reading of the same source that names an earl
     # The suspension in force is not ended by it, nor by the new window's own reset before the noted one.
     both(3, 1, at=T0 + 62, sr=T0 + 2 * day)
     assert gate_of()["state"] == "PAUSED_USAGE"
-    assert both(1, 1, at=T0 + 2 * day + 900, sr=T0 + 4 * day)["state"] == "PAUSED_USAGE"
+    assert both(1, 1, at=T0 + 2 * day + 900, sr=T0 + 4 * day)["block"] is True
     assert both(1, 1, at=T0 + 5 * day + 300, sr=T0 + 9 * day, lr=T0 + 12 * day)["state"] == "NORMAL"
     # A source that does not see the move takes the window back, and the one that does moves it again:
     # no reading of either is lost, so a limit reached is seen.
@@ -872,7 +878,8 @@ elif check == "manual":
     assert m.resume("simulated", "default", T0 + 1, home)["state"] == "DISABLED"
     setup()
     g = m.resume("simulated", "default", T0 + 5000, H)               # nothing fresh, nothing confirmed
-    assert g["state"] == "UNKNOWN" and g["resume"] == {"suspension": "20260301T100000Z", "by": "manual", "pending": ["s1"]}, g
+    assert g["state"] == "UNKNOWN" and g["resume"] == {"suspension": "20260301T100000Z", "by": "manual", "ended_at": iso(T0 + 5000),
+                                                   "pending": ["s1"]}, g
     refused("no-suspension", m.resume, "simulated", "default", T0 + 5001, H)
     for f, rest in ((m.resume, (T0,)), (m.resume_claim, ("w", T0, nobody)), (m.resume_take, ("w", "s1", T0, nobody))):
         refused("no-account", f, "claude", "default", *rest, H)
@@ -992,6 +999,427 @@ elif check == "resume":   # one claim, one RESUME a session, none for what the u
     config_to(t + 242, enabled=False); config_to(t + 242, enabled=True)
     ids = [e["suspension"] for e in m.read_history(*X, H) if e["event"] == "suspension.started"]
     assert len(set(ids)) == len(ids) == 5, ids
+elif check == "claim-clock":   # a claim made under a clock that was ahead holds nobody up
+    setup(); reg("a"); both(91, 10); m.session_stopped("simulated", "a", T0, home=H)
+    X, t = ("simulated", "default"), R1 + 300
+    both(1, 10, at=t, sr=R2)
+    for ahead, held in ((0, True), (m.CLOCK_SKEW, True), (m.CLOCK_SKEW + 1, False), (86400, False)):
+        m.resume_claim(*X, "w1", t + ahead, nobody, H)
+        if held:
+            refused("claimed", m.resume_claim, *X, "w2", t, nobody, H)
+        else:
+            assert m.resume_claim(*X, "w2", t, nobody, H)["sessions"][0]["id"] == "a", ahead
+            refused("not-claimed", m.resume_take, *X, "w1", "a", t, nobody, H)
+    for holder in ("", None, 5, "x" * 201, "\ud800", "a\nb"):
+        refused("bad-holder", m.resume_claim, *X, holder, t, nobody, H)
+    # Whether its lane is paused cannot be told now: not given out, and not given up.
+    assert m.resume_claim(*X, "w2", t, lambda r: None, H) is None and gate_of()["resume"]["pending"] == ["a"]
+    m.resume_claim(*X, "w2", t, nobody, H)
+    assert m.resume_take(*X, "w2", "a", t, lambda r: None, H) is False and gate_of()["resume"]["pending"] == ["a"]
+    assert m.resume_take(*X, "w2", "a", t, nobody, H) is True
+elif check == "worked":   # a session is left alone only when it reported a model turn after the end
+    X, t = ("simulated", "default"), R1 + 300
+    def claimed(home, at, account="default"):
+        c = m.resume_claim("simulated", account, "w", at, nobody, home)
+        return [s["id"] for s in c["sessions"]] if c else []
+    def stopped(home, *names):
+        setup(home)
+        for s in names:
+            reg(s, home); both(91, 10, session=s, worked_at=iso(T0), home=home)
+            m.session_stopped("simulated", s, T0 + 5, home=home)
+    stopped(H, "idle", "works", "early")
+    both(91, 10, at=T0 + 60, session="early", worked_at=iso(T0 + 60))  # before the end: no proof
+    g = both(1, 10, at=t, sr=R2, session="idle")                      # its timer confirms the reset, and goes on
+    assert g["resume"]["ended_at"] == iso(t), g
+    for at in (t + 60, t + 3600, t + 20 * 86400):
+        both(1, 10, at=at, sr=at + 9000, lr=at + 99999, session="idle", worked_at=iso(T0))
+    at = t + 20 * 86400
+    both(1, 10, at=at, sr=at + 9000, lr=at + 99999, session="works", worked_at=iso(t + 1))
+    assert sorted(gate_of()["resume"]["pending"]) == ["early", "idle", "works"]
+    assert gate_of()["resume"]["ended_at"] == iso(t)                  # not when the gate was written
+    c = m.resume_claim(*X, "w", at, nobody, H)
+    assert ([s["id"] for s in c["sessions"]], c["ended_at"]) == (["idle", "early"], iso(t)), c
+    assert state_of()["resume"]["sessions"]["works"]["outcome"] == "worked"
+    assert m.resume_take(*X, "w", "idle", at, nobody, H) is True
+    both(1, 10, at=at + 1, sr=at + 9000, lr=at + 99999, session="early", worked_at=iso(at + 1))
+    assert m.resume_take(*X, "w", "early", at + 1, nobody, H) is False    # since the claim
+    m.session_stopped("simulated", "works", at + 5, home=H)           # a stop after that work is a new one
+    assert claimed(H, at + 6) == ["works"]
+    # In the very second of the end, or under a clock that was ahead: no proof.
+    for n, when in enumerate((0, 999999)):
+        home = H / f"no-{n}"
+        stopped(home, "s"); both(1, 10, at=t, sr=R2, home=home)
+        both(1, 10, at=t + when, sr=R2 + 9999999, lr=R2 + 9999999, session="s", worked_at=iso(t + when), home=home)
+        assert claimed(home, t + 1) == ["s"], when
+    # On another account: the same proof. And it outlives a lost state.json.
+    for lose in (False, True):
+        home = H / f"other-{lose}"
+        one, two = m.account_id("one"), m.account_id("two")
+        setup(home); reg("s", home); both(91, 10, account="one", session="s", home=home)
+        m.session_stopped("simulated", "s", T0 + 5, home=home)
+        both(1, 10, at=t, sr=R2, account="one", home=home)
+        both(1, 10, at=t + 9, sr=R2, account="two", session="s", worked_at=iso(t + 9), home=home)
+        if lose:
+            (m.account_dir("simulated", two, home) / "state.json").write_text("{", "utf-8")
+            (m.account_dir("simulated", one, home) / "state.json").unlink()
+        assert claimed(home, t + 10, one) == [] and gate_of(home, one)["resume"] is None, lose
+    # A new suspension takes over who still waits as stopped, and who works as running.
+    home = H / "next"
+    stopped(home, "idle", "works"); both(1, 10, at=t, sr=R2, home=home)
+    both(1, 10, at=t + 5, sr=R2, session="works", worked_at=iso(t + 5), home=home)
+    g = both(95, 10, at=t + 9, sr=R2, home=home)
+    assert g["suspension"]["sessions"] == {"idle": "stopped", "works": "stopping"}, g
+    for kw, reason in (({"worked_at": "soon"}, "bad-time"), ({"worked_at": 5}, "bad-time"), ({}, "bad-session"),
+                       ({"worked_at": iso(t + 999)}, "future-reading")):
+        kw = {"worked_at": iso(t), "session": "s" if kw else None, **kw}
+        refused(reason, both, 1, 10, at=t, home=H / "none", **kw)
+    assert not (H / "none" / "usage").exists()
+elif check == "quiet":   # a session not heard from for long: not waited for, and still resumed if it stopped
+    q = m.QUIET_SECONDS
+    setup(); reg("dead"); reg("idle"); reg("told"); reg("busy")         # all last seen by the registry at T0
+    at = T0 + q + 1
+    far = dict(sr=at + 9000, lr=at + 999999)
+    g = both(91, 10, at=at - 1, **far)                                 # seen `q` seconds ago, not more
+    assert g["suspension"]["sessions"] == dict.fromkeys(("busy", "dead", "idle", "told"), "stopping"), g
+    m.publish("simulated", "a", iso(T0 + 1), {"windows": [{"id": "x:y", "used_percent": 1}]}, T0 + 1, session="busy", home=H)
+    g = both(91, 10, at=at, **far)
+    assert g["suspension"]["sessions"] == {"busy": "stopping"}, g      # heard from `q` seconds ago, not more
+    g = both(91, 10, at=at + 1, **far)
+    assert flags(g) == WAITING and g["suspension"]["sessions"] == {}, g
+    for s in ("idle", "told"):
+        m.session_stopped("simulated", s, at + 2, home=H)
+    both(91, 10, at=at + 3, session="busy", **far)                     # it is back
+    assert gate_of()["state"] == "PAUSED_USAGE"
+    late = at + 2 * q                                                  # quiet again, and so are the stopped
+    g = both(91, 10, at=late, sr=at + 9000 * 9, lr=late + 999999, source="z")
+    assert flags(g) == WAITING and g["suspension"]["sessions"] == {"idle": "stopped", "told": "stopped"}, g
+    end = at + 9000 * 9 + 300
+    both(1, 10, at=end, sr=end + 9000, lr=end + 999999, source="z")
+    c = m.resume_claim("simulated", "default", "w", end, nobody, H)
+    assert [s["id"] for s in c["sessions"]] == ["idle", "told"], c
+    # Seen by the registry lately, though it never published: waited for.
+    home = H / "seen"
+    setup(home); reg("alive", home, seen=at)
+    assert both(91, 10, at=at + 1, home=home, **far)["suspension"]["sessions"] == {"alive": "stopping"}
+elif check == "waits-for":   # the reason names the window whose reading is missing, the row says what is confirmed
+    setup()
+    g = both(91, None)
+    assert g["windows"][0]["confirmed"] is None and "waits" not in g["reason"], g
+    g = both(None, 10, at=R1 + 10, source="b")
+    assert g["reason"] == f"Short window: 91% used, limit 90%, reset time {iso(R1)} has passed, waits for a reading that confirms it", g
+    home = H / "unread"
+    setup(home); both(91, None, home=home)
+    g = both(1, None, at=R1 + 300, sr=R2, home=home)
+    assert flags(g) == WAITING and g["windows"][0]["confirmed"] == iso(R1 + 300), g
+    assert g["reason"] == ("Short window: 91% used, limit 90%, reset confirmed; "
+                           "waits for a reading of Long window: no reading yet"), g
+    assert flags(both(None, 10, at=R1 + 301, home=home)) == RUNS
+    home = H / "stale"                                                 # by hand alone: both, then only that it is ready
+    setup(home, auto_resume=False); both(91, 10, home=home)
+    g = both(1, None, at=R1 + 300, sr=R2, home=home)
+    assert g["reason"].endswith("waits for a reading of Long window: the last reading is too old"), g
+    both(1, 10, at=R1 + 301, sr=R2, home=home)
+    g = both(1, None, at=R1 + 2000, sr=R2, home=home)
+    assert g["reason"].endswith("reset confirmed; ready to resume by hand"), g
+elif check == "lost-resume":   # state.json lost while some are resumed: a late report does not resume one twice
+    setup(); X, t = ("simulated", "default"), R1 + 300
+    for s in ("a", "b", "c"):
+        reg(s)
+    both(91, 10); m.session_stopped(*X[:1], "a", T0, home=H); m.session_stopped(*X[:1], "b", T0, home=H)
+    both(1, 10, at=t, sr=R2)
+    m.resume_claim(*X, "w", t + 1, nobody, H)
+    assert m.resume_take(*X, "w", "a", t + 2, nobody, H) is True
+    both(1, 10, at=t + 50, sr=R2)
+    (m.account_dir(*X, H) / "state.json").unlink()
+    for s in ("a", "c"):                                              # sent already, and one that reports late
+        m.session_stopped("simulated", s, t + 60, home=H)
+    assert state_of()["resume"]["ended_at"] == iso(t) and gate_of()["resume"]["pending"] == ["b", "c"], gate_of()
+    both(95, 10, at=t + 70, sr=R2); both(1, 10, at=R2 + 300, sr=R2 + 18000)   # the next one: sent before it
+    (m.account_dir(*X, H) / "state.json").unlink()
+    assert sorted(m.session_stopped("simulated", "a", R2 + 310, home=H)["resume"]["pending"]) == ["a", "b", "c"]
+    home = H / "ahead"                                                # marked under a clock that was ahead: no mark
+    setup(home); reg("a", home); reg("b", home); both(91, 10, home=home)
+    for s in ("a", "b"):
+        m.session_stopped("simulated", s, T0, home=home)
+    both(1, 10, at=t, sr=R2, home=home)
+    m.resume_claim(*X, "w", t + 86400, nobody, home); m.resume_take(*X, "w", "a", t + 86400, nobody, home)
+    (m.account_dir(*X, home) / "state.json").unlink()
+    assert sorted(m.session_stopped("simulated", "a", t + 60, home=home)["resume"]["pending"]) == ["a", "b"]
+elif check == "older-files":   # files from before `worked`, `confirmed` and `ended_at`
+    setup(); reg("a"); both(91, 10); m.session_stopped("simulated", "a", T0, home=H)
+    folder = m.account_dir("simulated", "default", H)
+    def older():
+        s, g = state_of(), gate_of()
+        del s["worked"], g["restore"]["worked"]
+        for w in g["windows"]:
+            del w["confirmed"]
+        if g["resume"]:
+            del g["resume"]["ended_at"]
+        (folder / "state.json").write_text(json.dumps(s), "utf-8"); (folder / "gate.json").write_text(json.dumps(g), "utf-8")
+    older()
+    assert flags(m.read_gate("simulated", T0, home=H)) == WAITING and state_of()["worked"] == {}
+    (folder / "state.json").unlink()
+    assert flags(both(1, 10, at=R1 + 300, sr=R2)) == RUNS
+    older(); (folder / "state.json").unlink()
+    assert m.read_gate("simulated", R1 + 301, home=H)["resume"]["ended_at"] == iso(R1 + 300)
+    assert both(1, 10, at=R1 + 400, sr=R2)["resume"] == {"suspension": "20260301T100000Z", "by": "reset",
+                                                         "ended_at": iso(R1 + 300), "pending": ["a"]}
+    good = gate_of()
+    for bad in (dict(resume={**good["resume"], "ended_at": "x"}), dict(restore={**good["restore"], "worked": []}),
+                dict(restore={**good["restore"], "worked": {"a": 5}})):
+        (folder / "gate.json").write_text(json.dumps({**good, **bad}), "utf-8")
+        assert m._read_gate("simulated", "default", H) is None, bad
+elif check == "file-alone":   # core.md's rules for a reader of gate.json alone give what read_gate says
+    def alone(text, now):
+        try:
+            g = json.loads(text)
+        except (TypeError, ValueError):
+            return "UNKNOWN", False, True
+        if g.get("schema") != 1:
+            return "UNKNOWN", False, True
+        if g["suspension"] is not None or g["state"] == "DISABLED":
+            return flags(g)
+        if m.parse_time(g["updated_at"]) > now + 60 or g["fresh_until"] and m.parse_time(g["fresh_until"]) < now:
+            return "UNKNOWN", False, True
+        return flags(g)
+    fix, seen = pathlib.Path(args[0]) / "states", set()
+    for folder in sorted(fix.iterdir()):
+        home = H / folder.name
+        p = m.account_dir("claude", "default", home) / "gate.json"
+        p.parent.mkdir(parents=True)
+        put(guard(enabled=True, five_hour_limit=90), home)
+        for harm in (lambda x: x, lambda x: "{", lambda x: x.replace('"schema": 1', '"schema": 2'), None):
+            text = harm((folder / "gate.json").read_text("utf-8")) if harm else None
+            p.unlink(missing_ok=True) if text is None else p.write_text(text, "utf-8")
+            for now in (T0 - 9999, T0 - 60, T0 - 61, T0, T0 + 899, T0 + 900, T0 + 901, R1 + 301, R1 + 9999):
+                want = flags(m.read_gate("claude", now, home=home))
+                assert alone(text, now) == want, (folder.name, text, now, want)
+                seen.add(want[0])
+    assert seen == set(m.STATES), seen
+elif check == "guard-switch":   # never set is not the same as turned off
+    for text, want in ((None, None), ("{}", None), ('{"usage_guard": {}}', None), (guard(five_hour_limit=90), None),
+                       (guard(enabled=False), False), (guard(enabled=True), True)):
+        if text is not None:
+            put(text)
+        assert m.guard_switch(H) is want and m.load_config(H)["enabled"] is bool(want), text
+    for text in ("{", guard(enabled=None), guard(warning_margin=-1)):
+        put(text); config_error(m.guard_switch, H)
+elif check == "busy":   # a busy lock: a command waits COMMAND_WAIT for each, a function LOCK_WAIT
+    script = args[0]
+    def run(command, message):
+        p = subprocess.run([sys.executable, "-I", script, "usage-guard", command, "--now", iso(T0 + 5)],
+                           input=json.dumps(message).encode(), capture_output=True,
+                           env={**os.environ, "LIPOK_HOME": str(H)})
+        return p.returncode, json.loads(p.stdout)
+    put(guard(enabled=True, five_hour_limit=90, weekly_limit=95)); reg("a", provider=None)
+    rows = [{"kind": "five_hour", "percentUsed": 91, "resetsAt": iso(R1)}]
+    msg = {"provider": "claude", "source": "usage", "measured_at": iso(T0), "raw": {"rateLimits": rows}}
+    assert run("publish", msg)[0] == 0
+    one = {"provider": "claude", "account": "default"}
+    stop, take = {"provider": "claude", "session": "a"}, {**one, "holder": "w", "session": "a"}
+    folder = m.account_dir("claude", "default", H)
+    mine, both = folder / "state.json.lock", folder.parent / "resume.lock"
+    for lock, command, message in ((mine, "publish", msg), (mine, "stopped", stop),
+                                   (mine, "claim", {**one, "holder": "w"}), (both, "take", take), (mine, "take", take)):
+        lock.write_text(f"{os.getpid()} {iso(time.time())}\n")   # a live holder: this process
+        began = time.monotonic()
+        rc, out = run(command, message)
+        took = time.monotonic() - began   # the old wait was 30 s: a wide margin for a slow start
+        assert (rc, out["reason"]) == (4, "locked") and m.COMMAND_WAIT <= took < m.COMMAND_WAIT + 6, (command, took)
+        assert lock.read_text().startswith(f"{os.getpid()} "), command   # not taken over
+        lock.unlink()
+    # In process: the commands pass COMMAND_WAIT for each lock, the functions LOCK_WAIT, also after a
+    # command, and after one that was refused.
+    waits, real = [], m.lipok_state.file_lock
+    def spy(path, timeout=30):
+        waits.append(timeout)
+        return real(path, timeout)
+    def ask(command, message, now):
+        return m.answer(command, json.dumps(message).encode(), now, lambda r: False, H)
+    assert m.COMMAND_WAIT <= 3 < m.LOCK_WAIT
+    m.lipok_state.file_lock = spy
+    try:
+        ask("stopped", stop, T0 + 6); ask("claim", {**one, "holder": "w"}, R1 + 400); ask("take", take, R1 + 400)
+        assert ask("claim", {**one, "holder": "w"}, R1 + 400)[0] == 0
+        assert waits == [m.COMMAND_WAIT] * 5, waits
+        mine.write_text(f"{os.getpid()} {iso(time.time())}\n")
+        assert ask("stopped", stop, T0 + 7)[1]["reason"] == "locked"
+        mine.unlink(); del waits[:]
+        m.session_stopped("claude", "a", T0 + 7, home=H)
+        assert waits == [m.LOCK_WAIT], waits
+    finally:
+        m.lipok_state.file_lock = real
+elif check in ("entry", "entry-write"):   # lipok.py usage-guard, as a caller outside Python runs it
+    script, fix = args[0], pathlib.Path(args[1])
+    def run(command, message, now=T0, home=H, rest=None):
+        data = message if isinstance(message, bytes) else json.dumps(message).encode()
+        p = subprocess.run([sys.executable, "-I", script, "usage-guard", command]
+                           + (["--now", iso(now)] if rest is None else rest), input=data, capture_output=True,
+                           env={**os.environ, "LIPOK_HOME": str(home)})
+        assert p.stderr == b"" and p.stdout.count(b"\n") == 1 and p.stdout.endswith(b"\n"), (p.stdout, p.stderr)
+        assert RAW.encode() not in p.stdout, p.stdout
+        out = json.loads(p.stdout)
+        assert out["ok"] is (p.returncode == 0), out
+        return p.returncode, out
+    RAW = "who@example.com"
+    def reading(used, at=T0, until=R1, week=20, **kw):
+        rows = [{"kind": k, "percentUsed": u, "resetsAt": iso(x)}
+                for k, u, x in (("five_hour", used, until), ("seven_day", week, T0 + 259200))]
+        return {"provider": "claude", "source": "usage", "measured_at": iso(at), "raw": {"rateLimits": rows}, **kw}
+    def limits(home=H, **kw):
+        put(guard(**{"enabled": True, "five_hour_limit": 90, "weekly_limit": 95, **kw}), home)
+    def lane(n, text, home=H):
+        p = home / "projects/owner-repo/tasks/t1/lanes" / n / "state.md"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(text)
+    one = {"provider": "claude", "account": "default"}
+    asks = {"publish": reading(99, session="a"), "stopped": {"provider": "claude", "session": "a"},
+            "claim": {**one, "holder": "w"}, "take": {**one, "holder": "w", "session": "a"}}
+    # Nobody has set the guard: it says so and nothing is made, also when there are settings without `enabled`.
+    for text in (None, guard(five_hour_limit=90)):
+        home = H / ("never" if text is None else "limit-only")
+        was = put(text, home).read_bytes() if text else None
+        for command, message in asks.items():
+            rc, out = run(command, message, home=home)
+            assert rc == 0 and out.pop("guard") == "unset", out
+            if "gate" in out:
+                assert flags(out["gate"]) == ("DISABLED", False, True), out
+                del out["gate"]
+            assert out == {"publish": {"ok": True, "account": "default", "kept": [], "ignored": [], "refused": []},
+                           "stopped": {"ok": True}, "claim": {"ok": True, "claim": None},
+                           "take": {"ok": True, "send": False}}[command], out
+        assert run("publish", {"provider": "claude"}, home=home)[1]["reason"] == "bad-message"   # still a mistake
+        assert not home.exists() if text is None else \
+            [p.name for p in home.iterdir()] == ["config.json"] and m.config_path(home).read_bytes() == was
+    # Turned off, it takes readings and blocks nothing.
+    limits(H / "off", enabled=False)
+    rc, out = run("publish", asks["publish"], home=H / "off")
+    assert (out["guard"], out["kept"], out["gate"]["state"]) == ("off", ["five_hour", "seven_day"], "DISABLED"), out
+    # A whole run, with lanes: 2 paused by hand, 3 that cannot be read now, 4 without a file.
+    limits()
+    names = ("a", "hand", "unread", "nofile", "nolane", "worked")
+    for s, n in zip(names, ("1", "2", "3", "4", None, "1")):
+        reg(s, lane=n, provider=None)
+    lane("1", b"paused: no\n"); lane("2", b"lane: 2\npaused: yes\n"); lane("3", b"paused: \xff\n")
+    rc, out = run("publish", reading(91, account=RAW, session="a"))
+    acc = out["account"]
+    assert rc == 0 and out["guard"] == "on" and flags(out["gate"]) == PAUSED and acc == m.account_id(RAW), out
+    assert out["gate"] == gate_of(account=acc, provider="claude")
+    for s in names:
+        rc, out = run("stopped", {"provider": "claude", "session": s, "account": None if s == "a" else acc}, T0 + 5)
+        assert rc == 0 and out["gate"]["suspension"]["sessions"][s] == "stopped", out
+    assert out["gate"]["state"] == "WAITING_RESET"
+    X, t = {"provider": "claude", "account": acc}, R1 + 300
+    assert run("claim", {**X, "holder": "w"}, T0 + 6)[1]["claim"] is None
+    rc, out = run("publish", reading(1, t, R2, account=RAW, session="worked", worked_at=iso(t)), t)
+    assert flags(out["gate"]) == RUNS and sorted(out["gate"]["resume"]["pending"]) == sorted(names), out
+    run("publish", reading(1, t + 1, R2, account=RAW, session="worked", worked_at=iso(t + 1)), t + 1)
+    rc, out = run("claim", {**X, "holder": "w"}, t + 1)
+    assert rc == 0 and [s["id"] for s in out["claim"]["sessions"]] == ["a", "nofile", "nolane"], out
+    assert (out["claim"]["by"], out["claim"]["ended_at"], out["claim"]["expires"]) == ("reset", iso(t), iso(t + 121)), out
+    assert run("claim", {**X, "holder": "w2"}, t + 2)[1]["reason"] == "claimed"
+    lane("1", b"paused: yes\n")                                       # since the claim
+    for s, want in (("a", False), ("nofile", True), ("nofile", False), ("unread", False)):
+        assert run("take", {**X, "holder": "w", "session": s}, t + 3) == (0, {"ok": True, "guard": "on", "send": want}), s
+    assert gate_of(account=acc, provider="claude")["resume"]["pending"] == ["nolane", "unread"]
+    assert not [p for p in H.rglob("*") if p.is_file() and RAW.encode() in p.read_bytes()]
+    # What the functions do is what the commands do.
+    for how in ("function", "command"):
+        home = H / how
+        limits(home); reg("a", home, provider=None); reg("hand", home, provider=None, lane="2"); lane("2", b"paused: yes\n", home)
+    f, c = H / "function", H / "command"
+    by_hand = lambda rec: rec["lane"] == "2"
+    S = ("claude", "default")
+    steps = [("publish", T0, reading(91, session="a"), lambda n, msg: m.publish_message(json.dumps(msg), n, f)),
+             ("stopped", T0 + 1, {"provider": "claude", "session": "a"}, lambda n, msg: {"gate": m.session_stopped("claude", "a", n, home=f)}),
+             ("stopped", T0 + 1, {"provider": "claude", "session": "hand"}, lambda n, msg: {"gate": m.session_stopped("claude", "hand", n, home=f)}),
+             ("publish", t, reading(1, t, R2), lambda n, msg: m.publish_message(json.dumps(msg), n, f)),
+             ("claim", t, {**one, "holder": "w"}, lambda n, msg: {"claim": m.resume_claim(*S, "w", n, by_hand, f)}),
+             ("take", t, {**one, "holder": "w", "session": "a"}, lambda n, msg: {"send": m.resume_take(*S, "w", "a", n, by_hand, f)}),
+             ("claim", t, {**one, "holder": "w"}, lambda n, msg: {"claim": m.resume_claim(*S, "w", n, by_hand, f)})]
+    for command, at, message, function in steps:
+        assert run(command, message, at, c)[1] == {"ok": True, "guard": "on", **function(at, message)}, command
+        assert state_of(c, provider="claude") == state_of(f, provider="claude"), command
+    # A lane file that cannot be read at all (a folder): pending, and the lock is not held for long.
+    home = H / "folder"
+    limits(home); reg("a", home, provider=None, lane="9")
+    (home / "projects/owner-repo/tasks/t1/lanes/9/state.md").mkdir(parents=True)
+    run("publish", reading(91, session="a"), home=home); run("stopped", {"provider": "claude", "session": "a"}, T0 + 1, home)
+    run("publish", reading(1, t, R2), t, home)
+    began = time.monotonic()
+    assert run("claim", {**one, "holder": "w"}, t, home) == (0, {"ok": True, "guard": "on", "claim": None})
+    assert time.monotonic() - began < 3 and gate_of(home, provider="claude")["resume"]["pending"] == ["a"]
+    # The settings file removed while it blocks: the next reading ends that.
+    home = H / "removed"
+    limits(home); run("publish", reading(91), home=home); m.config_path(home).unlink()
+    rc, out = run("publish", reading(91, T0 + 1), T0 + 1, home)
+    assert out["guard"] == "unset" and flags(out["gate"]) == ("DISABLED", False, True), out
+    run("publish", reading(91, T0 + 2, account="new"), T0 + 2, home)
+    assert m.accounts("claude", home) == ["default"]
+    home = H / "emptied"                                          # and so does `{}`: no settings
+    limits(home); run("publish", reading(91), home=home); put("{}", home)
+    rc, out = run("publish", reading(91, T0 + 1), T0 + 1, home)
+    assert out["guard"] == "unset" and flags(out["gate"]) == ("DISABLED", False, True), out
+    # Settings that cannot be used: said, and no reason to stop keeping the readings.
+    home = H / "unusable"
+    put("{", home); rc, out = run("publish", reading(91), home=home)
+    assert rc == 0 and out["guard"] == "unusable" and out["gate"]["state"] == "UNKNOWN" and out["kept"], out
+    # Refusals, exit 4, and errors, exit 1.
+    for command, message, reason in (
+            ("publish", b"{", "bad-message"), ("publish", b"", "bad-message"), ("publish", b"\xff", "bad-message"),
+            ("publish", [], "bad-message"), ("publish", {**reading(1), "now": 1}, "bad-message"),
+            ("publish", reading(1, account=[RAW]), "bad-account"), ("publish", {**reading(1), "provider": "gemini"}, "not-supported"),
+            ("publish", {**reading(1), "provider": ["claude"]}, "not-supported"), ("publish", {**reading(1), "source": 1}, "bad-source"),
+            ("publish", {**reading(1), "raw": {}}, "bad-reading"),
+            ("publish", {**reading(1), "measured_at": iso(t + 999)}, "future-reading"),
+            ("stopped", {"provider": "claude", "session": ["a"]}, "bad-message"), ("stopped", {"provider": "claude"}, "bad-message"),
+            ("stopped", {"provider": "claude", "session": "a", "account": RAW}, "bad-account"),
+            ("stopped", {"provider": "claude", "session": "nobody"}, "not-registered"),
+            ("claim", {"provider": "claude", "holder": "w"}, "bad-message"),
+            ("claim", {"provider": "claude", "account": None, "holder": "w"}, "bad-message"),
+            ("claim", {"provider": "claude", "account": RAW, "holder": "w"}, "bad-account"),
+            ("claim", {**X, "holder": "\ud800"}, "bad-holder"), ("claim", {**one, "holder": "w"}, "no-account"),
+            ("take", {**X, "holder": "w", "session": 5}, "bad-message"),
+            ("take", {**X, "holder": "w9", "session": "unread"}, "not-claimed")):
+        rc, out = run(command, message, t + 4)
+        assert rc == 4 and set(out) == {"ok", "reason", "detail"} and out["reason"] == reason, (command, message, out)
+    home = H / "blocked"
+    limits(home); (home / "usage").write_text("a file where a folder belongs", "utf-8")
+    rc, out = run("publish", reading(1), home=home)
+    assert rc == 1 and set(out) == {"ok", "reason", "detail"} and out["reason"] == "failed" and out["detail"], out
+    assert m.answer("publish", json.dumps(reading(1)).encode(), T0, by_hand, home) == (1, out)   # it raises nothing
+    for rest in (["more"], ["--now"], ["--now", "today"], ["--now", iso(T0), "more"]):
+        rc, out = run("publish", reading(1), home=H / "args", rest=rest)
+        assert rc == 2 and out["reason"] == "usage", out
+    assert not (H / "args").exists()
+    rc, out = run("publish", reading(1), rest=[], home=H / "never")     # the real clock
+    assert rc == 0 and out["guard"] == "unset", out
+    script = args[2]                                                   # lipok_usage.py is not there
+    rc, out = run("publish", reading(1), home=H / "never")
+    assert rc == 1 and out["reason"] == "failed" and "lipok_usage.py" in out["detail"], out
+    script = args[0]
+    # The examples for other components: the steps in order, from settings of 90 and 95.
+    home, file = H / "example", fix / "commands.json"
+    put((fix / "config/90-95.json").read_bytes(), home)
+    reg("session-a", home, provider=None); reg("session-b", home, provider=None, lane="2"); lane("2", b"paused: yes\n", home)
+    A = {"provider": "claude", "account": "default"}
+    plan = [("publish", T0, reading(91, week=23, session="session-a", worked_at=iso(T0))),
+            ("stopped", T0 + 10, {"provider": "claude", "session": "session-a"}),
+            ("stopped", T0 + 20, {"provider": "claude", "session": "session-b"}),
+            ("publish", t, reading(1, t, R2, 23, session="session-a")),
+            ("claim", t + 1, {**A, "holder": "watcher-a"}), ("claim", t + 2, {**A, "holder": "watcher-b"}),
+            ("take", t + 3, {**A, "holder": "watcher-a", "session": "session-a"}),
+            ("take", t + 4, {**A, "holder": "watcher-a", "session": "session-a"}),
+            ("claim", t + 5, {**A, "holder": "watcher-a"}), ("stopped", t + 6, {"provider": "claude"})]
+    made = []
+    for command, at, message in plan:
+        rc, out = run(command, message, at, home)
+        made.append({"command": command, "now": iso(at), "in": message, "exit": rc, "out": out})
+    if check == "entry-write":
+        file.write_bytes(m._dump({"config": "config/90-95.json", "steps": made}).encode("utf-8"))
+    assert json.loads(file.read_text("utf-8")) == {"config": "config/90-95.json", "steps": made}, m._dump(made)
+    assert [(s["command"], s["exit"], s["out"].get("send")) for s in made][4:] == [
+        ("claim", 0, None), ("claim", 4, None), ("take", 0, True), ("take", 0, False), ("claim", 0, None), ("stopped", 4, None)]
 elif check == "resume-registry":   # what the registry says at the last moment; a history that cannot be written
     setup()
     X, t = ("simulated", "default"), R1 + 300
@@ -1321,7 +1749,8 @@ elif check == "scripted":   # the simulated provider from NORMAL to one resume, 
     assert len(events()) < 15, events()                              # changes, not one line a reading
 elif check == "no-model":   # the module can reach neither a network nor another program
     found = set(re.findall(r"(?m)^\s*(?:import|from) (\w+)", open(path, encoding="utf-8").read()))
-    assert found == {"contextlib", "datetime", "hashlib", "importlib", "json", "math", "pathlib", "re", "sys", "time"}, found
+    assert found == {"contextlib", "contextvars", "datetime", "hashlib", "importlib", "json", "math", "pathlib",
+                     "re", "sys", "time"}, found
 elif check in ("fixtures", "fixtures-write"):   # tests/fixtures/usage: what the other components read
     fix = pathlib.Path(args[0])
     def fixture(name):
@@ -1386,7 +1815,7 @@ elif check in ("fixtures", "fixtures-write"):   # tests/fixtures/usage: what the
     assert message("usage", home=home)["kept"] == ["five_hour", "seven_day"]
     assert message("get-usage", home=home)["kept"] == ["five_hour", "seven_day", "label:Weekly · Model X"]
     r = message("with-account", home=home)
-    assert r["account"] == m.account_id("example-account") and m.session_account("claude", "session-c", home) == r["account"]
+    assert r["account"] == m.account_id("example-account") == "49ef96505961" and m.session_account("claude", "session-c", home) == r["account"]
     r = message("other-provider", home=home)
     assert r["kept"] == ["short", "long"] and r["gate"]["provider"] == "simulated"
     assert {p.stem for p in (fix / "readings").iterdir()} == {"usage", "get-usage", "with-account", "other-provider"}
@@ -1401,13 +1830,28 @@ for c in config-absent config-read config-broken config-set config-history confi
          neutral claude-raw bad-values which-wins windows stale any-order clock accounts \
          broken-state history publish-race moved thresholds strongest disabled gate-age suspension \
          two-windows limits-change missed manual auto-resume-off broken-settings sessions resume \
-         resume-race resume-moved resume-registry write-order restore gate-reader scripted no-model; do
+         resume-race resume-moved resume-registry write-order restore gate-reader scripted no-model \
+         claim-clock worked quiet waits-for lost-resume older-files guard-switch; do
   t "$c" 0 "OK $c" -- "${P[@]}" "$c" "$T/w"
 done
 t adapter-file 0 "OK adapter-file" -- python -I "$T/probe.py" "$B/lipok_usage.py" adapter-file "$T/w2"
 # After a wanted change of the format: python -I <probe.py> <module> fixtures-write <work dir> <fixtures>
 t fixtures 0 "OK fixtures" -- "${P[@]}" fixtures "$T/w" "$HERE/fixtures/usage"
+t file-alone 0 "OK file-alone" -- "${P[@]}" file-alone "$T/w" "$HERE/fixtures/usage"
+# As for the fixtures: entry-write in place of entry, after a wanted change.
+t entry 0 "OK entry" -- python -I "$T/probe.py" "$C/lipok_usage.py" entry "$T/w" "$C/lipok.py" "$HERE/fixtures/usage" "$D/lipok.py"
+t busy 0 "OK busy" -- python -I "$T/probe.py" "$C/lipok_usage.py" busy "$T/w" "$C/lipok.py"
 t unknown-check 1 "unknown check nothing" -- "${P[@]}" nothing "$T/w"
+
+# lipok.py: the word alone, and `usage`, another command, which reads transcripts.
+L=(python -I "$C/lipok.py")
+t entry-none 2 "USAGE usage-guard publish|stopped|claim|take [--now TIME], one JSON object on stdin" -- "${L[@]}" usage-guard
+t entry-unknown 2 "USAGE usage-guard publish|stopped|claim|take [--now TIME], one JSON object on stdin" -- "${L[@]}" usage-guard start
+mkdir -p "$T/task"; echo '{"id": "t1", "created": "2026-03-01T10:00:00Z", "closed": "2026-03-01T11:00:00Z"}' > "$T/task/task.json"
+t usage-args 2 "USAGE usage <task folder> [--manager <dir|file|cwd>]... [--worker <dir>]... [--since T] [--until T]" -- "${L[@]}" usage
+t usage-header 0 "USAGE t1 2026-03-01T10:00:00Z..2026-03-01T11:00:00Z lanes' worker folders=0 manager transcripts=0" -- sh -c '"$@" | head -1' _ "${L[@]}" usage "$T/task"
+t usage-last 0 "COORDINATION 0% (manager + workers' own turns; weights in=1 cache-write=1.25 cache-read=0.1 out=5)" -- "${L[@]}" usage "$T/task"
+t usage-no-state 0 "" -- find "$LIPOK_HOME" -mindepth 1
 
 # The command line.
 N="--now 2026-03-01T10:00:00Z"
@@ -1427,7 +1871,7 @@ t cli-publish 0 "PUBLISHED account=default kept=five_hour ignored=- refused=- st
 t cli-publish-again 0 "PUBLISHED account=default kept=- ignored=five_hour (not newer) refused=- state=UNKNOWN" -- msg '{"provider":"claude","source":"usage","measured_at":"2026-03-01T10:00:00Z","raw":{"rateLimits":[{"kind":"five_hour","percentUsed":41.5}]}}'
 t cli-publish-account 4 "REFUSED bad-account: the account must be a string" -- msg '{"provider":"claude","source":"usage","measured_at":"2026-03-01T10:00:00Z","account":["who@example.com"],"raw":{"rateLimits":[{"kind":"five_hour","percentUsed":1}]}}'
 t cli-publish-missing 4 "REFUSED bad-message: no measured_at" -- msg '{"provider":"claude","source":"usage","raw":{}}'
-t cli-publish-extra 4 "REFUSED bad-message: the keys are provider, source, measured_at, raw, account, session" -- msg '{"provider":"claude","source":"usage","measured_at":"x","raw":{},"now":1}'
+t cli-publish-extra 4 "REFUSED bad-message: the keys are provider, source, measured_at, raw, account, session, worked_at" -- msg '{"provider":"claude","source":"usage","measured_at":"x","raw":{},"now":1}'
 t cli-publish-junk 4 "REFUSED bad-message: not an object" -- msg '[]'
 t cli-show 0 '      "used_percent": 41.5,' -- sh -c '"$@" | grep -m1 used_percent' _ "${U[@]}" show claude $N
 t cli-show-raw-account 4 "REFUSED bad-account: an account id is expected, as \`accounts\` prints it" -- "${U[@]}" show claude who@example.com
@@ -1452,5 +1896,5 @@ printf '[]' > "$LIPOK_HOME/config.json"
 t cli-config-broken 1 "ERROR $T/home/config.json is not a JSON object" -- "${U[@]}" config
 t cli-set-broken 1 "ERROR $T/home/config.json is not a JSON object" -- "${U[@]}" set usage_guard.enabled=false
 t cli-config-kept 0 "[]" -- cat "$LIPOK_HOME/config.json"
-t no-leftovers 0 "" -- find "$T/home" "$T/w" "$T/w2" "$A" "$B" -name "*.tmp" -o -name "*.lock" -o -name __pycache__
+t no-leftovers 0 "" -- find "$T/home" "$T/w" "$T/w2" "$A" "$B" "$C" "$D" -name "*.tmp" -o -name "*.lock" -o -name __pycache__
 echo "PASS=$PASS FAIL=$FAIL"
