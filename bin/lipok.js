@@ -98,10 +98,10 @@ function doctorOtherCopy(dest) {
   }
 }
 
-// Every file under <the package's skills>/<at>, as <at>/...
+// Every file under <the package's skills>/<at>, as <at>/...; not a stray .DS_Store or the like
 function filesIn(at) {
   return fs.readdirSync(path.join(ROOT, "skills", at), { withFileTypes: true })
-    .flatMap((e) => (e.isDirectory() ? filesIn(`${at}/${e.name}`) : [`${at}/${e.name}`]));
+    .flatMap((e) => (e.isDirectory() ? filesIn(`${at}/${e.name}`) : e.name.startsWith(".") ? [] : [`${at}/${e.name}`]));
 }
 
 function doctorMod(dest) {
@@ -109,8 +109,11 @@ function doctorMod(dest) {
   if (!lstat(at)) { warn(`the optional lipok-guard mod is not installed in ${dest}`); return; }
   const not = foreign(at, "install");
   if (not) { warn(not); return; }
-  // every file of the package's mod, and what it runs in the skill beside it
-  const missing = [...filesIn("lipok-guard"), "lipok/SKILL.md", "lipok/scripts/lipok.py"].filter((f) => !fs.existsSync(path.join(dest, f)));
+  let files;
+  try { files = filesIn("lipok-guard"); } catch { warn(`this package lacks its own skills/lipok-guard, so the mod in ${dest} was not checked`); return; }
+  // every file of the package's mod (the manifest is asked below), and what it runs in the skill beside it
+  const missing = [...files.filter((f) => path.basename(f) !== "plugin.json"), "lipok/SKILL.md", "lipok/scripts/lipok.py"]
+    .filter((f) => !fs.existsSync(path.join(dest, f)));
   if (!ourMod(at)) missing.unshift("lipok-guard/.claude-plugin/plugin.json with the name lipok-guard");   // behind a link
   if (missing.length) warn(`the lipok-guard mod in ${dest} is not whole, it lacks ${missing.join(", ")}: run install again`);
   else ok(`lipok-guard mod in ${dest}; ${RESTART}`);

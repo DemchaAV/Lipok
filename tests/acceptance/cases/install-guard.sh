@@ -417,6 +417,11 @@ eq mod-other-not-ok 0 "$(doc --dir "$W/other-name-node" 2>&1 | grep -c 'ok .*lip
 mkdir "$W/linked"; cp -R "$P/skills/lipok" "$W/linked/"; link "$W/other-name-node/lipok-guard" "$W/linked/lipok-guard"
 t mod-linked-other 0 "is not whole, it lacks lipok-guard/.claude-plugin/plugin.json with the name lipok-guard, lipok-guard/hooks/" -- doc --dir "$W/linked"
 t mod-linked-again 0 ": run install again" -- doc --dir "$W/linked"
+mkdir "$W/linked-none"; link "$W/no-such-folder" "$W/linked-none/lipok-guard"   # the manifest is named once
+eq mod-linked-none 1 "$(doc --dir "$W/linked-none" 2>&1 | grep -o 'plugin\.json' | wc -l | xargs)"
+PB="$W/pkg-odd"; mkpkg "$PB"; echo x > "$PB/skills/lipok-guard/hooks/.stray"
+t mod-stray 0 "ok    lipok-guard mod in" -- node -r "$W/fail/gh.cjs" "$PB/bin/lipok.js" doctor --dir "$D"
+rm -r "$PB/skills/lipok-guard"; t mod-no-source 0 "was not checked" -- node -r "$W/fail/gh.cjs" "$PB/bin/lipok.js" doctor --dir "$D"
 t doctor-dash 1 "--dir needs a folder" -- doc --dir
 
 # CLAUDE_CODE_PLUGIN_DIRS with another copy of the mod
