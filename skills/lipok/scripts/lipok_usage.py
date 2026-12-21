@@ -31,7 +31,8 @@ The clock is the caller's: every function that needs the time takes `now`, secon
 epoch. Standard library only; needs lipok_state.py beside it and imports nothing from lipok.py.
 
 Callers outside Python use `lipok.py usage-guard publish|stopped|claim|take`, which is answer()
-here: JSON in, JSON out. The command line below is this module's own.
+here: JSON in, JSON out. People type `lipok.py config` and `lipok.py usage-guard
+set|status|enable|disable|resume`, which is people() here. The command line below is this module's own.
 
 Usage (for tests and for a look):
   python -I lipok_usage.py config                    the settings in force, as JSON
@@ -107,6 +108,7 @@ RESUME = ("auto", "manual")
 NAME_RE = re.compile(r"[a-z][a-z0-9_-]{0,31}")        # a provider, or a window it declares
 SOURCE_RE = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}")
 ACCOUNT_RE = re.compile(r"default|[0-9a-f]{12}")
+OPTION_RE = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")     # a window's name on a command line
 ISO_RE = re.compile(r"([0-9]{4}-[0-9]{2}-[0-9]{2})[Tt ]([0-9]{2}:[0-9]{2}:[0-9]{2})(\.[0-9]+)?"
                     r"(?:[Zz]|([+-])([0-9]{2}):?([0-9]{2}))")
 TIME_RANGE = (946684800, 4102444800)    # 2000 to 2100: a time outside it is a mistake
@@ -202,9 +204,10 @@ def make_provider(name, measure, block, confirm_reset, resume, stale_seconds, wi
     confirm_reset  yes: a reading after a reset can be had without using a model; no
     resume         auto | manual
     stale_seconds  the age up to which a reading counts
-    windows        [{"id", "label", "field"}]: `field` is the setting of usage_guard that holds
-                   the window's limit; without it the setting is
-                   usage_guard.providers.<name>.limits.<id>
+    windows        [{"id", "label", "field", "option"}]: `field` is the setting of usage_guard
+                   that holds the window's limit; without it the setting is
+                   usage_guard.providers.<name>.limits.<id>. `option` is the window's name in
+                   `usage-guard set --<option>`; without it, its id
     normalize      raw -> [{"id", "label", "used_percent", "resets_at"}]; ValueError when raw is
                    not an answer of this provider. A window the record does not declare gets an id
                    with a ":" in it, which no declared window has: it is kept and shown, and has no
@@ -228,7 +231,12 @@ def make_provider(name, measure, block, confirm_reset, resume, stale_seconds, wi
         need(w["id"] not in kept, f"window {w['id']} declared twice")
         need(isinstance(w.get("label"), str) and w["label"], f"window {w['id']} has no label")
         need(w.get("field") is None or isinstance(w["field"], str), f"window {w['id']}: bad field")
-        kept[w["id"]] = {"label": w["label"], "field": w.get("field")}
+        option = w.get("option", w["id"])
+        need(option == w["id"] or isinstance(option, str) and OPTION_RE.fullmatch(option),
+             f"window {w['id']}: bad option")
+        need(option != "provider" and option not in [k["option"] for k in kept.values()],
+             f"window {w['id']}: the option {option} is taken")
+        kept[w["id"]] = {"label": w["label"], "field": w.get("field"), "option": option}
     return {"name": name, "measure": measure, "block": block, "confirm_reset": confirm_reset,
             "resume": resume, "stale_seconds": stale_seconds, "windows": kept,
             "normalize": normalize}
@@ -270,8 +278,8 @@ def _claude_normalize(raw):
 CLAUDE = make_provider(
     name="claude", measure="push", block="hard", confirm_reset="yes", resume="auto",
     stale_seconds=15 * 60,
-    windows=[{"id": "five_hour", "label": "5-hour limit", "field": "five_hour_limit"},
-             {"id": "seven_day", "label": "Weekly limit", "field": "weekly_limit"}],
+    windows=[{"id": "five_hour", "label": "5-hour limit", "field": "five_hour_limit", "option": "5h"},
+             {"id": "seven_day", "label": "Weekly limit", "field": "weekly_limit", "option": "weekly"}],
     normalize=_claude_normalize)
 
 
@@ -408,8 +416,9 @@ def _guard(data):
         if wrong(out[key]):
             raise ConfigError(f"{ROOT}.{key} {wrong(out[key])}")
     if out["stop_new_agents_margin"] > out["warning_margin"]:
-        raise ConfigError(f"{ROOT}.stop_new_agents_margin ({out['stop_new_agents_margin']}) must "
-                          f"not be above warning_margin ({out['warning_margin']})")
+        stop, warn = (f"{key} ({out[key]}{'' if key in raw else ', the default'})"
+                      for key in ("stop_new_agents_margin", "warning_margin"))
+        raise ConfigError(f"{ROOT}.{stop} must not be above {warn}")
     limits = {}
     for field, (provider, window) in LIMIT_FIELDS.items():
         if field in raw:
@@ -446,8 +455,15 @@ def guard_switch(home=None):
     """`enabled` as the user left it: True, False, or None when it was never set, which load_config
     gives as False. ConfigError as there."""
     data = _read_config(home)
-    config = _guard(data)
+    return _switch(data, _guard(data))
+
+
+def _switch(data, config):
+    """guard_switch from config.json's object and _guard's result."""
     return config["enabled"] if "enabled" in (data or {}).get(ROOT, {}) else None
+
+
+GUARD_WORDS = {True: "on", False: "off", None: "unset"}   # guard_switch's results as the commands say them
 
 
 def limits_for(config, provider):
@@ -473,7 +489,7 @@ def _setting(path, value):
     raise Refused("bad-setting", f"no setting {path}")
 
 
-def set_config(changes, now, home=None):
+def set_config(changes, now, home=None, turn_on=False, report=None):
     """Change settings: {"usage_guard.enabled": True, ...}; None removes a limit. One write under
     the lock, so writers at once lose no field; unknown fields stay, and the order of all of them.
     Every account is then judged again under them, and its history gets a line when something
@@ -484,18 +500,25 @@ def set_config(changes, now, home=None):
     accounts where that failed, the settings being changed all the same. Such an account is judged
     under the new settings by its next publish, or by calling this again, also with no change.
 
+    `turn_on` also sets `enabled` to true, only where it was never set (guard_switch's None). `report`,
+    a list, gets (provider, account, events) for each account judged again, events as in _changing.
+
     Refused for an unknown setting or a bad value, ConfigError for a file that cannot be read:
     nothing is written."""
     paths = {path: _setting(path, value) for path, value in changes.items()}
     target = config_path(home)
     missed = []
-    with lipok_state.file_lock(target):
+    with lipok_state.file_lock(target, _lock_wait.get()):
         data = _read_config(home)
         try:
             before = _guard(data)
         except ConfigError:
             before = None
         data = {} if data is None else data
+        node = data.get(ROOT, {})
+        if turn_on and isinstance(node, dict) and "enabled" not in node:
+            changes = {f"{ROOT}.enabled": True, **changes}
+            paths = {f"{ROOT}.enabled": [ROOT, "enabled"], **paths}
         changed = {}
         for path, parts in paths.items():
             node = data
@@ -524,6 +547,8 @@ def set_config(changes, now, home=None):
                 if changed:
                     events.append(("config.changed", {"changed": changed}))
                 _evaluate(record, state, _settings(home), now, home, events)
+            if report is not None:
+                report.append((name, account, events))
         except (OSError, Refused) as e:
             missed.append((name, account, str(e)))
     return before, after, missed
@@ -1697,7 +1722,7 @@ def _answered(command, data, now, paused, home):
         if account is not None and not ACCOUNT_RE.fullmatch(account):   # perhaps a raw value: not shown
             raise Refused("bad-account", "an account id is expected, as publish answers it")
     try:
-        guard = {True: "on", False: "off", None: "unset"}[guard_switch(home)]
+        guard = GUARD_WORDS[guard_switch(home)]
     except ConfigError:
         guard = "unusable"
     ids = accounts(provider, home)
@@ -1714,6 +1739,447 @@ def _answered(command, data, now, paused, home):
     else:
         out = {"send": resume_take(provider, account, msg["holder"], msg["session"], now, paused, home)}
     return {"guard": guard, **out}
+
+
+# ---------------------------------------------------------------- the commands people type
+
+PEOPLE_WAIT = 10        # seconds the commands people type wait for each lock
+PEOPLE = {
+    "config": "config show | config set PATH VALUE [PATH VALUE]...  (VALUE none removes a limit)",
+    "set": "usage-guard set [--provider NAME] --WINDOW PERCENT|none [--WINDOW PERCENT|none]...",
+    "status": "usage-guard status [--json]", "enable": "usage-guard enable", "disable": "usage-guard disable",
+    "resume": "usage-guard resume [PROVIDER/ACCOUNT]"}
+
+
+class _Usage(Exception):
+    """The command line is wrong."""
+
+
+def people(command, args, now, paused, home=None):
+    """A command that a person or the Manager types: (exit code, the text to print), never an
+    exception. `command` is one of PEOPLE, `args` the words after it, `paused` as in resume_claim. The
+    last line of a done command is "GUARD on|off|unset|unusable[: what that means]"; of the others
+    REFUSED (4), ERROR (1) or USAGE (2). With --json, status answers one line of JSON."""
+    as_json = command == "status" and args == ["--json"]
+    waits = _lock_wait.set(PEOPLE_WAIT)
+    try:
+        if command == "status" and (as_json or not args):
+            view = overview(now, paused, home)
+            return 0, json.dumps({"ok": True, **view}) if as_json else "\n".join(_status_lines(view, int(now)))
+        lines = {"config": _config, "set": _set, "enable": _switch_to, "disable": _switch_to,
+                 "resume": _resume}.get(command, _bad_words)(command, args, now, paused, home)
+        return 0, "\n".join(lines)
+    except _Usage as e:
+        return 2, f"USAGE {PEOPLE[command]}" + (f"  ({_line(e)})" if str(e) else "")
+    except Refused as e:
+        code, reason, detail = 4, e.reason, _line(e.detail)
+        if reason == "locked":
+            detail += "; try again: a lock that a killed command left is taken over after 120 seconds"
+    except ConfigError as e:
+        code, reason, detail, file = 1, "failed", _line(e), config_path(home).as_posix()
+        detail = detail if file in detail else f"{file}: {detail}"
+    except Exception as e:
+        code, reason, detail = 1, "failed", _line(f"{type(e).__name__}: {e}")
+    finally:
+        _lock_wait.reset(waits)
+    if as_json:
+        return code, json.dumps({"ok": False, "reason": reason, "detail": detail})
+    return code, f"REFUSED {reason}: {detail}" if code == 4 else f"ERROR {detail}"
+
+
+def _bad_words(command, args, now, paused, home):
+    raise _Usage("")
+
+
+def _own(name):
+    """`name`, a word of a file somebody wrote, as text that is safe to print on one line."""
+    return name if name.isprintable() else ascii(name)
+
+
+def _options(record):
+    """{option of `usage-guard set`: window id}"""
+    return {w["option"]: wid for wid, w in record["windows"].items()}
+
+
+def _limit_path(record, wid):
+    field = record["windows"][wid]["field"]
+    return f"{ROOT}.{field}" if field else f"{ROOT}.providers.{record['name']}.limits.{wid}"
+
+
+def _set_example():
+    options = _options(get_provider(DEFAULT_PROVIDER))
+    return "`lipok.py usage-guard set " + " ".join(f"--{o} PERCENT" for o in options) + "`"
+
+
+def _read_settings(home):
+    """What the settings are and where they come from: {guard: on|off|unset|unusable, config: the
+    file's path, exists, problem, settings: load_config's, or null when they cannot be used,
+    given: the names in usage_guard, unused: [paths of names that do nothing], unsupported:
+    [[provider's name, why]], broken: [the providers whose own limits cannot be used]}"""
+    out = {"guard": "unusable", "config": config_path(home).as_posix(), "exists": True, "problem": None,
+           "settings": None, "given": [], "unused": [], "unsupported": [], "broken": []}
+    try:
+        data = _read_config(home)
+        out["settings"] = _guard(data)
+    except ConfigError as e:
+        return {**out, "problem": _line(e)}
+    raw = (data or {}).get(ROOT, {})
+    out.update(guard=GUARD_WORDS[_switch(data, out["settings"])], exists=data is not None, given=list(raw),
+               unused=[f"{ROOT}.{_own(k)}" for k in raw
+                       if k not in SETTINGS and k not in LIMIT_FIELDS and k != "providers"])
+    for name in raw.get("providers", {}):
+        try:
+            limits_for(out["settings"], get_provider(name))
+        except Refused as e:
+            out["unsupported"].append([_own(name), _line(e.detail)])
+        except ConfigError as e:   # a window that this provider does not have
+            out["problem"] = out["problem"] or _line(e)
+            out["broken"].append(name)
+    return out
+
+
+def _settings_lines(s):
+    """The settings in force, a line each, with where each comes from."""
+    lines = ["settings: " + s["config"] + ("" if s["exists"] else "  (no such file: the defaults)")]
+
+    def row(path, value, origin):
+        lines.append(f"  {path} = {value}  ({origin})")
+    config = s["settings"]
+    for key in SETTINGS:
+        row(f"{ROOT}.{key}", json.dumps(config[key]), "set" if key in s["given"] else "default")
+        if key == "enabled":
+            for field, (name, wid) in LIMIT_FIELDS.items():
+                value = config["limits"].get(name, {}).get(wid)
+                row(f"{ROOT}.{field}", "none" if value is None else json.dumps(value),
+                    "not set: no limit" if value is None else "set")
+    fields = set(LIMIT_FIELDS.values())
+    for name, limits in config["limits"].items():
+        for wid, value in limits.items():
+            if (name, wid) not in fields:
+                row(f"{ROOT}.providers.{_own(name)}.limits.{_own(wid)}", json.dumps(value), "set")
+    return lines + _settings_notes(s)
+
+
+def _settings_notes(s):
+    return ([f"not supported, its settings do nothing: provider {name} ({why})" for name, why in s["unsupported"]]
+            + [f"not a setting, does nothing: {path}" for path in s["unused"]]
+            + ([f"cannot be used: {s['problem']}"] if s["problem"] else []))
+
+
+def _guard_line(s):
+    """The last line of a command: what the guard is."""
+    if s["guard"] == "unusable":
+        return "GUARD unusable: the settings cannot be used, so no new limit is applied"
+    if s["guard"] == "unset":
+        return "GUARD unset: nobody has turned it on; `lipok.py usage-guard enable` does"
+    if s["guard"] == "off":
+        return "GUARD off: no limit is applied; `lipok.py usage-guard enable` turns it on"
+    without = {name for name, _ in s["unsupported"]}
+    if not any(v and k not in without for k, v in s["settings"]["limits"].items()):
+        return f"GUARD on: nothing is limited yet; {_set_example()} sets the limits"
+    if s["broken"]:
+        return f"GUARD on, but not for {', '.join(s['broken'])}: a setting there cannot be used"
+    return "GUARD on"
+
+
+_WHO_RESUMES = ("This command sent them no message. The part of Lipok that resumes sessions takes them with "
+                "`usage-guard claim`; where none is installed, tell each one yourself to go on, but for those "
+                "marked as paused by hand or ended.")
+
+
+def _to_resume(name, account, gate, paused, now, home):
+    """Lines: the sessions that an ended suspension left to resume, and who does that."""
+    rows = [r for r in _session_rows(name, account, gate, paused, now, home) if r["status"] == "waiting"]
+    return ([f"  {_session_text(r)}" for r in rows]
+            + [_WHO_RESUMES if any(r["note"] in (None, "unreadable", "blocked") for r in rows)
+               else "  no stopped session is left to resume"])
+
+
+def _supported(name):
+    try:
+        return bool(get_provider(name))
+    except Refused:
+        return False
+
+
+def _change(changes, now, paused, home, turn_on=False):
+    """set_config, and the lines that say what it did to each account and the settings after it."""
+    report, lines = [], []
+    _, _, missed = set_config(changes, now, home, turn_on, report)
+    for name, account, events in report:
+        who = f"{name}/{account}"
+        for event, e in events:
+            if event == "suspension.started":
+                lines.append(f"{who}: suspended now")
+            elif event == "suspension.ended":
+                lines.append(f"{who}: its suspension has ended")
+                gate = read_gate(name, now, account=account, home=home)
+                lines += _to_resume(name, account, gate, paused, now, home)
+            elif event == "suspension.ready":
+                lines.append(f"{who}: its reset is confirmed; `lipok.py usage-guard resume {who}` ends the suspension")
+            elif event == "state.changed":
+                lines.append(f"{who}: {e['from']} -> {e['to']}: {e['reason']}")
+    lines += [f"NOT APPLIED YET to {name}/{account}: {_line(why)}; its next reading applies the settings, and so "
+              "does this command typed again" if _supported(name) else
+              f"NOT APPLIED to {name}/{account}: {_line(why)}" for name, account, why in missed]
+    s = _read_settings(home)
+    return lines + (_settings_lines(s) if s["settings"] else _settings_notes(s)) + [_guard_line(s)]
+
+
+def _value(word):
+    """A word of the command line as a setting's value; what is not JSON stays text, which no setting
+    takes."""
+    if word == "none":
+        return None
+    try:
+        return lipok_state.parse_json(word)
+    except ValueError:
+        return word
+
+
+def _config(command, args, now, paused, home):
+    if args == ["show"]:
+        s = _read_settings(home)
+        if s["settings"] is None:
+            raise ConfigError(s["problem"])
+        return _settings_lines(s) + [_guard_line(s)]
+    if not args or args[0] != "set" or len(args) < 3 or len(args) % 2 == 0:
+        raise _Usage("")
+    paths = args[1::2]
+    if len(set(paths)) < len(paths):
+        raise _Usage("a path is given twice")
+    try:
+        return _change(dict(zip(paths, map(_value, args[2::2]))), now, paused, home)
+    except Refused as e:
+        if e.reason != "bad-setting":
+            raise
+        known = ", ".join([*SETTINGS, *LIMIT_FIELDS, "providers.NAME.limits.WINDOW"])
+        raise Refused(e.reason, f"{_own(e.detail)}; nothing was changed. After {ROOT}. comes one of: {known}")
+
+
+def _set(command, args, now, paused, home):
+    if len(args) % 2:
+        raise _Usage("each option needs a value")
+    pairs = list(zip(args[::2], args[1::2]))
+    given = dict(pairs)
+    if len(given) < len(pairs):
+        raise _Usage("an option is given twice")
+    record = get_provider(given.pop("--provider", DEFAULT_PROVIDER))
+    options = {f"--{o}": wid for o, wid in _options(record).items()}
+    if not given or not set(given) <= set(options):
+        raise _Usage(f"the windows of {record['name']} are {', '.join(options)}")
+    changes = {_limit_path(record, options[o]): _value(word) for o, word in given.items()}
+    # Only a limit turns the guard on, and only while nobody has turned it on or off.
+    return _change(changes, now, paused, home, turn_on=any(v is not None for v in changes.values()))
+
+
+def _switch_to(command, args, now, paused, home):
+    if args:
+        raise _Usage("")
+    return _change({f"{ROOT}.enabled": command == "enable"}, now, paused, home)
+
+
+def _resume(command, args, now, paused, home):
+    if len(args) > 1:
+        raise _Usage("")
+    if args:
+        name, _, account = args[0].partition("/")
+        if not NAME_RE.fullmatch(name) or not ACCOUNT_RE.fullmatch(account):   # perhaps a raw account
+            raise Refused("bad-account", "name it as `usage-guard status` does, such as "
+                                         f"{DEFAULT_PROVIDER}/{DEFAULT_ACCOUNT}")
+    else:
+        held = [(p, a) for p, a in all_accounts(home)
+                if _supported(p) and (_usable(p, a, home) or {}).get("suspension")]
+        if not held:
+            raise Refused("no-suspension", "no account is suspended")
+        if len(held) > 1:
+            raise Refused("which-account", f"{len(held)} accounts are suspended, name one: "
+                                           + ", ".join(f"{p}/{a}" for p, a in held))
+        name, account = held[0]
+    gate = resume(name, account, now, home)
+    lines = [f"{name}/{account}: its suspension has ended by hand; it is {gate['state']} now: {gate['reason']}"]
+    s = _read_settings(home)
+    return (lines + _to_resume(name, account, gate, paused, now, home)
+            + (_settings_lines(s) if s["settings"] else _settings_notes(s)) + [_guard_line(s)])
+
+
+def _session_rows(provider, account, gate, paused, now, home):
+    """The sessions a gate names: [{id, project, task, lane, status: stopping|stopped|waiting, note}].
+    waiting: its suspension has ended and it is still to be resumed. `note` says why a stopped or
+    waiting one is not resumed, or not now: _skip's word, or null."""
+    rows = []
+    for sid, status in (gate["suspension"]["sessions"] if gate["suspension"] else {}).items():
+        rec, _ = _registered(sid, home)
+        rows.append((sid, status, "paused" if status == "stopped" and rec and paused(rec) else None, rec))
+    if gate["resume"]:
+        state = _usable(provider, account, home)
+        for sid in gate["resume"]["pending"]:
+            known = state and state["resume"] and sid in state["resume"]["sessions"]
+            # _skip changes this copy of the state only: nothing is written.
+            rows.append((sid, "waiting", _skip(state, sid, paused, now, home) if known else None,
+                         _registered(sid, home)[0]))
+    nobody = {"project": None, "task": None, "lane": None}
+    return [{"id": sid, **(_details(rec) if rec else nobody), "status": status, "note": note}
+            for sid, status, note, rec in rows]
+
+
+_NOTES = {"paused": "its lane is paused by hand: the guard does not resume it",
+          "ended": "it has ended: not resumed", "moved": "another account has resumed it",
+          "worked": "it has gone on by itself: not resumed",
+          "unreadable": "its record or its lane's cannot be read now, so it waits",
+          "blocked": "the account it is on now is suspended, so it waits for that one"}
+
+
+def _session_text(row):
+    where = ", ".join(row[k] if k == "project" else f"{k} {row[k]}" for k in ("project", "task", "lane") if row[k])
+    status = {"stopping": "still stopping", "stopped": "stopped", "waiting": "waits to be resumed"}[row["status"]]
+    return (f"{status}: session {_own(row['id'])}" + (f" ({_own(where)})" if where else "")
+            + (f"; {_NOTES[row['note']]}" if row["note"] else ""))
+
+
+def overview(now, paused, home=None):
+    """What `usage-guard status` shows; it reads only. _read_settings's guard, config, problem,
+    settings, unused, unsupported and broken, and `accounts`: every account, and each supported provider that
+    has limits but no account, with account null (the default provider when there is nothing else):
+    {provider, account, supported, state, reason, judged_at (read_gate's, judged_at its updated_at:
+    the reason of a suspension names figures of that time), outdated (the guard was turned on or off
+    since, and the account was not judged again), limits_known (false when the settings cannot be used
+    for it), windows [window_view's rows, each with its `limit`, null when it has none or limits_known
+    is false], suspension null | {id, since, ready}, resume null |
+    {by, ended_at}, sessions (_session_rows), problem (why its state.json cannot be used, or null), left
+    (suspended although the guard is not on), by_hand (why only a resume by hand may end its
+    suspension, or null; null too while that would be refused)}."""
+    s, now = _read_settings(home), int(now)
+    found = all_accounts(home)
+    names, supported = {name for name, _ in found}, provider_names()
+    found += [(name, None) for name, limits in (s["settings"] or {"limits": {}})["limits"].items()
+              if limits and name in supported and name not in names]
+    return {**{k: s[k] for k in ("guard", "config", "problem", "settings", "unused", "unsupported", "broken")},
+            "accounts": [_account_row(name, account, s, now, paused, home)
+                         for name, account in found or [(DEFAULT_PROVIDER, None)]]}
+
+
+def _account_row(name, account, s, now, paused, home):
+    gate, state = read_gate(name, now, account=account, home=home), None
+    row = {"provider": name, "account": account, "supported": True, "state": gate["state"],
+           "reason": gate["reason"], "judged_at": gate["updated_at"], "outdated": False,
+           "limits_known": False, "windows": [], "suspension": None,
+           "resume": None, "sessions": [], "problem": None, "left": False, "by_hand": None}
+    try:
+        record = get_provider(name)
+    except Refused as e:
+        return {**row, "supported": False, "problem": _line(e.detail)}
+    if account is not None:
+        try:
+            state, why = read_state(name, account, home)
+            row["problem"] = None if state or why == "missing" else f"its state.json is {_line(why)}"
+        except (OSError, Refused) as e:
+            row["problem"] = f"its state.json cannot be used: {_line(e)}"
+    limits = {}
+    if s["settings"]:
+        with contextlib.suppress(ConfigError):   # _read_settings names it
+            limits = limits_for(s["settings"], record)
+            row["limits_known"] = True
+    row["windows"] = [{**w, "limit": limits.get(w["id"])} for w in window_view(record, state, now)]
+    if gate["suspension"]:
+        row.update(suspension={k: gate["suspension"][k] for k in ("id", "since", "ready")},
+                   left=s["guard"] in ("off", "unset"))
+        if row["limits_known"]:   # else resume() refuses
+            row["by_hand"] = _only_by_hand(gate, row["windows"], s["settings"], now)
+    elif s["guard"] != "unusable":
+        row["outdated"] = (gate["state"] == "DISABLED") != (s["guard"] != "on")
+    if gate["resume"]:
+        row["resume"] = {k: gate["resume"][k] for k in ("by", "ended_at")}
+    if account is not None:
+        row["sessions"] = _session_rows(name, account, gate, paused, now, home)
+    return row
+
+
+def _only_by_hand(gate, windows, config, now):
+    """Why a suspension may need a resume by hand; None while the next reading can still end it, or
+    while a fresh one is at a limit: resume() refuses then."""
+    limited = [w for w in windows if w["limit"] is not None]
+    limits = {w["id"]: w["limit"] for w in limited}
+    if any(w["status"] == "fresh" and _level(w["used_percent"], w["limit"], config) == "PAUSED_USAGE"
+           for w in limited):
+        return None
+    if gate["suspension"]["ready"]:
+        return "its reset is confirmed, and it does not resume by itself"
+    none_since = "; after a switch to another account none may come any more"
+    for w in gate["windows"]:
+        limit = limits.get(w["id"])
+        if w["confirmed"] or limit is None or limit > w["limit"]:   # as _try_end: this one holds nothing
+            continue
+        if w["resets_at"] is None:
+            return f"{w['label']}: its reset time is not known yet, and until it is no reading confirms the reset"
+        due = parse_time(w["resets_at"]) + config["resume_delay_minutes"] * 60
+        if due <= now:
+            return (f"{w['label']}: no reading that could confirm the reset has come since {iso(due)}, its reset "
+                    f"time and the delay{none_since}")
+        return None
+    for w in limited:
+        if w["status"] != "fresh":
+            return f"{w['label']}: {_NOT_FRESH[w['status']]}, and the suspension waits for one{none_since}"
+    return None
+
+
+def _span(seconds):
+    minutes = int(seconds) // 60
+    days, hours = minutes // 1440, minutes // 60 % 24
+    if days:
+        return f"{days} d {hours} h"
+    return f"{hours} h {minutes % 60} min" if hours else f"{minutes} min" if minutes else "less than a minute"
+
+
+def _window_text(w, limits_known, now):
+    """One window in words; only a fresh reading is said to be what is used now."""
+    limit = ("limit not known, the settings cannot be used" if not limits_known else
+             "no limit" if w["limit"] is None else f"limit {w['limit']:g}%")
+    if w["status"] == "none":
+        return f"{_own(w['label'])}: {_NOT_FRESH['none']}; {limit}"
+    shown = w if w["status"] == "fresh" else w["last"]
+    ago = _span(max(0, now - parse_time(shown["measured_at"]))) + " ago"
+    if w["status"] == "fresh":
+        text = f"{shown['used_percent']:g}% used, {limit}; read {ago}"
+    else:
+        text = f"not known now ({_NOT_FRESH[w['status']]}; it was {shown['used_percent']:g}% {ago}); {limit}"
+    resets = parse_time(w["resets_at"])
+    if resets is None:
+        reset = "reset time not known"
+    elif resets > now:
+        reset = f"resets {w['resets_at']}, in {_span(resets - now)}"
+    else:
+        reset = f"its reset time was {w['resets_at']}"
+    return f"{_own(w['label'])}: {text}; {reset}"
+
+
+def _status_lines(view, now):
+    config, lines = view["settings"], ["settings: " + view["config"]]
+    if config:
+        lines.append(f"auto-resume: on, {config['resume_delay_minutes']:g} min after a reset that a reading confirms"
+                     if config["auto_resume"] else "auto-resume: off, after a reset a suspension is ended by hand")
+    lines += _settings_notes(view)
+    for a in view["accounts"]:
+        who = a["provider"] + (f"/{a['account']}" if a["account"] else "")
+        at = parse_time(a["judged_at"])
+        lines += ["", f"{who}: {a['state']}" + ("" if at is None else f", as judged {_span(max(0, now - at))} ago")
+                  + f": {a['reason']}"]
+        if a["problem"]:
+            lines.append(f"  {a['problem']}")
+        if a["outdated"]:
+            lines.append("  the guard was turned on or off since then: the account's next reading applies that")
+        lines += [f"  {_window_text(w, a['limits_known'], now)}" for w in a["windows"]]
+        if a["suspension"]:
+            lines.append(f"  suspended since {a['suspension']['since']}")
+        if a["resume"]:
+            lines.append(f"  its last suspension ended {a['resume']['ended_at']} (by: {a['resume']['by']})")
+        lines += [f"  {_session_text(r)}" for r in a["sessions"]]
+        if a["left"]:
+            lines.append("  still suspended although the guard is not on: its next reading ends that, and so does "
+                         f"`lipok.py usage-guard {'resume ' + who if a['limits_known'] else 'disable'}`")
+        elif a["by_hand"]:
+            lines.append(f"  {a['by_hand']}. To end the suspension by hand: `lipok.py usage-guard resume {who}`")
+    return lines + ["", _guard_line(view)]
 
 
 # ---------------------------------------------------------------- command line

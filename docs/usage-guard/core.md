@@ -4,7 +4,7 @@
 spent, shared by every project and session, and says what may be done now. It measures nothing and
 stops nothing itself: something outside publishes readings, and callers ask for the gate. Nothing in
 Lipok does either yet. This file is its contract; the measurements behind it are in
-[spike.md](spike.md).
+[spike.md](spike.md). What a person types is in [commands.md](commands.md).
 
 **Two ways in.** Python code calls the functions ("Functions for callers"). Everything else, such as a
 mod in JavaScript, runs `lipok.py usage-guard` ("Commands") and may read `gate.json` itself. The
@@ -172,6 +172,9 @@ For callers outside Python: `lipok.py usage-guard <command>`, one JSON object on
 line of JSON on stdout, also for a refusal or an error. They do what the function of the same row does
 ("Functions for callers"). `lipok.py usage` is another command, which reads transcripts.
 
+`lipok.py config` and `usage-guard set|status|enable|disable|resume` are for people and print text
+([commands.md](commands.md)), but for `status --json`; they wait 10 seconds for a lock.
+
 - **Run** `python -I`, or `python3 -I` where there is no `python` (as
   `$(command -v python || command -v python3) -I <path of lipok.py> usage-guard <command>`). Many Linux
   systems have no `python`; on Windows `python3` can be the Store's stub, which prints no JSON.
@@ -252,7 +255,9 @@ as with `off`, so that a suspension ends when the settings file is removed.
 | `resume(provider, account, now, home)` | the resume by hand |
 | `resume_claim(provider, account, holder, now, paused, home)` | the sessions to resume, for one caller at a time |
 | `resume_take(provider, account, holder, session, now, paused, home)` | whether to send this session its message now |
-| `load_config(home)`, `guard_switch(home)`, `set_config(changes, now, home)` | settings |
+| `load_config(home)`, `guard_switch(home)`, `set_config(changes, now, home, turn_on, report)` | settings; `turn_on` sets `enabled` where it was never set, `report` is a list that gets what changed for each account |
+| `people(command, args, now, paused, home)` | the commands people type: the exit code and the text |
+| `overview(now, paused, home)` | what `usage-guard status --json` answers |
 | `read_state`, `window_view`, `read_history`, `all_accounts` | what a display needs |
 
 `read_gate` and `session_gate` write nothing and raise nothing for what is missing, broken or not
@@ -289,13 +294,14 @@ account.
 
 **After a switch of accounts** nobody may publish for the first account any more. Its reset is then never
 confirmed, and the sessions that stopped on it and wait for it are not woken, although the account they
-are on now blocks nothing. The way out is the resume by hand, `resume()`, for the first account.
+are on now blocks nothing. The way out is the resume by hand, `resume()` or `lipok.py usage-guard
+resume`, for the first account; `usage-guard status` names such an account.
 
 ## Adding a provider
 
-Put `lipok_usage_<name>.py` beside the module, with `PROVIDER`, a dict of `make_provider`'s arguments;
-no other file changes. Its docstring describes each one: how usage is measured, what can be blocked,
-whether a reset can be confirmed, whether it may resume by itself, how long a reading counts, the
-windows, and `normalize(raw)`, which turns the provider's answer into windows. A name without such a
-file is "not supported" and never has a number. `simulated` reads scripted readings from a file
-(`simulated_readings`), for tests.
+Put `lipok_usage_<name>.py` beside the module, with `PROVIDER`, a dict of `make_provider`'s arguments; no
+other file changes. Its docstring describes each one: how usage is measured, what can be blocked, whether
+a reset can be confirmed, whether it may resume by itself, how long a reading counts, the windows (each
+with its `option` for `usage-guard set`, by default its id), and `normalize(raw)`, which turns the
+provider's answer into windows. A name without such a file is "not supported" and never has a number.
+`simulated` reads scripted readings from a file (`simulated_readings`), for tests.

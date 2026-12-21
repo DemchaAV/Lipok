@@ -14,7 +14,9 @@
 # The examples in tests/fixtures/usage/, which other components read: written and read exactly. The
 # command line. `lipok.py usage-guard`, the entry for callers outside Python: what it answers with no
 # settings, its refusals and errors, lanes paused by hand, how long it waits for a busy lock, and that
-# `lipok.py usage` is as it was.
+# `lipok.py usage` is as it was. The commands people type, `lipok.py config` and `usage-guard
+# set|status|enable|disable|resume`: settings kept and refused, when the guard is turned on, what each
+# change did, that status only reads and never shows an old figure as today's, the resume by hand.
 # The clock is passed in: no test waits for one, but `busy`, which waits for a lock (about 15 s).
 # Usage: bash tests/usage.sh <path to lipok_usage.py> <empty test dir>
 # (on Windows the test dir in drive-letter form, `cygpath -m`)
@@ -322,7 +324,11 @@ elif check == "providers":
                        ("confirm_reset", True), ("resume", "yes"), ("stale_seconds", 0), ("normalize", None),
                        ("windows", []), ("windows", [{"id": "a:b", "label": "W"}]),
                        ("windows", [{"id": "w"}]), ("windows", [{"id": "w", "label": "W"}] * 2),
-                       ("windows", [{"id": "w", "label": "W", "field": 1}])):
+                       ("windows", [{"id": "w", "label": "W", "field": 1}]),
+                       ("windows", [{"id": "w", "label": "W", "option": "A b"}]),
+                       ("windows", [{"id": "w", "label": "W", "option": None}]),
+                       ("windows", [{"id": "w", "label": "W", "option": "provider"}]),
+                       ("windows", [{"id": "v", "label": "V", "option": "w"}, {"id": "w", "label": "W"}])):
         try:
             m.make_provider(**{**good, key: value})
         except ValueError:
@@ -1819,6 +1825,377 @@ elif check in ("fixtures", "fixtures-write"):   # tests/fixtures/usage: what the
     r = message("other-provider", home=home)
     assert r["kept"] == ["short", "long"] and r["gate"]["provider"] == "simulated"
     assert {p.stem for p in (fix / "readings").iterdir()} == {"usage", "get-usage", "with-account", "other-provider"}
+elif check == "typed-settings":   # config show|set and usage-guard set|enable|disable
+    def say(*words, ex=0, now=T0, home=H):
+        name, *rest = words[1:] if words[0] == "usage-guard" else words
+        code, text = m.people(name, rest, now, nobody, home)
+        assert code == ex, (words, code, text)
+        assert "Traceback" not in text and (ex == 0 or "\n" not in text), text
+        return text.split("\n")
+    def kept(home=H):
+        return json.loads(m.config_path(home).read_text("utf-8"))["usage_guard"]
+    fields = lambda lines: dict(x.strip().split(" = ") for x in lines if " = " in x)
+    out = say("config", "show")
+    assert "(no such file: the defaults)" in out[0] and out[-1].startswith("GUARD unset: "), out
+    f = fields(out)
+    assert f["usage_guard.enabled"] == "false  (default)" and f["usage_guard.warning_margin"] == "5  (default)", f
+    assert f["usage_guard.five_hour_limit"] == f["usage_guard.weekly_limit"] == "none  (not set: no limit)", f
+    assert len(f) == 8 and not H.exists(), f
+    # The guard is not turned on by config set, nor by removing a limit; the first limit set does it.
+    out = say("config", "set", "usage_guard.five_hour_limit", "90")
+    assert kept() == {"five_hour_limit": 90} and out[-1].startswith("GUARD unset: nobody has turned it on; "), out
+    assert fields(out)["usage_guard.five_hour_limit"] == "90  (set)", out
+    out = say("usage-guard", "set", "--weekly", "none")
+    assert kept() == {"five_hour_limit": 90} and out[-1].startswith("GUARD unset"), out
+    out = say("usage-guard", "set", "--weekly", "95")
+    assert kept() == {"five_hour_limit": 90, "enabled": True, "weekly_limit": 95} and out[-1] == "GUARD on", out
+    assert fields(out)["usage_guard.enabled"] == "true  (set)", out
+    say("usage-guard", "set", "--weekly", "85")
+    assert kept()["weekly_limit"] == 85 and kept()["five_hour_limit"] == 90
+    say("usage-guard", "set", "--5h", "80", "--weekly", "100")
+    assert kept() == {"five_hour_limit": 80, "enabled": True, "weekly_limit": 100}
+    # After an explicit disable the limits change and it stays off.
+    out = say("usage-guard", "disable")
+    assert out[-1].startswith("GUARD off: ") and kept()["enabled"] is False and kept()["five_hour_limit"] == 80, out
+    out = say("usage-guard", "set", "--5h", "70.5")
+    assert out[-1].startswith("GUARD off: no limit is applied; ") and "enable" in out[-1], out
+    assert kept() == {"five_hour_limit": 70.5, "enabled": False, "weekly_limit": 100}
+    assert say("usage-guard", "enable")[-1] == "GUARD on" and kept()["enabled"] is True
+    out = say("usage-guard", "set", "--5h", "none", "--weekly", "none")
+    assert kept() == {"enabled": True}, kept()
+    assert out[-1] == ("GUARD on: nothing is limited yet; `lipok.py usage-guard set --5h PERCENT --weekly PERCENT` "
+                       "sets the limits"), out
+    assert say("config", "set", "usage_guard.enabled", "false")[-1].startswith("GUARD off")
+    assert say("usage-guard", "enable", home=H / "bare")[-1].startswith("GUARD on: nothing is limited yet")
+    # Another provider's windows; several changes at once, all or none; unknown fields and their order.
+    text = ('{"z": [1], "usage_guard": {"later": 1, "enabled": true, "weekly_limit": 95, "providers": '
+            '{"gemini": {"note": 1}, "openai": {"limits": {"day": 5}}}}}')
+    put(text)
+    out = say("usage-guard", "set", "--provider", "simulated", "--long", "70")
+    want = json.loads(text)
+    want["usage_guard"]["providers"]["simulated"] = {"limits": {"long": 70}}
+    assert json.dumps(json.loads(m.config_path(H).read_bytes())) == json.dumps(want)
+    assert "not supported, its settings do nothing: provider gemini (no adapter for gemini)" in out, out
+    assert any("provider openai" in x for x in out) and "not a setting, does nothing: usage_guard.later" in out, out
+    assert fields(out)["usage_guard.providers.simulated.limits.long"] == "70  (set)", out
+    assert fields(out)["usage_guard.providers.openai.limits.day"] == "5  (set)", out
+    say("config", "set", "usage_guard.providers.openai.limits.day", "none", "usage_guard.providers.simulated.limits.long", "none",
+        "usage_guard.weekly_limit", "none")
+    assert "nothing is limited" in say("config", "show")[-1]
+    say("config", "set", "usage_guard.warning_margin", "1", "usage_guard.stop_new_agents_margin", "0.5")
+    assert (kept()["warning_margin"], kept()["stop_new_agents_margin"]) == (1, 0.5)
+    put(guard(enabled=True, providers={"openai": {"limits": {"day": 5}}}))   # a limit nobody applies is none
+    assert say("config", "show")[-1].startswith("GUARD on: nothing is limited yet")
+    # What is refused leaves the file as it was, in one line.
+    put(text)
+    for words, ex, part in (
+            (("config", "set", "usage_guard.weekly_limit", "0"), 4, "bad-value: usage_guard.weekly_limit must be a number from 1 to 100"),
+            (("config", "set", "usage_guard.weekly_limit", "ninety"), 4, "from 1 to 100"),
+            (("config", "set", "usage_guard.weekly_limit", "[" * 5000), 4, "from 1 to 100"),
+            (("config", "set", "usage_guard.weekly_limit", "NaN"), 4, "from 1 to 100"),
+            (("config", "set", "usage_guard.enabled", "none"), 4, "must be true or false"),
+            (("config", "set", "usage_guard.enabled", "1"), 4, "must be true or false"),
+            (("config", "set", "usage_guard.warning_margin", "1"), 4,
+             "stop_new_agents_margin (2, the default) must not be above warning_margin (1)"),
+            (("config", "set", "usage_guard.auto_resume", "false", "usage_guard.weekly_limit", "101"), 4, "bad-value"),
+            (("config", "set", "other.thing", "1"), 4, "bad-setting: no setting other.thing; nothing was changed. After usage_guard."),
+            (("config", "set", "a\x1bb\n", "1"), 4, "bad-setting: 'no setting a\\x1bb\\n'; nothing"),
+            (("config", "set", "usage_guard.providers.nobody.limits.day", "5"), 4, "not-supported"),
+            (("config", "set", "usage_guard.weekly_limit"), 2, "USAGE config show | config set"),
+            (("config", "set", "usage_guard.weekly_limit", "9", "usage_guard.weekly_limit", "8"), 2, "given twice"),
+            (("config", "set"), 2, "USAGE"), (("config",), 2, "USAGE"), (("config", "show", "x"), 2, "USAGE"),
+            (("config", "get", "usage_guard.enabled", "1"), 2, "USAGE"),
+            (("usage-guard", "set", "--5h", "101"), 4, "usage_guard.five_hour_limit must be a number from 1 to 100"),
+            (("usage-guard", "set", "--weekly", "50", "--5h", "90%"), 4, "from 1 to 100"),
+            (("usage-guard", "set"), 2, "the windows of claude are --5h, --weekly"),
+            (("usage-guard", "set", "--five_hour", "9"), 2, "--5h, --weekly"),
+            (("usage-guard", "set", "--5h"), 2, "each option needs a value"),
+            (("usage-guard", "set", "--5h", "9", "--5h", "8"), 2, "given twice"),
+            (("usage-guard", "set", "--provider", "simulated"), 2, "--short, --long"),
+            (("usage-guard", "set", "--provider", "simulated", "--5h", "9"), 2, "--short, --long"),
+            (("usage-guard", "set", "--provider", "nobody", "--5h", "9"), 4, "not-supported: no adapter for nobody"),
+            (("usage-guard", "enable", "now"), 2, "USAGE usage-guard enable"),
+            (("usage-guard", "disable", "now"), 2, "USAGE usage-guard disable"),
+            (("usage-guard", "status", "now"), 2, "USAGE usage-guard status [--json]"),
+            (("usage-guard", "resume", "a", "b"), 2, "USAGE usage-guard resume")):
+        out = say(*words, ex=ex)
+        assert len(out) == 1 and part in out[0], (words, out)
+        assert out[0].startswith({4: "REFUSED ", 2: "USAGE "}[ex]), out
+        assert m.config_path(H).read_text("utf-8") == text, words
+    # A file that cannot be used: an error that names it, kept as it is, never "off".
+    for text in ("{", "[]", '{"usage_guard": []}', '{"usage_guard": null}', guard(warning_margin=-1)):
+        put(text)
+        for words in (("config", "show"), ("usage-guard", "enable"), ("usage-guard", "set", "--5h", "90")):
+            out = say(*words, ex=4 if "margin" in text and words[0] != "config" else 1)
+            assert out[0].startswith(("ERROR ", "REFUSED bad-value: usage_guard.warning_margin")), out
+            assert "TypeError" not in out[0] and (out[0][:3] == "REF" or m.config_path(H).as_posix() in out[0]), out
+            assert m.config_path(H).read_text("utf-8") == text
+    put(guard(enabled=True, weekly_limit=150))                       # but a command can mend a bad value
+    assert say("usage-guard", "set", "--weekly", "95")[-1] == "GUARD on"
+    # turn_on is decided under the settings' lock, not before it.
+    home, real = H / "turn", m._read_config
+    put(guard(enabled=False), home)
+    assert m.set_config({"usage_guard.weekly_limit": 90}, T0, home, turn_on=True)[1]["enabled"] is False
+    seen, lock = [], m.lipok_state.file_lock
+    def spy(path, timeout=30):
+        seen.append((path.name, timeout)); return lock(path, timeout)
+    m.lipok_state.file_lock = spy
+    say("usage-guard", "enable", home=home)
+    m.set_config({}, T0, home)
+    m.lipok_state.file_lock = lock
+    assert seen == [("config.json", 10), ("config.json", 30)], seen
+elif check == "typed-effects":   # what a change does to accounts is said, and what it left
+    def say(name, *words, ex=0, now=T0, home=H):
+        code, text = m.people(name, list(words), now, nobody, home)
+        assert code == ex, (code, text)
+        return text
+    setup(); reg("s1"); reg("s2"); both(85, 10, session="s1"); both(10, 10, account="two")
+    out = say("set", "--provider", "simulated", "--short", "85")
+    assert "simulated/default: suspended now\n" in out and "simulated/default: WARNING -> PAUSED_USAGE: Short window: 85% used" in out, out
+    assert "simulated/" + m.account_id("two") + ":" not in out and "two" not in out, out     # nothing changed there
+    m.session_stopped("simulated", "s1", T0, account="default", home=H)
+    out = say("disable")
+    assert "simulated/default: its suspension has ended\n  waits to be resumed: session s1 (" in out, out
+    assert m._WHO_RESUMES in out and "WAITING_RESET -> DISABLED" in out and out.endswith("turns it on"), out
+    out = say("enable")
+    assert "simulated/default: suspended now" in out and "to be resumed" not in out, out
+    # Raising the limit ends it too, and a lane paused by hand is marked; without auto-resume a
+    # confirmed reset is ready.
+    real, nobody = nobody, lambda rec: True
+    out = say("set", "--provider", "simulated", "--short", "90")
+    assert "its suspension has ended\n  waits to be resumed: session s1 (" in out and "is paused by hand" in out, out
+    assert "no stopped session is left to resume" in out and m._WHO_RESUMES not in out, out
+    nobody = real
+    say("set", "--provider", "simulated", "--short", "85")
+    say("config", "set", "usage_guard.auto_resume", "false", "usage_guard.resume_delay_minutes", "60")
+    both(1, 10, at=R1 + 300, sr=R2)
+    out = say("config", "set", "usage_guard.resume_delay_minutes", "5", now=R1 + 300)
+    assert "simulated/default: its reset is confirmed; `lipok.py usage-guard resume simulated/default` ends" in out, out
+    # An account that could not be judged is named, and the settings are changed.
+    folder = m.account_dir("simulated", "default", H)
+    text = (folder / "state.json").read_text("utf-8")
+    (folder / "state.json").write_text('{"schema": 2}', "utf-8")
+    out = say("disable")
+    assert "NOT APPLIED YET to simulated/default: newer-schema" in out and out.endswith("turns it on"), out
+    assert m.load_config(H)["enabled"] is False
+    (folder / "state.json").write_text(text, "utf-8")
+    # So it is still suspended although the guard is off: status says so, and disable typed again ends it.
+    v = m.overview(T0, nobody, H)
+    assert [a["left"] for a in v["accounts"]] == [False, True], v     # the hash sorts before "default"
+    assert "still suspended although the guard is not on" in say("status")
+    assert "its suspension has ended" in say("disable") and "still suspended" not in say("status")
+    # An account of a provider without an adapter can never be judged.
+    m.account_dir("gemini", "default", H).mkdir(parents=True)
+    out = say("disable")
+    assert "NOT APPLIED to gemini/default: not-supported: no adapter for gemini\n" in out, out
+elif check == "typed-status":
+    def tree(folder):
+        return {p.relative_to(folder).as_posix(): (p.stat().st_mtime_ns, p.is_file() and p.read_bytes())
+                for p in folder.rglob("*")} if folder.exists() else None
+    def status(now=T0, home=H, paused=nobody):
+        before = tree(home)
+        code, text = m.people("status", [], now, paused, home)
+        code2, line = m.people("status", ["--json"], now, paused, home)
+        assert (code, code2) == (0, 0) and "\n" not in line and line.isascii(), (text, line)
+        assert tree(home) == before, "status wrote"
+        v = json.loads(line)
+        assert v.pop("ok") is True and v == json.loads(json.dumps(m.overview(now, paused, home)))
+        return text, v
+    text, v = status()
+    assert v["guard"] == "unset" and v["settings"]["enabled"] is False and v["problem"] is None, v
+    assert [(a["provider"], a["account"], a["state"]) for a in v["accounts"]] == [("claude", None, "DISABLED")], v
+    assert "5-hour limit: no reading yet; no limit" in text and text.split("\n")[-1].startswith("GUARD unset"), text
+    put(guard(enabled=True, five_hour_limit=90, weekly_limit=95, later=1,
+              providers={"gemini": {}, "simulated": {"limits": {"short": 90}}}))
+    text, v = status()
+    assert [(a["provider"], a["account"], a["state"]) for a in v["accounts"]] == [
+        ("claude", None, "UNKNOWN"), ("simulated", None, "UNKNOWN")], v
+    assert v["unsupported"] == [["gemini", "no adapter for gemini"]] and v["unused"] == ["usage_guard.later"], v
+    assert "provider gemini" in text and "does nothing: usage_guard.later" in text, text
+    # Fresh, then stale, then past the reset: the figure is the use now only while it is fresh.
+    setup(auto_resume=False); reg("s1", lane="7"); reg("s2"); both(41, 10, account="who@example.com", session="s1")
+    account = "simulated/" + m.account_id("who@example.com")
+    text, v = status(T0 + 180)
+    assert (f"\n{account}: NORMAL, as judged 3 min ago: every limited window is below its limit\n"
+            f"  Short window: 41% used, limit 90%; read 3 min ago; resets {iso(R1)}, in 57 min\n") in text, text
+    assert "auto-resume: off" in text and "who@" not in text + json.dumps(v), text
+    row = v["accounts"][0]
+    assert [(w["id"], w["status"], w["used_percent"], w["limit"]) for w in row["windows"]] == [
+        ("short", "fresh", 41, 90), ("long", "fresh", 10, 95)] and row["judged_at"] == iso(T0), row
+    text, v = status(T0 + 1800)
+    assert ("Short window: not known now (the last reading is too old; it was 41% 30 min ago); limit 90%; "
+            f"resets {iso(R1)}, in 30 min") in text and "UNKNOWN" in text and "41% used" not in text, text
+    w = v["accounts"][0]["windows"][0]
+    assert (w["status"], w["used_percent"], w["last"]["used_percent"]) == ("stale", None, 41), w
+    text, _ = status(R1 + 90000)
+    assert ("its reset time has passed and no newer reading has come; it was 41% 1 d 2 h ago); limit 90%; "
+            f"its reset time was {iso(R1)}") in text and "41% used" not in text, text
+    # Suspended: the sessions; a pause by hand; then no reading since the reset, and the way out.
+    both(1, 10, at=T0 + 60, account="other", session="s2")
+    both(91, 10, at=T0 + 60, account="who@example.com", session="s1")
+    ids = lambda v: {(s["id"], s["status"], s["note"], s["lane"]) for a in v["accounts"] for s in a["sessions"]}
+    text, v = status(T0 + 60)
+    assert ids(v) == {("s1", "stopping", None, "7")} and "still stopping: session s1 (owner/repo, task t1, lane 7)" in text, text
+    a = m.account_id("who@example.com")
+    m.session_stopped("simulated", "s1", T0 + 70, home=H)
+    text, v = status(T0 + 80)
+    row = next(x for x in v["accounts"] if x["account"] == a)
+    assert ids(v) == {("s1", "stopped", None, "7")} and row["by_hand"] is None and not row["left"], row
+    assert f"  suspended since {iso(T0 + 60)}\n" in text and "resume simulated" not in text, text
+    text, v = status(T0 + 80, paused=lambda rec: True)
+    assert not any(x["outdated"] for x in v["accounts"]) and all(x["limits_known"] for x in v["accounts"]), v
+    assert ids(v) == {("s1", "stopped", "paused", "7")} and "paused by hand: the guard does not resume it" in text, text
+    text, v = status(R1 + 7200)
+    row = next(x for x in v["accounts"] if x["account"] == a)
+    assert f"no reading that could confirm the reset has come since {iso(R1 + 300)}" in row["by_hand"], row
+    by_hand = lambda now, home=H, account=a: next(
+        x["by_hand"] for x in status(now, home)[1]["accounts"] if x["account"] == account)
+    assert by_hand(R1 + 299) is None and by_hand(R1 + 300)
+    assert f"To end the suspension by hand: `lipok.py usage-guard resume {account}`" in text, text
+    assert f"{account}: WAITING_RESET, as judged 2 h 58 min ago: " in text, text
+    both(1, 10, at=R1 + 100, sr=R2, account="who@example.com")          # one came, inside the delay
+    assert by_hand(R1 + 100) is None and "since " + iso(R1 + 300) in by_hand(R1 + 300)   # and none after it
+    both(1, 10, at=R1 + 400, sr=R2, account="who@example.com")
+    assert "its reset is confirmed, and it does not resume by itself" in status(R1 + 400)[0]
+    kept = m.config_path(H).read_text("utf-8")                           # nor is it named when refused
+    put(guard(enabled=True, providers={"simulated": {"limits": {"shrot": 50}}}))
+    assert by_hand(R1 + 400) is None
+    put(kept)
+    m.resume("simulated", a, R1 + 401, H)
+    text, v = status(R1 + 402)
+    assert ids(v) == {("s1", "waiting", None, "7")} and "waits to be resumed: session s1" in text, text
+    assert f"its last suspension ended {iso(R1 + 401)} (by: manual)" in text and "suspended since" not in text, text
+    for held, note in ((True, "paused"), (None, "unreadable")):
+        assert ids(status(R1 + 402, paused=lambda rec: held)[1]) == {("s1", "waiting", note, "7")}
+    reg("s1", ended=iso(R1 + 402))
+    assert ids(status(R1 + 403)[1]) == {("s1", "waiting", "ended", "1")}
+    # An unknown reset time cannot be confirmed.
+    home = H / "no-reset"
+    setup(home); both(91, 10, sr=None, home=home)
+    assert by_hand(T0, home, "default") is None                          # a resume would be refused now
+    m.people("resume", [], T0, nobody, home)
+    assert "its reset time is not known yet" in by_hand(T0 + 3600, home, "default")
+    # A reset confirmed, but another limited window is not read any more; and one whose limit went.
+    other = H / "other"
+    setup(other); both(91, 10, home=other); pub(1, at=R1 + 300, resets=R2, home=other)
+    assert "Long window: the last reading is too old, and the suspension waits for one" in by_hand(R1 + 301, other, "default")
+    both(91, 10, at=R2 + 400, sr=R2 + 18000, home=other)
+    config_to(R2 + 9000, other, short=95)
+    assert by_hand(R2 + 9000, other, "default").startswith("Short window: the last reading is too old")
+    # The switch changed by an edit of the file.
+    other = H / "edited"
+    setup(other); both(10, 10, home=other); setup(other, enabled=False)
+    text, v = status(T0, other)
+    assert v["accounts"][0]["outdated"] and "turned on or off since then" in text and v["accounts"][0]["state"] == "NORMAL"
+    setup(other); assert not status(T0, other)[1]["accounts"][0]["outdated"]
+    assert not status(T0 + 7200, other)[1]["accounts"][0]["outdated"]    # aged: UNKNOWN, not DISABLED
+    config_to(T0, other, enabled=False); setup(other)
+    assert status(T0, other)[1]["accounts"][0]["outdated"]
+    # The settings removed or unusable while an account is suspended; its state file broken.
+    m.config_path(home).unlink()
+    text, v = status(T0, home)
+    assert v["guard"] == "unset" and v["accounts"][0]["left"] and "usage-guard resume simulated/default" in text, text
+    for bad in ("{", guard(enabled=True, weekly_limit=0)):
+        put(bad, home)
+        text, v = status(T0, home)
+        assert v["guard"] == "unusable" and v["settings"] is None and v["problem"] and "cannot be used: " in text, text
+        assert v["accounts"][0]["state"] == "WAITING_RESET" and not v["accounts"][0]["left"], v
+        assert not v["accounts"][0]["limits_known"] and "limit not known, the settings cannot be used" in text, text
+        assert v["accounts"][0]["by_hand"] is None and "no limit" not in text.replace("no limit is", "").replace("no new limit", ""), text
+        assert "auto-resume" not in text and text.split("\n")[-1].startswith("GUARD unusable"), text
+    put(guard(enabled=True, providers={"simulated": {"limits": {"shrot": 50}}}), home)
+    text, v = status(T0 + 7200, home)
+    assert "simulated has the windows short, long" in text and v["broken"] == ["simulated"], text
+    assert not v["accounts"][0]["limits_known"] and v["accounts"][0]["by_hand"] is None, v
+    assert text.endswith("GUARD on, but not for simulated: a setting there cannot be used"), text
+    put(guard(enabled=False, providers={"simulated": {"limits": {"shrot": 50}}}), home)
+    assert "so does `lipok.py usage-guard disable`" in status(T0, home)[0]
+    put(guard(enabled=True, providers={"simulated": {"limits": {"shrot": 50}}}), home)
+    (m.account_dir("simulated", "default", home) / "state.json").write_text("{", "utf-8")
+    text, v = status(T0, home)
+    assert v["accounts"][0]["state"] == "WAITING_RESET" and "its state.json is broken" in text, text
+    # An account of a provider without an adapter has no figures.
+    folder = m.account_dir("gemini", "default", home); folder.mkdir(parents=True)
+    row = status(T0, home)[1]["accounts"][0]
+    assert (row["provider"], row["supported"], row["windows"], row["problem"]) == ("gemini", False, [], "no adapter for gemini"), row
+    home = H / "file"; home.mkdir(); (home / "usage").write_text("x")
+    code, text = m.people("status", [], T0, nobody, home)
+    assert (code, text[:6]) == ((1, "ERROR ") if os.name != "nt" else (code, text[:6])), text
+elif check == "typed-resume":
+    def say(*words, ex=0, now=T0 + 100, home=H, paused=nobody):
+        code, text = m.people("resume", list(words), now, paused, home)
+        assert code == ex and (ex == 0 or "\n" not in text), (code, text)
+        return text
+    assert say(ex=4) == "REFUSED no-suspension: no account is suspended" and not H.exists()
+    setup(); reg("a"); reg("b", lane="2"); reg("c")
+    both(91, 10, sr=T0 + 60, session="a"); both(91, 10, sr=T0 + 60, account="two", session="c")
+    two = "simulated/" + m.account_id("two")
+    foo = m.account_dir("gemini", "default", H); foo.mkdir(parents=True)     # no adapter: not a choice
+    s = state_of(); s["provider"] = "gemini"; (foo / "state.json").write_text(json.dumps(s), "utf-8")
+    out = say(ex=4)
+    assert out == f"REFUSED which-account: 2 accounts are suspended, name one: {two}, simulated/default", out
+    for raw in ("two", "simulated/two", "simulated", "simulated/", "who@example.com", "../x/default"):
+        out = say(raw, ex=4)
+        assert out.startswith("REFUSED bad-account: name it as") and raw + " " not in out, out
+    assert say("claude/default", ex=4).startswith("REFUSED no-account: ")
+    assert say(two, ex=4, now=T0).startswith("REFUSED over-limit: Short window: 91% used, limit 90%: raise the limit")
+    out = say(two)                                                  # c had not stopped: nobody to resume
+    assert f"{two}: its suspension has ended by hand; it is UNKNOWN now: " in out, out
+    assert "no stopped session is left to resume" in out and out.endswith("GUARD on"), out
+    assert "  usage_guard.providers.simulated.limits.short = 90  (set)\n" in out, out
+    assert say(two, ex=4).startswith("REFUSED no-suspension: ")
+    for s in "ab":
+        both(91, 10, sr=T0 + 60, session=s)
+        m.session_stopped("simulated", s, T0 + 1, account="default", home=H)
+    out = say(paused=lambda rec: rec["lane"] == "2")                # one left: no name needed
+    assert "waits to be resumed: session a (owner/repo, task t1, lane 1)\n" in out and m._WHO_RESUMES in out, out
+    assert "session b (owner/repo, task t1, lane 2); its lane is paused by hand: the guard does not resume it" in out, out
+    # It sent nothing: the claim gives out a, and never the one paused by hand.
+    c = m.resume_claim("simulated", "default", "w", T0 + 101, lambda rec: rec["lane"] == "2", H)
+    assert [s["id"] for s in c["sessions"]] == ["a"] and c["by"] == "manual", c
+    # With the settings unusable it is an error; with the guard off it still ends.
+    home = H / "off"
+    setup(home); both(91, 10, sr=T0 + 60, home=home)
+    put("{", home)
+    assert say(ex=1, home=home).startswith("ERROR ")
+    put(guard(warning_margin=-1), home)
+    assert say(ex=1, home=home).startswith(f"ERROR {m.config_path(home).as_posix()}: usage_guard.warning_margin must")
+    m.config_path(home).unlink()
+    assert "it is DISABLED now" in say(home=home) and not m.config_path(home).exists()
+elif check == "typed-entry":   # the same through lipok.py: the clock, paused lanes, exit codes, stdout alone
+    script, bare = args
+    def run(*words, ex=0, script=script):
+        p = subprocess.run([sys.executable, "-I", script, *words], capture_output=True, stdin=subprocess.DEVNULL,
+                           env={**os.environ, "LIPOK_HOME": str(H)})
+        assert p.returncode == ex and p.stderr == b"", (words, p)
+        return p.stdout.decode("utf-8").replace("\r\n", "\n").rstrip("\n")
+    at = ("--now", iso(T0 + 100))
+    assert run("config", "show").endswith("enable` does") and not H.exists()
+    run("usage-guard", "status"); assert not H.exists()
+    assert run("usage-guard", "set", "--5h", "90", "--weekly", "95").endswith("\nGUARD on")
+    assert m.load_config(H)["limits"] == {"claude": {"five_hour": 90, "seven_day": 95}}
+    assert run("config", "set", "usage_guard.weekly_limit", "0", ex=4).startswith("REFUSED bad-value")
+    assert run("config", "set", "usage_guard.weekly_limit", ex=2).startswith("USAGE config show")
+    assert run("usage-guard", "enable", "--now", "today", ex=2) == "USAGE --now needs an ISO 8601 time with a zone"
+    assert run("usage-guard", "status", ex=1, script=bare).startswith("ERROR lipok_usage.py cannot be loaded: ")
+    setup(); reg("a"); reg("b", lane="2")
+    both(91, 10, sr=T0 + 60, session="a"); both(91, 10, sr=T0 + 60, session="b")
+    for s in "ab":
+        m.session_stopped("simulated", s, T0 + 1, home=H)
+    lane = H / "projects" / "owner-repo" / "tasks" / "t1" / "lanes" / "2" / "state.md"
+    lane.parent.mkdir(parents=True); lane.write_text("paused: yes\n", "utf-8")
+    v = json.loads(run("usage-guard", "status", "--json", *at))
+    assert [(s["id"], s["note"]) for s in v["accounts"][0]["sessions"]] == [("a", None), ("b", "paused")], v
+    out = run("usage-guard", "resume", *at)
+    assert "session a (owner/repo, task t1, lane 1)\n" in out and "lane 2); its lane is paused by hand" in out, out
+    assert run("usage-guard", "disable").split("\n")[-1].startswith("GUARD off")
+    put("{")
+    assert json.loads(run("usage-guard", "status", "--json"))["guard"] == "unusable"
+    assert run("config", "show", ex=1).startswith("ERROR ")
+    listed = run(ex=2)                                               # no words: every command with its flags
+    for words in ("config show", "config set PATH VALUE", "usage-guard set [--5h N|none] [--weekly N|none]",
+                  "usage-guard enable | disable", "usage-guard status [--json]", "usage-guard resume [PROVIDER/ACCOUNT]"):
+        assert "\n  " + words in listed, words
 else:
     print(f"unknown check {check}"); sys.exit(1)
 if check not in ("publisher", "reader", "config-writer", "resumer"):
@@ -1831,7 +2208,8 @@ for c in config-absent config-read config-broken config-set config-history confi
          broken-state history publish-race moved thresholds strongest disabled gate-age suspension \
          two-windows limits-change missed manual auto-resume-off broken-settings sessions resume \
          resume-race resume-moved resume-registry write-order restore gate-reader scripted no-model \
-         claim-clock worked quiet waits-for lost-resume older-files guard-switch; do
+         claim-clock worked quiet waits-for lost-resume older-files guard-switch \
+         typed-settings typed-effects typed-status typed-resume; do
   t "$c" 0 "OK $c" -- "${P[@]}" "$c" "$T/w"
 done
 t adapter-file 0 "OK adapter-file" -- python -I "$T/probe.py" "$B/lipok_usage.py" adapter-file "$T/w2"
@@ -1840,13 +2218,14 @@ t fixtures 0 "OK fixtures" -- "${P[@]}" fixtures "$T/w" "$HERE/fixtures/usage"
 t file-alone 0 "OK file-alone" -- "${P[@]}" file-alone "$T/w" "$HERE/fixtures/usage"
 # As for the fixtures: entry-write in place of entry, after a wanted change.
 t entry 0 "OK entry" -- python -I "$T/probe.py" "$C/lipok_usage.py" entry "$T/w" "$C/lipok.py" "$HERE/fixtures/usage" "$D/lipok.py"
+t typed-entry 0 "OK typed-entry" -- python -I "$T/probe.py" "$C/lipok_usage.py" typed-entry "$T/w" "$C/lipok.py" "$D/lipok.py"
 t busy 0 "OK busy" -- python -I "$T/probe.py" "$C/lipok_usage.py" busy "$T/w" "$C/lipok.py"
 t unknown-check 1 "unknown check nothing" -- "${P[@]}" nothing "$T/w"
 
 # lipok.py: the word alone, and `usage`, another command, which reads transcripts.
 L=(python -I "$C/lipok.py")
-t entry-none 2 "USAGE usage-guard publish|stopped|claim|take [--now TIME], one JSON object on stdin" -- "${L[@]}" usage-guard
-t entry-unknown 2 "USAGE usage-guard publish|stopped|claim|take [--now TIME], one JSON object on stdin" -- "${L[@]}" usage-guard start
+t entry-none 2 "USAGE usage-guard set|status|enable|disable|resume, or for programs publish|stopped|claim|take [--now TIME] with one JSON object on stdin" -- "${L[@]}" usage-guard
+t entry-unknown 2 "USAGE usage-guard set|status|enable|disable|resume, or for programs publish|stopped|claim|take [--now TIME] with one JSON object on stdin" -- "${L[@]}" usage-guard start
 mkdir -p "$T/task"; echo '{"id": "t1", "created": "2026-03-01T10:00:00Z", "closed": "2026-03-01T11:00:00Z"}' > "$T/task/task.json"
 t usage-args 2 "USAGE usage <task folder> [--manager <dir|file|cwd>]... [--worker <dir>]... [--since T] [--until T]" -- "${L[@]}" usage
 t usage-header 0 "USAGE t1 2026-03-01T10:00:00Z..2026-03-01T11:00:00Z lanes' worker folders=0 manager transcripts=0" -- sh -c '"$@" | head -1' _ "${L[@]}" usage "$T/task"
