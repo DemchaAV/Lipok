@@ -112,14 +112,23 @@ function inside(a, b) {
   }
 }
 
+// Every link in a folder, at any depth; links are not followed.
+function linksIn(dir) {
+  return fs.readdirSync(dir, { withFileTypes: true }).flatMap((e) => {
+    const p = path.join(dir, e.name);
+    return e.isSymbolicLink() ? [p] : e.isDirectory() ? linksIn(p) : [];
+  });
+}
+
 // Refuses a target where the command would replace or remove the package's own files (2026-11-15
 // audit): the package's skills folder, one inside it, or a folder in `held` that the package lies
-// in - its root, its skills folder or one skill, each of which may be a link to somewhere else.
+// in - its root, its skills folder, one skill or a link in a skill, each of which may be somewhere else.
 // Called before anything is created or removed.
 function guardPackage(action, dest, held) {
   const own = path.join(ROOT, "skills");
   if (inside(realPath(dest), realPath(own))) throw new Error(`refusing to ${action} the package itself: ${dest}`);
-  const mine = [ROOT, own, ...SKILLS.map((s) => path.join(own, s))].map(realPath);
+  const skills = SKILLS.map((s) => path.join(own, s));
+  const mine = [ROOT, own, ...skills, ...skills.filter((s) => fs.existsSync(s)).flatMap(linksIn)].map(realPath);
   const holder = held.find((d) => mine.some((m) => inside(m, realPath(d))));
   if (holder) throw new Error(`refusing to ${action} a folder that holds the package: ${holder}`);
 }
@@ -127,13 +136,61 @@ function guardPackage(action, dest, held) {
 const lstat = (p) => fs.lstatSync(p, { throwIfNoEntry: false });
 const isLink = (p) => Boolean(lstat(p)?.isSymbolicLink());
 
-// Removes one skill's place in the skills folder. A link there (a junction on Windows) goes as a
-// link: what it points to is not ours. `done` is the word for it in the output.
-function removeSkill(to, done) {
-  if (!isLink(to)) { fs.rmSync(to, { recursive: true, force: true }); return; }
-  const pointed = fs.readlinkSync(to);
-  fs.unlinkSync(to);
-  console.log(`${done} the link ${to} (it pointed to ${pointed}, which is left as it was)`);
+const removeAll = (p) => fs.rmSync(p, { recursive: true, force: true });
+const sayLink = (done, at, pointed) => console.log(`${done} the link ${at} (it pointed to ${pointed}, which is left as it was)`);
+
+// Removes a skill's folder. A link there (a junction on Windows) goes as a link: what it points to
+// is not ours.
+const removePlace = (p) => (isLink(p) ? fs.unlinkSync(p) : removeAll(p));
+
+// Moves the old skill aside. A container's disk refuses to rename a folder of a lower layer
+// (EXDEV): there it is copied and then deleted, and put together again when the delete fails.
+function setAside(to, old) {
+  try { fs.renameSync(to, old); return; } catch (e) { if (e.code !== "EXDEV") throw e; }
+  const whole = { recursive: true, verbatimSymlinks: true };
+  fs.cpSync(to, old, whole);
+  try { fs.rmSync(to, { recursive: true }); } catch (e) {
+    try { fs.cpSync(old, to, whole); } catch { e.inPart = true; }
+    throw e;
+  }
+}
+
+// Puts a copy of `src` at `to`. The copy is made first and the old skill (or link) is moved aside,
+// both under names of their own in the folder `side`, which is on the same disk; the old one is
+// deleted only when the new one is in place. When a step before that fails, the old skill is put
+// back and the copies are removed; what cannot be is named.
+function replaceSkill(src, to, side) {
+  const name = path.basename(to);
+  const tmp = path.join(side, `.${name}.installing-${process.pid}`);
+  const old = path.join(side, `.${name}.old-${process.pid}`);
+  if (lstat(old)) throw new Error(`${old} is in the way (an earlier run may have left the old skill there)`);
+  const had = Boolean(lstat(to));
+  const pointed = isLink(to) ? fs.readlinkSync(to) : null;
+  let step = `copy to ${tmp}`, aside = false;
+  try {
+    removeAll(tmp);
+    fs.cpSync(src, tmp, { recursive: true });
+    if (had) {
+      step = "move the old skill aside (is something in it open or running?)";
+      setAside(to, old);
+      aside = true;
+    }
+    step = "move the new skill in";
+    fs.renameSync(tmp, to);
+  } catch (e) {
+    let state = `${to} is as it was`, copies = [tmp, old];
+    if (e.inPart) { copies = [tmp]; state = `the old skill could not be put together again; a whole copy is in ${old}`; }
+    if (aside) {
+      try { fs.renameSync(old, to); } catch { copies = [tmp]; state = `the old skill could not be put back; it is in ${old}`; }
+    }
+    for (const p of copies) try { removeAll(p); } catch { state += `; delete ${p} by hand`; }
+    throw new Error(`could not ${step}: ${e.message}; ${state}`);
+  }
+  if (pointed !== null) sayLink("replaced", to, pointed);
+  console.log(`installed ${to}`);
+  try { if (had) removePlace(old); } catch (e) {
+    console.error(`warning: ${to} is the new skill, but the old copy could not be removed (${e.message}): delete ${old} by hand`);
+  }
 }
 
 function install(args) {
@@ -141,16 +198,16 @@ function install(args) {
   guardPackage("install into", dest, [dest]);
   const ready = doctor();
   fs.mkdirSync(dest, { recursive: true });
+  const updated = [];
   for (const s of SKILLS) {
-    const src = path.join(ROOT, "skills", s);
-    if (!fs.existsSync(path.join(src, "SKILL.md"))) throw new Error(`package is missing ${src}`);
-    const to = path.join(dest, s);
-    const tmp = path.join(dest, `.${s}.installing-${process.pid}`);
-    fs.rmSync(tmp, { recursive: true, force: true });
-    fs.cpSync(src, tmp, { recursive: true });         // copy first: a failed copy leaves the old skill
-    removeSkill(to, "replaced");                      // only the folder we install
-    fs.renameSync(tmp, to);
-    console.log(`installed ${to}`);
+    const src = path.join(ROOT, "skills", s), to = path.join(dest, s);
+    try {
+      if (!fs.existsSync(path.join(src, "SKILL.md"))) throw new Error(`package is missing ${src}`);
+      replaceSkill(src, to, dest);                    // only the folder we install
+    } catch (e) {
+      throw updated.length ? new Error(`${e.message}\nalready updated: ${updated.join(" ")}`) : e;
+    }
+    updated.push(to);
   }
   console.log("\nNext: open a project in the Claude Code app and type  /lipok-task <plan or task>");
   if (!ready) console.log("The skills are in place, but fix the MISS lines above before the first task.");
@@ -163,7 +220,9 @@ function uninstall(args) {
   for (const s of SKILLS) {
     const to = path.join(dest, s);
     if (!lstat(to)) { console.log(`not installed ${to}`); continue; }
-    removeSkill(to, "removed");
+    const pointed = isLink(to) ? fs.readlinkSync(to) : null;
+    removePlace(to);
+    if (pointed !== null) sayLink("removed", to, pointed);
     console.log(`removed ${to}`);
   }
   console.log("Task state in ~/.lipok is kept; delete it by hand if you no longer need it.");

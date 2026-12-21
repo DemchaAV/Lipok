@@ -3,7 +3,8 @@
 # reached through a link (a junction on Windows), a path that does not exist yet, another letter
 # case or a short name. Checked: the package's own folder is refused however it is spelled, before
 # anything is created or removed; a skill folder that is itself a link is replaced or removed as a
-# link, and what it points to stays whole. Everything happens on copies of the package in the
+# link, and what it points to stays whole; an install that fails leaves the old skill as it was and
+# nothing else behind; install.sh finds a non-ASCII path in any locale. Everything happens on copies of the package in the
 # case's folder, always with an explicit target: these commands delete folders.
 . "$(dirname "$0")/../lib.sh"
 ROOT="$(cd "$ACC/../.." && pwd)"
@@ -66,6 +67,12 @@ link "$W/skill-in/lipok" "$W/pkg-of-links/skills/lipok"; before=$(sum "$W/skill-
 refused holds-skill "$W/pkg-of-links" "$W/skill-in"
 eq holds-skill-content "$before" "$(sum "$W/skill-in")"
 
+# a folder deep in one skill is a link into the place of the installed one
+PL="$W/pkg-inner"; mkpkg "$PL"; mkdir -p "$W/inner/lipok/more"; echo more > "$W/inner/lipok/more/file"
+link "$W/inner/lipok/more" "$PL/skills/lipok/references/more"; before=$(sum "$W/inner")
+refused holds-inner "$PL" "$W/inner"
+eq holds-inner-content "$before" "$(sum "$W/inner")"
+
 # the package lies beside the skills: an install there is refused as before, an uninstall only
 # removes the two skills
 mkdir -p "$W/beside/lipok"; mkpkg "$W/beside/clone"; link "$W/beside/clone" "$W/beside/lipok-task"
@@ -115,22 +122,50 @@ for way in node sh; do
 done
 
 # install.sh cannot tell where the target is: it stops, and does not take another folder for it
-# (a cygpath that knows the package's path and not the target's)
-mkdir -p "$W/stub" "$W/cwd"
-printf '#!/bin/sh\ncase "$2" in */lost/*) exit 1 ;; esac\nprintf "%%s\\n" "$2"\n' > "$W/stub/cygpath"
-chmod +x "$W/stub/cygpath"
-STUB="$W/stub"; command -v cygpath >/dev/null 2>&1 && STUB=$(cygpath -u "$STUB")
-lost() { (cd "$W/cwd" && PATH="$1" do_sh "$P" "$2"); }
-t lost-cygpath 1 "" -- lost "$STUB:$PATH" "$W/lost/skills"
-t lost-cygpath-nothing 0 "" -- gone "$W/lost"
-eq lost-cygpath-cwd "" "$(ls -A "$W/cwd")"
+mkdir -p "$W/cwd"
+lost() { (cd "$W/cwd" && CLAUDE_SKILLS_DIR="$1" timeout 60 bash "$P/install.sh"); }   # it must also end
+if command -v cygpath >/dev/null 2>&1; then
+  for d in Q R S T U V W X Y Z ""; do [ -n "$d" ] && [ ! -d "$d:/" ] && break; done
+  if [ -n "$d" ]; then t lost-drive 1 "no such drive" -- lost "$d:\\new\\skills"
+  else skip lost-drive "every drive letter is in use"; fi
+  t lost-half-path 1 "not a full path" -- lost "C:new"
+  t lost-volume 1 "cannot create directory" -- lost "\\\\?\\Volume{none}\\new"
+  eq lost-cwd "" "$(ls -A "$W/cwd")"
+else for n in lost-drive lost-half-path lost-volume lost-cwd; do skip "$n" "a Windows spelling"; done; fi
 mkdir -p "$W/locked"; chmod 000 "$W/locked"
 if (cd "$W/locked") 2>/dev/null; then skip lost-locked "this user can enter a folder with no rights"
 else
-  t lost-locked 1 "ermission denied" -- lost "$PATH" "$W/locked/new/skills"
-  eq lost-locked-stops "" "$(lost "$PATH" "$W/locked/new/skills" 2>&1 | grep mkdir)"   # not even tried
+  t lost-locked 1 "ermission denied" -- lost "$W/locked/new/skills"
+  eq lost-locked-stops "" "$(lost "$W/locked/new/skills" 2>&1 | grep mkdir)"   # not even tried
 fi
 chmod 755 "$W/locked"
+
+# --- a path that is not ASCII, in a locale that knows only ASCII --------------------------------
+N="$W/каталог é"; mkdir -p "$N"
+in_locale() { # in_locale <C|POSIX|LANG> <cmd...>
+  ( unset LC_ALL LC_CTYPE LANG; if [ "$1" = LANG ]; then export LANG=C; else export LC_ALL="$1"; fi; shift; "$@" )
+}
+mkpkg "$N/pkg"; link "$P/skills" "$N/to-skills"
+for l in C POSIX LANG; do
+  spell="plain"; command -v cygpath >/dev/null 2>&1 && spell="plain drive backslash posix"
+  for how in $spell; do
+    d="$N/$l-$how/skills"; mkdir -p "$d"; top=$(ls -A "$W"); mid=$(ls -A "$N"); n="ascii-locale-$l-$how"
+    case "$how" in drive) to=$(cygpath -m "$d") ;; backslash) to=$(cygpath -w "$d") ;; posix) to=$(cygpath -u "$d") ;; *) to="$d" ;; esac
+    t "$n" 0 "installed" -- in_locale "$l" do_sh "$P" "$to"
+    t "$n-there" 0 "" -- installed "$d"
+    t "$n-new" 0 "installed" -- in_locale "$l" do_sh "$P" "$to/new é"   # not there yet
+    t "$n-new-there" 0 "" -- installed "$d/new é"
+    eq "$n-no-other" "$top$mid" "$(ls -A "$W")$(ls -A "$N")"
+  done
+  before=$(sum "$P"); top=$(ls -A "$W"); mid=$(ls -A "$N")
+  t "ascii-locale-$l-link" 1 "refusing to install into" -- in_locale "$l" do_sh "$P" "$N/to-skills"
+  t "ascii-locale-$l-link-new" 1 "refusing to install into" -- in_locale "$l" do_sh "$P" "$N/to-skills/new"
+  eq "ascii-locale-$l-link-whole" "$before" "$(sum "$P")"
+  t "ascii-locale-$l-package" 0 "installed" -- in_locale "$l" do_sh "$N/pkg" "$W/from-$l"
+  t "ascii-locale-$l-package-there" 0 "" -- installed "$W/from-$l"
+  t "ascii-locale-$l-package-self" 1 "refusing to install into" -- in_locale "$l" do_sh "$N/pkg" "$N/pkg/skills"
+  eq "ascii-locale-$l-no-other" "$(printf '%s\nfrom-%s' "$top" "$l" | LC_ALL=C sort)$mid" "$(ls -A "$W" | LC_ALL=C sort)$(ls -A "$N")"
+done
 
 # --- a skill folder that is itself a link -------------------------------------------------------
 # users <name>: a skills folder where lipok is a link to the user's own folder, lipok-task a link
@@ -167,6 +202,133 @@ for way in node sh un; do
   t "dev-link-$way" 0 "the link" -- "do_$way" "$P" "$W/dev-$way"
   eq "dev-link-$way-package" "$before" "$(sum "$P/skills")"
 done
+
+# --- an install that fails ----------------------------------------------------------------------
+# older <dir>: a skills folder with an older copy of both skills
+older() {
+  local s f
+  mkdir -p "$1/lipok/sub" "$1/lipok-task/sub"
+  for s in lipok lipok-task; do for f in SKILL.md old-file sub/a sub/b; do echo "old $s $f" > "$1/$s/$f"; done; done
+}
+# a file of the old skill is held open by another process
+if command -v cygpath >/dev/null 2>&1; then
+  hold() { # hold <file> <mark>: open, not shared, until <mark>.end appears (a minute at most)
+    bg "$2.out" -- powershell.exe -NoProfile -Command "\$f = [IO.File]::Open('$(cygpath -w "$1")', 'Open', 'Read', 'None')
+      [IO.File]::WriteAllText('$(cygpath -w "$2").held', ''); \$n = 0
+      while (-not [IO.File]::Exists('$(cygpath -w "$2").end') -and \$n++ -lt 600) { Start-Sleep -Milliseconds 100 }"
+  }
+  for way in node sh; do for s in lipok lipok-task; do
+    n="held-$way-$s"; D="$W/$n"; older "$D"; before=$(sum "$D/$s"); names=$(ls -A "$D")
+    hold "$D/$s/sub/a" "$W/$n"; t "$n-held" 0 "" -- wait_for 30 test -e "$W/$n.held"
+    shown=$("do_$way" "$P" "$D" 2>&1); rc=$?
+    : > "$W/$n.end"; wait "$BGPID"
+    eq "$n" 1 "$rc"
+    t "$n-said" 0 "$s is as it was" -- printf '%s\n' "$shown"
+    eq "$n-whole" "$before" "$(sum "$D/$s")"
+    eq "$n-nothing-left" "$names" "$(ls -A "$D")"
+    if [ "$s" = lipok-task ]; then
+      t "$n-first" 0 "already updated: " -- printf '%s\n' "$shown"
+      t "$n-first-there" 0 "" -- diff -rq "$P/skills/lipok" "$D/lipok"
+    fi
+  done; done
+else skip held "an open file does not stop a rename on this system"; fi
+# the skills folder cannot be written
+D="$W/read-only"; older "$D"; before=$(sum "$D"); chmod 555 "$D"
+if (: > "$D/try") 2>/dev/null; then rm -f "$D/try"; skip read-only "this user can write to a folder without the right to"
+else for way in node sh; do
+  t "read-only-$way" 1 "is as it was" -- "do_$way" "$P" "$D"
+  eq "read-only-$way-whole" "$before" "$(sum "$D")"
+done; fi
+chmod 755 "$D"
+
+# Every step made to fail, on every system: stand-ins for mv and rm on PATH, and for three calls
+# of Node's fs. BREAK names the step: `aside` and `in` refuse the rename; `half` is a disk that
+# cannot rename the old folder and a delete that stops in the middle, `half-copy` that disk and a
+# copy that stops, `copied` that disk alone;
+# `half-in` stops while the new skill moves in; `in-held` and `half-held` are `in` and `half` when
+# the copy cannot be deleted either; `old-stays` cannot delete the old copy.
+mkdir -p "$W/fail"
+cat > "$W/fail/mv" <<'S'
+#!/bin/sh
+case "$BREAK:$1:$2" in
+  aside:*:*/.lipok.old-*|in*:*/.lipok.installing-*:*) echo "mv: refused" >&2; exit 1 ;;
+  half:*:*/.lipok.old-*|half-held:*:*/.lipok.old-*) cp -R "$1" "$2"; /bin/rm -r "$1/sub" "$1/old-file"; exit 1 ;;
+  half-copy:*:*/.lipok.old-*) mkdir "$2"; cp "$1/SKILL.md" "$2/"; exit 1 ;;
+  copied:*:*/.lipok.old-*) cp -R "$1" "$2" && /bin/rm -r "$1"; exit ;;
+  half-in:*/.lipok.installing-*:*) mkdir "$2"; cp "$1/SKILL.md" "$2/"; exit 1 ;;
+esac
+exec /bin/mv "$@"
+S
+cat > "$W/fail/rm" <<'S'
+#!/bin/sh
+case "$BREAK:$*" in old-stays:*/.lipok.old-*|half-held:*/.lipok.old-*|in-held:*/.lipok.installing-*)
+  if [ -e "$2" ]; then echo "rm: refused" >&2; exit 1; fi ;;
+esac
+exec /bin/rm "$@"
+S
+chmod +x "$W/fail/mv" "$W/fail/rm"
+cat > "$W/fail/fs.cjs" <<'S'
+const fs = require("fs"), path = require("path"), B = process.env.BREAK;
+const { renameSync, rmSync, cpSync } = fs;
+const no = (code) => { throw Object.assign(new Error(`${code}: refused`), { code }); };
+const is = (p, what) => path.basename(p).startsWith(`.lipok.${what}-`);
+fs.renameSync = (a, b) => {
+  if (is(b, "old")) { if (B === "aside") no("EPERM"); if (/^(half|half-copy|half-held|copied)$/.test(B)) no("EXDEV"); }
+  if (is(a, "installing") && /^(in|half-in|in-held)$/.test(B)) no("EPERM");
+  return renameSync(a, b);
+};
+fs.cpSync = (a, b, o) => {
+  if (B === "half-copy" && is(b, "old")) { fs.mkdirSync(b); fs.copyFileSync(path.join(a, "SKILL.md"), path.join(b, "SKILL.md")); no("EIO"); }
+  return cpSync(a, b, o);
+};
+fs.rmSync = (p, o) => {
+  if (/^(old-stays|half-held)$/.test(B) && is(p, "old") && fs.existsSync(p)) no("EPERM");
+  if (B === "in-held" && is(p, "installing") && fs.existsSync(p)) no("EPERM");
+  if (/^half(-held)?$/.test(B) && path.basename(p) === "lipok") { rmSync(path.join(p, "sub"), o); rmSync(path.join(p, "old-file"), o); no("EPERM"); }
+  return rmSync(p, o);
+};
+S
+FAILBIN="$W/fail"; command -v cygpath >/dev/null 2>&1 && FAILBIN=$(cygpath -u "$FAILBIN")
+broken_node() { BREAK="$1" node -r "$W/fail/fs.cjs" "$2/bin/lipok.js" install --dir "$3"; }
+broken_sh() { BREAK="$1" PATH="$FAILBIN:$PATH" CLAUDE_SKILLS_DIR="$3" bash "$2/install.sh"; }
+for way in node sh; do
+  for b in aside half half-copy in half-in; do
+    n="fail-$b-$way"; D="$W/$n"; older "$D"; before=$(sum "$D")
+    t "$n" 1 "lipok is as it was" -- "broken_$way" "$b" "$P" "$D"
+    eq "$n-whole" "$before" "$(sum "$D")"   # the whole skills folder: nothing is left beside the skills
+  done
+  for b in in-held half-held; do   # the old skill comes back; the copy that stays is named
+    n="fail-$b-$way"; D="$W/$n"; older "$D"; before=$(sum "$D/lipok")
+    t "$n" 1 "lipok is as it was; delete " -- "broken_$way" "$b" "$P" "$D"
+    eq "$n-whole" "$before" "$(sum "$D/lipok")"
+  done
+  D="$W/fail-first-$way"   # no older skill there: nothing at all is left
+  t "fail-first-$way" 1 "could not move the new skill in" -- "broken_$way" in "$P" "$D"
+  eq "fail-first-$way-empty" "" "$(ls -A "$D")"
+  users "fail-link-$way"; U="$W/fail-link-$way"; before=$(ls -lA "$U/skills" | grep lipok); mine=$(sum "$U/mine")
+  t "fail-link-$way" 1 "is as it was" -- "broken_$way" in "$P" "$U/skills"
+  eq "fail-link-$way-kept" "$before" "$(ls -lA "$U/skills" | grep lipok)"
+  eq "fail-link-$way-content" "$mine" "$(sum "$U/mine")"
+  D="$W/fail-copied-$way"; older "$D"
+  t "fail-copied-$way" 0 "installed" -- "broken_$way" copied "$P" "$D"
+  t "fail-copied-$way-there" 0 "" -- installed "$D"
+  eq "fail-copied-$way-nothing-left" "lipok lipok-task" "$(ls -A "$D" | xargs)"
+  D="$W/fail-old-stays-$way"; older "$D"; before=$(sum "$D/lipok")
+  t "fail-old-stays-$way" 0 "the old copy could not be removed" -- "broken_$way" old-stays "$P" "$D"
+  t "fail-old-stays-$way-there" 0 "" -- installed "$D"
+  eq "fail-old-stays-$way-kept" "$before" "$(sum "$D"/.lipok.old-*)"
+done
+# an old copy with the name this run would use is not deleted: it may be the only one
+D="$W/in-the-way"; older "$D"
+t in-the-way-sh 1 "is in the way" -- env CLAUDE_SKILLS_DIR="$D" bash -c 'mkdir "$1/.lipok.old-$$"; echo kept > "$1/.lipok.old-$$/file"; exec bash "$2/install.sh"' - "$D" "$P"
+eq in-the-way-sh-kept kept "$(cat "$D"/.lipok.old-*/file)"
+D="$W/in-the-way-node"; older "$D"
+cat > "$W/fail/way.cjs" <<'S'
+const d = `${process.argv[4]}/.lipok.old-${process.pid}`, fs = require("fs");
+fs.mkdirSync(d); fs.writeFileSync(`${d}/file`, "kept\n");
+S
+t in-the-way-node 1 "is in the way" -- node -r "$W/fail/way.cjs" "$P/bin/lipok.js" install --dir "$D"
+eq in-the-way-node-kept kept "$(cat "$D"/.lipok.old-*/file)"
 
 t default-untouched 0 "" -- gone "$CASE_DIR/default-skills"
 done_case
