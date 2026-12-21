@@ -183,15 +183,16 @@ line of JSON on stdout, also for a refusal or an error. They do what the functio
   the provider's resumes (`usage/<provider>/resume.lock`), then the account's, so it can wait 4 seconds.
   The work itself usually takes about 0.3 seconds with Python's start. On Windows a file that another
   process has open cannot be read, replaced or deleted for that while: each read, replace or delete of
-  `config.json`, of one of the account's own files (`state.json`, `gate.json`, `history.jsonl`) or of a
-  lock file can then add up to 5 seconds, and each session file up to 1 second. So there is no short
-  upper bound: 10 seconds is ample in practice. A reader of `gate.json` keeps it open as briefly as it
+  `config.json`, of an account's files (`state.json`, `gate.json`, `history.jsonl`; `claim` and `take`
+  also read the other accounts') or of a lock file can then add up to 5 seconds, and each session file
+  up to 1 second. So there is no short upper bound; 10 seconds is an estimate of what is ample, not a
+  measurement. A reader of `gate.json` keeps it open as briefly as it
   can.
-- **Do not kill a command.** One killed while it holds a lock leaves the lock file behind: every command
-  of that account (for `resume.lock`, every `take` of the provider) is then refused `locked` until the
+- **Do not kill a command.** One killed while it holds a lock leaves the lock file behind (so, rarely, does
+  one that could not delete it on Windows within 5 seconds): every command of that account (for `resume.lock`, every `take` of the provider) is then refused `locked` until the
   file is 120 seconds old, when the next command takes it over. A caller whose own time is shorter, such
-  as a hook, starts `publish` or `stopped` detached from its own process (a process group or job that
-  ends with the hook ends the command too) and lets it run to its end; an answer it did not wait for
+  as a hook, starts `publish` or `stopped` detached from its own process, not in a process group or job
+  that ends with the hook, which would end the command too, and lets it run to its end; an answer it did not wait for
   counts as none (below). Sending a reading or a report again does no harm.
 - **Try again** after `locked`, `failed` (exit 1) or no answer. Above all `stopped`: a session whose
   report is lost is never resumed. Keep the report and send it again until it is answered `ok`, or
@@ -232,9 +233,9 @@ again.
 
 `guard` is `on`, `off`, `unset` (nobody has set `enabled`) or `unusable` (the settings cannot be used; the
 gate's `reason` says why). **While it is `unset`, nothing is written** for an account without a folder: the
-gate is DISABLED, `claim` null and `send` false. Only the shape of the message, the provider's name,
-that the strings are not empty and the form of `account` (in `publish` a string, elsewhere an id) are
-checked then, not the other values. An account that has one is served
+gate is DISABLED, `claim` null and `send` false. Only the shape of the message, the provider's name and
+the form of `account` (in `publish` a string, elsewhere an id) are checked then, and in the other
+commands that their strings are not empty; not the other values. An account that has one is served
 as with `off`, so that a suspension ends when the settings file is removed.
 
 ## Functions for callers
