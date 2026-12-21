@@ -5559,7 +5559,7 @@ if check == "states":   # each fixture a minute after it was written: every stat
         txt = plain(sec)
         if name == "DISABLED":
             assert u["off"] == "disabled" and "The usage guard is off (usage_guard.enabled is false)" in txt, txt
-            assert "usage-guard set" in txt and a["auto_resume"] is None and "auto-resume" not in txt, txt
+            assert "turn it on with `lipok.py usage-guard enable`" in txt and "usage-guard set" not in txt and a["auto_resume"] is None and "auto-resume" not in txt, txt
             assert all(w["limit"] is None for w in rows.values()) and 'class="mk' not in sec, rows
             assert txt.count("no limit in force: the guard is off") == 2 and "no limit set" not in txt, txt
             assert "holds as it was written" not in txt, txt
@@ -5637,7 +5637,7 @@ elif check == "off":   # no settings and no usage folder: off, with how to turn 
     u = r["usage"]
     assert (u["error"], u["off"], u["accounts"]) == (None, "never set", []), u
     txt = plain(section(p))
-    assert "Subscription usage off The usage guard is off (usage_guard.enabled was never set); turn it on with `usage-guard set …`" in txt, txt
+    assert "Subscription usage off The usage guard is off (usage_guard.enabled was never set); set limits to turn it on, in percent of the provider's allowance: `lipok.py usage-guard set --5h 90 --weekly 95`" in txt, txt
     assert '<div class="uline"' not in p and r["wake"] is None and not r["notes"], r["notes"]
     # never set is not turned off: a settings file alone does not say that somebody turned it off
     for text, off, why in (("{}", "never set", "was never set"), ('{"usage_guard": {"five_hour_limit": 90}}', "never set", "was never set"),
@@ -5646,7 +5646,16 @@ elif check == "off":   # no settings and no usage folder: off, with how to turn 
         open(os.path.join(h, "config.json"), "w", encoding="utf-8").write(text)
         r, p = built(h, T0)
         assert (r["usage"]["error"], r["usage"]["off"]) == (None, off), (text, r["usage"])
-        assert f"The usage guard is off (usage_guard.enabled {why});" in plain(section(p)), (text, plain(section(p)))
+        txt = plain(section(p))
+        assert f"The usage guard is off (usage_guard.enabled {why});" in txt, (text, txt)
+        # the one command the page names does turn the guard on, typed as it stands
+        [said] = re.findall(r"`lipok\.py ([^`]+)`", txt)
+        assert said == ("usage-guard enable" if off == "disabled" else "usage-guard set --5h 90 --weekly 95"), (text, said)
+        done = subprocess.run([sys.executable, "-I", os.path.join(os.path.dirname(DASH), "lipok.py"), *said.split()],
+                              env=dict(os.environ, LIPOK_HOME=h), capture_output=True, text=True)
+        assert done.returncode == 0 and um.guard_switch(h) is True, (said, done.stdout, done.stderr)
+        r, p = built(h, T0)
+        assert r["usage"]["off"] is None and "is off" not in section(p), plain(section(p))
     h = home_of("on-empty", "80-100")
     r, p = built(h, T0)
     txt = plain(section(p))
@@ -5710,6 +5719,15 @@ elif check == "contract":   # confirmed, ended_at and the reason: from gate.json
     txt = plain(section(p))
     assert a["suspension"] and a["suspension"]["waits_for"] == [] and "waits for the reset of" not in txt, a["suspension"]
     assert "reset confirmed; waits for a reading of Weekly limit: " in txt, txt
+    for said in (txt, plain(overview(p))):   # its reset has come: it waits for no reset
+        assert "suspended: waiting for a new reading" in said and "waiting for the reset" not in said, said
+    um.set_config({"usage_guard.auto_resume": False}, T0 + 4000, h)   # the weekly reading comes: only a resume by hand is missing
+    um.publish("claude", "a", "2026-03-01T11:07:00Z", {"rateLimits": [{"kind": "five_hour", "percentUsed": 2, "resetsAt": "2026-03-01T16:00:00Z"},
+               {"kind": "seven_day", "percentUsed": 10, "resetsAt": "2026-03-05T00:00:00Z"}]}, T0 + 4020, home=h)
+    r, p = built(h, T0 + 4030)
+    assert r["usage"]["accounts"][0]["suspension"]["ready"], r["usage"]["accounts"][0]
+    for said in (plain(section(p)), plain(overview(p))):
+        assert "suspended: waiting for a resume by hand" in said and "waiting for the reset" not in said, said
     # every reason the guard leaves a session out of a resume for good has its words
     assert set(m.USAGE_SKIPPED) == set(um._FOR_GOOD), um._FOR_GOOD
     assert m.usage_event({"event": "resume.skipped", "session": "s1", "why": "worked"}, {}) == "session s1 not resumed: it has worked by itself since"
@@ -5743,6 +5761,88 @@ elif check == "sleeping":   # sessions still to resume on an account that is NOR
         open(path, "w", encoding="utf-8").write(json.dumps(data))
     r, p = built(h, now)
     assert r["usage"]["accounts"][0]["state"] == "NORMAL" and '<div class="uline"' not in p, plain(overview(p))
+elif check == "passed":   # a reset time that has passed with no reading since: said as passed, never as ahead, in every place
+    RESET = um.parse_time("2026-03-01T11:00:00Z")
+    def paths(h):
+        return [os.path.join(h, "usage", "claude", "default", n) for n in ("state.json", "gate.json")]
+    for lost in (False, True):   # state.json lost: the suspension's own reset time is a turn, no window's
+        h = home_of("passed", "90-95", "WAITING_RESET")
+        if lost:
+            os.remove(paths(h)[0])
+        r, p = built(h, RESET - 1)
+        txt, line = plain(section(p)), plain(overview(p))
+        assert "resets 2026-03-01T11:00:00Z" in txt and "of 90%, resets 03-01 11:00 UTC" in txt and "waits for the reset of: 5-hour limit" in txt, txt
+        assert "waiting for a new reading" not in txt + line and "claude default: suspended: waiting for the reset, affecting" in line, (txt, line)
+        assert r["wake"] in (RESET, RESET + 1), (lost, r["wake"])
+        for now in (RESET, r["wake"], RESET + 7200):
+            r, p = built(h, now)
+            txt, line = plain(section(p)), plain(overview(p))
+            assert "why: 5-hour limit: 91% used, limit 90%, its reset time 2026-03-01T11:00:00Z has passed, waiting for a new reading. Its figures are those of the last reading at the limit" in txt, txt
+            assert "5-hour limit 91% of 90%, its reset time passed (03-01 11:00 UTC) · 0 stopping, 2 stopped of its sessions · waiting for a new reading of: 5-hour limit" in txt, txt
+            assert "resets 2026-03-01T11" not in txt and "resets 03-01 11" not in txt and "waits for the reset" not in txt and "waiting for the reset" not in txt + line, txt
+            assert "suspended: reset time passed, waiting for a new reading WAITING_RESET" in txt, txt
+            assert "claude default: suspended: reset time passed, waiting for a new reading, affecting 2 sessions" in line, line
+    # another window's reset still ahead: that one is waited for, the passed one is not
+    h = home_of("passed-two", "90-95", "WAITING_RESET")
+    weekly = {"label": "Weekly limit", "used_percent": 96, "limit": 95, "resets_at": "2026-03-04T10:00:00Z", "confirmed": None}
+    for path in paths(h):
+        d = json.load(open(path, encoding="utf-8"))
+        if "suspension" in d and "windows" in (d["suspension"] or {}):
+            d["suspension"]["windows"]["seven_day"] = weekly
+        else:
+            d["windows"].append({"id": "seven_day", **weekly})
+        d["reason"] += "; Weekly limit: 96% used, limit 95%, resets 2026-03-04T10:00:00Z"
+        open(path, "w", encoding="utf-8").write(json.dumps(d))
+    r, p = built(h, RESET + 60)
+    txt = plain(section(p))
+    assert "its reset time 2026-03-01T11:00:00Z has passed, waiting for a new reading; Weekly limit: 96% used, limit 95%, resets 2026-03-04T10:00:00Z" in txt, txt
+    assert "its reset time passed (03-01 11:00 UTC); Weekly limit 96% of 95%, resets 03-04 10:00 UTC" in txt, txt
+    assert "waits for the reset of: Weekly limit · waiting for a new reading of: 5-hour limit" in txt, txt
+    assert "claude default: suspended: waiting for the reset, affecting" in plain(overview(p)), plain(overview(p))
+elif check == "gone":   # a session left to resume that has ended since: listed, not counted; one without a readable record still is
+    now = um.parse_time("2026-03-01T11:06:00Z")
+    def with_sessions(name, records):
+        """RESUME_PENDING with these sessions left to resume: {id: its registry record's `ended`, or a file's raw text, or None: no file}."""
+        h = home_of(name, "90-95", "RESUME_PENDING")
+        os.makedirs(os.path.join(h, "sessions"))
+        for f in ("state.json", "gate.json"):
+            path = os.path.join(h, "usage", "claude", "default", f)
+            d = json.load(open(path, encoding="utf-8"))
+            if f == "gate.json":
+                d["resume"]["pending"] = sorted(records)
+            else:
+                d["resume"]["sessions"] = {i: d["resume"]["sessions"]["session-b"] for i in records}
+            open(path, "w", encoding="utf-8").write(json.dumps(d))
+        for i, how in records.items():
+            if how is not None:
+                open(os.path.join(h, "sessions", i + ".json"), "w", encoding="utf-8").write(how if how == "{" else json.dumps(
+                    {"schema": 1, "id": i, "role": "worker", "project": "owner/" + i, "task": "t1", "lane": "2", "folder": "/work/x",
+                     "registered": "2026-03-01T08:00:00Z", "last_seen": "2026-03-01T11:05:00Z", "ended": how or None}))
+        return h
+    END = "2026-03-01T11:05:30Z"
+    for lost in (False, True):   # state.json lost: the gate's ids, matched the same way
+        h = with_sessions("gone-one", {"s-ended": END})
+        if lost:
+            os.remove(os.path.join(h, "usage", "claude", "default", "state.json"))
+        r, p = built(h, now)
+        [a] = r["usage"]["accounts"]
+        assert [(x["id"], x["status"], x["live"]) for x in a["affected"]["rows"]] == [("s-ended", "ended", "ended")], a["affected"]
+        assert (a["affected"]["sessions"], a["affected"]["ended"], a["affected"]["projects"]) == (0, 1, []), a["affected"]
+        txt = plain(section(p))
+        assert "Still to resume: none, 1 ended since session project" in txt and "s-ended owner/s-ended t1 2 ended ended" in txt, txt
+        assert "over the suspension ended (reset, 03-01 11:05 UTC); none of its sessions still to resume, 1 ended since" in txt, txt
+        assert 'id="usage-line"' not in p, "Overview counts a session that has ended"
+    h = with_sessions("gone-some", {"s-ended": END, "s-open": "", "s-none": None, "s-broken": "{"})
+    r, p = built(h, now)
+    [a] = r["usage"]["accounts"]
+    txt = plain(section(p))
+    assert {x["id"]: (x["status"], x["live"]) for x in a["affected"]["rows"]} == {
+        "s-ended": ("ended", "ended"), "s-open": ("to resume", "active"), "s-none": ("to resume", None), "s-broken": ("to resume", "unreadable")}, a["affected"]
+    assert "Still to resume: 3 sessions in 2 projects (owner/repo, owner/s-open), 1 ended since" in txt, txt
+    assert txt.index("s-ended owner/s-ended t1 2 ended") > txt.index("s-open owner/s-open t1 2 to resume active"), "the ended are not last"
+    assert "3 of its sessions still to resume, 1 ended since" in txt and "s-none owner/repo t1 2 to resume not in the registry" in txt, txt
+    assert "s-broken owner/repo t1 2 to resume its file cannot be read" in txt, txt
+    assert "claude default: normal, 3 sessions in 2 projects still to resume Subscription" in plain(overview(p)), plain(overview(p))
 elif check == "broken":   # settings that cannot be used: an error, never "off"; the accounts still shown
     for text, why in (("{", "cannot be read"), ('{"usage_guard": {"enabled": true, "warning_margin": 1, "stop_new_agents_margin": 3}}',
                                                  "must not be above warning_margin"),
@@ -5809,6 +5909,7 @@ elif check == "auto":   # auto-resume off in the settings, and its reason
     r, p = built(h, T0 + 60)
     a = r["usage"]["accounts"][0]
     assert a["suspension"]["waits_for"] == [] and "waits for" not in plain(section(p)), a["suspension"]
+    assert "claude default: suspended: waiting for a new reading, affecting" in plain(overview(p)), plain(overview(p))
     data["usage_guard"]["enabled"] = False   # off by hand: the gate holds until the next reading, and says so
     open(c, "w", encoding="utf-8").write(json.dumps(data))
     r, p = built(h, T0 + 60)
@@ -6079,7 +6180,7 @@ PYEOF
 FXU="$(cd "$(dirname "$0")/fixtures/usage" && pwd)"
 if command -v cygpath >/dev/null 2>&1; then FXU=$(cygpath -m "$FXU"); fi
 mkdir -p "$T/usage"
-for c in states stale thresholds off contract sleeping broken accounts ages auto nomodule wake affected history css offeq; do
+for c in states stale thresholds off contract sleeping passed gone broken accounts ages auto nomodule wake affected history css offeq; do
   t "usage-$c" 0 "OK" -- python -I "$T/usage.py" "$c" "$T/a b/lipok_dashboard.py" "$FXU" "$T/usage" "$FX"
 done
 t usage-unknown-check 1 "unknown check nothing" -- python -I "$T/usage.py" nothing "$T/a b/lipok_dashboard.py" "$FXU" "$T/usage"
