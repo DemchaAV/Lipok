@@ -486,6 +486,8 @@ def _setting(path, value):
     if parts[0] == ROOT and len(parts) == 5 and parts[1] == "providers" and parts[3] == "limits":
         if value is None or parts[4] in get_provider(parts[2])["windows"]:
             return parts
+        raise Refused("bad-setting", f"no setting {path}: {parts[2]} has the windows "
+                                     + ", ".join(get_provider(parts[2])["windows"]))
     raise Refused("bad-setting", f"no setting {path}")
 
 
@@ -528,7 +530,8 @@ def set_config(changes, now, home=None, turn_on=False, report=None):
                     raise ConfigError(f"{path}: {key} is not an object")
             old, value = node.get(parts[-1]), changes[path]
             if value is None and (len(parts) == 5 or parts[-1] in LIMIT_FIELDS):
-                if node.pop(parts[-1], None) is not None:
+                if parts[-1] in node:   # also a null, which stands in the way
+                    del node[parts[-1]]
                     changed[path] = [old, None]
             elif parts[-1] not in node or isinstance(old, bool) != isinstance(value, bool) or old != value:
                 node[parts[-1]] = value
@@ -1996,8 +1999,12 @@ def _resume(command, args, now, paused, home):
             raise Refused("which-account", f"{len(held)} accounts are suspended, name one: "
                                            + ", ".join(f"{p}/{a}" for p, a in held))
         name, account = held[0]
+    before = (_usable(name, account, home) or {}).get("suspension") or {"windows": {}}
     gate = resume(name, account, now, home)
     lines = [f"{name}/{account}: its suspension has ended by hand; it is {gate['state']} now: {gate['reason']}"]
+    lines += [f"  {w['label']}: its reset time {w['resets_at']} is still ahead; a reading at its limit suspends the "
+              "account again" for w in before["windows"].values()
+              if not w["confirmed"] and w["resets_at"] and parse_time(w["resets_at"]) > now]
     s = _read_settings(home)
     return (lines + _to_resume(name, account, gate, paused, now, home)
             + (_settings_lines(s) if s["settings"] else _settings_notes(s)) + [_guard_line(s)])
@@ -2042,8 +2049,8 @@ def overview(now, paused, home=None):
     settings, unused, unsupported and broken, and `accounts`: every account, and each supported provider that
     has limits but no account, with account null (the default provider when there is nothing else):
     {provider, account, supported, state, reason, judged_at (read_gate's, judged_at its updated_at:
-    the reason of a suspension names figures of that time), outdated (the guard was turned on or off
-    since, and the account was not judged again), limits_known (false when the settings cannot be used
+    the reason of a suspension names figures of that time), outdated (the settings changed
+    since, and the account was not judged again under them), limits_known (false when the settings cannot be used
     for it), windows [window_view's rows, each with its `limit`, null when it has none or limits_known
     is false], suspension null | {id, since, ready}, resume null |
     {by, ended_at}, sessions (_session_rows), problem (why its state.json cannot be used, or null), left
@@ -2086,8 +2093,13 @@ def _account_row(name, account, s, now, paused, home):
                    left=s["guard"] in ("off", "unset"))
         if row["limits_known"]:   # else resume() refuses
             row["by_hand"] = _only_by_hand(gate, row["windows"], s["settings"], now)
-    elif s["guard"] != "unusable":
-        row["outdated"] = (gate["state"] == "DISABLED") != (s["guard"] != "on")
+    elif state and row["limits_known"] and row["judged_at"]:
+        # The same readings at the same time, under the settings of now, in a copy that nobody writes.
+        # A later write can have moved that time, so only "too old" by itself is no sign of a change.
+        again = json.loads(json.dumps(state))
+        _evaluate(record, again, s["settings"], parse_time(row["judged_at"]), home, [])
+        row["outdated"] = again["state"] != state["state"] and "UNKNOWN" not in (
+            again["state"] if state["state"] != "DISABLED" else "", state["state"])
     if gate["resume"]:
         row["resume"] = {k: gate["resume"][k] for k in ("by", "ended_at")}
     if account is not None:
@@ -2120,7 +2132,7 @@ def _only_by_hand(gate, windows, config, now):
     for w in limited:
         if w["status"] != "fresh":
             return f"{w['label']}: {_NOT_FRESH[w['status']]}, and the suspension waits for one{none_since}"
-    return None
+    return f"its limit was raised or removed since, which its next reading applies{none_since}"
 
 
 def _span(seconds):
@@ -2164,10 +2176,10 @@ def _status_lines(view, now):
         at = parse_time(a["judged_at"])
         lines += ["", f"{who}: {a['state']}" + ("" if at is None else f", as judged {_span(max(0, now - at))} ago")
                   + f": {a['reason']}"]
-        if a["problem"]:
+        if a["problem"] and a["supported"]:   # else the reason says it
             lines.append(f"  {a['problem']}")
         if a["outdated"]:
-            lines.append("  the guard was turned on or off since then: the account's next reading applies that")
+            lines.append("  the settings changed since then: the account's next reading applies them")
         lines += [f"  {_window_text(w, a['limits_known'], now)}" for w in a["windows"]]
         if a["suspension"]:
             lines.append(f"  suspended since {a['suspension']['since']}")
@@ -2177,6 +2189,8 @@ def _status_lines(view, now):
         if a["left"]:
             lines.append("  still suspended although the guard is not on: its next reading ends that, and so does "
                          f"`lipok.py usage-guard {'resume ' + who if a['limits_known'] else 'disable'}`")
+        elif a["suspension"] and not a["limits_known"]:
+            lines.append("  this suspension goes on while the settings cannot be used: correct them first")
         elif a["by_hand"]:
             lines.append(f"  {a['by_hand']}. To end the suspension by hand: `lipok.py usage-guard resume {who}`")
     return lines + ["", _guard_line(view)]

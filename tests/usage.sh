@@ -1900,6 +1900,7 @@ elif check == "typed-settings":   # config show|set and usage-guard set|enable|d
             (("config", "set", "usage_guard.auto_resume", "false", "usage_guard.weekly_limit", "101"), 4, "bad-value"),
             (("config", "set", "other.thing", "1"), 4, "bad-setting: no setting other.thing; nothing was changed. After usage_guard."),
             (("config", "set", "a\x1bb\n", "1"), 4, "bad-setting: 'no setting a\\x1bb\\n'; nothing"),
+            (("config", "set", "usage_guard.providers.simulated.limits.day", "5"), 4, "simulated has the windows short, long"),
             (("config", "set", "usage_guard.providers.nobody.limits.day", "5"), 4, "not-supported"),
             (("config", "set", "usage_guard.weekly_limit"), 2, "USAGE config show | config set"),
             (("config", "set", "usage_guard.weekly_limit", "9", "usage_guard.weekly_limit", "8"), 2, "given twice"),
@@ -1930,6 +1931,8 @@ elif check == "typed-settings":   # config show|set and usage-guard set|enable|d
             assert out[0].startswith(("ERROR ", "REFUSED bad-value: usage_guard.warning_margin")), out
             assert "TypeError" not in out[0] and (out[0][:3] == "REF" or m.config_path(H).as_posix() in out[0]), out
             assert m.config_path(H).read_text("utf-8") == text
+    put(guard(enabled=True, five_hour_limit=None))                   # a null where a limit was is removed too
+    assert say("usage-guard", "set", "--5h", "none")[-1].startswith("GUARD on") and kept() == {"enabled": True}
     put(guard(enabled=True, weekly_limit=150))                       # but a command can mend a bad value
     assert say("usage-guard", "set", "--weekly", "95")[-1] == "GUARD on"
     # turn_on is decided under the settings' lock, not before it.
@@ -2082,15 +2085,35 @@ elif check == "typed-status":
     both(91, 10, at=R2 + 400, sr=R2 + 18000, home=other)
     config_to(R2 + 9000, other, short=95)
     assert by_hand(R2 + 9000, other, "default").startswith("Short window: the last reading is too old")
-    # The switch changed by an edit of the file.
+    # Its limit removed or raised by an edit, with nothing read since.
+    other = H / "removed"
+    setup(other, long=None); both(91, None, home=other); setup(other, short=None, long=None)
+    text, v = status(R1 + 30000, other)
+    assert "its limit was raised or removed since" in text and "usage-guard resume simulated/default" in text, text
+    setup(other, short=99, long=None)
+    assert "its limit was raised or removed since" in by_hand(T0 + 60, other, "default")
+    # The settings changed by an edit of the file.
+    other = H / "limit"
+    setup(other, short=None, long=None); both(60, 10, home=other); setup(other, short=50)
+    assert "NORMAL" in status(T0, other)[0] and status(T0, other)[1]["accounts"][0]["outdated"]
+    assert status(T0 + 7200, other)[1]["accounts"][0]["outdated"]         # judged as of then, not as of now
+    setup(other, short=90); assert not status(T0, other)[1]["accounts"][0]["outdated"]
+    # A claim moves the time of the last write, not that of the judgement.
+    other = H / "claimed"
+    setup(other); reg("s1", other); both(91, 10, home=other)
+    m.session_stopped("simulated", "s1", T0, home=other)
+    both(1, 10, at=R1 + 300, sr=R2, home=other)
+    assert m.resume_claim("simulated", "default", "w", R1 + 2000, nobody, other)
+    assert not status(R1 + 2000, other)[1]["accounts"][0]["outdated"]
     other = H / "edited"
     setup(other); both(10, 10, home=other); setup(other, enabled=False)
     text, v = status(T0, other)
-    assert v["accounts"][0]["outdated"] and "turned on or off since then" in text and v["accounts"][0]["state"] == "NORMAL"
+    assert v["accounts"][0]["outdated"] and "the settings changed since then" in text and v["accounts"][0]["state"] == "NORMAL"
     setup(other); assert not status(T0, other)[1]["accounts"][0]["outdated"]
     assert not status(T0 + 7200, other)[1]["accounts"][0]["outdated"]    # aged: UNKNOWN, not DISABLED
-    config_to(T0, other, enabled=False); setup(other)
-    assert status(T0, other)[1]["accounts"][0]["outdated"]
+    for at in (T0, T0 + 7200):                                           # with a fresh reading, and with none
+        config_to(at, other, enabled=False); setup(other)
+        assert status(at, other)[1]["accounts"][0]["outdated"], at
     # The settings removed or unusable while an account is suspended; its state file broken.
     m.config_path(home).unlink()
     text, v = status(T0, home)
@@ -2102,6 +2125,7 @@ elif check == "typed-status":
         assert v["accounts"][0]["state"] == "WAITING_RESET" and not v["accounts"][0]["left"], v
         assert not v["accounts"][0]["limits_known"] and "limit not known, the settings cannot be used" in text, text
         assert v["accounts"][0]["by_hand"] is None and "no limit" not in text.replace("no limit is", "").replace("no new limit", ""), text
+        assert "goes on while the settings cannot be used: correct them first" in text, text
         assert "auto-resume" not in text and text.split("\n")[-1].startswith("GUARD unusable"), text
     put(guard(enabled=True, providers={"simulated": {"limits": {"shrot": 50}}}), home)
     text, v = status(T0 + 7200, home)
@@ -2118,6 +2142,7 @@ elif check == "typed-status":
     folder = m.account_dir("gemini", "default", home); folder.mkdir(parents=True)
     row = status(T0, home)[1]["accounts"][0]
     assert (row["provider"], row["supported"], row["windows"], row["problem"]) == ("gemini", False, [], "no adapter for gemini"), row
+    assert status(T0, home)[0].count("no adapter for gemini") == 1
     home = H / "file"; home.mkdir(); (home / "usage").write_text("x")
     code, text = m.people("status", [], T0, nobody, home)
     assert (code, text[:6]) == ((1, "ERROR ") if os.name != "nt" else (code, text[:6])), text
@@ -2151,6 +2176,10 @@ elif check == "typed-resume":
     assert "waits to be resumed: session a (owner/repo, task t1, lane 1)\n" in out and m._WHO_RESUMES in out, out
     assert "session b (owner/repo, task t1, lane 2); its lane is paused by hand: the guard does not resume it" in out, out
     # It sent nothing: the claim gives out a, and never the one paused by hand.
+    assert "is still ahead" not in out, out
+    early = H / "early"
+    setup(early); both(91, 10, home=early)
+    assert f"Short window: its reset time {iso(R1)} is still ahead; a reading" in say(now=T0 + 1200, home=early)
     c = m.resume_claim("simulated", "default", "w", T0 + 101, lambda rec: rec["lane"] == "2", H)
     assert [s["id"] for s in c["sessions"]] == ["a"] and c["by"] == "manual", c
     # With the settings unusable it is an error; with the guard off it still ends.

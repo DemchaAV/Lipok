@@ -51,7 +51,7 @@ too old to count is shown as "not known now", with what it was and when. It also
 - the settings file cannot be used, and why;
 - the settings name a provider that nothing supports, or something that is not a setting;
 - an account is still suspended although the guard is not on;
-- the guard was turned on or off by an edit of the file, and an account does not follow that yet;
+- the settings changed, by an edit of the file, and an account does not follow that yet;
 - a suspension may need you: the reading it waits for has not come (as after a switch to another
   account), its reset time is not known yet, or it does not resume by itself. The line ends with the
   command to type. It is not shown while that command would be refused: a fresh reading is at a
@@ -76,7 +76,8 @@ lipok.py usage-guard resume
 lipok.py usage-guard resume claude/default
 ```
 
-This ends a suspension that nothing else will end. With one suspended account it needs no name; with several
+This ends a suspension at once, for when nothing else will. If a reset is still ahead it says so: the next
+reading at the limit suspends the account again. With one suspended account it needs no name; with several
 it lists them and asks for one. It is refused while a fresh reading is at or over a limit: raise the
 limit or turn the guard off instead.
 
