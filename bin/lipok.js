@@ -32,7 +32,7 @@ function skillsDir(args) {
     if (!v || v.startsWith("-")) throw new Error("--dir needs a folder");
     return path.resolve(v);
   }
-  return process.env.CLAUDE_SKILLS_DIR || path.join(os.homedir(), ".claude", "skills");
+  return path.resolve(process.env.CLAUDE_SKILLS_DIR || path.join(os.homedir(), ".claude", "skills"));
 }
 
 // Every check returns true when the skills can work. Optional ones only warn.
@@ -84,13 +84,59 @@ function doctor() {
   return good;
 }
 
+// Where a path really is: links and junctions followed, short names and drive aliases spelled
+// out. The part that does not exist yet is kept as given, under the deepest folder that does.
+function realPath(p) {
+  const rest = [];
+  let d = path.resolve(p);
+  while (!fs.existsSync(d) && path.dirname(d) !== d) { rest.unshift(path.basename(d)); d = path.dirname(d); }
+  try { d = fs.realpathSync.native(d); } catch { /* some virtual drives cannot tell: keep it as given */ }
+  return path.join(d, ...rest);
+}
+
+// One folder under two spellings is still one folder: the file system's own id says so, whatever
+// the letter case or the kind of path.
+function sameFolder(a, b) {
+  if (a === b) return true;
+  try {
+    const x = fs.statSync(a, { bigint: true }), y = fs.statSync(b, { bigint: true });
+    return x.ino !== 0n && x.ino === y.ino && x.dev === y.dev;
+  } catch { return false; }                           // one of them does not exist
+}
+
+// a is b, or lies somewhere inside it (both from realPath)
+function inside(a, b) {
+  for (let d = a; ; d = path.dirname(d)) {
+    if (sameFolder(d, b)) return true;
+    if (path.dirname(d) === d) return false;
+  }
+}
+
+// Refuses a target where the command would replace or remove the package's own files (2026-11-15
+// audit): the package's skills folder, one inside it, or a folder in `held` that the package lies
+// in. Called before anything is created or removed.
+function guardPackage(action, dest, held) {
+  const own = realPath(path.join(ROOT, "skills"));
+  if (inside(realPath(dest), own)) throw new Error(`refusing to ${action} the package itself: ${dest}`);
+  const holder = held.find((d) => inside(own, realPath(d)));
+  if (holder) throw new Error(`refusing to ${action} a folder that holds the package: ${holder}`);
+}
+
+const lstat = (p) => fs.lstatSync(p, { throwIfNoEntry: false });
+const isLink = (p) => Boolean(lstat(p)?.isSymbolicLink());
+
+// Removes one skill's place in the skills folder. A link there (a junction on Windows) goes as a
+// link: what it points to is not ours. `done` is the word for it in the output.
+function removeSkill(to, done) {
+  if (!isLink(to)) { fs.rmSync(to, { recursive: true, force: true }); return; }
+  const pointed = fs.readlinkSync(to);
+  fs.unlinkSync(to);
+  console.log(`${done} the link ${to} (it pointed to ${pointed}, which is left as it was)`);
+}
+
 function install(args) {
   const dest = skillsDir(args);
-  // Installing into the package's own skills folder would delete the source before copying it
-  // (2026-11-15 audit), and a folder inside it would copy into itself.
-  const own = path.resolve(ROOT, "skills");
-  const inside = (a, b) => { const r = path.relative(b, a); return r === "" || (!r.startsWith("..") && !path.isAbsolute(r)); };
-  if (inside(dest, own) || inside(own, dest)) throw new Error(`refusing to install into the package itself: ${dest}`);
+  guardPackage("install into", dest, [dest]);
   const ready = doctor();
   fs.mkdirSync(dest, { recursive: true });
   for (const s of SKILLS) {
@@ -100,7 +146,7 @@ function install(args) {
     const tmp = path.join(dest, `.${s}.installing-${process.pid}`);
     fs.rmSync(tmp, { recursive: true, force: true });
     fs.cpSync(src, tmp, { recursive: true });         // copy first: a failed copy leaves the old skill
-    fs.rmSync(to, { recursive: true, force: true });  // only the folder we install
+    removeSkill(to, "replaced");                      // only the folder we install
     fs.renameSync(tmp, to);
     console.log(`installed ${to}`);
   }
@@ -110,10 +156,13 @@ function install(args) {
 
 function uninstall(args) {
   const dest = skillsDir(args);
+  // only these folders go, so a package elsewhere under dest is safe; so is one behind a link
+  guardPackage("uninstall from", dest, SKILLS.map((s) => path.join(dest, s)).filter((p) => !isLink(p)));
   for (const s of SKILLS) {
     const to = path.join(dest, s);
-    if (fs.existsSync(to)) { fs.rmSync(to, { recursive: true, force: true }); console.log(`removed ${to}`); }
-    else console.log(`not installed ${to}`);
+    if (!lstat(to)) { console.log(`not installed ${to}`); continue; }
+    removeSkill(to, "removed");
+    console.log(`removed ${to}`);
   }
   console.log("Task state in ~/.lipok is kept; delete it by hand if you no longer need it.");
 }
