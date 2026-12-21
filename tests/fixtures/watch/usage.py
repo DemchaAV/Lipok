@@ -313,9 +313,10 @@ def files():
 
 
 def settings():
-    """Settings that cannot be used end no hold; a guard that is off ends it, whatever its gate says."""
+    """Settings that cannot be used end no hold and start none; a guard that is off ends it, whatever its gate says."""
     w = World("settings")
     w.limit("m")
+    w.run("--once")
     for text in ("{", '{"usage_guard": {"enabled": true, "five_hour_limit": 900}}', '{"usage_guard": 3}'):
         (w.home / "config.json").write_text(text, encoding="utf-8")
         check(f"settings {text}", w.run("--once", sources=[Level(BUSY)]) == ONCE)
@@ -329,6 +330,18 @@ def settings():
         w.soon(name, 2 * HOUR)
         check(f"{name} cursor", "usage" not in w.cursor(), w.cursor())
         check(f"{name} gate", json.loads(w.files()[1].read_text(encoding="utf-8"))["suspension"])
+    w = World("settings-stale")   # switched off, and then broken: the gate on disk starts no hold
+    w.limit()
+    w.settings(enabled=False)
+    level = Level(BUSY)
+    check("off", w.run(sources=[level]) == SAID)
+    (w.home / "config.json").write_text("{", encoding="utf-8")
+    level.now.append(SOON)
+    check("then broken", w.run("--resume", "--ack", 0, "--once", sources=[level]) == "WATCH 1 lane2:PING p1")
+    check("not held", "usage" not in w.cursor(), w.cursor())
+    w.settings(enabled=True, five_hour_limit=90)
+    level.now.append(("lane3", "X", "y"))
+    check("on again", w.run("--resume", "--ack", 1, "--once", sources=[level]) == ONCE and w.cursor()["usage"] == HELD)
     w = stopped_world("settings-disable")   # through the core: its sessions still get their ten minutes
     w.at(2 * HOUR, lambda: usage.set_config({"usage_guard.enabled": False}, w.clock.t, w.home))
     check("disable", w.run(sources=[Level(BUSY)]) == f"{SAID} · {W1}")
@@ -371,6 +384,8 @@ def accounts():
         for p in w.files(a):
             p.write_text("{", encoding="utf-8") if harm == "broken" else p.unlink()
         check(f"a {harm}", w.run("--once", sources=[Level(BUSY)]) == ONCE)
+        said = f"files of claude/{a} " + ("cannot be used" if harm == "broken" else "are missing")
+        check(f"a {harm}, said", said in w.err.getvalue(), w.err.getvalue())
     for p, text in zip(w.files(a), keep):
         p.write_text(text, encoding="utf-8")
     w.at(200, w.use, 20, RESET, "m", account="b")   # it does run on b now
@@ -749,7 +764,7 @@ def crashes():
         usage.answer = real
     told = sorted(p[2] for line in lines if line != STOPPED for p in m.parse_batch(line.split(" ", 2)[2]))
     check("both told once", failed and told == ["w1", "w2"], lines)
-    for then in ("plain", "limit"):           # told, but no write of the cursor since `take` worked
+    for then in ("plain", "limit", "unread"):           # told, but no write of the cursor since `take` worked
         w = ended_world(f"crash-disk-{then}")
         w.clock.t += WAIT
         real = m.Cursor.save
@@ -764,6 +779,10 @@ def crashes():
         finally:
             m.Cursor.save = real
         check("the intent stands", w.cursor()["usage"]["intents"], w.cursor())
+        if then == "unread":   # nor when the history cannot be read at first
+            history = usage.read_history
+            usage.read_history = refuse
+            w.at(w.now + 100, setattr, usage, "read_history", history)
         if then == "limit":
             w.use(96, 6 * HOUR)
             w.at(6 * HOUR + 300, w.use, 3, 12 * HOUR)
@@ -881,6 +900,16 @@ def alarms():
     w.use(3, 9 * HOUR, provider="simulated")
     check("each its own", told(w, 2 * HOUR) == [quiet], told(w, 2 * HOUR))
     check("each its own, later", told(w, 2 * HOUR + 1200) == [quiet, quiet2])
+    w = world("alarms-next")   # the next suspension of the account: its last end still counts
+    w.limit()
+    w.clock.t = T0 + END
+    w.reset()
+    w.clock.t += 60
+    w.use(96, 6 * HOUR)
+    check("suspended again", quiet not in told(w, END + 120) and quiet in told(w, END + 1200))
+    refs = [w.source.poll(T0 + END + 1300), m.LocalSource(w.home, "o/r", "t1").poll(T0 + END + 1300)]
+    refs = [e[2] for r in refs for e in r if e[:2] == quiet]
+    check("the same ref, a new watch too", refs[0] == f"s1@{T0 + END}" and len(set(refs)) == 1, refs)
     w = world("alarms-unknown")   # two accounts, and the worker never published: no clock of theirs
     w.use(95, RESET, account="a")
     w.use(20, RESET, account="b")

@@ -268,52 +268,55 @@ LIPOK_WATCH_GH_SLOW_S, LIPOK_WATCH_GH_BACKOFF_MAX_S, LIPOK_WATCH_GH_SETTLE_S,
 LIPOK_WATCH_GH_MISSING_S.
 
 The usage guard (lipok_usage.py, docs/usage-guard/core.md) - while the account that the Manager's
-session (`--session`) runs on has a suspension, waking the Manager would spend what is not there, so
-the watch HOLDS. A lane suspended on another provider or account holds nothing. Without a config.json
-and without a usage/ folder none of this exists: a few stats a poll, lipok_usage.py is not loaded.
+session (`--session`) runs on has a suspension, waking the Manager would spend what is not there, so the
+watch HOLDS. A lane suspended on another provider or account holds nothing. Without a config.json and
+without a usage/ folder none of this exists: a few stats a poll, lipok_usage.py is not loaded.
 
 - The hold starts and ends only by a file really read: it ends on a gate that has no suspension (the
-  Manager's account again, or the one it has moved to), or when the guard is off, which is asked
-  first, since a gate on disk outlives the switch. No time ends it, and no file that is missing, broken
-  or locked, nor settings that cannot be used: what was known last stands, held or not. The hold is
-  in the cursor (`usage`: held {provider, account}), so a re-arm goes on with it.
+  Manager's account again, or the one it has moved to), or when the guard is off, which is asked first,
+  since a gate on disk outlives the switch. No time ends it, and no file that is missing, broken or
+  locked: what was known last stands, held or not. Settings that cannot be used neither end a hold nor,
+  since they may have said that the guard is off, start one. The hold is in the cursor (`usage`: held
+  {provider, account}), so a re-arm goes on with it.
 - While it holds no batch goes out, no `WATCH END hours` (the clock starts again), and a pending
-  notification is not printed again. The sources are polled as ever: a standing state is read
-  again when the hold ends, so one that came and went meanwhile is not told; an occurrence waits in
-  the carry; a source that raises is tried again on the next poll and does not end the watch.
-  `stopped`, `once` and `closed` end the watch as ever.
+  notification is not printed again. The sources are polled as ever: a standing state is read again when
+  the hold ends, so one that came and went meanwhile is not told; an occurrence waits in the carry; a
+  source that raises is tried again on the next poll and does not end the watch. `stopped`, `once` and
+  `closed` end the watch as ever.
 - A notification that was pending goes out first when the hold ends, the same seq and text.
 - Then one batch: what was held back, and who was resumed. It waits until no session of this task is
-  left to resume in any account's gate, since the sessions may come back by themselves, and at most until
-  USAGE_WAIT_S (10 minutes) after the suspension's `ended_at` (`usage`: ended). Meanwhile the
-  watch is as quiet as in the hold. The end alone is no event: with nothing held back and nobody
-  resumed here nothing is printed and the watch goes on.
-- A session of this task still to be resumed USAGE_WAIT_S after the suspension of its account ended,
-  the Manager's or another, is resumed here, whether or not this watch held: `claim` under this
-  watcher's own holder, then `take`, for this task's sessions only (the registry's project and
-  task, and the Manager itself). Each one the core gives out is an occurrence
+  left to resume in any account's gate, since the sessions may come back by themselves, and at most
+  until USAGE_WAIT_S (10 minutes) after the suspension's `ended_at` (`usage`: ended). Meanwhile the
+  watch is as quiet as in the hold. The end alone is no event: with nothing held back and nobody resumed
+  here nothing is printed and the watch goes on.
+- A session of this task still to be resumed USAGE_WAIT_S after the suspension of its account ended, the
+  Manager's or another, is resumed here, whether or not this watch held: `claim` under this watcher's
+  own holder, then `take`, for this task's sessions only (the registry's project and task, and the
+  Manager itself). Each one the core gives out is an occurrence
 
     USAGE-RESUME [<session id>]  the Manager is to tell this session to go on (subject `lane<N>`, its
         lane, or `usage` for the Manager's own and one without a numbered lane).
 
-  A lane paused by hand (lipok.py's lane_paused), a session that ended and one that has worked since
-  are left out by the core. `claimed` (another caller resumes them) and `locked` are asked again on
-  the next poll; a session that must wait, after USAGE_RETRY_S (5 minutes). `take` uses a session's
-  one message up, so the cursor gets the intent first (`usage`: intents), and the taken session goes
-  to the carry in the write that drops the intent. After a crash between the two the core's history
-  says whether `take` had marked it as sent to this watcher (its state, when the history lost the
-  line): then it is told, unless the task log says it was; else it is still to be resumed. So it is
-  told once.
+  A lane paused by hand (lipok.py's lane_paused), a session that ended and one that has worked since are
+  left out by the core. `claimed` (another caller resumes them) and `locked` are asked again on the next
+  poll; a session that must wait, or whose `take` failed, after USAGE_RETRY_S (5 minutes). `take` uses a
+  session's one message up, so the cursor gets the intent first (`usage`: intents), and the taken
+  session goes to the carry in the write that drops the intent. After a crash between the two the core's
+  history says whether `take` had marked it as sent to this watcher (when the history lost the line, its
+  state, which says only that it was sent since): then it is told, unless the task log says it was; else
+  it is still to be resumed. So it is told once.
 - Time spent suspended is no silence: for SESSION-QUIET and STALL-QUIET the clock starts at the
-  `ended_at` of the last suspension of the lane's account, when that is later than what they count from. It
-  is read when an alarm is due, from the state of the account the lane's worker session (state.md's
-  `worker`) last published or stopped on, of its own provider - so a lane on another account than the
-  Manager's has its own clock, and one whose account is not known (several, and it never published)
-  has none. An `ended_at` in the future counts as the moment it was read. Nothing else in the alarms
-  changes: a lane whose account is suspended while the Manager's is not is still reported as quiet.
+  `ended_at` of the last suspension of the lane's account, when that is later than what they count from.
+  It is read when an alarm is due, from the state (once the next suspension has begun, the history) of
+  the account the lane's worker session (state.md's `worker`) last published or stopped on, of its own
+  provider - so a lane on another account than the Manager's has its own clock, and one whose account is
+  not known (several, and it never published) has none. An `ended_at` in the future counts as the moment
+  it was read. Nothing else in the alarms changes: a lane whose account is suspended while the Manager's
+  is not is still reported as quiet.
 
-The files are statted each poll and read when one has changed (each poll while one cannot be used).
-A fault of the guard is a `WATCH usage-guard: ...` line on stderr, each text once, never an end of the watch.
+The files are statted each poll and read when one has changed (each poll while one cannot be used). A
+fault of the guard is a `WATCH usage-guard: ...` line on stderr, each text once, never an end of the
+watch.
 
 Machine samples - while a watch runs it also keeps the Resource Hub's machine record: it calls
 lipok_hub.sample_once(<LIPOK_HOME>, min_interval_s=<29/30 of the period>, categories=True) (lipok_hub.py
@@ -1461,7 +1464,7 @@ class UsageGuard:
     def __init__(self, home):
         self.home = pathlib.Path(home)
         self.seen = None
-        self.on = False        # the switch; settings that cannot be used count as on: they end nothing
+        self.on = False        # the switch; None while the settings cannot be used
         self.gates = {}        # {(provider, account): gate}, only those really read
         self.unread = set()    # the accounts whose files are there and give no gate
         self.ends = {}         # {(provider, account): (when its last suspension ended as written, the
@@ -1505,7 +1508,7 @@ class UsageGuard:
         try:
             on = bool(usage.guard_switch(self.home))
         except usage.ConfigError:
-            on, whole = True, False
+            on, whole = None, False
         gates, unread, ends = {}, set(), {}
         for key in usage.all_accounts(self.home):
             gate = usage.read_gate(key[0], now, account=key[1], home=self.home)
@@ -1524,11 +1527,23 @@ class UsageGuard:
             if resume:
                 end = usage.parse_time(resume["ended_at"])
                 ends[key] = before if before and before[0] == end else (end, min(end, now))
+            elif state and state["suspension"]:   # the next one: its state no longer names the last end
+                ends[key] = before or self._ended(usage, key, now)
             elif state is None:   # gate.json names an end only while a session is still to resume
                 ends[key] = before
         self.on, self.gates, self.unread, self.accounts = on, gates, unread, {}
         self.ends = {key: end for key, end in ends.items() if end}
         self.seen = files if whole and not unread else None
+
+    def _ended(self, usage, key, now):
+        """The end of the account's last suspension by its history, None when that names none."""
+        try:
+            ends = [h["ts"] for h in usage.read_history(*key, self.home)
+                    if h.get("event") == "suspension.ended"]
+            end = usage.parse_time(ends[-1])
+        except (OSError, LookupError, TypeError, ValueError):
+            return None
+        return end, min(end, now)
 
     def record(self, session):
         """(its record in the registry or None, whether that is certain)."""
@@ -1641,6 +1656,11 @@ class UsageHold:
             self.note(f"it could not be read, what was known stays: {self.guard.error}")
         for provider, account in sorted(self.guard.unread):
             self.note(f"the files of {provider}/{account} cannot be used, what was known stays")
+        held = self.data.get("held")
+        key = held and (held["provider"], held["account"])
+        if key and key not in self.guard.gates and key not in self.guard.unread and not self.guard.error:
+            self.note(f"the files of {'/'.join(key)} are missing, the hold stays until they are back "
+                      "or the guard is off")
         self.save()
         if self.held:
             return True
@@ -1659,7 +1679,7 @@ class UsageHold:
         guard, held = self.guard, self.data.get("held")
         if guard.error:
             return
-        if not guard.on:
+        if guard.on is False:
             if held:
                 self._end(held, now)
             return
@@ -1668,6 +1688,8 @@ class UsageHold:
             return
         gate = guard.gates.get(whose)
         if gate and gate["suspension"]:
+            if guard.on is None and not held:
+                return   # a gate outlives the switch: whether this one holds is not known
             self._set(held={"provider": whose[0], "account": whose[1]}, ended=None)
         elif held:
             before = guard.gates.get((held["provider"], held["account"]))
@@ -1781,12 +1803,13 @@ class UsageHold:
     def _recall(self):
         """The intents that were open when a process died, or whose take did not answer: those the
         core has marked as sent to this watcher go to the carry, the others were not taken. One the
-        task log says was told (the cursor could not be written since) is among the notified pairs,
-        so it is no news."""
+        task log says was told (the cursor could not be written since) is among the notified pairs."""
         usage = _load("lipok_usage")
         sent, left = [], []
         for i in self.data["intents"]:
             key = i["provider"], i["account"]
+            if ["USAGE-RESUME", i["session"]] in self.cur.data["notified"].get(i["subject"], []):
+                continue   # told already (_resume)
             try:
                 want = "resume.sent", i["suspension"], i["session"]
                 marks = [h.get("by") for h in usage.read_history(*key, self.home)
