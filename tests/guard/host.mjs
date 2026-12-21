@@ -6,6 +6,8 @@ import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 let hosts = 0
+/** Every status line that any session here was shown. */
+export const statusLines = new Set()
 // the one thing the mod waits for that is no call on `$`: settle() has to know of it
 let hashing = 0
 const digest = crypto.subtle.digest.bind(crypto.subtle)
@@ -112,7 +114,10 @@ export async function host(opts) {
       every: (ms, fn) => timer(ms, fn, ms),
     },
     // taking off a line that this copy of the mod never set is counted apart
-    ui: { status: (text) => { if (text === undefined && h.shown.length === 0) h.cleared += 1; else h.shown.push(text) } },
+    ui: { status: (text) => {
+      if (text !== undefined) statusLines.add(text)
+      if (text === undefined && h.shown.length === 0) h.cleared += 1; else h.shown.push(text)
+    } },
   }
 
   const stored = (name, fn) => call(name, (...args) => {

@@ -148,7 +148,7 @@ async function ownGate($) {
   return last
 }
 
-/** The one visible sign, a status line. */
+/** The one visible sign, a status line. The desktop app cuts it at about 40 characters. */
 function draw($) {
   const text = notice ?? (problem === undefined ? undefined : `Lipok usage guard cannot act: ${problem}`)
   if (text === shown) return

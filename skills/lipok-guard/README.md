@@ -8,8 +8,8 @@ The limits and every decision belong to the usage guard's core, `lipok_usage.py`
 ([docs/usage-guard/core.md](../../docs/usage-guard/core.md)). With no limits set, the mod stops nothing.
 Lipok's installer does not install this folder yet.
 
-> **It has not run in a live session yet.** The tests run it in an imitation of Claude Code. What only a
-> live session can show is marked *unverified* below.
+> **Tried live once**, in a Manager's session in the desktop app on Windows. The tests run it in an imitation
+> of Claude Code. [What was seen](#what-was-seen-live) is listed at the end; the rest is *unverified*.
 
 ## What it does
 
@@ -19,7 +19,7 @@ Lipok's installer does not install this folder yet.
 | close to a limit (`DRAINING`) | no new subagent starts; work under way goes on |
 | at a limit | the next request of the session, and of each running subagent, is not sent: the mod answers it with a short text that says why, and when the limit resets if that is known. Nor is the conversation compacted, which is a request too, unless you type `/compact` in the Manager's session |
 | after the reset | the session gets one automatic message and goes on |
-| it cannot act | a status line says why. What it does not know to be at a limit goes on |
+| it cannot act | a status line says so, and why (the desktop app may cut the reason off). What it does not know to be at a limit goes on |
 
 What you or others send to a stopped session is kept in its conversation, so nothing has to be sent
 again.
@@ -40,12 +40,12 @@ turn, or when an image or a slash command waited. Then send it again.
 Such a turn of yours is not the session's own work: a Manager that was stopped before it is still woken when the
 limit has reset, to go on with that.
 
-*Unverified:* the origin of a message typed in the desktop app. The origins that count as yours are
-`composer` (the terminal), `bridge` (a phone or the web, seen live) and `sdk` (a program that hosts the
-session). The desktop app may use `sdk` for what you type and for prompts of its own too: that a session finished a
-turn, that a check failed, that a limit has reset. An `sdk` prompt that opens with a tag, as
-`<system-reminder>`, or with the app's sentence after a reset does not count as yours. An automatic prompt of
-another form would pass.
+The origins that count as yours are `composer` (typed: seen in the desktop app, *unverified* in the terminal),
+`bridge` (a phone or the web, *unverified* at a limit) and `sdk` (a program that hosts the session). The first
+prompt of a session that another session starts is `sdk` too. *Unverified:* the origin of prompts that the
+desktop app sends by itself: that a session finished a turn, that a check failed, that a limit has reset. An
+`sdk` prompt that opens with a tag, as `<system-reminder>`, or with the app's sentence after a reset does not
+count as yours. An automatic prompt of another form would pass.
 
 ## How a session wakes
 
@@ -109,9 +109,26 @@ and costs nothing. In a session that is not Lipok's it shows the same and says t
   hooks switched off, old versions of Claude Code.
 - **A switch of accounts.** Nobody may read the first account any more, so its sessions wait until you end its
   suspension with that command. Then they wake, unless the account they are on now is suspended.
+- **A Stop within about 2 seconds**, before any output. The desktop app dropped the prompt and went on in a new
+  conversation. Nothing woke the session after that; why is not known.
 - **A reload of the mod** in the middle of a turn of yours that was let through: the rest of that turn is
   stopped.
 
-*Unverified in a live session:* all of the above as a whole, a real reset of a window, how old an answer of
-`get_usage` is and whether it names a reset time right after a reset (a window without one is not used), what
-a reload does to the status line, and the command in the desktop app.
+## What was seen live
+
+In a Manager's session in the desktop app on Windows, with a limit that was made up and later raised:
+
+- A running turn was stopped at its next step.
+- After the limit was raised, a stopped session got one message, and no second one.
+- During the suspension a typed message was answered, a message of another session was not, and `/lipok-usage`
+  showed the state without a request to a model.
+- After a Stop in the middle of an answer no message came in the 70 seconds watched, and the status line was
+  shown. The app cut it at about 40 characters. Its text was changed after that, to begin with what you have to
+  do; the new text has not been seen live.
+- At a real 5-hour reset the readings went over to the new window. No suspension has ended by a real reset yet.
+
+*Unverified:* a turn cut in the middle that is then woken, a phone at a limit, prompts the app sends by
+itself, a worker's session, subagents at or close to a limit, `/compact`, a reload of the mod or a restart,
+a switch of accounts, a `claude` started inside a session, the terminal, a Stop with no turn running, how
+old an answer of `get_usage` is, and whether it names a reset time right after a reset (a window without one
+is not used).

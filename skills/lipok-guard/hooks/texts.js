@@ -5,10 +5,11 @@ const FRESH_S = 15 * 60   // how long the core counts a reading of claude
 
 const seconds = (iso) => Date.parse(iso) / 1000
 
-export const HALTED = 'Lipok usage guard: usage is available again. The last turn here was stopped before that, '
-  + 'so this session was not woken. Write to it to go on.'
-export const NOT_WOKEN = 'Lipok usage guard: usage is available again, but the message that wakes this session '
-  + 'was not taken. Write to it to go on.'
+// Status lines: the desktop app shows about the first 40 characters, so what to do is said within them.
+export const HALTED = 'Write here to go on: usage is back. The last turn here was stopped before that, '
+  + 'so the Lipok usage guard did not wake this session.'
+export const NOT_WOKEN = 'Write here to go on: usage is back. The Lipok usage guard could not wake this session: '
+  + 'its message was not taken.'
 
 const goesOn = (gate) => (gate?.suspension?.ready
   ? 'It goes on when you resume it: `lipok.py usage-guard resume`.'

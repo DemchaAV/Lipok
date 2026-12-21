@@ -4,7 +4,7 @@ import { execFileSync } from 'node:child_process'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
-import { host } from './host.mjs'
+import { host, statusLines } from './host.mjs'
 
 const [module, work, python] = process.argv.slice(2)
 const hooks = path.dirname(module)
@@ -1081,7 +1081,7 @@ for (const [name, lost] of Object.entries({ 'no answer': () => new Error('killed
       await h.advance(MIN)
       assert.equal(h.woken.length, 0)
       if (isWritten) assert.doesNotMatch(h.shown.at(-1) ?? '', /was not taken/)
-      else assert.match(h.shown.at(-1), /was not taken. Write to it/)
+      else assert.match(h.shown.at(-1), /^Write here to go on: .*was not taken/)
       assert.equal(JSON.parse(h.store.get('session local_a') ?? '{}').isTaking ?? false, !isWritten)
     }
   })
@@ -1136,16 +1136,16 @@ for (const [name, made] of Object.entries({ dropped: () => ({ drop: 'a Stop stan
     h.onWake = made
     await reset(h)
     assert.equal(h.woken.length, 1)
-    assert.match(h.shown.at(-1), /Write to it to go on/)
+    assert.match(h.shown.at(-1), /^Write here to go on: /)
     await h.advance(10 * MIN)
     assert.equal(h.woken.length, 1)
-    assert.match(h.shown.at(-1), /Write to it to go on/)
+    assert.match(h.shown.at(-1), /^Write here to go on: /)
     h.shown.length = 0
     await h.load()
     await h.start()
     await h.advance(MIN)
     assert.equal(h.woken.length, 1)
-    assert.match(h.shown.at(-1), /Write to it to go on/)
+    assert.match(h.shown.at(-1), /^Write here to go on: /)
     await h.prompt('go on', 'composer')
     await h.settle()
     assert.equal(h.shown.at(-1), undefined)
@@ -1177,7 +1177,7 @@ await t('the message waits for the session to be idle: nothing is said meanwhile
   await h.start()
   await h.advance(MIN)
   assert.equal(h.woken.length, 1)
-  assert.match(h.shown.at(-1), /Write to it to go on/)
+  assert.match(h.shown.at(-1), /^Write here to go on: /)
 })
 
 // ---- the user's Stop
@@ -1193,7 +1193,7 @@ await t('a turn that ended as aborted: neither claim nor take, a notice, and the
   await h.advance(10 * MIN)
   assert.deepEqual([only(h, 'claim').length, only(h, 'take').length, h.woken.length], [0, 0, 0])
   assert.deepEqual(h.gate().resume.pending, ['local_a'])
-  assert.match(h.shown.at(-1), /stopped before that.*Write to it to go on/)
+  assert.match(h.shown.at(-1), /^Write here to go on: .*stopped before that/)
   assert.match((await h.command('lipok-usage')).text, /stopped before that/)
   await h.prompt('go on', 'composer')
   assert.equal(h.shown.at(-1), undefined)
@@ -1262,7 +1262,7 @@ await t('the notice goes when the session has ended', async () => {
   const h = await stopped()
   await h.stop()
   await reset(h)
-  assert.match(h.shown.at(-1), /Write to it/)
+  assert.match(h.shown.at(-1), /^Write here to go on: /)
   h.register('local_a', { ended: '2026-03-01T11:00:00Z' })
   await h.advance(5 * MIN)
   assert.equal(h.shown.at(-1), undefined)
@@ -1391,6 +1391,16 @@ await t('the module loads by the engine\'s rules and calls no network and no mod
   }
   assert.deepEqual(JSON.parse(fs.readFileSync(`${hooks}/hooks.json`, 'utf8')), { modules: ['./register.js'] })
   assert.equal(JSON.parse(fs.readFileSync(`${hooks}/../.claude-plugin/plugin.json`, 'utf8')).name, 'lipok-guard')
+})
+// last, since it reads what every test above was shown
+await t('each status line says what matters in its first 40 characters: the desktop app cuts it there', () => {
+  const lines = [...statusLines]
+  const kinds = [/^Write here to go on: .*stopped before that/, /^Write here to go on: .*was not taken/, /^Lipok usage guard cannot act: /]
+  for (const kind of kinds) assert.ok(lines.some((text) => kind.test(text)), `${kind} was never shown`)
+  for (const text of lines) {
+    assert.match(text.slice(0, 40), /^(Write here to go on: usage is back\.|Lipok usage guard cannot act:)/)
+    assert.match(text, /Lipok usage guard/)
+  }
 })
 
 console.log(`PASS=${pass} FAIL=${fail}`)
