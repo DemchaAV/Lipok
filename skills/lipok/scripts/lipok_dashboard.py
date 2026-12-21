@@ -2758,12 +2758,19 @@ USAGE_SKIPPED = {"ended": "the session has ended", "paused": "its lane is paused
                  "moved": "another account has resumed it"}
 
 
+def usage_counts(rows):
+    """The affected rows by distinct session and project: {sessions, projects [names], unknown (sessions
+    with no project)}."""
+    return {"sessions": len({x["id"] for x in rows}), "projects": sorted({x["project"] for x in rows if x["project"]}),
+            "unknown": len({x["id"] for x in rows if not x["project"]})}
+
+
 def usage_affected(state, gate):
     """The sessions the suspension stops or has stopped, or that its end left to resume: state.json's,
     with their project, task and lane (as lipok_usage last synced them from the registry); gate.json's
     ids alone when state.json cannot be read. {rows [{id, project, task, lane, status: stopping |
-    stopped | to resume, live}], sessions, projects [names], unknown (rows with no project)}, or None
-    when there are none; `live` is filled in by usage_live."""
+    stopped | to resume, live}], and usage_counts}, or None when there are none; `live` is "unknown"
+    until usage_live."""
     rows = []
     if state is not None:
         s, r = state.get("suspension"), state.get("resume")
@@ -2779,37 +2786,45 @@ def usage_affected(state, gate):
     if not rows:
         return None
     for x in rows:
-        x["live"] = None
-    return {"rows": rows, "sessions": len({x["id"] for x in rows}),
-            "projects": sorted({x["project"] for x in rows if x["project"]}),
-            "unknown": len({x["id"] for x in rows if not x["project"]})}
+        x["live"] = "unknown"
+    return {"rows": rows, **usage_counts(rows)}
 
 
-def lane_paused(home, s):
-    """Whether a session's lane is paused by hand (its lanes/<N>/state.md says paused: yes), read for
-    a session the page's filters left out (build gives the others their view)."""
-    project, task, lane = s.get("project"), s.get("task"), s.get("lane")
-    if not (project and REPO_RE.fullmatch(project) and task and TASK_RE.fullmatch(task)
-            and lane and re.fullmatch(r"[A-Za-z0-9_-]+", lane)):
-        return False
-    path = pathlib.Path(home) / "projects" / project.replace("/", "-") / "tasks" / task / "lanes" / lane / "state.md"
-    return key_values(read_head(path)).get("paused") == "yes"
+def lane_file(home, s):
+    """The state.md of the lane a session record names, or None when it names none."""
+    project, task, lane = (s.get(k) for k in ("project", "task", "lane"))
+    if not (isinstance(project, str) and REPO_RE.fullmatch(project) and isinstance(task, str) and TASK_RE.fullmatch(task)
+            and isinstance(lane, str) and re.fullmatch(r"[A-Za-z0-9_-]+", lane)):
+        return None
+    return pathlib.Path(home) / "projects" / project.replace("/", "-") / "tasks" / task / "lanes" / lane / "state.md"
 
 
-def usage_live(usage, every, skipped, home):
-    """Each affected session's state now, from the registry the page read (build's sessions, the
-    filters aside, and the files it skipped): its view on the page (view_of; for a session the
-    filters left out, its lane's paused flag read here), "unreadable" when its file cannot be used,
-    or None when the registry has no such session."""
-    known = {s["id"]: s for s in every}
+def usage_live(usage, every, skipped, listed, home, now, stale_min):
+    """Fill in each affected session from the registry the page read (build's sessions, the filters
+    aside, and the files it skipped): its project, task and lane where the guard has none, and
+    `live`, its state now: its view on the page (view_of; for a session the filters left out, its
+    lane's paused flag is read here), "unreadable" when its file cannot be used, None when the
+    registry has no such session; "unknown" stays when the registry was not read (`listed` false).
+    Returns when an active one turns lost with no file changing."""
+    known, turns = {s["id"]: s for s in every}, []
     bad = {x["file"][:-5] for x in skipped if x["file"].endswith(".json")}
     for a in usage["accounts"]:
-        for x in (a.get("affected") or {}).get("rows", ()):
+        f = a.get("affected")
+        for x in f["rows"] if f and listed else ():
             s = known.get(x["id"])
             if s is None:
                 x["live"] = "unreadable" if x["id"] in bad else None
-            else:
-                x["live"] = s.get("view") or view_of(s["state"], s["state"] != "ended" and lane_paused(home, s))
+                continue
+            if not x["project"]:
+                x.update({k: s[k] for k in ("project", "task", "lane")})
+            path = None if s.get("view") else lane_file(home, s)
+            x["live"] = s.get("view") or view_of(s["state"], path is not None
+                                                 and key_values(read_head(path)).get("paused") == "yes")
+            if x["live"] == "active" and s["age"] is not None:
+                turns.append(now + stale_min * 60 - s["age"] + 1)
+        if f:
+            f.update(usage_counts(f["rows"]))
+    return turns
 
 
 def usage_event(e, labels):
@@ -2852,7 +2867,11 @@ def usage_history(um, events, labels, now):
     for e in reversed(mine[-USAGE_HISTORY:]):
         at = e.get("ts") if isinstance(e.get("ts"), str) else None
         t = um.parse_time(at)
-        rows.append({"at": at, "age": None if t is None else now - t, "what": usage_event(e, labels)})
+        try:
+            what = usage_event(e, labels)
+        except Exception:   # a value of a shape no check foresaw: this record by its event's name only
+            what = e["event"]
+        rows.append({"at": at, "age": None if t is None else now - t, "what": what})
     return {"rows": rows, "total": len(mine)}
 
 
@@ -2999,7 +3018,9 @@ def build(home, now, repo=None, task=None, hub=None, cache=None):
     stale_min = getattr(hub, "SESSION_STALE_MIN", STALE_MIN)
     if type(stale_min) is not int or stale_min < 1:
         stale_min = STALE_MIN
+    noted = len(notes)
     sessions, skipped = sessions_model(st, home, now, stale_min, notes)
+    listed = st is not None and len(notes) == noted   # a registry that cannot be listed is noted there
     every = list(sessions)
     alive = prober(hub)
     try:
@@ -3105,8 +3126,8 @@ def build(home, now, repo=None, task=None, hub=None, cache=None):
                  "settings": None, "limits": [], "off": None, "accounts": [], "turns": []}
     turns += usage.pop("turns")
     try:   # each affected session's state now, from the registry read above
-        usage_live(usage, every, skipped, home)
-    except Exception as e:   # a record of a shape no check foresaw: the sessions show no live state
+        turns += usage_live(usage, every, skipped, listed, home, now, stale_min)
+    except Exception as e:   # a record of a shape no check foresaw: their live state stays "unknown"
         notes.append(f"the usage guard's sessions cannot be matched to the registry: {type(e).__name__}: {e}")
     # who works on each task (agents_model): after the board (its chips)
     for t in tasks:
@@ -3705,8 +3726,14 @@ def usage_count(f):
     return out
 
 
+def usage_ended(f):
+    """Whether an affected record is what an ended suspension left to resume: nothing holds it now."""
+    return all(x["status"] == "to resume" for x in f["rows"])
+
+
 USAGE_LIVE = {None: ("not in the registry", "muted"), "active": ("active", "ok"), "paused": ("paused", "warn"),
-              "lost": ("lost", "bad"), "ended": ("ended", "muted"), "unreadable": ("its file cannot be read", "warn")}
+              "lost": ("lost", "bad"), "ended": ("ended", "muted"), "unreadable": ("its file cannot be read", "warn"),
+              "unknown": ("unknown", "warn")}
 
 
 def usage_affected_html(a):
@@ -3718,7 +3745,7 @@ def usage_affected_html(a):
     rows = [(x["id"], x["project"] or "-", x["task"] or "-", x["lane"] or "-", x["status"],
              USAGE_LIVE.get(x["live"], (x["live"], ""))) for x in f["rows"][:USAGE_AFFECTED]]
     return [f'<details class="uaff" id="{esc(a["anchor"])}-affected"><summary>'
-            + esc(f"Affected: {usage_count(f)}" + (f" ({', '.join(f['projects'][:5])}"
+            + esc(f"{'Still to resume' if usage_ended(f) else 'Affected'}: {usage_count(f)}" + (f" ({', '.join(f['projects'][:5])}"
                                                     + (f" and {len(f['projects']) - 5} more" if len(f["projects"]) > 5 else "") + ")"
                                                     if f["projects"] else ""))
             + "</summary>" + table(("session", "project", "task", "lane", "usage guard", "now"), rows)
@@ -3779,7 +3806,8 @@ def usage_line(u):
     if not hot and not u["config_error"]:
         return []
     parts = [f"{a['provider']} {a['account']}: {USAGE_STATE.get(a['state'], (a['state'],))[0]}"
-             + (f", affecting {usage_count(a['affected'])}" if a.get("affected") else "") for a in hot]
+             + ("" if not a.get("affected") else f", {usage_count(a['affected'])} still to resume" if usage_ended(a["affected"])
+                else f", affecting {usage_count(a['affected'])}") for a in hot]
     if u["config_error"]:
         parts.insert(0, "the usage guard's settings cannot be used")
     worst = "p-stop" if any(a["state"] in ("DRAINING", "PAUSED_USAGE", "WAITING_RESET") for a in hot) or u["config_error"] else "p-warn"
@@ -5859,7 +5887,8 @@ class Watcher:
     chunks/<K>/reports/ - on every poll for a hot task (a file of it changed within HOT_SEC, or
     an open session file names it), on every COLD_EVERY-th poll for the others. A folder counts
     by its name only: a write inside one the page does not read (a chunk's work/ or notes/)
-    changes nothing. A file counts by (size, mtime_ns), stat'ed by path (a directory listing's
+    changes nothing. With --repo or --task and a usage account, also the lane state.md of every open
+    session (an affected session may be outside the filter). A file counts by (size, mtime_ns), stat'ed by path (a directory listing's
     cached size can lag behind a write on Windows). Reads no file but the session files that
     changed (through the cache, to know the open sessions). `stats` counts the stat calls (for
     tests)."""
@@ -5869,6 +5898,7 @@ class Watcher:
         self.parts = None      # the last look: {"": top entries, <task folder>: its entries}
         self.newest = {}       # task folder -> newest mtime of its files (seconds)
         self.open_tasks = set()
+        self.lane_files = []   # with a filter: the open sessions' lanes' state.md (usage_live reads them)
         self.tick = 0
         self.stats = 0
         self.samples_only = False
@@ -5912,6 +5942,9 @@ class Watcher:
             records, _ = self.cache.list_sessions(self.home)
         except Exception:   # an unreadable folder: no task is hot by its sessions
             return set()
+        if self.repo is not None or self.task is not None:
+            files = {lane_file(self.home, r) for r in records if r.get("ended") is None}
+            self.lane_files = sorted(str(p) for p in files if p is not None)
         return {str(self.home / "projects" / r["project"].replace("/", "-") / "tasks" / r["task"])
                 for r in records if r.get("ended") is None and isinstance(r.get("task"), str)}
 
@@ -5985,6 +6018,15 @@ class Watcher:
         parts["samples"] = tuple(samples)
         if old.get("") != parts[""]:
             self.open_tasks = self.find_open()
+        lanes = []   # after find_open: its list changes only with a session file, itself a change
+        for p in self.lane_files if any(str(x).endswith("state.json") for x in usage) else ():
+            self.stats += 1
+            try:
+                s = os.stat(p)
+                lanes.append((p, s.st_size, s.st_mtime_ns))
+            except OSError:
+                pass
+        parts["lanes"] = tuple(lanes)
         changed = self.parts is not None and parts != self.parts
         self.samples_only = changed and {k for k in set(parts) | set(old) if parts.get(k) != old.get(k)} == {"samples"}
         self.parts = parts

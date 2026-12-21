@@ -5761,18 +5761,18 @@ elif check == "affected":   # the sessions a suspension holds or left to resume:
     r, p = built(h, T0 + 60)
     [a] = r["usage"]["accounts"]
     f = a["affected"]
-    assert (f["sessions"], f["projects"], f["unknown"]) == (5, ["acme/widgets", "other/repo"], 2), f
+    assert (f["sessions"], f["projects"], f["unknown"]) == (5, ["acme/widgets", "other/repo"], 1), f   # local_mgr's project from the registry
     live = {x["id"]: (x["status"], x["live"]) for x in f["rows"]}
     assert live == {"local_gone": ("stopped", None), "local_thin": ("stopping", "unreadable"), "local_mgr": ("stopped", "active"),
                     "local_wk1": ("stopped", "ended"), "local_wk2": ("stopping", "active")}, live
     sec, txt = section(p), plain(section(p))
-    assert "Affected: 5 sessions in 2 projects, 2 with no project known (acme/widgets, other/repo)" in txt, txt
+    assert "Affected: 5 sessions in 2 projects, 1 with no project known (acme/widgets, other/repo)" in txt, txt
     for row in ("local_gone other/repo t9 - stopped not in the registry", "local_thin - - - stopping its file cannot be read",
-                "local_mgr - - - stopped active",
+                "local_mgr acme/widgets t1 - stopped active",
                 "local_wk1 acme/widgets t1 1 stopped ended", "local_wk2 acme/widgets t1 2 stopping active"):
         assert row in txt, (row, txt)
     assert '<details class="uaff" id="usage-' in sec and '-affected"><summary>' in sec, sec
-    assert "claude default: paused: sessions stopping, affecting 5 sessions in 2 projects, 2 with no project known" in plain(overview(p)), plain(overview(p))
+    assert "claude default: paused: sessions stopping, affecting 5 sessions in 2 projects, 1 with no project known" in plain(overview(p)), plain(overview(p))
     # the page filtered to a project: the live state still from the whole registry
     r = m.build(h, T0 + 60, repo="other/repo")
     assert {x["id"]: x["live"] for x in r["usage"]["accounts"][0]["affected"]["rows"]}["local_wk2"] == "active"
@@ -5783,12 +5783,39 @@ elif check == "affected":   # the sessions a suspension holds or left to resume:
         r = m.build(h, T0 + 60, **kw)
         live = {x["id"]: x["live"] for x in r["usage"]["accounts"][0]["affected"]["rows"]}
         assert (live["local_wk2"], live["local_wk1"], live["local_mgr"]) == ("paused", "ended", "active"), (kw, live)
+    # a filtered page left open: it wakes when an affected session turns lost, and sees its lane paused or not
+    f = os.path.join(h, "sessions", "local_wk2.json")
+    d = json.load(open(f, encoding="utf-8")); d["last_seen"] = "2026-03-01T10:00:00Z"
+    open(f, "w", encoding="utf-8").write(json.dumps(d))
+    os.remove(os.path.join(lane, "state.md"))
+    for kw in ({"repo": "other/repo"}, {"task": "t9"}):
+        r = m.build(h, T0 + 60, **kw)
+        due = T0 + r["stale_min"] * 60 + 1
+        r = m.build(h, due - 5, **kw)   # every earlier turn (the 5-hour reset) has passed
+        assert r["wake"] == due, (kw, r["wake"], due)
+        r = m.build(h, due, **kw)
+        assert {x["id"]: x["live"] for x in r["usage"]["accounts"][0]["affected"]["rows"]}["local_wk2"] == "lost", kw
+        w = m.Watcher(h, cache=m.Cache(m.load_module("lipok_state")[0]), **kw)
+        w.poll()
+        assert w.poll() is False
+        open(os.path.join(lane, "state.md"), "w").write("paused: yes\n")
+        assert w.poll() is True, "a filtered-out lane paused, not seen"
+        os.remove(os.path.join(lane, "state.md"))
+    # a registry that cannot be listed: unknown, never "not in the registry"
+    shutil.rmtree(os.path.join(h, "sessions")); open(os.path.join(h, "sessions"), "w").close()
+    lst = m.load_module("lipok_state")[0]
+    keep, lst.list_sessions = lst.list_sessions, lambda home=None: (_ for _ in ()).throw(OSError("denied"))
+    try:
+        r, p = built(h, T0 + 60)
+    finally:
+        lst.list_sessions = keep
+    assert {x["live"] for x in r["usage"]["accounts"][0]["affected"]["rows"]} == {"unknown"} and "not in the registry" not in section(p)
     # a resume pending: only the sessions not resumed yet (session-a was sent its resume)
     r, p = built(with_registry("aff-resume", "RESUME_PENDING"), T0 + 3700)
     f = r["usage"]["accounts"][0]["affected"]
     assert [(x["id"], x["status"], x["live"]) for x in f["rows"]] == [("session-b", "to resume", None)] and f["sessions"] == 1, f
-    assert "Affected: 1 session in 1 project (owner/repo)" in plain(section(p)) and "session-a" not in section(p)
-    assert "claude default: unknown, affecting 1 session in 1 project" in plain(overview(p)), plain(overview(p))
+    assert "Still to resume: 1 session in 1 project (owner/repo)" in plain(section(p)) and "session-a" not in section(p)
+    assert "claude default: unknown, 1 session in 1 project still to resume" in plain(overview(p)), plain(overview(p))
     # state.json broken: the gate's ids alone, no project claimed
     h = home_of("aff-broken", "90-95", "PAUSED_USAGE")
     open(os.path.join(h, "usage", "claude", "default", "state.json"), "w").write("{")
@@ -5858,6 +5885,7 @@ elif check == "history":   # the suspensions and resumes in plain words, newest 
     # fields of the wrong shape: worded, never the account's end; another schema's line not read as this one
     h = home_of("hist-odd", "90-95", "PAUSED_USAGE")
     odd = [{"schema": 1, "ts": "2026-03-01T09:00:00Z", "event": "window.exhausted", "window": ["x"], "used_percent": "9", "limit": None},
+           {"schema": 1, "ts": "2026-03-01T09:00:30Z", "event": "window.exhausted", "window": "five_hour", "used_percent": 10 ** 400, "limit": 90},
            {"schema": 1, "ts": "2026-03-01T09:01:00Z", "event": "suspension.ended", "by": {"x": 1}, "to_resume": True},
            {"schema": 1, "ts": "2026-03-01T09:02:00Z", "event": "resume.skipped", "session": ["s"], "why": ["moved"]},
            {"schema": 2, "ts": "2026-03-01T09:03:00Z", "event": "suspension.ended", "by": "reset"},
@@ -5869,7 +5897,7 @@ elif check == "history":   # the suspensions and resumes in plain words, newest 
     assert a["state"] == "PAUSED_USAGE" and a["affected"] and not a["history_error"] and not r["notes"], (a, r["notes"])
     assert [x["what"] for x in a["history"]["rows"]] == [
         "session a session not resumed: no reason given", "the suspension ended: for a reason not given",
-        "a window reached"] and a["history"]["total"] == 3, a["history"]
+        "window.exhausted", "a window reached"] and a["history"]["total"] == 4, a["history"]
     # none: nothing; one that cannot be read: said, the rest of the account shown
     r, p = built(home_of("hist-none", "90-95", "WARNING"), T0 + 60)
     assert r["usage"]["accounts"][0]["history"] is None and "uhist" not in section(p)
@@ -5925,7 +5953,7 @@ elif check == "offeq":   # off (no config.json, no usage/): every other part of 
     m.usage_model = lambda home, now, notes: {"turns": [], "accounts": []}
     m.usage_html = m.usage_line = lambda u: []
     try:
-        bare = m.page(r)   # the same record, the section left out
+        bare = m.page(dict(r, usage={"off": None, "error": None, "accounts": []}))   # the same record, no usage in it
         r2 = m.build(h, T0)   # and a build with no usage model at all: the same wake and notes
     finally:
         m.usage_model, m.usage_html, m.usage_line = keep
