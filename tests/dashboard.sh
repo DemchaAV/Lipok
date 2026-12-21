@@ -5457,7 +5457,9 @@ t serve-home-unchanged-2 0 "" -- test "$before" = "$(snap "$SH/home")"
 # no limit, several accounts (a hashed one, another provider, one not supported), the guard off with
 # how to turn it on, settings that cannot be used an error and never "off", auto-resume, the wake
 # turns and the served page's watcher; the sessions a suspension holds or left to resume, counted by
-# distinct session and project, with their state now from the registry (the state fixtures' home);
+# distinct session and project, with their state now from the registry (the state fixtures' home),
+# and on Overview also when their account is NORMAL or off; files written before gate.json had
+# confirmed and ended_at;
 # the suspensions and resumes from history.jsonl in plain words, newest first, capped; the section's
 # CSS in the three themes' custom properties and its phone rules in the one 760 px block; off, the
 # rest of the page byte for byte what it is without the section; no network, no process and no
@@ -5546,11 +5548,13 @@ if check == "states":   # each fixture a minute after it was written: every stat
         cls = m.USAGE_STATE[state][1]
         assert f'<span class="pill {cls}">{LABEL[state]}</span><span class="mono">{state}</span>' in sec, (name, sec)
         assert m.esc("why: " + gate["reason"]) in sec, name
-        # the Overview line: only for a state other than NORMAL and DISABLED, a label into the section
+        # the Overview line: for a state other than NORMAL and DISABLED, or sessions still to resume; a label into the section
         line = '<div class="uline" id="usage-line">' in ov
-        assert line == (state not in ("NORMAL", "DISABLED")), (name, line)
+        assert line == (name not in ("NORMAL", "DISABLED")), (name, line)
         if line:
             assert f"claude default: {LABEL[state]}" in ov and 'for="v-resources" data-to="resources-usage"' in ov, ov
+            pill = {"RESUME_PENDING": "p-wait", "WARNING": "p-warn", "UNKNOWN": "p-warn"}.get(name, "p-stop")
+            assert f'id="usage-line"><span class="pill {pill}">usage</span>' in ov, (name, ov)
         rows = {w["id"]: w for w in a["windows"]}
         txt = plain(sec)
         if name == "DISABLED":
@@ -5631,14 +5635,114 @@ elif check == "off":   # no settings and no usage folder: off, with how to turn 
     h = home_of("off", None)
     r, p = built(h, T0)
     u = r["usage"]
-    assert (u["error"], u["off"], u["accounts"], u["has_config"]) == (None, "never set", [], False), u
+    assert (u["error"], u["off"], u["accounts"]) == (None, "never set", []), u
     txt = plain(section(p))
-    assert "Subscription usage off The usage guard is off (no settings file); turn it on with `usage-guard set …`" in txt, txt
+    assert "Subscription usage off The usage guard is off (usage_guard.enabled was never set); turn it on with `usage-guard set …`" in txt, txt
     assert '<div class="uline"' not in p and r["wake"] is None and not r["notes"], r["notes"]
+    # never set is not turned off: a settings file alone does not say that somebody turned it off
+    for text, off, why in (("{}", "never set", "was never set"), ('{"usage_guard": {"five_hour_limit": 90}}', "never set", "was never set"),
+                           ('{"usage_guard": {"enabled": false}}', "disabled", "is false")):
+        h = home_of("off-file", None)
+        open(os.path.join(h, "config.json"), "w", encoding="utf-8").write(text)
+        r, p = built(h, T0)
+        assert (r["usage"]["error"], r["usage"]["off"]) == (None, off), (text, r["usage"])
+        assert f"The usage guard is off (usage_guard.enabled {why});" in plain(section(p)), (text, plain(section(p)))
     h = home_of("on-empty", "80-100")
     r, p = built(h, T0)
     txt = plain(section(p))
     assert "limits: claude 5-hour limit 80%; claude Weekly limit 100%" in txt and "on, and no account has published a reading yet" in txt, txt
+elif check == "contract":   # confirmed, ended_at and the reason: from gate.json, and from state.json for a gate written before it had them
+    def files(h):
+        return [os.path.join(h, "usage", "claude", "default", n) for n in ("state.json", "gate.json")]
+    def change(path, fn):
+        d = json.load(open(path, encoding="utf-8")); fn(d)
+        open(path, "w", encoding="utf-8").write(json.dumps(d))
+    weekly = {"label": "Weekly limit", "used_percent": 96, "limit": 95, "resets_at": "2026-03-04T10:00:00Z", "confirmed": None}
+    at = "2026-03-01T11:06:00Z"
+    def confirm(state):
+        state["suspension"]["windows"]["five_hour"]["confirmed"] = at
+        state["suspension"]["windows"]["seven_day"] = weekly
+    def rows(old):
+        def fn(gate):
+            gate["windows"][0]["confirmed"] = at
+            gate["windows"].append({"id": "seven_day", **weekly})
+            if old:   # as it was written before the fields were added
+                for w in gate["windows"]:
+                    del w["confirmed"]
+                del gate["restore"]["worked"]
+        return fn
+    said = "5-hour limit 91% of 90%, reset confirmed; Weekly limit 96% of 95%, resets 03-04 10:00 UTC"
+    for old, lost in ((False, False), (False, True), (True, False)):
+        h = home_of("ct-susp", "90-95", "WAITING_RESET")
+        sp, gp = files(h)
+        change(sp, confirm); change(gp, rows(old))
+        if old:
+            change(sp, lambda d: d.pop("worked"))
+        if lost:
+            os.remove(sp)
+        r, p = built(h, T0 + 4000)
+        [a] = r["usage"]["accounts"]
+        assert not r["notes"] and a["state"] == "WAITING_RESET", (old, lost, a, r["notes"])
+        assert a["suspension"]["waits_for"] == ["Weekly limit"], (old, lost, a["suspension"])
+        assert said in plain(section(p)) and "waits for the reset of: Weekly limit" in plain(section(p)), (old, lost, plain(section(p)))
+    change(sp, lambda d: d["suspension"].update(id="20260301T080000Z"))   # another suspension's state.json: its confirmation is not this one's
+    r, p = built(h, T0 + 4000)
+    assert r["usage"]["accounts"][0]["suspension"]["waits_for"] == ["5-hour limit", "Weekly limit"], r["usage"]["accounts"][0]["suspension"]
+    # when it ended: the gate's own; for an old gate state.json's, else the time that gate was written
+    for old, lost, ended in ((False, True, "2026-03-01T11:05:00Z"), (True, False, "2026-03-01T11:05:00Z"), (True, True, "2026-03-01T11:05:02Z")):
+        h = home_of("ct-resume", "90-95", "RESUME_PENDING")
+        sp, gp = files(h)
+        if old:
+            change(gp, lambda d: (d["resume"].pop("ended_at"), d["restore"].pop("worked")))
+            change(sp, lambda d: d.pop("worked"))
+        if lost:
+            os.remove(sp)
+        r, p = built(h, T0 + 3960)
+        [a] = r["usage"]["accounts"]
+        assert a["resume"] == {"by": "reset", "pending": 1, "ended_at": ended} and not r["notes"], (old, lost, a["resume"], r["notes"])
+    # a window that alone holds the suspension, though it never reached its limit, is named by the reason
+    h = home_of("ct-reason", "90-95")
+    for t, five, extra in (("2026-03-01T10:00:00Z", (91, "2026-03-01T11:00:00Z"), [{"kind": "seven_day", "percentUsed": 10, "resetsAt": "2026-03-05T00:00:00Z"}]),
+                           ("2026-03-01T11:06:00Z", (2, "2026-03-01T16:00:00Z"), [])):
+        um.publish("claude", "a", t, {"rateLimits": [{"kind": "five_hour", "percentUsed": five[0], "resetsAt": five[1]}] + extra}, um.parse_time(t), home=h)
+    r, p = built(h, T0 + 4000)
+    [a] = r["usage"]["accounts"]
+    txt = plain(section(p))
+    assert a["suspension"] and a["suspension"]["waits_for"] == [] and "waits for the reset of" not in txt, a["suspension"]
+    assert "reset confirmed; waits for a reading of Weekly limit: " in txt, txt
+    # every reason the guard leaves a session out of a resume for good has its words
+    assert set(m.USAGE_SKIPPED) == set(um._FOR_GOOD), um._FOR_GOOD
+    assert m.usage_event({"event": "resume.skipped", "session": "s1", "why": "worked"}, {}) == "session s1 not resumed: it has worked by itself since"
+elif check == "sleeping":   # sessions still to resume on an account that is NORMAL, or off: nobody else says that they sleep
+    now = um.parse_time("2026-03-01T11:06:00Z")
+    h = home_of("sleep", "90-95", "RESUME_PENDING")
+    r, p = built(h, now)
+    assert 'id="usage-line"' in p, "no line for sessions still to resume"
+    line = overview(p)[overview(p).index('id="usage-line"'):]
+    assert '<span class="pill p-wait">usage</span>' in line and "claude default: normal, 1 session in 1 project still to resume Subscription usage →" in plain(line), plain(line)
+    um.set_config({"usage_guard.enabled": False}, now, h)
+    r, p = built(h, now)
+    assert r["usage"]["accounts"][0]["state"] == "DISABLED" and "claude default: off, 1 session in 1 project still to resume" in plain(overview(p)), plain(overview(p))
+    # beside an account that needs a look, both are named and the worse one gives the colour
+    d = os.path.join(h, "usage", "claude", "0123456789ab"); os.makedirs(d)
+    for f in ("state.json", "gate.json"):
+        text = open(os.path.join(FXU, "states", "WARNING", f), encoding="utf-8").read()
+        open(os.path.join(d, f), "w", encoding="utf-8").write(text.replace('"account": "default"', '"account": "0123456789ab"'))
+    r, p = built(h, T0 + 60)
+    line = overview(p)[overview(p).index('id="usage-line"'):]
+    assert '<span class="pill p-warn">usage</span>' in line and "0123456789ab: warning; claude default: " in plain(line), plain(line)
+    # each of them sent its resume: nobody sleeps, no line
+    h = home_of("sleep-none", "90-95", "RESUME_PENDING")
+    for f in ("state.json", "gate.json"):
+        path = os.path.join(h, "usage", "claude", "default", f)
+        data = json.load(open(path, encoding="utf-8"))
+        if f == "gate.json":
+            data["resume"] = None
+        else:
+            data["resume"]["sessions"]["session-b"]["outcome"] = "sent"
+        open(path, "w", encoding="utf-8").write(json.dumps(data))
+    r, p = built(h, now)
+    assert r["usage"]["accounts"][0]["state"] == "NORMAL" and '<div class="uline"' not in p, plain(overview(p))
 elif check == "broken":   # settings that cannot be used: an error, never "off"; the accounts still shown
     for text, why in (("{", "cannot be read"), ('{"usage_guard": {"enabled": true, "warning_margin": 1, "stop_new_agents_margin": 3}}',
                                                  "must not be above warning_margin"),
@@ -5940,6 +6044,14 @@ elif check == "css":   # the section's CSS: colours only from the theme's custom
     assert css.count("@media (max-width:760px){") == 1 and css.count("@media (max-width") == 1, re.findall(r"@media[^{]*", css)
     phone = css[css.index("@media (max-width:760px){"):]
     assert ".uaccs{grid-template-columns:minmax(0,1fr)}" in phone and ".uwh .ur{margin-left:0;flex-basis:100%}" in phone
+    # the six columns of the affected sessions do not fit a phone: a row is stacked there, each value named as its hidden heading does
+    assert ".uaff thead{display:none}" in phone and ".uaff tr{display:flex;flex-wrap:wrap;" in phone and ".uaff td:first-child{flex-basis:100%;" in phone
+    r, p = built(home_of("css", "90-95", "WAITING_RESET"), T0 + 60)
+    aff = p[p.index('<details class="uaff"'):]
+    heads = re.findall(r"<th[^>]*>([^<]*)</th>", aff[:aff.index("</table>")])
+    assert heads == ["session", "project", "task", "lane", "usage guard", "now"], heads
+    names = dict(re.findall(r'\.uaff td:nth-child\((\d)\)::before\{content:"([a-z ]+?):? "\}', phone))
+    assert names == {str(i + 1): x for i, x in enumerate(heads) if i > 1}, names
     assert phone.rstrip().endswith("}}"), "the phone block is not the last rule"
 elif check == "offeq":   # off (no config.json, no usage/): every other part of the page byte for byte what it is without the section
     FX = sys.argv[5]
@@ -5967,7 +6079,7 @@ PYEOF
 FXU="$(cd "$(dirname "$0")/fixtures/usage" && pwd)"
 if command -v cygpath >/dev/null 2>&1; then FXU=$(cygpath -m "$FXU"); fi
 mkdir -p "$T/usage"
-for c in states stale thresholds off broken accounts ages auto nomodule wake affected history css offeq; do
+for c in states stale thresholds off contract sleeping broken accounts ages auto nomodule wake affected history css offeq; do
   t "usage-$c" 0 "OK" -- python -I "$T/usage.py" "$c" "$T/a b/lipok_dashboard.py" "$FXU" "$T/usage" "$FX"
 done
 t usage-unknown-check 1 "unknown check nothing" -- python -I "$T/usage.py" nothing "$T/a b/lipok_dashboard.py" "$FXU" "$T/usage"
