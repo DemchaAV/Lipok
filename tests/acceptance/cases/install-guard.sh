@@ -415,7 +415,13 @@ t mod-other 0 "is not Lipok's mod: its .claude-plugin/plugin.json cannot be read
 t mod-no-manifest 0 "then run install again" -- doc --dir "$W/no-manifest-node"
 eq mod-other-not-ok 0 "$(doc --dir "$W/other-name-node" 2>&1 | grep -c 'ok .*lipok-guard mod in')"
 mkdir "$W/linked"; cp -R "$P/skills/lipok" "$W/linked/"; link "$W/other-name-node/lipok-guard" "$W/linked/lipok-guard"
-t mod-linked-other 0 "is not whole, it lacks lipok-guard/.claude-plugin/plugin.json with the name lipok-guard, lipok-guard/hooks/" -- doc --dir "$W/linked"
+t mod-linked-other 0 "is not whole, it lacks lipok-guard/.claude-plugin/plugin.json with the name lipok-guard, lipok-guard/" -- doc --dir "$W/linked"
+# every file of the package's mod is named, in the order the system lists them
+out_linked=$(doc --dir "$W/linked" 2>&1 | tr -d '\r'); n_unnamed=0
+for f in $(cd "$P/skills" && find lipok-guard -type f ! -name plugin.json); do
+  printf '%s' "$out_linked" | grep -qE -- "(lacks|,) $f(,|: run install again)" || n_unnamed=$((n_unnamed + 1))
+done
+eq mod-linked-files 0 "$n_unnamed"
 t mod-linked-again 0 ": run install again" -- doc --dir "$W/linked"
 mkdir "$W/linked-none"; link "$W/no-such-folder" "$W/linked-none/lipok-guard"   # the manifest is named once
 eq mod-linked-none 1 "$(doc --dir "$W/linked-none" 2>&1 | grep -o 'plugin\.json' | wc -l | xargs)"
