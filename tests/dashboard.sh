@@ -5728,6 +5728,11 @@ elif check == "contract":   # confirmed, ended_at and the reason: from gate.json
     assert r["usage"]["accounts"][0]["suspension"]["ready"], r["usage"]["accounts"][0]
     for said in (plain(section(p)), plain(overview(p))):
         assert "suspended: waiting for a resume by hand" in said and "waiting for the reset" not in said, said
+    c = os.path.join(h, "config.json")   # either edited in the file since: the next reading ends it, no hand is needed
+    for key, value in (("auto_resume", True), ("enabled", False), ("five_hour_limit", 95)):
+        change(c, lambda d: d["usage_guard"].update({"auto_resume": False, "enabled": True, "five_hour_limit": 90, key: value}))
+        r, p = built(h, T0 + 4030)
+        assert "suspended: waiting for a new reading" in plain(overview(p)) and "ready: only a resume by hand is missing" not in section(p) and "ready to resume by hand" not in section(p), (key, plain(section(p)))
     # every reason the guard leaves a session out of a resume for good has its words
     assert set(m.USAGE_SKIPPED) == set(um._FOR_GOOD), um._FOR_GOOD
     assert m.usage_event({"event": "resume.skipped", "session": "s1", "why": "worked"}, {}) == "session s1 not resumed: it has worked by itself since"
@@ -5843,6 +5848,54 @@ elif check == "gone":   # a session left to resume that has ended since: listed,
     assert "3 of its sessions still to resume, 1 ended since" in txt and "s-none owner/repo t1 2 to resume not in the registry" in txt, txt
     assert "s-broken owner/repo t1 2 to resume its file cannot be read" in txt, txt
     assert "claude default: normal, 3 sessions in 2 projects still to resume Subscription" in plain(overview(p)), plain(overview(p))
+    # one that has worked since without its resume, here or on another account, sleeps no more: listed, not counted
+    def turn(h, at, used, session, account=None, worked=None, reset="2026-03-01T16:00:00Z"):
+        um.publish("claude", "a", at, {"rateLimits": [{"kind": "five_hour", "percentUsed": used, "resetsAt": reset},
+                   {"kind": "seven_day", "percentUsed": 10, "resetsAt": "2026-03-05T00:00:00Z"}]}, um.parse_time(at),
+                   session=session, account=account, home=h, worked_at=worked)
+    for account in (None, "other"):
+        h = with_sessions("gone-on", {"s-on": "", "s-asleep": ""})
+        turn(h, "2026-03-01T11:19:30Z", 3, "s-on", account)   # a reading alone is no work
+        [a] = [x for x in m.build(h, um.parse_time("2026-03-01T11:20:00Z"))["usage"]["accounts"] if x["account"] == "default"]
+        assert a["affected"]["sessions"] == 2 and a["affected"]["gone_on"] == 0, (account, a["affected"])
+        turn(h, "2026-03-01T11:20:30Z", 3, "s-on", account, "2026-03-01T11:20:00Z")
+        r, p = built(h, um.parse_time("2026-03-01T11:20:40Z"))
+        [a] = [x for x in r["usage"]["accounts"] if x["account"] == "default"]
+        assert not r["notes"] and {x["id"]: x["status"] for x in a["affected"]["rows"]} == {"s-on": "gone on", "s-asleep": "to resume"}, (account, a["affected"])
+        txt = plain(section(p))
+        assert "Still to resume: 1 session in 1 project (owner/s-asleep), 1 gone on without it" in txt, txt
+        assert "1 of its sessions still to resume, 1 gone on without it" in txt and ", 1 session in 1 project still to resume" in plain(overview(p)), txt
+        turn(h, "2026-03-01T11:21:30Z", 3, "s-asleep", account, "2026-03-01T11:21:00Z")
+        r, p = built(h, um.parse_time("2026-03-01T11:21:40Z"))
+        assert "still to resume" not in plain(overview(p)) and "none of its sessions still to resume, 2 gone on without it" in plain(section(p)), plain(section(p))
+    # work counts only after both the stop and the suspension's end (11:05:00), and not from a clock ahead; the page as the guard
+    now = um.parse_time("2026-03-01T11:20:00Z")
+    for stopped, worked, note in (("2026-03-01T10:00:20Z", "2026-03-01T11:04:00Z", None), ("2026-03-01T11:10:00Z", "2026-03-01T11:08:00Z", None),
+                                  ("2026-03-01T10:00:20Z", "2026-03-01T11:30:00Z", None), ("2026-03-01T10:00:20Z", "2026-03-01T11:08:00Z", "worked")):
+        h = with_sessions("gone-when", {"s-on": ""})
+        path = os.path.join(h, "usage", "claude", "default", "state.json")
+        d = json.load(open(path, encoding="utf-8"))
+        d["resume"]["sessions"]["s-on"]["stopped"] = stopped; d["worked"]["s-on"] = worked
+        open(path, "w", encoding="utf-8").write(json.dumps(d))
+        [a] = m.build(h, now)["usage"]["accounts"]
+        [s] = um.overview(now, lambda rec: False, h)["accounts"][0]["sessions"]
+        assert s["note"] == note and a["affected"]["rows"][0]["status"] == ("gone on" if note else "to resume"), (stopped, worked, s, a["affected"])
+    path = os.path.join(h, "sessions", "s-on.json")   # gone on, then ended: ended, as the guard says
+    d = json.load(open(path, encoding="utf-8")); d["ended"] = "2026-03-01T11:15:00Z"
+    open(path, "w", encoding="utf-8").write(json.dumps(d))
+    [a] = m.build(h, now)["usage"]["accounts"]
+    assert a["affected"]["rows"][0]["status"] == "ended" and (a["affected"]["ended"], a["affected"]["gone_on"]) == (1, 0), a["affected"]
+    # resumed by another account since it stopped here, with no turn reported yet; a resume there from before it stopped is not that
+    for at, status in (("2026-03-01T11:10:00Z", "gone on"), ("2026-03-01T09:00:00Z", "to resume")):
+        h = with_sessions("gone-moved", {"s-on": ""})
+        turn(h, "2026-03-01T11:19:30Z", 3, "s-on", "other")
+        path = os.path.join(h, "usage", "claude", um.account_id("other"), "state.json")
+        d = json.load(open(path, encoding="utf-8")); d["resumed"]["s-on"] = at
+        open(path, "w", encoding="utf-8").write(json.dumps(d))
+        r, p = built(h, um.parse_time("2026-03-01T11:20:00Z"))
+        [a] = [x for x in r["usage"]["accounts"] if x["account"] == "default"]
+        note = [s["note"] for x in um.overview(um.parse_time("2026-03-01T11:20:00Z"), lambda rec: False, h)["accounts"] for s in x["sessions"]]
+        assert [x["status"] for x in a["affected"]["rows"]] == [status] and note == ["moved" if status == "gone on" else None], (at, a["affected"], note)
 elif check == "broken":   # settings that cannot be used: an error, never "off"; the accounts still shown
     for text, why in (("{", "cannot be read"), ('{"usage_guard": {"enabled": true, "warning_margin": 1, "stop_new_agents_margin": 3}}',
                                                  "must not be above warning_margin"),
