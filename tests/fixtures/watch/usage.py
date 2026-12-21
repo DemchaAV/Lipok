@@ -664,6 +664,29 @@ def claims():
     w.at(END + WAIT + 35, lock.unlink)
     check("take locked", w.run(sources=[Level()]) == f"WATCH 0 {W1}")
     w.soon("take locked", END + WAIT + 35)
+    w = World("claims-lock-once")   # each `take` waits for the lock: one is enough
+    for n in (1, 2, 3):
+        w.session(f"w{n}", str(n))
+    w.limit("w1", "w2", "w3")
+    w.clock.t = T0 + END
+    w.reset()
+    w.clock.t += WAIT
+    lock = w.files()[0].parent.parent / "resume.lock"
+    lock.write_text("1 x\n", encoding="utf-8")
+    asked, real = [], usage.answer
+    usage.answer = lambda *args: asked.append(args[0]) or real(*args)
+    try:
+        check("one take", w.run("--once") == ONCE and asked == ["claim", "take"], asked)
+    finally:
+        usage.answer = real
+    lock.unlink()
+    check("then all", w.run("--once") == f"WATCH 0 {W1} · lane2:USAGE-RESUME w2 · lane3:USAGE-RESUME w3")
+    os.environ["LIPOK_WATCH_COALESCE_S"] = "5"   # taken, it is told at once: no hold comes in between
+    w = ended_world("claims-told")
+    w.clock.t += WAIT
+    w.at(END + WAIT + 2, w.use, 96, 6 * HOUR)
+    check("at once", w.run(sources=[Level()], until=END + WAIT + 100) == f"WATCH 0 {W1}")
+    os.environ["LIPOK_WATCH_COALESCE_S"] = "0"
     # it runs on another account that is suspended now: asked now and then, told when it may go on
     w = World("claims-blocked")
     w.session("w1", "1")
@@ -924,6 +947,28 @@ def alarms():
     for p in w.files():
         p.write_text("{", encoding="utf-8")
         check(f"{p.name} broken", quiet not in told(w, five + 60) and quiet in told(w, five + 1200))
+    w = world("alarms-restored")   # the core writes a broken state.json anew, without its last end
+    w.limit()
+    w.clock.t = T0 + five
+    w.use(3, 9 * HOUR)
+    w.files()[0].write_text("{", encoding="utf-8")
+    w.clock.t += 60
+    w.use(4, 9 * HOUR)
+    state = json.loads(w.files()[0].read_text(encoding="utf-8"))
+    check("restored", state["resume"] is None and state["suspension"] is None, state)
+    check("its end by the history", quiet not in told(w, five + 120) and quiet in told(w, five + 1200))
+    w = world("alarms-missed")   # a whole suspension passed between two looks, and the next has begun
+    w.limit()
+    w.clock.t = T0 + END
+    w.reset()
+    check("the first end", quiet in told(w, END + 1200))
+    for start, resets, end in ((2 * HOUR, 3 * HOUR, 3 * HOUR + 300), (3 * HOUR + 400, 9 * HOUR, None)):
+        w.clock.t = T0 + start
+        w.use(96, resets)
+        if end:
+            w.clock.t = T0 + end
+            w.use(3, 9 * HOUR)
+    check("the last end", quiet not in told(w, 3 * HOUR + 500) and quiet in told(w, 3 * HOUR + 1500))
 
 
 def cost():

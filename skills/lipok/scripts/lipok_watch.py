@@ -307,7 +307,7 @@ without a usage/ folder none of this exists: a few stats a poll, lipok_usage.py 
   it is still to be resumed. So it is told once.
 - Time spent suspended is no silence: for SESSION-QUIET and STALL-QUIET the clock starts at the
   `ended_at` of the last suspension of the lane's account, when that is later than what they count from.
-  It is read when an alarm is due, from the state (once the next suspension has begun, the history) of
+  It is read when an alarm is due, from the state (or the history, once the state names no end) of
   the account the lane's worker session (state.md's `worker`) last published or stopped on, of its own
   provider - so a lane on another account than the Manager's has its own clock, and one whose account is
   not known (several, and it never published) has none. An `ended_at` in the future counts as the moment
@@ -1385,7 +1385,8 @@ def _loop(w, rec, cur, sources, every, hours, once, record_every, hold, coalesce
                 events += [p for p in held if p not in events]
                 occurrences += [p for p in held if p not in occurrences]
             new, kept = cur.changes(events)
-            if new and held is None and coalesce > 0 and not once and not quiet:
+            resumed = any(e == "USAGE-RESUME" for _s, e, *_r in new)   # no hold may come before it is told
+            if new and held is None and coalesce > 0 and not once and not quiet and not resumed:
                 # Coalesce: what else turns up within `coalesce` seconds goes out in this batch.
                 held = [tuple(p) for p in occurrences]
                 next_poll = now + coalesce
@@ -1527,23 +1528,23 @@ class UsageGuard:
             if resume:
                 end = usage.parse_time(resume["ended_at"])
                 ends[key] = before if before and before[0] == end else (end, min(end, now))
-            elif state and state["suspension"]:   # the next one: its state no longer names the last end
-                ends[key] = before or self._ended(usage, key, now)
-            elif state is None:   # gate.json names an end only while a session is still to resume
+            elif state:   # the next suspension has begun, or it was restored from its gate
+                ends[key] = self._ended(usage, key, now, before)
+            elif state is None:   # unread; gate.json names an end only while a session is still to resume
                 ends[key] = before
         self.on, self.gates, self.unread, self.accounts = on, gates, unread, {}
         self.ends = {key: end for key, end in ends.items() if end}
         self.seen = files if whole and not unread else None
 
-    def _ended(self, usage, key, now):
-        """The end of the account's last suspension by its history, None when that names none."""
+    def _ended(self, usage, key, now, before):
+        """The end of the account's last suspension by its history, `before` when that names no later one."""
         try:
             ends = [h["ts"] for h in usage.read_history(*key, self.home)
                     if h.get("event") == "suspension.ended"]
             end = usage.parse_time(ends[-1])
         except (OSError, LookupError, TypeError, ValueError):
-            return None
-        return end, min(end, now)
+            return before
+        return before if before and before[0] >= end else (end, min(end, now))
 
     def record(self, session):
         """(its record in the registry or None, whether that is certain)."""
@@ -1777,6 +1778,7 @@ class UsageHold:
                 open_.append(i)
             elif code:         # locked, or the claim has passed to another: the next poll
                 self.asked.pop(ask, None)
+                break          # each other one would wait for the same lock
             elif got["send"]:
                 sent.append(i)
         _crash("after-take")
