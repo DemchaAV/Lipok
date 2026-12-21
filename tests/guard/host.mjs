@@ -6,10 +6,17 @@ import path from 'node:path'
 import { pathToFileURL } from 'node:url'
 
 let hosts = 0
+// the one thing the mod waits for that is no call on `$`: settle() has to know of it
+let hashing = 0
+const digest = crypto.subtle.digest.bind(crypto.subtle)
+Object.defineProperty(crypto.subtle, 'digest', { value: async (...args) => {
+  hashing += 1
+  try { return await digest(...args) } finally { hashing -= 1 }
+} })
 
 /** A session with the mod loaded. `opts`: hooks (the module's folder), scripts (lipok's, null for
  *  none), work, now, env, id (the engine's session id), names (the interpreters there are: what each
- *  name starts, or 'stub'). */
+ *  name starts, or 'stub'), home (another session's `.lipok`, to share it). */
 export async function host(opts) {
   const base = path.posix.join(opts.work, `host ${++hosts}`)
   const root = `${base}/skills/lipok-guard`
@@ -21,7 +28,7 @@ export async function host(opts) {
       fs.copyFileSync(`${opts.scripts}/${f}`, `${base}/skills/lipok/scripts/${f}`)
     }
   }
-  const home = `${base}/home/.lipok`
+  const home = opts.home ?? `${base}/home/.lipok`
   fs.mkdirSync(`${home}/sessions`, { recursive: true })
 
   const h = {
@@ -29,6 +36,7 @@ export async function host(opts) {
     names: opts.names, platform: 'linux', rates: [],
     app: () => { throw new Error('no such server') },
     calls: [], commands: [], shown: [], cleared: 0, most: 0, onCommand: null, refuseReads: 0,
+    store: new Map(), storeFails: false, clockFails: 0, turnId: null, queue: [], woken: [], onWake: null, registered: [],
   }
   const timers = []
   let flying = 0, open = 0
@@ -83,6 +91,7 @@ export async function host(opts) {
     },
     fs: {
       read: call('fs.read', (p) => {
+        if (h.refuses && p.endsWith(h.refuses)) throw new Error('EPERM')
         if (h.refuseReads > 0) { h.refuseReads -= 1; throw new Error('EPERM') }
         return fs.readFileSync(p, 'utf8')
       }),
@@ -91,7 +100,13 @@ export async function host(opts) {
     mcp: { call: call('mcp.call', (...args) => h.app(...args)) },
     process: { run: call('process.run', run) },
     clock: {
-      now: () => { const at = h.now; return call('clock.now', () => at)() },   // the time of the call
+      now: () => {   // the time of the call
+        const at = h.now
+        return call('clock.now', () => {
+          if (h.clockFails > 0) { h.clockFails -= 1; throw new Error('no clock') }
+          return at
+        })()
+      },
       sleep: call('clock.sleep', () => {}),
       after: (ms, fn) => timer(ms, fn, 0),
       every: (ms, fn) => timer(ms, fn, ms),
@@ -100,14 +115,65 @@ export async function host(opts) {
     ui: { status: (text) => { if (text === undefined && h.shown.length === 0) h.cleared += 1; else h.shown.push(text) } },
   }
 
-  const hooks = {}
-  const { register } = await import(pathToFileURL(`${root}/hooks/register.js`))
-  register((event, hook) => { hooks[event] = hook })
+  const stored = (name, fn) => call(name, (...args) => {
+    if (h.storeFails) throw new Error('the store is locked')
+    return fn(...args)
+  })
+  $.store = {
+    get: stored('store.get', (key) => (h.store.has(key) ? JSON.parse(h.store.get(key)) : undefined)),
+    set: stored('store.set', (key, value) => { h.store.set(key, JSON.stringify(value)) }),
+    delete: stored('store.delete', (key) => { h.store.delete(key) }),
+  }
+  $.command = { register: call('command.register', (spec) => { h.registered.push(spec.name); return { command: spec.name } }) }
+  // A mod's own prompt: its own hooks do not hear it, and it waits for the session to be idle.
+  $.prompt = { submit: call('prompt.submit', async ({ text }) => {
+    h.woken.push(text)
+    const made = await h.onWake?.()
+    if (made) return made
+    const framed = `The lipok-guard plugin sent a message: ${text}`
+    if (h.turnId === null) await h.begin(framed); else h.queue.push(framed)
+    return { text }
+  }) }
+
+  let hooks, copies = 0
+  /** Loads the module afresh, as a start of the process or a reload does: what it held is gone. */
+  h.load = async () => {
+    timers.length = 0
+    hooks = {}
+    const { register } = await import(`${pathToFileURL(`${root}/hooks/register.js`)}?${++copies}`)
+    register((event, ...rest) => {
+      const entry = { hook: rest.at(-1), matcher: rest.length > 1 ? rest[0] : null, handler: null }
+      hooks[event] = entry
+      return { catch: (handler) => { entry.handler = handler } }
+    })
+  }
+  await h.load()
+
+  /** Runs the hook on `event`; one that fails is replaced by its `.catch`, else by what is beneath. */
+  const raise = async (event, e, beneath) => {
+    const { hook, handler } = hooks[event]
+    let below
+    const next = (input) => { below = Promise.resolve(beneath(input)); return below }
+    try { return await hook($, e, next) } catch (error) {
+      const again = Object.assign((input) => below ?? beneath(input), { error, called: below !== undefined })
+      return handler ? handler($, e, again) : again(e)
+    }
+  }
+  /** The same for a hook that streams. */
+  const stream = async function* (event, e, beneath) {
+    const { hook, handler } = hooks[event]
+    let below
+    const next = (input) => { below = beneath(input); return below }
+    try { return yield* hook($, e, next) } catch (error) {
+      const again = (input) => (below === undefined ? beneath(input) : (async function* () { return below.result })())
+      return yield* handler($, e, Object.assign(again, { error, called: below !== undefined }))
+    }
+  }
 
   /** Lets what is under way run on a little, without waiting for its end. */
   h.turn = async () => { for (let i = 0; i < 20; i++) await new Promise((resolve) => { setImmediate(resolve) }) }
-  /** Until no call on `$` is under way. */
-  h.settle = async () => { do { await h.turn() } while (flying > 0) }
+  /** Until no call on `$`, and no hash, is under way. */
+  h.settle = async () => { do { await h.turn() } while (flying > 0 || hashing > 0) }
   /** Moves the clock on, each timer at its time; what one starts ends before the next, unless
    *  `wait` is another way to wait. */
   h.advance = async (ms, wait = h.settle) => {
@@ -116,7 +182,8 @@ export async function host(opts) {
       const next = timers.filter((t) => t.due <= end).sort((a, b) => a.due - b.due)[0]
       if (next === undefined) break
       h.now = Math.max(h.now, next.due)
-      if (next.every) next.due += next.every; else timers.splice(timers.indexOf(next), 1)
+      // after a sleep one that repeats fires once, not once for each time it missed
+      if (next.every) next.due += next.every * Math.max(1, Math.ceil((h.now - next.due) / next.every)); else timers.splice(timers.indexOf(next), 1)
       next.fn()
       await wait()
     }
@@ -124,15 +191,15 @@ export async function host(opts) {
   }
   /** The session's start, and what the mod does at once. */
   h.start = async () => {
-    const result = await hooks['session.start']($, { cwd: base, surface: null, isInteractive: false }, async (e) => ({ cwd: e.cwd }))
+    const result = await raise('session.start', { cwd: base, surface: null, isInteractive: false }, (e) => ({ cwd: e.cwd }))
     await h.advance(1)
     return result
   }
   /** One model request. `before` runs before the response's first chunk, `during` between its first and
    *  its second; a chunk is a text, or null for one of the engine's own. */
   h.step = async ({ usage = { output_tokens: 1 }, chunks = ['a', 'b'], before, during, agentId, fail } = {}) => {
-    const e = { turnId: 't', index: 0, model: 'm', messageCount: 1, ...(agentId ? { agentId } : {}) }
-    const result = { turnId: 't', index: 0, answer: 'ab', toolUses: [], stopReason: usage ? 'end_turn' : null, usage }
+    const e = { turnId: agentId ? `turn of ${agentId}` : h.turnId ?? 't', index: 0, model: 'm', messageCount: 1, ...(agentId ? { agentId } : {}) }
+    const result = { turnId: e.turnId, index: 0, answer: 'ab', toolUses: [], stopReason: usage ? 'end_turn' : null, usage }
     let passed
     const beneath = (input) => {
       passed = input
@@ -147,17 +214,52 @@ export async function host(opts) {
           if (fail) throw new Error('the request failed')
           settled(result)
           return result
-        } finally { broke(new Error('closed')) }
+        } catch (error) { broke(error); throw error } finally { broke(new Error('closed')) }
       })()
       stream.result = new Promise((resolve, reject) => { settled = resolve; broke = reject })
       stream.result.catch(() => {})
       return stream
     }
-    const out = hooks['turn.step']($, e, beneath)
+    const out = stream('turn.step', e, beneath)
     const seen = []
     let s
-    while (!(s = await out.next()).done) seen.push(s.value.text)
+    const kinds = []
+    while (!(s = await out.next()).done) { seen.push(s.value.text); kinds.push(s.value.kind) }
+    h.last = { response: s.value, kinds, isSent: passed !== undefined }
     return { isSame: s.value === result && passed === e, seen }
+  }
+  /** Whether a request made now is sent to the model. */
+  h.isSent = async (opts) => { await h.step(opts); return h.last.isSent }
+  /** The start of a main turn, or of the subagent's `agentId`. */
+  h.begin = async (text, agentId) => {
+    const turnId = `turn ${++h.turns}`
+    if (!agentId) h.turnId = turnId
+    await raise('turn.start', { text, turnId, ...(agentId ? { agentId } : {}) }, (e) => ({ turnId: e.turnId }))
+  }
+  h.turns = 0
+  /** The end of the main turn; the next prompt in the queue starts its own. */
+  h.end = async (reason = 'answer', agentId) => {
+    const turnId = agentId ? `turn of ${agentId}` : h.turnId
+    if (!agentId) h.turnId = null
+    await raise('turn.complete', { answer: '', durationMs: 1, reason, isAborted: reason === 'aborted', turnId, ...(agentId ? { agentId } : {}) },
+      () => ({ text: '' }))
+    if (!agentId && h.queue.length > 0) await h.begin(h.queue.shift())
+  }
+  /** A prompt from `kind`: it starts a turn, or waits behind the one that runs. `drop`: it is refused beneath;
+   *  `begins`: the text its turn starts with, where that is another, null for no turn. */
+  h.prompt = (text, kind, { drop, begins, ...more } = {}) => raise('prompt.submit',
+    { text, wait: false, origin: { kind }, ...(h.turnId ? { turnId: h.turnId } : {}), ...more }, async (e) => {
+      if (drop) return { drop }
+      if (begins === null) return { text: e.text }
+      if (h.turnId === null) await h.begin(begins ?? e.text); else h.queue.push(e.text)
+      return { text: e.text, origin: e.origin }
+    })
+  h.stop = (source = 'user') => raise('session.stop', { isTurnRunning: h.turnId !== null, source }, (e) => ({ isTurnRunning: e.isTurnRunning }))
+  h.compact = (trigger, agentId) => raise('session.compact', { trigger, messages: [], ...(agentId ? { agentId } : {}) }, () => ({ messages: [] }))
+  h.spawn = () => raise('agent.spawn', { tool_use_id: 'x', prompt: 'p', description: 'd', subagentType: 'general-purpose' }, () => ({ model: 'm', agentId: 'agent-1' }))
+  h.command = (name) => {
+    if (hooks['command.run'].matcher.command !== name || !h.registered.includes(name)) throw new Error('no such command')
+    return raise('command.run', { command: name, args: '', origin: { kind: 'composer' } }, () => ({}))
   }
   /** Writes the registry's record of session `id`, valid but for `changes`. */
   h.register = (id, changes = {}) => {
