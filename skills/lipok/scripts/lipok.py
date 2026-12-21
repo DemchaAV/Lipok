@@ -108,6 +108,22 @@ Commands (each prints its result; the last line is the one to read):
                                                is task.json created..closed (or now); workers are
                                                every lane's worker-dir and earlier workers of the
                                                lane; the Manager counts only with --manager
+  config show                                  the settings in force in ~/.lipok/config.json, and
+                                               which are set, default or not set
+  config set PATH VALUE [PATH VALUE]...        change settings, as `usage_guard.weekly_limit 95`; the
+                                               value none removes a limit; unknown fields are kept;
+                                               a bad value or an unknown path changes nothing (exit 4)
+  usage-guard set [--5h N|none] [--weekly N|none]
+                                               the usage limits, in percent; the first one turns the
+                                               guard on, but not after `disable`; `--provider NAME`
+                                               with that provider's windows for another one
+  usage-guard enable | disable                 turn the guard on, off (the limits are kept)
+  usage-guard status [--json]                  what is used of each limit, how old that is, the
+                                               state, the sessions stopped; reads only
+  usage-guard resume [PROVIDER/ACCOUNT]        end a suspension by hand; the account may be left out
+                                               when only one is suspended; sends no message
+                                               (all of these: docs/usage-guard/commands.md; the last
+                                               line is GUARD on|off|unset|unusable)
   usage-guard publish|stopped|claim|take [--now TIME]
                                                the usage guard for callers outside Python: one
                                                JSON object on stdin, one JSON line on stdout, also
@@ -3293,7 +3309,8 @@ def cmd_usage(args):
           f"weights in=1 cache-write=1.25 cache-read=0.1 out=5)")
 
 
-GUARD_COMMANDS = ("publish", "stopped", "claim", "take")
+GUARD_PEOPLE = ("set", "status", "enable", "disable", "resume")   # typed: words in, text out
+GUARD_COMMANDS = ("publish", "stopped", "claim", "take")          # for programs: JSON in and out
 
 
 def lane_paused(rec):
@@ -3319,11 +3336,35 @@ def lane_paused(rec):
     return None
 
 
+def guard_people(command, args):
+    """lipok_usage.people: print its text, return its exit code. `--now TIME` at the end: a clock for
+    tests."""
+    try:
+        usage = load_beside("lipok_usage")
+    except Exception as e:
+        raise Broken(f"ERROR lipok_usage.py cannot be loaded: {type(e).__name__}: {e}")
+    at = time.time()
+    if len(args) > 1 and args[-2] == "--now":
+        args, at = args[:-2], usage.parse_time(args[-1])
+        if at is None:
+            raise Usage("--now needs an ISO 8601 time with a zone")
+    code, text = usage.people(command, args, at, lane_paused, HOME)
+    print(text)
+    return code
+
+
+def cmd_config(args):
+    return guard_people("config", args)
+
+
 def cmd_usage_guard(args):
-    """lipok_usage.answer on stdin. Once the command is known, stdout is one JSON line whatever
-    happens."""
+    """GUARD_PEOPLE: guard_people. GUARD_COMMANDS: lipok_usage.answer on stdin; once the command is
+    known, stdout is one JSON line whatever happens."""
+    if args and args[0] in GUARD_PEOPLE:
+        return guard_people(args[0], args[1:])
     if not args or args[0] not in GUARD_COMMANDS:
-        raise Usage(f"usage-guard {'|'.join(GUARD_COMMANDS)} [--now TIME], one JSON object on stdin")
+        raise Usage(f"usage-guard {'|'.join(GUARD_PEOPLE)}, or for programs {'|'.join(GUARD_COMMANDS)} "
+                    "[--now TIME] with one JSON object on stdin")
     command, rest, at = args[0], args[1:], time.time()
     try:
         usage = load_beside("lipok_usage")
@@ -4671,7 +4712,7 @@ def cmd_plan(args):
 
 COMMANDS = {
     "plan": cmd_plan,
-    "usage": cmd_usage, "usage-guard": cmd_usage_guard, "cut-check": cmd_cut_check,
+    "usage": cmd_usage, "usage-guard": cmd_usage_guard, "config": cmd_config, "cut-check": cmd_cut_check,
     "profile-set": cmd_profile_set,
     "root": cmd_root, "profile": cmd_profile, "task-new": cmd_task_new,
     "task-active": cmd_task_active, "task-set": cmd_task_set, "task-close": cmd_task_close,
