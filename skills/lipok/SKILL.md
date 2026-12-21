@@ -49,8 +49,10 @@ absolute path. Always pass absolute paths: a worktree has none of the main check
 
 - `lipok.py` — task folders, both lane states, keys, locks, checks. `$A` alone prints every
   command with its flags. Exit codes: 0 done, 1 a file unreadable, 2 usage, 3 not found, 4
-  refused. Paths it prints use forward slashes (`C:/…` on Windows, which Git Bash accepts) — quote
-  them. Writers of one file are serialised; values are one line. A `STATE <what>: <reason>` line
+  refused, 5 held by the usage guard (`chunk`, `item`, `bump` only: one line `REFUSED usage-guard:
+  …` naming the windows and their resets, nothing written, `--force` does not pass it; `hub run`'s
+  own 5 is `TIMEOUT`). Paths it prints use forward slashes (`C:/…` on Windows, which Git Bash
+  accepts) — quote them. Writers of one file are serialised; values are one line. A `STATE <what>: <reason>` line
   on stderr is the task log's complaint; the command's result and exit code stand.
   - `chunk` — the Manager starts a chunk on a lane: `BRIEF`, `PLAN`, `LANE-STATE`, `CHUNK-KEY`;
     refuses a lane whose chunk is not finished.
@@ -75,6 +77,9 @@ absolute path. Always pass absolute paths: a worktree has none of the main check
     `#<attempt>`; `lock run` holds them only while one command runs.
   - `cut-check` — `CUT OK lanes=<n>` or `CUT FAIL <reasons>` (exit 4).
   - `usage` — who spent the tokens, read from the transcripts (no model call).
+  - `usage-guard set|enable|disable|status [--json]|resume`, `config show|set` — the usage guard's
+    limits and state, one set for every project (docs/usage-guard/commands.md in the Lipok
+    repository); the Manager's alone (`references/manager.md`, "Usage limits").
   - `hub …` — forwards to the resource hub (`lipok_hub.py`), off unless a repo's `hub.json`
     turns it on; when it does, long builds go through `hub run` (`references/item.md`, "Long
     builds through the hub").
@@ -83,8 +88,9 @@ absolute path. Always pass absolute paths: a worktree has none of the main check
   --session <the Manager's id> [--lanes 1,2] [--resume [--ack <seq>]] [--adopt]` starts nothing
   while a live watcher of the task runs (`WATCH RUNNING <id> pid=<pid> session=<s>`, exit 0);
   otherwise it ends on the first poll with something to act on: `WATCH <seq> <subject>:<EVENT>
-  <ref> [report=<path>] · …` (exit 0); or `WATCH END stopped | hours <H> | once | closed` (exit 0;
-  `hours` only when no lane works and no PR waits to be booked); or `ERROR <reason>` (exit 2).
+  <ref> [report=<path>] · …` (exit 0; `USAGE-RESUME <session>` among them after a usage limit);
+  or `WATCH END stopped | hours <H> | once | closed` (exit 0; `hours` only when no lane works and
+  no PR waits to be booked); or `ERROR <reason>` (exit 2).
   `list` — `WATCHERS <n> live=<a> dead=<d>`; `stop --repo R --task T` — `STOPPED <n>
   reclaimed=<m>` (exit 4 when one could not be stopped). `lipok.py task-close` stops the task's
   watchers, and a watcher ends by itself once its task is closed.

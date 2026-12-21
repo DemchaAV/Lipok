@@ -11,6 +11,10 @@ text names in `backticks`. The step numbers below are the ones item profiles ref
 Do not widen the item. Anything else you find goes into `P1:`, one line each. What is the user's
 to decide (SKILL.md, "Rules"): write the report with `STATUS: DECISION` and return `ITEM DECISION`.
 
+An `Agent` call that the usage guard denies (near a limit no new subagent starts) is not tried
+again: write the report with the denial's words, as `STATUS: BLOCKED`, and return `ITEM BLOCKED`;
+the worker sends it up, and the Manager resumes the item once launching is allowed again.
+
 ## Names
 
 Start every Bash call that needs them with
@@ -102,7 +106,9 @@ against GitHub: write what happened, never what should have happened.
    2. A sabotage script (in `$ITEM`) breaks each rule once and runs the tests that should catch it.
       Before its first edit it copies every file it touches to `$ITEM/sabotage-originals/` —
       rewritten every run; it restores from there in `finally` and asserts the bytes against what
-      it saved this run.
+      it saved this run. From Python on Windows a bare `bash` in `subprocess` is WSL's
+      (`System32\bash.exe` is found before `PATH`): give it Git Bash's full path, as
+      `cygpath -m "$(command -v bash)"` prints it in Git Bash.
    3. Every sabotage must be caught by **a real failing test**, and the files must be
       byte-identical afterwards. Break the one branch a fixture claims and require THAT fixture's
       test to fail. **Read the test count, not the colour**: zero tests is a red result.
