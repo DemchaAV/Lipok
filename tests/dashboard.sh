@@ -5753,7 +5753,7 @@ elif check == "affected":   # the sessions a suspension holds or left to resume:
     st = json.load(open(sp, encoding="utf-8"))
     e = lambda p, t, l, s: {"project": p, "task": t, "lane": l, "status": s, "at": "2026-03-01T10:00:00Z"}
     st["suspension"]["sessions"] = {"local_wk1": e("acme/widgets", "t1", "1", "stopped"),
-                                    "local_wk2": e("acme/widgets", "t1", "2", "stopping"),
+                                    "local_wk2": e("old/repo", "t7", "1", "stopping"),   # since moved: the registry's lane counts
                                     "local_gone": e("other/repo", "t9", None, "stopped"),
                                     "local_thin": e(None, None, None, "stopping"),
                                     "local_mgr": e(None, None, None, "stopped")}
@@ -5881,7 +5881,7 @@ elif check == "history":   # the suspensions and resumes in plain words, newest 
     assert hist["rows"][0]["at"] == "never" and hist["rows"][0]["age"] is None and hist["rows"][1]["age"] == 20 * 60, hist["rows"][:2]
     sec = section(p)
     assert "<tr><td>never</td><td>-</td><td>Weekly limit reached</td></tr>" in sec, sec
-    assert "10 of 11 events shown, 1 more not shown" in sec and "session s1 resumed" not in sec
+    assert "10 of 11 events shown, 1 more not shown" in sec and "session s1 was sent" not in sec and m.usage_event(lines[0], {}) == "session s1 was sent its resume"
     # fields of the wrong shape: worded, never the account's end; another schema's line not read as this one
     h = home_of("hist-odd", "90-95", "PAUSED_USAGE")
     odd = [{"schema": 1, "ts": "2026-03-01T09:00:00Z", "event": "window.exhausted", "window": ["x"], "used_percent": "9", "limit": None},

@@ -2801,7 +2801,8 @@ def lane_file(home, s):
 
 def usage_live(usage, every, skipped, listed, home, now, stale_min):
     """Fill in each affected session from the registry the page read (build's sessions, the filters
-    aside, and the files it skipped): its project, task and lane where the guard has none, and
+    aside, and the files it skipped): its project, task and lane now (the guard's copy may be older),
+    and
     `live`, its state now: its view on the page (view_of; for a session the filters left out, its
     lane's paused flag is read here), "unreadable" when its file cannot be used, None when the
     registry has no such session; "unknown" stays when the registry was not read (`listed` false).
@@ -2815,7 +2816,7 @@ def usage_live(usage, every, skipped, listed, home, now, stale_min):
             if s is None:
                 x["live"] = "unreadable" if x["id"] in bad else None
                 continue
-            if not x["project"]:
+            if s["project"]:
                 x.update({k: s[k] for k in ("project", "task", "lane")})
             path = None if s.get("view") else lane_file(home, s)
             x["live"] = s.get("view") or view_of(s["state"], path is not None
@@ -2848,7 +2849,7 @@ def usage_event(e, labels):
     if ev == "suspension.restored":
         return "the suspension restored from gate.json (state.json was lost)"
     if ev == "resume.sent":
-        return f"session {session} resumed"
+        return f"session {session} was sent its resume"
     if ev == "resume.skipped":
         why = text(e.get("why"))
         return f"session {session} not resumed: {USAGE_SKIPPED.get(why, why or 'no reason given')}"
@@ -6019,7 +6020,7 @@ class Watcher:
         if old.get("") != parts[""]:
             self.open_tasks = self.find_open()
         lanes = []   # after find_open: its list changes only with a session file, itself a change
-        for p in self.lane_files if any(str(x).endswith("state.json") for x in usage) else ():
+        for p in self.lane_files if len(usage) > 1 else ():
             self.stats += 1
             try:
                 s = os.stat(p)
