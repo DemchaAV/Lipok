@@ -3,7 +3,9 @@
 # tests/fixtures/usage/states/, which sessions are Lipok's against lipok_state.py, the two sources of
 # readings, and the whole module in a fake host (guard/host.mjs) that runs the real lipok.py under a
 # temporary LIPOK_HOME: what is published and when, retries, one command at a time, the status line,
-# the raw account in no argument, file or text, and nothing at all in a session that is not Lipok's.
+# the raw account in no argument, file or text; which requests and subagents are stopped at a limit and
+# whose turn passes, the report of a stop, waking after the reset, the user's Stop, /lipok-usage; and
+# that a session that is not Lipok's is never stopped.
 # The fake host follows the engine's type file: this proves the module's logic, not how the engine
 # behaves. The clock is passed in: no test waits for one.
 # Usage: bash tests/guard.sh <path to skills/lipok-guard/hooks/register.js> <empty test dir>
