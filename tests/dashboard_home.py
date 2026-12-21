@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-"""dashboard_home.py <empty folder> <lanes> [--now SECONDS] [--done]: a made-up LIPOK_HOME for the
+"""dashboard_home.py <empty folder> <lanes> [--now SECONDS] [--done] [--usage 5H,WEEK]: a made-up LIPOK_HOME for the
 dashboard's tests and its benchmark: one project, one task with <lanes> lanes, every run, wait, gate,
 dependency and merge written the way lipok_state writes them. The same arguments (and --now) make the
-same bytes. --done: every item merged and the task closed. Nothing outside the folder is touched."""
+same bytes. --done: every item merged and the task closed. --usage: the usage
+guard on (90 and 95), with a reading of these percentages published through lipok_usage. Nothing outside the folder is touched."""
 import argparse
+import importlib.util
 import json
 import pathlib
 import random
@@ -24,6 +26,7 @@ def main():
     p.add_argument("lanes", type=int)
     p.add_argument("--now", type=int, default=None)
     p.add_argument("--done", action="store_true")
+    p.add_argument("--usage")
     a = p.parse_args()
     now, n, rnd = a.now or int(time.time()), a.lanes, random.Random(a.lanes)
     proj = pathlib.Path(a.home) / "projects" / "acme-orchard"
@@ -126,6 +129,23 @@ def main():
     (proj / "project.json").write_text(json.dumps({"repo": "acme/orchard"}), encoding="utf-8", newline="\n")
     if not a.done:
         (proj / "active").write_text("t1\n", encoding="utf-8", newline="\n")
+    sessions = pathlib.Path(a.home) / "sessions"
+    sessions.mkdir()
+    for lane in range(0, n + 1):
+        rec = {"schema": 1, "id": sid % lane, "role": "worker" if lane else "manager", "project": "acme/orchard", "task": "t1",
+               "lane": str(lane) if lane else None, "folder": f"orchard-l{lane}", "registered": stamp(t0), "last_seen": stamp(now - 120),
+               "ended": stamp(now - 30) if a.done else None}
+        (sessions / f"{sid % lane}.json").write_text(json.dumps(rec), encoding="utf-8", newline="\n")
+    if a.usage:
+        here = pathlib.Path(__file__).resolve().parent.parent / "skills" / "lipok" / "scripts" / "lipok_usage.py"
+        spec = importlib.util.spec_from_file_location("lipok_usage", here)
+        um = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(um)
+        five, week = map(float, a.usage.split(","))
+        um.set_config({"usage_guard.enabled": True, "usage_guard.five_hour_limit": 90, "usage_guard.weekly_limit": 95}, now - 600, a.home)
+        um.publish("claude", "main", stamp(now - 60), {"rateLimits": [
+            {"kind": "five_hour", "percentUsed": five, "resetsAt": stamp(now + 7200)},
+            {"kind": "seven_day", "percentUsed": week, "resetsAt": stamp(now + 3 * 86400)}]}, now, home=a.home)
     print(f"HOME {a.home} lanes={n} items={len(items)} events={len(ev)}")
 
 

@@ -4109,7 +4109,7 @@ def usage_html(u):
         out.append(f'<p class="bad small">{esc(u["error"])}</p>')
     elif u["off"]:
         why = "usage_guard.enabled was never set" if u["off"] == "never set" else "usage_guard.enabled is false"
-        out.append(f'<p class="small"><span class="pill p-idle">off</span> '
+        out.append(f'<p><span class="pill p-idle">off</span> '
                    + esc(f"The usage guard is off ({why}); {USAGE_OFF_HINT[u['off']]}."
                          + (" An account's gate below holds as it was written until its next reading."
                             if any(a["state"] != "DISABLED" for a in u["accounts"]) else "")) + "</p>")
@@ -4880,7 +4880,7 @@ def task_view_html(t, name, back, fed=False, m=None, now=0, live=False):
             for e in t["history"][:RECENT_ROWS]) + "</ul>" + (f'<p class="small lks tonly">{links}</p>' if links else ""))
     else:
         act.append(nodata("no event"))
-    out.append('<div class="low"><div class="panel plan">' + "".join(plan) + '</div><div class="panel">' + "".join(act) + "</div></div>")
+    out.append('<div class="low"><div class="panel plan' + (" long" if len(t["tree"]) > 24 else "") + '">' + "".join(plan) + '</div><div class="panel">' + "".join(act) + "</div></div>")
     out.append('<div class="more0 tonly"><div class="low">' + "".join(who_html(t, ids)) + '<div class="box"><h3>Durations</h3>' + "".join(durations_html(t)) + "</div></div>")
     out.append('<div class="panel">' + "".join(attempts_html(t)) + "</div>")
     if rest:   # the events after Recent events' (no event twice); "all events" lands in the fold, on
@@ -5394,6 +5394,8 @@ def timeline_html(t, m, now, live=False):
             if (100 - at) / 100 * span / 3600 / h * 1000 < 40 and v["live"]:   # under "Now"
                 continue
             midnight = x % 86400 == 0
+            if at / 100 * span / 3600 / h * 1000 < 20:   # cut by the lane's name
+                continue
             lab.append(f'<span{" class=" + chr(34) + "dy" + chr(34) if midnight else ""} style="left:{p_(at)}">'
                        + (datetime.fromtimestamp(x, timezone.utc).strftime("%d %b").lstrip("0") if midnight else hhmm(x)) + "</span>")
         axis.append(f'<div class="ns ns-{k}">{"".join(lab)}</div>')
@@ -5493,7 +5495,9 @@ def need_id(folder, tid):
 def doing_text(t, now):
     """What a task does now in one line: its open runs with their lanes, else its "Now:"."""
     going = [r for r in (t.get("timeline") or {}).get("runs", ()) if r["end"] is None]
-    if not going or t["state"] == "Completed":
+    if t["state"] == "Completed":
+        return "Every plan item is done" if t["progress"] and t["progress"]["done"] == t["progress"]["total"] else ""
+    if not going:
         return cut_text(t["now"], 110)
     return "; ".join(f"Lane {r['lane'] or '?'}: {cut_text(r['name'], 40)}, {ago(now - r['start'])}" for r in going[:3]) + (
         f"; {len(going) - 3} more" if len(going) > 3 else "")
@@ -5853,7 +5857,7 @@ h3{font-weight:600;margin:0 0 8px}h4{font-weight:600;color:var(--sec);margin:12p
 .view>.panel{margin-top:16px;margin-bottom:16px}
 .twig{display:flex;flex-wrap:wrap;gap:4px 12px;border-bottom:2px solid var(--trunk);padding-bottom:1px}.tg0{display:inline-flex;gap:3px}
 .twig .lf{width:20px;height:19px}.twig .no{position:relative;background:var(--mut)}.twig .no:before{content:"";position:absolute;inset:1.5px;background:var(--surface);clip-path:inherit}.twig .cu{position:relative;background:var(--acc2)}.twig .cu:before{content:"";position:absolute;inset:2px;background:var(--pop);clip-path:inherit}
-.prog{display:inline-block;max-width:100%}.pt{display:block;margin-top:8px;color:var(--sec)}.pt b{color:var(--ink)}
+.prog{display:inline-block;max-width:min(100%,480px)}.pt{display:block;margin-top:8px;color:var(--sec)}.pt b{color:var(--ink)}
 .bar{display:block;height:8px;border-radius:4px;background:var(--sunk);overflow:hidden;min-width:60px}.prog>.bar{width:260px;max-width:100%}.bar i{display:block;height:100%;background:var(--acc)}.bar i.hot{background:var(--wt)}
 .prm{display:flex;align-items:center;gap:12px;padding-left:32px;border-left:1px solid var(--line)}.prm .big{font:700 32px/40px var(--dis)}.prm .pt{margin:0;font-size:14px;line-height:20px}
 .fh,.fa,.idt{display:none}
@@ -5905,7 +5909,7 @@ h3{font-weight:600;margin:0 0 8px}h4{font-weight:600;color:var(--sec);margin:12p
 .runs:has(:target) .rd.def:not(:has(:target)),.runs:has(.sel) .rd:not(.sel){display:none}.rdb{display:grid;grid-template-columns:260px minmax(0,1fr);gap:0 32px;scroll-margin:40vh;outline:0}.rdb .kv{grid-template-columns:96px minmax(0,1fr) 96px minmax(0,1fr)}.runs .kv dt{color:var(--sec)}}
 .low{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:16px;margin-top:16px;align-items:start}
 /* the plan */
-.tree{margin-top:8px}.item>summary{display:flex;align-items:baseline;gap:8px;padding:6px 0;cursor:pointer;list-style:none}.item>summary::-webkit-details-marker,.rd>summary::-webkit-details-marker{display:none}.item .item{margin-left:7px;padding-left:16px;border-left:2px solid var(--line)}.item .item.cur{border-color:var(--acc)}
+.tree{margin-top:8px}.long>.tree{max-height:640px;overflow:auto;scrollbar-width:thin;scrollbar-color:var(--line) transparent}.item>summary{display:flex;align-items:baseline;gap:8px;padding:6px 0;cursor:pointer;list-style:none}.item>summary::-webkit-details-marker,.rd>summary::-webkit-details-marker{display:none}.item .item{margin-left:7px;padding-left:16px;border-left:2px solid var(--line)}.item .item.cur{border-color:var(--acc)}
 .it{flex:1;min-width:0;overflow-wrap:anywhere}.item.cur>summary .it{font-weight:600}.item.drop>summary .it{text-decoration:line-through;color:var(--mut)}.item>summary .r{display:inline-flex;gap:12px;flex:none;color:var(--mut);white-space:nowrap;font-size:14px}.item>summary .mb .bar{display:none}.item:target>summary{background:var(--tint)}
 .m{width:16px;flex:none;text-align:center}.m.x{color:var(--acc)}.m.w{color:var(--acc2)}.m.s{color:var(--ask);font-weight:700}.m.o{color:var(--mut)}.tag,.dep{color:var(--mut);font-weight:400}.ib{padding:0 0 8px 24px}.ib .full{overflow-wrap:anywhere}
 ul.ev li{display:grid;grid-template-columns:92px minmax(0,1fr);gap:12px;padding:6px 0;overflow-wrap:anywhere}
@@ -6249,11 +6253,11 @@ def event_text(ev):
 def event_about(t, e):
     """What an event is about in a few words: its item by id and short title, its PR, its chunk and
     lane; the whole of what the log says is in the task's History."""
-    f = dict(re.findall(r"(?:^|, )(id|pr|chunk|lane|key) ([^,]+)", e["what"] or ""))
+    f = dict(re.findall(r"(?:^|, )(id|pr|chunk|lane|key|sha) ([^,]+)", e["what"] or ""))
     n = next((n for n in t["tree"] if n["id"] == f.get("id")), None)
     title = re.split(r" [—–-] |: ", text(n["title"]) or "")[0] if n else ""
-    bits = [" ".join(x for x in (f.get("id"), cut_text(title, 60)) if x) if f.get("id") else "", "PR #" + f["pr"] if f.get("pr") else "",
-            "" if f.get("id") or f.get("pr") else f.get("key") or f.get("chunk") or cut_text(e["what"], 90), "lane " + f["lane"] if f.get("lane") else ""]
+    bits = [" ".join(x for x in (f.get("id"), cut_text(title, 60)) if x) if f.get("id") else "", "PR #" + f["pr"] if f.get("pr") else "", "commit " + f["sha"][:7] if f.get("sha") and not f.get("pr") and not f.get("id") else "",
+            "" if f.get("id") or f.get("pr") or f.get("sha") else f.get("key") or f.get("chunk") or cut_text(e["what"], 90), "lane " + f["lane"] if f.get("lane") else ""]
     return ", ".join(x for x in bits if x)
 
 
