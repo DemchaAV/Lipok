@@ -37,6 +37,9 @@ printf '@echo %%* >> "%s"\r\n@echo acceptance: the real gh was called: %%* 1>&2\
 unset GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
 export GH_TOKEN=acceptance-not-a-token GH_CONFIG_DIR="$CASE_DIR/gh-config" GH_PROMPT_DISABLED=1
 mkdir -p "$GH_CONFIG_DIR"
+# The installers' check asks `claude` for its version: a stand-in, never the machine's own Claude Code
+printf '#!/bin/sh\necho "0.0.0 (stand-in)"\n' > "$CASE_DIR/bin/claude"; chmod +x "$CASE_DIR/bin/claude"
+printf '@echo 0.0.0 (stand-in)\r\n' > "$CASE_DIR/bin/claude.cmd"
 BIN="$CASE_DIR/bin"   # PATH is split at ':': a C:/ path in it would be two wrong entries
 command -v cygpath >/dev/null 2>&1 && BIN=$(cygpath -u "$BIN")
 export PATH="$BIN:$PATH"
@@ -97,6 +100,24 @@ wait_for() {
   while [ "$n" -gt 0 ]; do "$@" >/dev/null 2>&1 && return 0; sleep 0.2; n=$((n-1)); done
   return 1
 }
+
+# --- the installers (cases install-*) -----------------------------------------------------------
+# They delete folders: a case runs them on a copy of the package in its own folder (mkpkg), always
+# with an explicit target.
+ROOT="$(cd "$ACC/../.." && pwd)"
+skip() { echo "SKIP $CASE/$1: $2"; }
+mkpkg() { mkdir -p "$1"; cp -R "$ROOT/bin" "$ROOT/skills" "$ROOT/package.json" "$ROOT/install.sh" "$1/"; }
+# link <what it points to> <the link>: a junction on Windows (Git Bash's ln -s copies), else a symlink
+link() { node -e 'const [t, l] = process.argv.slice(1); require("fs").symlinkSync(t, l, "junction")' "$1" "$2"; }
+is_link() { [ -L "$1" ]; }
+gone() { [ ! -e "$1" ] && [ ! -L "$1" ]; }
+real_dir() { [ -d "$1" ] && [ ! -L "$1" ]; }
+sum() { (cd "$1" && find . | LC_ALL=C sort && find . -type f -exec cksum {} + | LC_ALL=C sort); }
+
+# do_<way> <package> <target>: the three commands that change a skills folder
+do_node() { node "$1/bin/lipok.js" install --dir "$2"; }
+do_sh() { CLAUDE_SKILLS_DIR="$2" bash "$1/install.sh"; }
+do_un() { node "$1/bin/lipok.js" uninstall --dir "$2"; }
 
 # --- stand-ins killed for real (cases kill-recover, restart) ------------------------------------
 M="$CASE_DIR/marks"; mkdir -p "$M"

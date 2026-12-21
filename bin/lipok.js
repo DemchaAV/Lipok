@@ -2,7 +2,7 @@
 // lipok — install the Lipok skills into Claude Code and check what they need.
 //   npx github:DemchaAV/Lipok install      copy the skills into ~/.claude/skills (after a check)
 //   npx github:DemchaAV/Lipok doctor       only the check
-//   npx github:DemchaAV/Lipok uninstall    remove the two skill folders
+//   npx github:DemchaAV/Lipok uninstall    remove the folders that install copied
 // No dependencies. Written for Windows, macOS and Linux; CI runs it on Windows and Ubuntu.
 "use strict";
 
@@ -12,15 +12,24 @@ const path = require("path");
 const { spawnSync } = require("child_process");
 
 const ROOT = path.resolve(__dirname, "..");
-const SKILLS = ["lipok", "lipok-task"];
+// The folders we install, each with the file that makes it what it is. lipok-guard is a Claude Code
+// mod, not a skill, and calls lipok's scripts beside it: it goes in last and comes out first.
+const MARKS = { lipok: "SKILL.md", "lipok-task": "SKILL.md", "lipok-guard": path.join(".claude-plugin", "plugin.json") };
+const SKILLS = Object.keys(MARKS);
+// Where mods work: https://code.claude.com/docs/en/plugins/mods/overview.md (the Desktop app: from 2.1.286)
+const MODS_FROM = [2, 1, 287];
+const RESTART = "sessions that are already open load it after a restart, or after /reload-plugins typed in them; one that already has the mod may take an updated copy by itself";
 const VERSION = require(path.join(ROOT, "package.json")).version;
+
+// Windows would run a program of the current folder before the one on PATH: `git`, `claude.cmd`, ...
+process.env.NoDefaultCurrentDirectoryInExePath = "1";
 
 const ok = (m) => console.log(`  ok    ${m}`);
 const bad = (m) => console.log(`  MISS  ${m}`);
 const warn = (m) => console.log(`  warn  ${m}`);
 
-function run(cmd, args) {
-  const r = spawnSync(cmd, args, { encoding: "utf8", windowsHide: true, timeout: 20000 });
+function run(cmd, args, shell = false) {
+  const r = spawnSync(cmd, args, { encoding: "utf8", windowsHide: true, timeout: 20000, shell });
   if (r.error || r.status !== 0) return null;
   return `${r.stdout || ""}${r.stderr || ""}`.trim();
 }
@@ -35,8 +44,84 @@ function skillsDir(args) {
   return path.resolve(process.env.CLAUDE_SKILLS_DIR || path.join(os.homedir(), ".claude", "skills"));
 }
 
-// Every check returns true when the skills can work. Optional ones only warn.
-function doctor() {
+// Whether the lipok-guard mod can work. It is optional, so nothing here is more than a warning.
+function doctorEngine() {
+  // On Windows `claude` may be a .cmd file, which only a shell starts.
+  const said = process.platform === "win32" ? run("claude --version", [], true) : run("claude", ["--version"]);
+  const found = said && said.match(/(\d+)\.(\d+)\.(\d+)/);
+  const min = MODS_FROM.join(".");
+  const app = "The Desktop app has its own Claude Code, which this check cannot see: /status in a session there shows it, and 2.1.286 is enough";
+  if (!found) { warn(`no version from the claude command; in the terminal the optional lipok-guard mod needs ${min} or newer. ${app}`); return; }
+  const by = found.slice(1).map((n, i) => n - MODS_FROM[i]).find((d) => d !== 0) || 0;
+  if (by >= 0) ok(`claude ${found[0]}, new enough for the lipok-guard mod`);
+  else warn(`claude ${found[0]} is too old for the optional lipok-guard mod: the terminal needs ${min} or newer. ${app}`);
+}
+
+// The folder holds our mod: its manifest is valid JSON with the name lipok-guard. install.sh decides the
+// same without a parser, so a manifest that writes plain letters as \u00xx is not ours in either.
+function ourMod(dir) {
+  try {
+    const text = fs.readFileSync(path.join(dir, MARKS["lipok-guard"]), "utf8").replace(/^\uFEFF/, "");
+    return !/\\u00[2-7]/.test(text) && JSON.parse(text).name === "lipok-guard";
+  } catch { return false; }
+}
+
+// Something at the mod's place that is not ours to replace or remove: why, and what to do. A link is
+// not asked: it goes as a link, and what it points to stays.
+function foreign(at, again = "the command") {
+  if (!lstat(at) || isLink(at) || ourMod(at)) return null;
+  const file = ".claude-plugin/plugin.json";
+  const why = fs.existsSync(path.join(at, file)) ? `its ${file} cannot be read, or its name there is not lipok-guard` : `it has no ${file}`;
+  return `${at} is not Lipok's mod: ${why}. Move it out of the skills folder, or delete it by hand if you do not need it (it may be a damaged copy of the mod), then run ${again} again`;
+}
+
+// Called before anything is copied or removed
+function guardForeign(dest) {
+  const not = foreign(path.join(dest, "lipok-guard"));
+  if (not) throw new Error(`nothing was changed: ${not}`);
+}
+
+// Another copy of the mod that sessions load through CLAUDE_CODE_PLUGIN_DIRS. Only read, never set.
+function doctorOtherCopy(dest) {
+  const manifest = (dir) => path.join(dir, MARKS["lipok-guard"]);
+  const dirs = (process.env.CLAUDE_CODE_PLUGIN_DIRS || "").split(path.delimiter)
+    .map((d) => d.replace(/^~(?=$|[\\/])/, os.homedir()))
+    .filter((d) => path.isAbsolute(d))                 // Claude Code skips the others too
+    .flatMap((d) => {                                  // a plugin, or a folder of plugins
+      if (fs.existsSync(manifest(d))) return [d];
+      try { return fs.readdirSync(d).filter((n) => !n.startsWith(".")).map((n) => path.join(d, n)); } catch { return []; }
+    });
+  for (const dir of dirs) {
+    if (ourMod(dir) && !sameFolder(realPath(dir), realPath(path.join(dest, "lipok-guard")))) {
+      warn(`CLAUDE_CODE_PLUGIN_DIRS names another copy of lipok-guard, ${dir}: sessions with that variable may load it instead of the one in ${dest}`);
+    }
+  }
+}
+
+// Every file under <the package's skills>/<at>, as <at>/...; not a stray .DS_Store or the like
+function filesIn(at) {
+  return fs.readdirSync(path.join(ROOT, "skills", at), { withFileTypes: true })
+    .flatMap((e) => (e.isDirectory() ? filesIn(`${at}/${e.name}`) : e.name.startsWith(".") ? [] : [`${at}/${e.name}`]));
+}
+
+function doctorMod(dest) {
+  const at = path.join(dest, "lipok-guard");
+  if (!lstat(at)) { warn(`the optional lipok-guard mod is not installed in ${dest}`); return; }
+  const not = foreign(at, "install");
+  if (not) { warn(not); return; }
+  let files;
+  try { files = filesIn("lipok-guard"); } catch { warn(`this package lacks its own skills/lipok-guard, so the mod in ${dest} was not checked`); return; }
+  // every file of the package's mod (the manifest is asked below), and what it runs in the skill beside it
+  const missing = [...files.filter((f) => path.basename(f) !== "plugin.json"), "lipok/SKILL.md", "lipok/scripts/lipok.py"]
+    .filter((f) => !fs.existsSync(path.join(dest, f)));
+  if (!ourMod(at)) missing.unshift("lipok-guard/.claude-plugin/plugin.json with the name lipok-guard");   // behind a link
+  if (missing.length) warn(`the lipok-guard mod in ${dest} is not whole, it lacks ${missing.join(", ")}: run install again`);
+  else ok(`lipok-guard mod in ${dest}; ${RESTART}`);
+}
+
+// Every check returns true when the skills can work. Optional ones only warn. `installing`: the
+// folders are about to be copied, so what is in `dest` now is not worth a line.
+function doctor(dest, installing) {
   console.log(`Lipok ${VERSION} — checking what the skills need`);
   let good = true;
 
@@ -76,9 +161,13 @@ function doctor() {
   if (fs.existsSync(claude)) ok(`Claude Code folder ${claude}`);
   else warn(`no ${claude} yet — open the Claude Code app once`);
 
-  const planStatus = path.join(skillsDir([]), "plan-status", "plan_status.py");
+  const planStatus = path.join(dest, "plan-status", "plan_status.py");
   if (fs.existsSync(planStatus)) ok('plan-status skill (plan position in "status")');
   else warn("optional plan-status skill not found: the status answer will not show the plan's position");
+
+  doctorEngine();
+  if (!installing) doctorMod(dest);
+  doctorOtherCopy(dest);
 
   console.log(good ? "Ready." : "Fix the MISS lines, then run the command again.");
   return good;
@@ -143,6 +232,30 @@ const sayLink = (done, at, pointed) => console.log(`${done} the link ${at} (it p
 // is not ours.
 const removePlace = (p) => (isLink(p) ? fs.unlinkSync(p) : removeAll(p));
 
+// Runs `work` with a folder of this run's own in the skills folder, where copies on their way in or
+// out are kept: on the same disk, and one level too deep for Claude Code, which would load a
+// half-copied mod that lies directly in the skills folder. It goes at the end unless something is
+// still in it, which was then named.
+function withSide(dest, work) {
+  const side = path.join(dest, `.lipok-tmp-${process.pid}`);
+  try { fs.rmdirSync(side); } catch { /* none, or one that is not empty */ }   // a killed run had this pid
+  try { fs.mkdirSync(side); } catch (e) {
+    if (e.code === "EEXIST") throw new Error(`${side} is in the way (an earlier run may have left the old skill there)`);
+    throw new Error(`could not make ${side}: ${e.message}; ${dest} is as it was`);
+  }
+  try { work(side); } finally { try { fs.rmdirSync(side); } catch { /* not empty */ } }
+}
+
+// Names what a killed run left in the skills folder. It may be the only copy of the old skill, or
+// belong to a run that is still going, so it is never deleted. Older versions kept their copies
+// directly in the skills folder. An empty one is not worth a line.
+function sayLeftovers(dest) {
+  const list = (p) => { try { return fs.readdirSync(p); } catch { return []; } };   // no such folder yet
+  for (const n of list(dest).filter((x) => /^\.lipok(-tmp|(-task)?\.(old|installing))-\d+$/.test(x) && list(path.join(dest, x)).length)) {
+    warn(`${path.join(dest, n)} belongs to another run of this command. If none is running, that run was stopped: the old skill may be in there, so look before you delete it`);
+  }
+}
+
 // Moves the old skill aside. A container's disk refuses to rename a folder of a lower layer
 // (EXDEV): there it is copied and then deleted, and put together again when the delete fails.
 function setAside(to, old) {
@@ -156,31 +269,37 @@ function setAside(to, old) {
 }
 
 // Puts a copy of `src` at `to`. The copy is made first and the old skill (or link) is moved aside,
-// both under names of their own in the folder `side`, which is on the same disk; the old one is
-// deleted only when the new one is in place. When a step before that fails, the old skill is put
-// back and the copies are removed; what cannot be is named.
+// both in the folder `side` (withSide); the old one is deleted only when the new one is in place.
+// When a step before that fails, the old skill is put back and the copies are removed; what cannot
+// be is named. Something else that appears at `to` meanwhile (another run's skill) is left alone.
 function replaceSkill(src, to, side) {
   const name = path.basename(to);
   const tmp = path.join(side, `.${name}.installing-${process.pid}`);
   const old = path.join(side, `.${name}.old-${process.pid}`);
-  if (lstat(old)) throw new Error(`${old} is in the way (an earlier run may have left the old skill there)`);
   const had = Boolean(lstat(to));
   const pointed = isLink(to) ? fs.readlinkSync(to) : null;
-  let step = `copy to ${tmp}`, aside = false;
+  let step = `copy to ${tmp}`, aside = false, moving = false;
   try {
-    removeAll(tmp);
     fs.cpSync(src, tmp, { recursive: true });
     if (had) {
-      step = "move the old skill aside (is something in it open or running?)";
+      step = `replace ${name}`;
+      const not = name === "lipok-guard" && foreign(to);   // it may have come since the first check
+      if (not) throw new Error(not);
+      step = "move the old skill aside (is something in it open or running, or a program's current folder in it?)";
       setAside(to, old);
       aside = true;
     }
     step = "move the new skill in";
+    moving = true;
+    if (lstat(to)) throw new Error("the place is taken");   // an empty folder there would be replaced
     fs.renameSync(tmp, to);
   } catch (e) {
     let state = `${to} is as it was`, copies = [tmp, old];
     if (e.inPart) { copies = [tmp]; state = `the old skill could not be put together again; a whole copy is in ${old}`; }
-    if (aside) {
+    if (moving && lstat(to)) {
+      copies = [tmp];
+      state = `something else appeared at ${to} and was left alone${had ? `; the old skill is in ${old}` : ""}`;
+    } else if (aside) {
       try { fs.renameSync(old, to); } catch { copies = [tmp]; state = `the old skill could not be put back; it is in ${old}`; }
     }
     for (const p of copies) try { removeAll(p); } catch { state += `; delete ${p} by hand`; }
@@ -193,23 +312,48 @@ function replaceSkill(src, to, side) {
   }
 }
 
+// Removes a skill: moved aside first, which fails as a whole while something in it is in use, so
+// that a skill is not left half deleted.
+function removeSkill(to, side) {
+  const pointed = isLink(to) ? fs.readlinkSync(to) : null;
+  const at = path.join(side, `.${path.basename(to)}.old-${process.pid}`);
+  try { setAside(to, at); } catch (e) {
+    let state = "it is as it was";
+    if (e.inPart) state = `it could not be put together again; a whole copy is in ${at}`;
+    else try { removeAll(at); } catch { state += `; delete ${at} by hand`; }
+    throw new Error(`could not remove ${to}: ${e.message}; ${state}. Is something in it open or running, or a program's current folder in it? Stop that and run uninstall again`);
+  }
+  try { removePlace(at); } catch (e) {
+    console.error(`warning: ${to} is no longer installed, but its files could not be deleted (${e.message}): delete ${at} by hand`);
+  }
+  if (pointed !== null) sayLink("removed", to, pointed);
+  console.log(`removed ${to}`);
+}
+
 function install(args) {
   const dest = skillsDir(args);
   guardPackage("install into", dest, [dest]);
-  const ready = doctor();
+  const source = (s) => path.join(ROOT, "skills", s);
+  const missing = SKILLS.find((s) => !fs.existsSync(path.join(source(s), MARKS[s])));
+  if (missing) throw new Error(`package is missing ${source(missing)}`);
+  guardForeign(dest);
+  const ready = doctor(dest, true);
   fs.mkdirSync(dest, { recursive: true });
+  sayLeftovers(dest);
   const updated = [];
-  for (const s of SKILLS) {
-    const src = path.join(ROOT, "skills", s), to = path.join(dest, s);
-    try {
-      if (!fs.existsSync(path.join(src, "SKILL.md"))) throw new Error(`package is missing ${src}`);
-      replaceSkill(src, to, dest);                    // only the folder we install
-    } catch (e) {
-      throw updated.length ? new Error(`${e.message}\nalready updated: ${updated.join(" ")}`) : e;
+  withSide(dest, (side) => {
+    for (const s of SKILLS) {
+      const to = path.join(dest, s);
+      try { replaceSkill(source(s), to, side); } catch (e) {   // only the folder we install
+        const rest = SKILLS.slice(updated.length + 1).map((n) => path.join(dest, n));
+        throw new Error([e.message, updated.length && `already updated: ${updated.join(" ")}`, rest.length && `not tried: ${rest.join(" ")}`,
+          "The install is not complete: when the cause is gone, run install again"].filter(Boolean).join("\n"));
+      }
+      updated.push(to);
     }
-    updated.push(to);
-  }
-  console.log("\nNext: open a project in the Claude Code app and type  /lipok-task <plan or task>");
+  });
+  console.log(`\nlipok-guard is a Claude Code mod: ${RESTART}. It holds nothing back until the usage guard is turned on.`);
+  console.log("Next: open a project in the Claude Code app and type  /lipok-task <plan or task>");
   if (!ready) console.log("The skills are in place, but fix the MISS lines above before the first task.");
 }
 
@@ -217,21 +361,27 @@ function uninstall(args) {
   const dest = skillsDir(args);
   // only these folders go, so a package elsewhere under dest is safe; so is one behind a link
   guardPackage("uninstall from", dest, SKILLS.map((s) => path.join(dest, s)).filter((p) => !isLink(p)));
-  for (const s of SKILLS) {
-    const to = path.join(dest, s);
-    if (!lstat(to)) { console.log(`not installed ${to}`); continue; }
-    const pointed = isLink(to) ? fs.readlinkSync(to) : null;
-    removePlace(to);
-    if (pointed !== null) sayLink("removed", to, pointed);
-    console.log(`removed ${to}`);
-  }
-  console.log("Task state in ~/.lipok is kept; delete it by hand if you no longer need it.");
+  guardForeign(dest);
+  sayLeftovers(dest);
+  const places = SKILLS.map((s) => path.join(dest, s)).reverse(), removed = [];
+  const there = places.filter(lstat);
+  for (const to of places) if (!there.includes(to)) console.log(`not installed ${to}`);
+  if (there.length) withSide(dest, (side) => {
+    for (const to of there) {
+      try { removeSkill(to, side); } catch (e) {
+        throw removed.length ? new Error(`${e.message}\nalready removed: ${removed.join(" ")}`) : e;
+      }
+      removed.push(to);
+    }
+  });
+  if (removed.includes(path.join(dest, "lipok-guard"))) console.log("Sessions that are already open may still run lipok-guard: restart them, or type /reload-plugins in them.");
+  console.log("Task state and settings in ~/.lipok are kept; delete them by hand if you no longer need them.");
 }
 
 const HELP = `lipok ${VERSION}
   lipok install [--dir <skills folder>]    check, then copy the skills (default ~/.claude/skills)
-  lipok doctor                             check git, gh, python, bash
-  lipok uninstall [--dir <skills folder>]  remove the lipok and lipok-task skills
+  lipok doctor [--dir <skills folder>]     check git, gh, python, bash, and the lipok-guard mod
+  lipok uninstall [--dir <skills folder>]  remove the lipok and lipok-task skills and the lipok-guard mod
   lipok version`;
 
 function main(argv) {
@@ -239,7 +389,7 @@ function main(argv) {
   try {
     switch (cmd) {
       case "install": install(args); return 0;
-      case "doctor": return doctor() ? 0 : 1;
+      case "doctor": return doctor(skillsDir(args)) ? 0 : 1;
       case "uninstall": uninstall(args); return 0;
       case "version": case "--version": case "-v": console.log(VERSION); return 0;
       case undefined: case "help": case "--help": case "-h": console.log(HELP); return 0;
