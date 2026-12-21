@@ -2,7 +2,8 @@
 # The installers and lipok-guard, the Claude Code mod they copy beside the two skills. Checked: it
 # goes in last and comes out first; no half-copied mod ever lies where Claude Code would load it;
 # what appears at a skill's place during an update is left alone; what a killed run left is named and
-# kept; an uninstall that is refused leaves the skill whole; the doctor's lines on the engine and the mod
+# kept; a folder of that name that is not Lipok's stops every command before it changes anything; an
+# uninstall that is refused leaves the skill whole; the doctor's lines on the engine and the mod
 # only warn; the user's settings and Lipok's own files stay as they were.
 . "$(dirname "$0")/../lib.sh"
 W="$CASE_DIR/w"; mkdir -p "$W"
@@ -32,6 +33,7 @@ for way in node sh; do
   t "new-$way-whole" 0 "" -- all_whole "$D"
   eq "new-$way-only" "lipok lipok-guard lipok-task" "$(ls -A "$D" | LC_ALL=C sort | xargs)"
   t "new-$way-restart" 0 "after a restart, or after /reload-plugins" -- printf '%s\n' "$out"
+  t "new-$way-by-itself" 0 "may take an updated copy by itself" -- printf '%s\n' "$out"
   t "new-$way-off" 0 "holds nothing back until the usage guard is turned on" -- printf '%s\n' "$out"
   eq "new-$way-no-not-installed" 0 "$(printf '%s\n' "$out" | grep -c 'mod is not installed')"
   D="$W/update-$way"; older "$D"; mkdir "$D/other"; echo other > "$D/other/SKILL.md"
@@ -65,13 +67,94 @@ for m in lipok-guard/$GUARD_MARK lipok-task/SKILL.md; do
   done
 done
 
+# --- a lipok-guard that is not ours --------------------------------------------------------------
+# One table for both installers: <name>|<ours or not>|<the manifest, as printf writes it>. Not ours stops
+# them before anything changes; the older skills beside it stay too.
+G='"name":"lipok-guard"'
+while IFS='|' read -r n whose text; do
+  printf "$text" > "$W/manifest"
+  for way in node sh; do
+    D="$W/table-$n-$way"; older "$D"; cp "$W/manifest" "$D/lipok-guard/$GUARD_MARK"; before=$(sum "$D")
+    if [ "$whose" = ours ]; then t "table-$n-$way" 0 "installed" -- "do_$way" "$P" "$D"
+    else
+      t "table-$n-$way" 1 "nothing was changed: " -- "do_$way" "$P" "$D"
+      eq "table-$n-$way-kept" "$before" "$(sum "$D")"
+    fi
+  done
+done <<T
+one-line|ours|{$G}
+no-line-end|ours|{ "name" : "lipok-guard" , "description" : "x" }
+crlf|ours|{\r\n  "name": "lipok-guard",\r\n  "description": "x"\r\n}\r\n
+tabs|ours|{\n\t"name"\t:\n\t"lipok-guard"\n}\n
+bom|ours|\357\273\277{\n  $G\n}\n
+last-key|ours|{"version":"1.0","author":{"name":"me","tags":[1,-2.5e+3,[],{}]},"on":true,$G}
+text|ours|{"description":"a \\\\"name\\\\": \\\\"mine\\\\" } ] \\\\\\\\ \\\\u2014 \303\251",$G}
+twice-last|ours|{"name":"mine",$G}
+twice-first|not|{$G,"name":"mine"}
+another|not|{"name":"mine"}
+longer|not|{"name":"lipok-guard-mine"}
+letter-case|not|{"name":"Lipok-Guard"}
+key-case|not|{"Name":"lipok-guard"}
+nested|not|{"author":{$G}}
+nested-too|not|{"name":"mine","author":{$G}}
+nested-after|not|{"author":{$G},"name":"mine"}
+nested-list|not|{"name":"mine","authors":[{$G}]}
+in-text|not|{"name":"mine","description":"{ \\\\"name\\\\":\\\\"lipok-guard\\\\" }"}
+as-value|not|{"x":"name","lipok-guard":"name"}
+name-list|not|{"name":["lipok-guard"]}
+name-null|not|{"name":null}
+list|not|[{$G}]
+only-text|not|"lipok-guard"
+null|not|null
+empty|not|
+cut|not|{$G
+after-it|not|{$G} x
+two|not|{$G}{"a":1}
+comma|not|{$G,}
+no-comma|not|{$G "a":1}
+no-colon|not|{"name" "lipok-guard"}
+split-value|not|{$G,"a":1 2}
+number|not|{$G,"a":01}
+word|not|{$G,"a":V}
+comment|not|{$G} // mine
+quotes|not|{'name':'lipok-guard'}
+quotes-odd|not|{"a"name"b":1,$G}
+raw-line-end|not|{$G,"a":"x\ny"}
+bad-escape|not|{$G,"a":"\\\\x"}
+control|not|{$G,"a":"\001"}
+marks|not|{\005:\006}
+no-braces|not|$G
+letters-as-codes-last|not|{"name":"mine","n\\\\u0061me":"lipok-guard"}
+utf-16|not|{\000"\000n\000a\000m\000e\000"\000:\000"\000l\000i\000p\000o\000k\000-\000g\000u\000a\000r\000d\000"\000}\000
+letters-as-codes|not|{$G,"n\\\\u0061me":"mine"}
+T
+
+for way in node sh un; do
+  D="$W/no-manifest-$way"; older "$D"; rm -r "$D/lipok-guard/.claude-plugin"; before=$(sum "$D")   # another's, or a damaged copy
+  t "no-manifest-$way" 1 "is not Lipok's mod: it has no .claude-plugin/plugin.json. Move it out" -- "do_$way" "$P" "$D"
+  eq "no-manifest-$way-kept" "$before" "$(sum "$D")"
+  D="$W/other-name-$way"; older "$D"; echo '{"name":"mine"}' > "$D/lipok-guard/$GUARD_MARK"; before=$(sum "$D")
+  t "other-name-$way" 1 "/plugin.json cannot be read, or its name there is not lipok-guard. Move it out" -- "do_$way" "$P" "$D"
+  t "other-name-$way-why" 1 "it may be a damaged copy of the mod), then run the command again" -- "do_$way" "$P" "$D"
+  eq "other-name-$way-kept" "$before" "$(sum "$D")"
+  D="$W/manifest-dir-$way"; older "$D"; rm "$D/lipok-guard/$GUARD_MARK"; mkdir "$D/lipok-guard/$GUARD_MARK"; before=$(sum "$D")
+  t "manifest-dir-$way" 1 "cannot be read" -- "do_$way" "$P" "$D"
+  eq "manifest-dir-$way-kept" "$before" "$(sum "$D")"
+  D="$W/a-file-$way"; mkdir -p "$D"; echo mine > "$D/lipok-guard"   # and no other skill: none is made
+  t "a-file-$way" 1 "is not Lipok's mod" -- "do_$way" "$P" "$D"
+  eq "a-file-$way-kept" "lipok-guard mine" "$(ls -A "$D") $(cat "$D/lipok-guard")"
+  D="$W/link-other-$way"; mkdir -p "$D"; before=$(sum "$W/other-name-$way"); link "$W/other-name-$way/lipok-guard" "$D/lipok-guard"   # a link goes, whatever it names
+  t "link-other-$way" 0 "the link" -- "do_$way" "$P" "$D"
+  eq "link-other-$way-kept" "$before" "$(sum "$W/other-name-$way")"
+done
+
 # --- steps made to go wrong ---------------------------------------------------------------------
 # Stand-ins for cp and mv on PATH, and the same for three calls of Node's fs. BREAK is <what>:<folder>:
 # `copy` stops the copy of the new one half-way, `aside` and `in` refuse that rename, `kill` ends the
 # run when the old one was moved aside, `term` asks it to end then, `appears` puts a folder at the place then, `empty` an empty
 # one, `late` right before the new one moves in, `file` a file then, `back` refuses the new one and
 # puts the folder there right before the old one goes back, `no-delete` keeps the old copy,
-# `exdev` is a disk that cannot rename the folder. With SEEN set, every step adds the mods in $AT.
+# `swap` writes another name into the mod's manifest after the first check, `exdev` is a disk that cannot rename the folder. With SEEN set, every step adds the mods in $AT.
 mkdir -p "$W/fail"
 cat > "$W/fail/both.sh" <<'S'
 seen() { [ -z "${SEEN:-}" ] || (cd "$AT" && ls -d ./*/.claude-plugin ./.[!.]*/.claude-plugin 2>/dev/null | cut -d/ -f2) >> "$SEEN"; }
@@ -81,6 +164,7 @@ cat > "$W/fail/cp" <<'S'
 #!/bin/sh
 . "${0%/*}/both.sh"
 case "$what:$3" in "copy:"*"/.$name.installing-"*) mkdir "$3"; /bin/cp -R "$2/.claude-plugin" "$3/"; seen; exit 1 ;; esac
+case "$what:$3" in "swap:"*"/.lipok.installing-"*) echo '{"name":"mine"}' > "$AT/lipok-guard/.claude-plugin/plugin.json" ;; esac
 /bin/cp "$@"; rc=$?; seen; exit $rc
 S
 cat > "$W/fail/mv" <<'S'
@@ -116,6 +200,7 @@ const seen = () => {
 };
 fs.cpSync = (a, b, o) => {
   if (what === "copy" && is(b, "installing")) { cpSync(path.join(a, ".claude-plugin"), path.join(b, ".claude-plugin"), o); seen(); no("EIO"); }
+  if (what === "swap" && path.basename(b).startsWith(".lipok.installing-")) fs.writeFileSync(path.join(process.env.AT, "lipok-guard/.claude-plugin/plugin.json"), '{"name":"mine"}');
   cpSync(a, b, o); seen();
 };
 fs.renameSync = (a, b) => {
@@ -157,6 +242,23 @@ for way in node sh; do
     D="$W/$b-first-$way"; [ "$b" = aside ] || {
       t "$b-first-$way" 1 "already updated: " -- "broken_$way" "$b:lipok-guard" "$P" "$D"
       eq "$b-first-$way-none" "lipok lipok-task" "$(ls -A "$D" | LC_ALL=C sort | xargs)"; }
+  done
+
+  # the mod's folder becomes another's after the first check
+  D="$W/swap-$way"; older "$D"
+  AT="$D" t "swap-$way" 1 "is not Lipok's mod" -- "broken_$way" swap: "$P" "$D"
+  eq "swap-$way-kept" "mine lipok lipok-guard lipok-task" \
+    "$(sed 's/.*:"\(.*\)".*/\1/' "$D/lipok-guard/$GUARD_MARK") $(ls -A "$D" | LC_ALL=C sort | xargs)"
+  eq "swap-$way-old-file" "old lipok-guard" "$(cat "$D/lipok-guard/sub/old-file")"
+
+  # stopped part-way: what it did, what it did not get to, and that the install is to be run again
+  for s in lipok lipok-task lipok-guard; do
+    case "$s" in lipok) done_="" rest="lipok-task lipok-guard" ;; lipok-task) done_=lipok rest=lipok-guard ;; *) done_="lipok lipok-task" rest="" ;; esac
+    D="$W/part-$s-$way"; older "$D"
+    out=$("broken_$way" "in:$s" "$P" "$D" 2>&1 | tr -d '\r' | tr '\\' /)
+    eq "part-$s-$way-done" "$done_" "$(sed -n 's/^already updated: //p' <<< "$out" | xargs -n 1 basename -a 2>/dev/null | xargs)"
+    eq "part-$s-$way-rest" "$rest" "$(sed -n 's/^not tried: //p' <<< "$out" | xargs -n 1 basename -a 2>/dev/null | xargs)"
+    t "part-$s-$way-again" 0 "run install again" -- printf '%s\n' "$out"
   done
 
   # something appears at the place: it stays as it is, and the old skill is kept and named
@@ -302,9 +404,19 @@ t mod-there 0 "lipok-guard mod in $(native "$D"); sessions that are already open
 t mod-env 0 "lipok-guard mod in $(native "$D")" -- env CLAUDE_SKILLS_DIR="$D" node -r "$W/fail/gh.cjs" "$P/bin/lipok.js" doctor
 t mod-none 0 "mod is not installed in $(native "$W/none")" -- doc --dir "$W/none"
 t mod-none-made 0 "" -- gone "$W/none"
-mkdir -p "$W/part/lipok-guard/hooks" "$W/alone"; cp -R "$P/skills/lipok-guard" "$W/alone/"
-t mod-part 0 "is not a whole lipok-guard mod" -- doc --dir "$W/part"
-t mod-alone 0 "needs the lipok skill beside it" -- doc --dir "$W/alone"
+mkdir -p "$W/alone"; cp -R "$P/skills/lipok-guard" "$W/alone/"
+t mod-alone 0 "is not whole, it lacks lipok/SKILL.md, lipok/scripts/lipok.py: run install again" -- doc --dir "$W/alone"
+for f in $(cd "$P/skills" && find lipok-guard -type f ! -name plugin.json) lipok/SKILL.md lipok/scripts/lipok.py; do
+  D2="$W/lacks-$(basename "$f")"; mkdir "$D2"; cp -R "$P/skills/lipok" "$P/skills/lipok-guard" "$D2/"; rm "$D2/$f"
+  t "mod-lacks-$(basename "$f")" 0 "is not whole, it lacks $f: run install again" -- doc --dir "$D2"
+done
+# not ours: install would refuse it, so the advice is the same as there; behind a link install goes through
+t mod-other 0 "is not Lipok's mod: its .claude-plugin/plugin.json cannot be read, or its name there is not lipok-guard. Move it out" -- doc --dir "$W/other-name-node"
+t mod-no-manifest 0 "then run install again" -- doc --dir "$W/no-manifest-node"
+eq mod-other-not-ok 0 "$(doc --dir "$W/other-name-node" 2>&1 | grep -c 'ok .*lipok-guard mod in')"
+mkdir "$W/linked"; cp -R "$P/skills/lipok" "$W/linked/"; link "$W/other-name-node/lipok-guard" "$W/linked/lipok-guard"
+t mod-linked-other 0 "is not whole, it lacks lipok-guard/.claude-plugin/plugin.json with the name lipok-guard, lipok-guard/hooks/" -- doc --dir "$W/linked"
+t mod-linked-again 0 ": run install again" -- doc --dir "$W/linked"
 t doctor-dash 1 "--dir needs a folder" -- doc --dir
 
 # CLAUDE_CODE_PLUGIN_DIRS with another copy of the mod

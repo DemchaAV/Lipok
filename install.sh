@@ -53,11 +53,40 @@ names() { find "$1" 2>/dev/null | LC_ALL=C sort; }            # every name in a 
 
 mark() { case "$1" in lipok-guard) echo .claude-plugin/plugin.json ;; *) echo SKILL.md ;; esac; }   # what makes it whole
 
-UPDATED=""; LEFT=""
+# our_mod <folder>: its manifest is valid JSON whose own "name" (not one deeper in it) is lipok-guard.
+# bin/lipok.js decides the same with JSON.parse; without a parser the text is reduced step by step.
+# Control characters stand for the parts, as no valid string holds one: \5 the string "name", \6
+# "lipok-guard", \7 any other string, \10 any other value (\2 is a line end or tab, \1 what may not
+# be there). Then the innermost lists and objects become values until only the members of the outer
+# object are left; the last "name" counts. Whatever does not reduce is not ours, and neither is a
+# manifest that writes plain letters as \u00xx: it might hide a name.
+our_mod() {
+  local name=$'\005' ours=$'\006' str=$'\007' val=$'\010' ws=$'\002' a=$'\003' b=$'\004' bom=$'\357\273\277' any key
+  any="[$name$ours$str$val]"; key="[$name$ours$str]"
+  [ yes = "$( { LC_ALL=C tr '\000-\010\013\014\016-\037' '\001' < "$1/$(mark lipok-guard)" | LC_ALL=C tr '\t\n\r\177' '\002\002\002x' |
+    LC_ALL=C sed -nE -e "s/^$bom//" -e '/\\u00[2-7]/d' -e 's,\\(["\\/bfnrt]|u[0-9a-fA-F]{4}),~,g' \
+      -e 's/"([^"[:cntrl:]\]*)"/'"$a\\1$b/g" -e "s/${a}name$b/$name/g" -e "s/${a}lipok-guard$b/$ours/g" -e "s/$a[^$b]*$b/$str/g" \
+      -e "s/-?(0|[1-9][0-9]*)(\\.[0-9]+)?([eE][-+]?[0-9]+)?/$val/g" -e "s/true|false|null/$val/g" -e "s/[ $ws]//g" \
+      -e '/^\{.*\}$/!d' -e 's/^\{(.*)\}$/\1/' \
+      -e ':again' -e "s/\\[($any(,$any)*)?\\]/$val/g" -e "s/\\{($key:$any(,$key:$any)*)?\\}/$val/g" -e 'tagain' \
+      -e "s/^($key:$any,)*$name:$ours(,[$ours$str]:$any)*\$/yes/p"; } 2>/dev/null )" ]
+}
+# foreign <place>: something at the mod's place that is not ours to replace; says why and what to do.
+# A link is not asked: it goes as a link, and what it points to stays.
+foreign() {
+  local why="its $(mark lipok-guard) cannot be read, or its name there is not lipok-guard"
+  if ! there "$1" || [ -L "$1" ] || our_mod "$1"; then return 1; fi
+  if [ ! -e "$1/$(mark lipok-guard)" ]; then why="it has no $(mark lipok-guard)"; fi
+  echo "$1 is not Lipok's mod: $why. Move it out of the skills folder, or delete it by hand if you do not need it (it may be a damaged copy of the mod), then run the command again"
+}
+
+UPDATED=""; LEFT=""; TODO=""; COPYING=""
 drop() { rm -rf "$1" || LEFT="$LEFT; delete $1 by hand"; }    # what cannot go is named by stop
 stop() {
   echo "error: $1$LEFT" >&2
   if [ -n "$UPDATED" ]; then echo "already updated:$UPDATED" >&2; fi
+  if [ -n "$TODO" ]; then echo "not tried:$TODO" >&2; fi
+  if [ -n "$COPYING" ]; then echo "The install is not complete: when the cause is gone, run install again" >&2; fi
   exit 1
 }
 
@@ -66,9 +95,10 @@ stop() {
 # old one is deleted only when the new one is in place. When a step before that fails, the old skill
 # is put back and the copies are removed; what cannot be is named.
 replace_skill() {
-  local src="$1" to="$2" side="$3" name tmp old before="" link=""
+  local src="$1" to="$2" side="$3" name tmp old before="" link="" not_ours
   name="$(basename -- "$to")"; tmp="$side/.$name.installing-$$"; old="$side/.$name.old-$$"
   if ! cp -R "$src" "$tmp"; then drop "$tmp"; stop "could not copy to $tmp; $to is as it was"; fi
+  if [ "$name" = lipok-guard ] && not_ours="$(foreign "$to")"; then drop "$tmp"; stop "$not_ours"; fi   # it may be new
   if there "$to"; then
     before="$(names "$to")"      # undo compares by it, so it cannot do without
     if [ -z "$before" ]; then drop "$tmp"; stop "could not list $to (is find missing?); it is as it was"; fi
@@ -136,6 +166,7 @@ while IFS= read -r m; do
   if inside "$m" "$DEST"; then echo "refusing to install into a folder that holds the package: $DEST"; exit 1; fi
 done < <(parts)
 for s in $SKILLS; do [ -f "$SRC/$s/$(mark "$s")" ] || stop "missing $SRC/$s"; done
+if m="$(foreign "$DEST/lipok-guard")"; then stop "nothing was changed: $m"; fi
 mkdir -p "$DEST"
 # What a killed run left may be the only copy of the old skill, or belong to a run that is still
 # going: named, never deleted. Older versions kept their copies directly in the skills folder.
@@ -153,5 +184,7 @@ if there "$SIDE"; then stop "$SIDE is in the way (an earlier run may have left t
 mkdir "$SIDE" || stop "could not make $SIDE; $DEST is as it was"
 # It stays when something is still in it, also when the run is stopped by a signal
 trap 'rmdir "$SIDE" 2>/dev/null || echo "note: $SIDE still holds copies of this run; the old skill may be one of them" >&2' EXIT
-for s in $SKILLS; do replace_skill "$SRC/$s" "$DEST/$s" "$SIDE"; done
-echo "lipok-guard is a Claude Code mod: sessions that are already open load it after a restart, or after /reload-plugins typed in them. It holds nothing back until the usage guard is turned on."
+COPYING=1
+for s in $SKILLS; do TODO="$TODO $DEST/$s"; done
+for s in $SKILLS; do TODO="${TODO#" $DEST/$s"}"; replace_skill "$SRC/$s" "$DEST/$s" "$SIDE"; done
+echo "lipok-guard is a Claude Code mod: sessions that are already open load it after a restart, or after /reload-plugins typed in them; one that already has the mod may take an updated copy by itself. It holds nothing back until the usage guard is turned on."

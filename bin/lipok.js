@@ -18,7 +18,7 @@ const MARKS = { lipok: "SKILL.md", "lipok-task": "SKILL.md", "lipok-guard": path
 const SKILLS = Object.keys(MARKS);
 // Where mods work: https://code.claude.com/docs/en/plugins/mods/overview.md (the Desktop app: from 2.1.286)
 const MODS_FROM = [2, 1, 287];
-const RESTART = "sessions that are already open load it after a restart, or after /reload-plugins typed in them";
+const RESTART = "sessions that are already open load it after a restart, or after /reload-plugins typed in them; one that already has the mod may take an updated copy by itself";
 const VERSION = require(path.join(ROOT, "package.json")).version;
 
 // Windows would run a program of the current folder before the one on PATH: `git`, `claude.cmd`, ...
@@ -57,6 +57,30 @@ function doctorEngine() {
   else warn(`claude ${found[0]} is too old for the optional lipok-guard mod: the terminal needs ${min} or newer. ${app}`);
 }
 
+// The folder holds our mod: its manifest is valid JSON with the name lipok-guard. install.sh decides the
+// same without a parser, so a manifest that writes plain letters as \u00xx is not ours in either.
+function ourMod(dir) {
+  try {
+    const text = fs.readFileSync(path.join(dir, MARKS["lipok-guard"]), "utf8").replace(/^\uFEFF/, "");
+    return !/\\u00[2-7]/.test(text) && JSON.parse(text).name === "lipok-guard";
+  } catch { return false; }
+}
+
+// Something at the mod's place that is not ours to replace or remove: why, and what to do. A link is
+// not asked: it goes as a link, and what it points to stays.
+function foreign(at, again = "the command") {
+  if (!lstat(at) || isLink(at) || ourMod(at)) return null;
+  const file = ".claude-plugin/plugin.json";
+  const why = fs.existsSync(path.join(at, file)) ? `its ${file} cannot be read, or its name there is not lipok-guard` : `it has no ${file}`;
+  return `${at} is not Lipok's mod: ${why}. Move it out of the skills folder, or delete it by hand if you do not need it (it may be a damaged copy of the mod), then run ${again} again`;
+}
+
+// Called before anything is copied or removed
+function guardForeign(dest) {
+  const not = foreign(path.join(dest, "lipok-guard"));
+  if (not) throw new Error(`nothing was changed: ${not}`);
+}
+
 // Another copy of the mod that sessions load through CLAUDE_CODE_PLUGIN_DIRS. Only read, never set.
 function doctorOtherCopy(dest) {
   const manifest = (dir) => path.join(dir, MARKS["lipok-guard"]);
@@ -68,19 +92,27 @@ function doctorOtherCopy(dest) {
       try { return fs.readdirSync(d).filter((n) => !n.startsWith(".")).map((n) => path.join(d, n)); } catch { return []; }
     });
   for (const dir of dirs) {
-    let name;
-    try { name = JSON.parse(fs.readFileSync(manifest(dir), "utf8")).name; } catch { continue; }
-    if (name === "lipok-guard" && !sameFolder(realPath(dir), realPath(path.join(dest, name)))) {
+    if (ourMod(dir) && !sameFolder(realPath(dir), realPath(path.join(dest, "lipok-guard")))) {
       warn(`CLAUDE_CODE_PLUGIN_DIRS names another copy of lipok-guard, ${dir}: sessions with that variable may load it instead of the one in ${dest}`);
     }
   }
 }
 
+// Every file under <the package's skills>/<at>, as <at>/...
+function filesIn(at) {
+  return fs.readdirSync(path.join(ROOT, "skills", at), { withFileTypes: true })
+    .flatMap((e) => (e.isDirectory() ? filesIn(`${at}/${e.name}`) : [`${at}/${e.name}`]));
+}
+
 function doctorMod(dest) {
   const at = path.join(dest, "lipok-guard");
-  if (!lstat(at)) warn(`the optional lipok-guard mod is not installed in ${dest}`);
-  else if (!fs.existsSync(path.join(at, MARKS["lipok-guard"]))) warn(`${at} is not a whole lipok-guard mod: run install again`);
-  else if (!fs.existsSync(path.join(dest, "lipok", MARKS.lipok))) warn(`${at} needs the lipok skill beside it: run install again`);
+  if (!lstat(at)) { warn(`the optional lipok-guard mod is not installed in ${dest}`); return; }
+  const not = foreign(at, "install");
+  if (not) { warn(not); return; }
+  // every file of the package's mod, and what it runs in the skill beside it
+  const missing = [...filesIn("lipok-guard"), "lipok/SKILL.md", "lipok/scripts/lipok.py"].filter((f) => !fs.existsSync(path.join(dest, f)));
+  if (!ourMod(at)) missing.unshift("lipok-guard/.claude-plugin/plugin.json with the name lipok-guard");   // behind a link
+  if (missing.length) warn(`the lipok-guard mod in ${dest} is not whole, it lacks ${missing.join(", ")}: run install again`);
   else ok(`lipok-guard mod in ${dest}; ${RESTART}`);
 }
 
@@ -247,6 +279,9 @@ function replaceSkill(src, to, side) {
   try {
     fs.cpSync(src, tmp, { recursive: true });
     if (had) {
+      step = `replace ${name}`;
+      const not = name === "lipok-guard" && foreign(to);   // it may have come since the first check
+      if (not) throw new Error(not);
       step = "move the old skill aside (is something in it open or running, or a program's current folder in it?)";
       setAside(to, old);
       aside = true;
@@ -298,6 +333,7 @@ function install(args) {
   const source = (s) => path.join(ROOT, "skills", s);
   const missing = SKILLS.find((s) => !fs.existsSync(path.join(source(s), MARKS[s])));
   if (missing) throw new Error(`package is missing ${source(missing)}`);
+  guardForeign(dest);
   const ready = doctor(dest, true);
   fs.mkdirSync(dest, { recursive: true });
   sayLeftovers(dest);
@@ -306,7 +342,9 @@ function install(args) {
     for (const s of SKILLS) {
       const to = path.join(dest, s);
       try { replaceSkill(source(s), to, side); } catch (e) {   // only the folder we install
-        throw updated.length ? new Error(`${e.message}\nalready updated: ${updated.join(" ")}`) : e;
+        const rest = SKILLS.slice(updated.length + 1).map((n) => path.join(dest, n));
+        throw new Error([e.message, updated.length && `already updated: ${updated.join(" ")}`, rest.length && `not tried: ${rest.join(" ")}`,
+          "The install is not complete: when the cause is gone, run install again"].filter(Boolean).join("\n"));
       }
       updated.push(to);
     }
@@ -320,6 +358,7 @@ function uninstall(args) {
   const dest = skillsDir(args);
   // only these folders go, so a package elsewhere under dest is safe; so is one behind a link
   guardPackage("uninstall from", dest, SKILLS.map((s) => path.join(dest, s)).filter((p) => !isLink(p)));
+  guardForeign(dest);
   sayLeftovers(dest);
   const places = SKILLS.map((s) => path.join(dest, s)).reverse(), removed = [];
   const there = places.filter(lstat);
