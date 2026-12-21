@@ -1,0 +1,4 @@
+{
+  "name": "lipok-guard",
+  "description": "Reports how much of the plan's usage limits is spent to Lipok's usage guard, from the sessions Lipok runs. Other sessions are left alone."
+}
