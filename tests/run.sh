@@ -3224,7 +3224,7 @@ class Scene:
     def ls(self, k):
         return self.td / "chunks" / f"K{k}" / "lane-state.md"
     def run(self, *args):
-        r = subprocess.run([sys.executable, "-I", str(self.lipok), *map(str, args)], capture_output=True,
+        r = subprocess.run([sys.executable, "-I", str(self.lipok), *map(str, args)], capture_output=True, cwd=base,
                            env=dict(os.environ, LIPOK_HOME=str(self.home), LIPOK_GH="false"))
         return r.returncode, r.stdout.decode("utf-8"), r.stderr.decode("utf-8", "replace")
     def ok(self, *args):
@@ -3407,13 +3407,18 @@ def resets():
     sc.refused("5-hour limit: reached, reset confirmed; waits only for the resume by hand.")
     sc = Scene("raised"); sc.config(auto_resume=False, weekly_limit=90); sc.read(95, 95, at=-3600, resets=z(-600))
     sc.config(auto_resume=False, weekly_limit=99); assert sc.read(5, 95)["suspension"]["ready"]
-    sc.refused(f"Weekly limit: reached, resets {WEEK}; waits only for the resume by hand.")
+    sc.refused(f"Weekly limit: reached, its limit was raised or removed since; waits only for the resume by hand.")
     sc = Scene("unread"); sc.config(weekly_limit=90); sc.read(95, at=-3600, resets=z(-600))
     assert not sc.read(5)["suspension"]["ready"]
     sc.refused("5-hour limit: reached, reset confirmed; the resume waits for a fresh reading of every limited window.",
                lack=("only for",))
     assert sc.read(5, 5)["suspension"] is None
     sc.goes()
+    # a limit raised while a limited window has no fresh reading: the line says what it waits for
+    for name, more in (("raised-unread", {"weekly_limit": 90}), ("raised-old", {})):
+        sc = Scene(name); sc.config(**more); sc.read(95, at=-1200)
+        U.set_config({"usage_guard.five_hour_limit": 99}, NOW, home=sc.home)
+        sc.refused("5-hour limit: reached, its limit was raised or removed since; the resume waits for a fresh")
     sc = Scene("both"); sc.config(weekly_limit=90); sc.read(95, 95, at=-3600, resets=z(-600)); sc.read(5, 95)
     sc.refused("5-hour limit: reached, reset confirmed; Weekly limit: reached, resets", lack=("the resume waits", "only for"))
 
@@ -3427,6 +3432,9 @@ def settings():
             sc.raw(text)
             sc.refused("5-hour limit: reached", "correct the settings first, they cannot be used: ",
                        lack=("usage-guard set", "disable")) if refuse else sc.goes("the settings cannot be used: ")
+    sc = Scene("line"); sc.config(); sc.read(95, at=-3600, resets=z(-600)); sc.config(weekly_limit=90)
+    sc.read(5); sc.raw({"usage_guard": {"enabled": True, "providers": {"a\nb": []}}})
+    sc.refused("reset confirmed", "they cannot be used: ", lack=("the resume waits",))
     sc = Scene("bare"); sc.raw("{")                                    # and with no usage/ folder
     sc.goes("the settings cannot be used: ")
     sc = Scene("dir"); (sc.home / "config.json").mkdir()
@@ -3446,6 +3454,9 @@ def files():
         sc = Scene(f"draining{len(text)}"); sc.config(); sc.read(88)
         (sc.home / "usage" / "claude" / "default" / "state.json").write_text(text)
         sc.refused("claude/default: a limit is nearly reached.")
+    sc = Scene("folder"); sc.config(); sc.read(88)
+    f = sc.home / "usage" / "claude" / "default" / "state.json"; f.unlink(); f.mkdir()
+    sc.refused("claude/default: a limit is nearly reached.")
 
 def whose():
     # the lane's worker decides whose gate it is; item and bump find it through their lane's number
@@ -3474,7 +3485,7 @@ def whose():
                                                     "resets_at": LATER}]}, NOW, home=sc.home)
     sc.refused("simulated/default: Short window: nearly reached")
     shutil.rmtree(sc.home / "usage" / "claude"); sc.read(10); sc.goes(what="item")
-    sc.provider("w1", "nobody"); sc.goes("no adapter for nobody")
+    sc.provider("w1", "nobody"); sc.goes("the usage is not known: no")
     # block: launch-only refuses new work, none never does
     d = copy_scripts("scripts")
     for name, block in (("soft", "launch-only"), ("free", "none")):
@@ -3522,6 +3533,7 @@ pathlib.Path.stat = stat; runpy.run_path(sys.argv[0], run_name="__main__")"""
 
 def others():
     # everything that is not a launch works during a suspension as it does without one
+    subprocess.run(["git", "init", "-q", str(base)], check=True)   # for gate-run: a tree that is not clean
     (base / "plan.md").write_text("# P\n## Progress\n- [ ] 1. One\n", encoding="utf-8")
     out = []
     for name in ("free", "held"):

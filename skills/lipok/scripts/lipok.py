@@ -219,10 +219,12 @@ launch rules. chunk, item and bump start new work, so each first asks the usage 
 (lipok_usage.py, docs/usage-guard/core.md) for the gate of the account the lane's worker session
 runs on. A gate that allows no new work is one line `REFUSED usage-guard: ...` on stdout and exit
 code 5, before anything is written: it names the windows and their resets, where they are known.
---force does not pass it: change the limit (usage-guard set), end the suspension by hand (usage-guard
-resume) or turn the guard off (usage-guard disable). When the usage is not known, or the guard
-cannot be asked, one `WARNING usage-guard: ...` line on stderr says so and the command goes on. With the guard off or never set, nothing is said or refused. No other
-command asks: finished work can always be reported and merged.
+--force does not pass it: change the limit (usage-guard set), end the suspension by hand
+(usage-guard resume) or turn the guard off (usage-guard disable). When the usage is not known, the
+settings cannot be used (then only a suspension in force refuses) or the guard cannot be asked,
+one `WARNING usage-guard: ...` line on stderr says so and the command goes on. With usable
+settings and the guard off or never set, nothing is said or refused. No other command asks:
+finished work can always be reported and merged.
 
 Execution state. The commands that change a task also record it in the task's log
 (events.jsonl and plan.json, docs/state/schema.md) through lipok_state.py beside this file, which
@@ -3427,8 +3429,11 @@ def held_text(usage, gate, config, limits, problem, at):
     """The refusal of a gate that allows no new work. No figure of the gate is in it: those are of
     when the limit was reached."""
     whose = f"{gate['provider']}/{gate['account']}"
+    free = {}   # {window id: why it holds the suspension no more}
     if gate["suspension"]:
         windows, what = gate["windows"], "reached"
+        free = {w["id"]: "reset confirmed" if w["confirmed"] else "its limit was raised or removed since"
+                for w in windows if w["confirmed"] or not problem and usage._raised(w, limits.get(w["id"]))}
     else:   # DRAINING: the gate names no window
         try:
             state = usage.read_state(gate["provider"], gate["account"], HOME)[0]
@@ -3438,14 +3443,14 @@ def held_text(usage, gate, config, limits, problem, at):
         windows = [{**r, "confirmed": None} for r in rows if r["id"] in limits and r["status"] == "fresh"
                    and usage._level(r["used_percent"], limits[r["id"]], config) in ("DRAINING", "PAUSED_USAGE")]
         what = "nearly reached"
-    text = "; ".join(f"{w['label']}: {what}, {usage._reset_text(w, at)}" for w in windows) \
+    text = "; ".join(f"{w['label']}: {what}, {free.get(w['id']) or usage._reset_text(w, at)}" for w in windows) \
         or "a limit is nearly reached"
     by_hand = ""
     if gate["suspension"]:
-        by_hand = f", end the suspension by hand (usage-guard resume {whose})"
-        if gate["suspension"]["ready"]:   # also with a window whose limit was raised, not confirmed
+        by_hand = f", end the suspension by hand once no fresh reading is at a limit (usage-guard resume {whose})"
+        if gate["suspension"]["ready"]:
             text += "; waits only for the resume by hand"
-        elif not problem and all(w["confirmed"] for w in windows):
+        elif not problem and len(free) == len(windows):
             text += "; the resume waits for a fresh reading of every limited window"
     way = (f"correct the settings first, they cannot be used: {problem}" if problem else
            f"change the limit (usage-guard set){by_hand} or turn the guard off (usage-guard disable)")
