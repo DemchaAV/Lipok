@@ -108,7 +108,7 @@ FX="$(cd "$(dirname "$0")/fixtures/state/home" && pwd)"
 if command -v cygpath >/dev/null 2>&1; then FX=$(cygpath -m "$FX"); fi
 # The commands run on copies in a folder whose name has a space; "alone" holds the dashboard only.
 mkdir -p "$T/a b" "$T/alone" "$T/out" "$T/nohub"
-for f in lipok_dashboard.py lipok_state.py lipok_hub.py lipok.py lipok_watch.py lipok_runner.py; do cp "$SRC/$f" "$T/a b/$f"; done
+for f in lipok_dashboard.py lipok_state.py lipok_hub.py lipok.py lipok_watch.py lipok_runner.py lipok_usage.py; do cp "$SRC/$f" "$T/a b/$f"; done
 cp "$PY" "$T/alone/lipok_dashboard.py"
 cp "$SRC/lipok_hub.py" "$T/nohub/lipok_hub.py"   # the hub without the dashboard beside it
 D=(python -I "$T/a b/lipok_dashboard.py")
@@ -5449,6 +5449,302 @@ dp serve-port-in-home 4 "REFUSED --port-file $SH/home/p.txt is inside $SH/home: 
 dp serve-port-folder 4 "REFUSED --port-file $SH/work is a folder" "$SH/home" -- "${D[@]}" --serve --port-file "$SH/work"
 dp serve-port-nodir 1 "ERROR cannot write $SH/work/nodir/p.txt: *" "$SH/home" -- "${D[@]}" --serve --port-file "$SH/work/nodir/p.txt"
 t serve-home-unchanged-2 0 "" -- test "$before" = "$(snap "$SH/home")"
+
+# --- Subscription usage (Resources) and its Overview line: every tests/fixtures/usage/states/*
+# fixture copied into a home of its own at a pinned clock (the fixtures' 2026-03-01), each of the
+# seven states with its reason, the bars' limit and threshold marks, the two remaining figures only
+# from a fresh reading, a stale or expired window never a current figure, an undeclared window with
+# no limit, several accounts (a hashed one, another provider, one not supported), the guard off with
+# how to turn it on, settings that cannot be used an error and never "off", auto-resume, the wake
+# turns and the served page's watcher; no network, no process and no file written while it builds
+cat > "$T/usage.py" <<'PYEOF'
+import importlib.util, json, os, re, shutil, socket, subprocess, sys
+sys.dont_write_bytecode = True
+check, DASH, FXU, ROOT = sys.argv[1:5]
+spec = importlib.util.spec_from_file_location("lipok_dashboard", DASH)
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+um = m.load_module("lipok_usage")[0]
+assert um is not None, "lipok_usage.py is not beside the dashboard"
+T0 = um.parse_time("2026-03-01T10:00:00Z")   # the fixtures' clock
+STATES = ("DISABLED", "DRAINING", "NORMAL", "PAUSED_USAGE", "RESUME_PENDING", "UNKNOWN", "WAITING_RESET", "WARNING")
+
+
+def snap(top):
+    out = []
+    for d, dirs, files in os.walk(top):
+        for n in sorted(dirs + files):
+            p = os.path.join(d, n); s = os.stat(p)
+            out.append((p, s.st_size, s.st_mtime_ns))
+    return sorted(out)
+
+
+def home_of(name, config="90-95", fixture=None, account="default"):
+    """A home of its own: config/<config>.json (None: no settings file) and, when given, the state
+    fixture's two files under usage/claude/<account>/."""
+    h = os.path.join(ROOT, name)
+    shutil.rmtree(h, ignore_errors=True); os.makedirs(h)
+    if config:
+        shutil.copy(os.path.join(FXU, "config", config + ".json"), os.path.join(h, "config.json"))
+    if fixture:
+        d = os.path.join(h, "usage", "claude", account); os.makedirs(d)
+        for f in ("state.json", "gate.json"):
+            shutil.copy(os.path.join(FXU, "states", fixture, f), os.path.join(d, f))
+    return h
+
+
+def section(page):
+    return page[page.index('<h2 id="resources-usage">'):page.index('<div class="rstate" id="machine">')]
+
+
+def overview(page):
+    return page[page.index('<section class="view" id="view-overview">'):page.index('<section class="view" id="view-projects">')]
+
+
+def built(h, now):
+    """build and page with no network, no process and no write: a socket or a child refused, the
+    home's files and folders compared before and after."""
+    before = snap(h)
+    keep = socket.socket, subprocess.Popen, os.system
+    def refuse(*a, **k):
+        raise AssertionError("the dashboard reached for a network or a process")
+    socket.socket, subprocess.Popen, os.system = refuse, refuse, refuse
+    try:
+        r = m.build(h, now)
+        p = m.page(r)
+    finally:
+        socket.socket, subprocess.Popen, os.system = keep
+    assert snap(h) == before, "a file under the home changed"
+    return r, p
+
+
+def plain(s):
+    return re.sub(r"\s+", " ", re.sub(r"<[^>]+>", " ", s)).replace("&#x27;", "'")
+
+
+if check == "states":   # each fixture a minute after it was written: every state, its reason and figures
+    LABEL = {"NORMAL": "normal", "WARNING": "warning", "DRAINING": "draining: no new agents",
+             "PAUSED_USAGE": "paused: sessions stopping", "WAITING_RESET": "suspended: waiting for the reset",
+             "UNKNOWN": "unknown", "DISABLED": "off"}
+    seen = set()
+    for name in sorted(os.listdir(os.path.join(FXU, "states"))):
+        assert name in STATES, name   # a new fixture: give it its expectations here
+        gate = json.load(open(os.path.join(FXU, "states", name, "gate.json"), encoding="utf-8"))
+        now = um.parse_time(gate["updated_at"]) + 60
+        h = home_of("st-" + name, "default" if name == "DISABLED" else "90-95", name)
+        r, p = built(h, now)
+        u, sec, ov = r["usage"], section(p), overview(p)
+        assert not r["notes"], r["notes"]
+        [a] = u["accounts"]
+        state = "NORMAL" if name == "RESUME_PENDING" else name
+        seen.add(a["state"])
+        assert (a["provider"], a["account"], a["state"], a["reason"]) == ("claude", "default", state, gate["reason"]), (name, a)
+        cls = m.USAGE_STATE[state][1]
+        assert f'<span class="pill {cls}">{LABEL[state]}</span><span class="mono">{state}</span>' in sec, (name, sec)
+        assert m.esc("why: " + gate["reason"]) in sec, name
+        # the Overview line: only for a state other than NORMAL and DISABLED, a label into the section
+        line = '<div class="uline" id="usage-line">' in ov
+        assert line == (state not in ("NORMAL", "DISABLED")), (name, line)
+        if line:
+            assert f"claude default: {LABEL[state]}" in ov and 'for="v-resources" data-to="resources-usage"' in ov, ov
+        rows = {w["id"]: w for w in a["windows"]}
+        txt = plain(sec)
+        if name == "DISABLED":
+            assert u["off"] == "disabled" and "The usage guard is off (usage_guard.enabled is false)" in txt, txt
+            assert "usage-guard set" in txt and a["auto_resume"] is None and "auto-resume" not in txt, txt
+            assert all(w["limit"] is None for w in rows.values()) and 'class="mk' not in sec, rows
+            assert txt.count("no limit in force: the guard is off") == 2 and "no limit set" not in txt, txt
+            assert "holds as it was written" not in txt, txt
+        else:
+            assert u["off"] is None and "limits: claude 5-hour limit 90%; claude Weekly limit 95%" in txt, txt
+            assert a["auto_resume"] is True and "auto-resume on" in txt
+        for w in rows.values():
+            if w["status"] != "fresh":
+                continue
+            used = w["used"]
+            assert f"{used:g}% used" in txt and f"{100 - used:g}% of the provider's allowance left" in txt, (name, w)
+            if w["limit"] is not None:
+                left = w["limit"] - used
+                assert (f"{left:g}% before the suspend (limit {w['limit']:g}%)" if left > 0
+                        else f"at or over its limit of {w['limit']:g}%") in txt, (name, w)
+                assert f'style="left:{w["limit"]:g}%" title="limit {w["limit"]:g}%"' in sec, name
+                assert f'title="warning at {w["warn_at"]:g}%"' in sec and f'title="no new agents at {w["stop_at"]:g}%"' in sec
+            assert f'style="width:{used:g}%"' in sec, (name, w)
+        if name in ("NORMAL", "DISABLED"):   # the undeclared window: shown, with no limit
+            x = rows["label:Weekly · Model X"]
+            assert not x["declared"] and x["limit"] is None and x["used"] == 7, x
+            assert "Weekly · Model X fresh resets in 2d23h (03-04 10:00 UTC) 7% used · 93% of the provider's allowance left · measured 1m ago · a window the provider does not declare: no limit applies" in txt, txt
+        if name == "UNKNOWN":   # a limited window never read: no figure, no bar fill, never 0%
+            w = rows["seven_day"]
+            assert w["status"] == "none" and w["used"] is None and w["left"] is None, w
+            assert "Weekly limit no reading yet reset time unknown no current figure: nothing has been measured · limit 95%" in txt, txt
+        s = a["suspension"]
+        if name in ("PAUSED_USAGE", "WAITING_RESET"):
+            n = (1, 1) if name == "PAUSED_USAGE" else (0, 2)
+            assert (s["stopping"], s["stopped"], s["ready"]) == n + (False,), s
+            assert (f"suspended since 03-01 10:00 UTC · at its limit then: 5-hour limit 91% of 90%, resets 03-01 11:00 UTC"
+                    f" · {n[0]} stopping, {n[1]} stopped of its sessions · waits for the reset of: 5-hour limit") in txt, txt
+        else:
+            assert s is None and "suspended since" not in txt, name
+        if name == "RESUME_PENDING":
+            assert a["resume"] == {"by": "reset", "pending": 1, "ended_at": "2026-03-01T11:05:00Z"}, a["resume"]
+            assert "resuming the suspension ended (reset, 03-01 11:05 UTC); 1 of its sessions still to resume" in txt, txt
+        else:
+            assert a["resume"] is None, name
+        assert "last measured 1m ago" in txt, (name, txt)
+    assert seen == set(m.USAGE_STATE) == set(um.STATES), seen   # all seven, and the page names each
+elif check == "stale":   # past fresh_until and past a reset: no figure reads as current
+    for name in ("WARNING", "PAUSED_USAGE", "RESUME_PENDING"):
+        gate = json.load(open(os.path.join(FXU, "states", name, "gate.json"), encoding="utf-8"))
+        now = um.parse_time(gate["updated_at"]) + 3600
+        h = home_of("stale-" + name, "90-95", name)
+        r, p = built(h, now)
+        sec, txt = section(p), plain(section(p))
+        [a] = r["usage"]["accounts"]
+        assert all(w["status"] in ("stale", "expired") and w["used"] is None and w["left"] is None
+                   and w["before_suspend"] is None for w in a["windows"]), a["windows"]
+        assert "% used</b>" not in sec and "allowance left" not in txt and "before the suspend" not in txt, txt
+        assert 'class="uf' not in sec, "a bar filled from an old reading"
+        assert "no current figure: the last reading is too old" in txt and "last reading 1h00m ago" in txt, txt
+        assert a["state"] == ("PAUSED_USAGE" if name == "PAUSED_USAGE" else "UNKNOWN"), a["state"]
+        assert '<div class="uline" id="usage-line">' in overview(p)
+    assert "stale last reading 1h00m ago resets in 3h54m (03-01 16:00 UTC) no current figure: the last reading is too old · old: 1% used at 03-01 11:05 UTC" in txt, txt
+    h = home_of("stale-expired", "90-95", "WARNING")
+    r, p = built(h, T0 + 3601)
+    assert "5-hour limit expired last reading 1h00m ago its reset time passed 1s ago (03-01 11:00 UTC) no current figure: its reset has passed and no newer reading has come · old: 85% used at 03-01 10:00 UTC" in plain(section(p)), plain(section(p))
+elif check == "thresholds":   # the marks are lipok_usage's own thresholds, at their edges
+    for warn, stop in ((5, 2), (0, 0), (99, 99), (3.5, 1.25)):
+        cfg = {"warning_margin": warn, "stop_new_agents_margin": stop}
+        for limit in (1, 2, 2.5, 50, 90, 100):
+            w, s = m.usage_marks(limit, cfg)
+            assert um._level(w, limit, cfg) in ("WARNING", "DRAINING", "PAUSED_USAGE"), (limit, cfg, w)
+            assert um._level(s, limit, cfg) in ("DRAINING", "PAUSED_USAGE"), (limit, cfg, s)
+            if w > 1:
+                assert um._level(w - 0.001, limit, cfg) == "NORMAL", (limit, cfg, w)
+            if s > 1 and s > w:
+                assert um._level(s - 0.001, limit, cfg) == "WARNING", (limit, cfg, s)
+elif check == "off":   # no settings and no usage folder: off, with how to turn it on; never an error
+    h = home_of("off", None)
+    r, p = built(h, T0)
+    u = r["usage"]
+    assert (u["error"], u["off"], u["accounts"], u["has_config"]) == (None, "never set", [], False), u
+    txt = plain(section(p))
+    assert "Subscription usage off The usage guard is off (no settings file); turn it on with `usage-guard set …`" in txt, txt
+    assert '<div class="uline"' not in p and r["wake"] is None and not r["notes"], r["notes"]
+    h = home_of("on-empty", "80-100")
+    r, p = built(h, T0)
+    txt = plain(section(p))
+    assert "limits: claude 5-hour limit 80%; claude Weekly limit 100%" in txt and "on, and no account has published a reading yet" in txt, txt
+elif check == "broken":   # settings that cannot be used: an error, never "off"; the accounts still shown
+    for text, why in (("{", "cannot be read"), ('{"usage_guard": {"enabled": true, "warning_margin": 1, "stop_new_agents_margin": 3}}',
+                                                 "must not be above warning_margin"),
+                      ('{"usage_guard": {"enabled": true, "five_hour_limit": 0}}', "five_hour_limit must be a number from 1 to 100"),
+                      ('{"usage_guard": {"enabled": true, "providers": {"claude": {"limits": {"nope": 50}}}}}', "claude has the windows")):
+        h = home_of("broken", None, "NORMAL")
+        open(os.path.join(h, "config.json"), "w", encoding="utf-8").write(text)
+        r, p = built(h, T0 + 60)
+        u, sec = r["usage"], section(p)
+        assert u["error"] and u["config_error"] and u["off"] is None and why in u["error"], u
+        assert '<p class="bad small">' in sec and "is off" not in sec and 'p-idle">off<' not in sec, sec
+        [a] = u["accounts"]   # its gate as callers read it: a hand edit takes effect at its next publish
+        assert a["state"] == "NORMAL" and all(w["limit"] is None for w in a["windows"]), a
+        assert plain(sec).count("limit unknown: the settings cannot be used") == 2 and "no limit set" not in sec, plain(sec)
+        assert "the usage guard&#x27;s settings cannot be used" in overview(p), "no Overview line"
+elif check == "accounts":   # several accounts: a hashed one (never its raw value), another provider, one not supported
+    h = home_of("accounts", "90-95", "NORMAL")
+    for f in ("with-account", "other-provider"):
+        um.publish_message(open(os.path.join(FXU, "readings", f + ".json"), encoding="utf-8").read(), T0, h)
+    os.makedirs(os.path.join(h, "usage", "gemini", "default"))
+    broken = os.path.join(h, "usage", "claude", "ffffffffffff")
+    os.makedirs(broken); open(os.path.join(broken, "state.json"), "w").write("{")
+    r, p = built(h, T0 + 60)
+    acc = [(a["provider"], a["account"], a["state"]) for a in r["usage"]["accounts"]]
+    hashed = um.account_id("example-account")
+    assert acc == [("claude", hashed, "UNKNOWN"), ("claude", "default", "NORMAL"), ("claude", "ffffffffffff", "UNKNOWN"),
+                   ("gemini", "default", "UNKNOWN"), ("simulated", "default", "NORMAL")], acc
+    b = r["usage"]["accounts"][2]
+    assert b["error"].startswith("its state.json broken") and all(w["status"] == "none" for w in b["windows"]), b
+    assert section(p).count("no adapter for gemini") == 1, "the same error said twice"
+    assert "example-account" not in p and hashed in section(p), "the raw account on the page"
+    g = r["usage"]["accounts"][3]
+    assert "not-supported" in g["error"] and g["windows"] == [], g
+    sim = {w["id"]: (w["used"], w["limit"]) for w in r["usage"]["accounts"][4]["windows"]}
+    assert sim == {"short": (30, None), "long": (12, None)}, sim
+    assert "claude " + hashed + ": unknown" in overview(p) and "gemini default: unknown" in overview(p)
+    assert p.count('<div class="panel uacc" id="usage-') == 5
+elif check == "ages":   # a fresh figure's own age, never another reading's; a reading stamped ahead never "0s ago"
+    h = home_of("ages", "90-95")
+    for src, used, at in (("a", 50, "2026-03-01T10:00:00Z"), ("b", 40, "2026-03-01T10:09:00Z")):
+        um.publish("claude", src, at, {"rateLimits": [{"kind": "five_hour", "percentUsed": used,
+                                                       "resetsAt": "2026-03-01T11:00:00Z"}]}, um.parse_time(at), home=h)
+    r, p = built(h, T0 + 600)
+    txt = plain(section(p))
+    assert "50% used · 50% of the provider's allowance left · 40% before the suspend (limit 90%) · measured 10m ago" in txt, txt
+    assert "last measured 1m ago (03-01 10:09 UTC)" in txt, txt
+    h = home_of("ahead", "90-95")
+    um.publish("claude", "a", "2026-03-01T12:00:00Z", {"rateLimits": [{"kind": "five_hour", "percentUsed": 5,
+               "resetsAt": "2026-03-01T13:00:00Z"}]}, um.parse_time("2026-03-01T12:00:00Z"), home=h)
+    r, p = built(h, T0 + 60)
+    txt = plain(section(p))
+    assert "0s ago" not in txt and "last reading stamped 1h59m ahead of this clock" in txt, txt
+elif check == "auto":   # auto-resume off in the settings, and its reason
+    h = home_of("auto", "90-95", "WAITING_RESET")
+    c = os.path.join(h, "config.json")
+    data = json.load(open(c, encoding="utf-8")); data["usage_guard"]["auto_resume"] = False
+    open(c, "w", encoding="utf-8").write(json.dumps(data))
+    r, p = built(h, T0 + 60)
+    a = r["usage"]["accounts"][0]
+    assert (a["auto_resume"], a["auto_why"]) == (False, "off in the settings") and "auto-resume off: off in the settings" in plain(section(p))
+    assert a["suspension"]["waits_for"] == ["5-hour limit"] and "waits for the reset of: 5-hour limit" in plain(section(p))
+    data["usage_guard"]["five_hour_limit"] = 95   # a limit raised by hand: the window waits for no reset
+    open(c, "w", encoding="utf-8").write(json.dumps(data))
+    r, p = built(h, T0 + 60)
+    a = r["usage"]["accounts"][0]
+    assert a["suspension"]["waits_for"] == [] and "waits for" not in plain(section(p)), a["suspension"]
+    data["usage_guard"]["enabled"] = False   # off by hand: the gate holds until the next reading, and says so
+    open(c, "w", encoding="utf-8").write(json.dumps(data))
+    r, p = built(h, T0 + 60)
+    assert "An account's gate below holds as it was written until its next reading." in plain(section(p)).replace("&#x27;", "'")
+elif check == "nomodule":   # lipok_usage.py missing: the section says so, the page renders, nothing reads "off"
+    keep = m.load_module
+    m.load_module = lambda name: (None, "cannot load lipok_usage.py: gone") if name == "lipok_usage" else keep(name)
+    try:
+        r, p = built(home_of("nomodule", "90-95", "NORMAL"), T0 + 60)
+    finally:
+        m.load_module = keep
+    sec = section(p)
+    assert '<p class="bad small">cannot load lipok_usage.py: gone</p>' in sec and "is off" not in sec, sec
+    assert '<div class="uline"' not in p
+elif check == "wake":   # the served page wakes when a window turns, and its watcher sees a new reading
+    h = home_of("wake", "90-95", "NORMAL")
+    r = m.build(h, T0 + 60)
+    assert r["wake"] == um.parse_time("2026-03-01T10:15:00Z") + 1, r["wake"]   # fresh_until's next second
+    r = m.build(h, T0 + 15 * 60 + 1)
+    assert r["wake"] == um.parse_time("2026-03-01T11:00:00Z") + 1, r["wake"]    # the 5-hour reset
+    w = m.Watcher(h)
+    w.poll()
+    assert w.poll() is False
+    g = os.path.join(h, "usage", "claude", "default", "gate.json")
+    with open(g, "a", encoding="utf-8") as f:
+        f.write("\n")
+    assert w.poll() is True, "a gate.json change not seen"
+    with open(os.path.join(h, "config.json"), "a", encoding="utf-8") as f:
+        f.write("\n")
+    assert w.poll() is True, "a config.json change not seen"
+    os.makedirs(os.path.join(h, "usage", "claude", "0123456789ab"))
+    w.poll()
+    open(os.path.join(h, "usage", "claude", "0123456789ab", "gate.json"), "w").write("{}")
+    assert w.poll() is True, "a new account's gate.json not seen"
+else:
+    print("unknown check " + check); sys.exit(1)
+print("OK")
+PYEOF
+FXU="$(cd "$(dirname "$0")/fixtures/usage" && pwd)"
+if command -v cygpath >/dev/null 2>&1; then FXU=$(cygpath -m "$FXU"); fi
+mkdir -p "$T/usage"
+for c in states stale thresholds off broken accounts ages auto nomodule wake; do
+  t "usage-$c" 0 "OK" -- python -I "$T/usage.py" "$c" "$T/a b/lipok_dashboard.py" "$FXU" "$T/usage"
+done
+t usage-unknown-check 1 "unknown check nothing" -- python -I "$T/usage.py" nothing "$T/a b/lipok_dashboard.py" "$FXU" "$T/usage"
 
 # --- the module: no lipok module imported at import time; render() is the page ------------------
 cat > "$T/mod.py" <<'PYEOF'
