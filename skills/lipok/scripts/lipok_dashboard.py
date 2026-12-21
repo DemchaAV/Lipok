@@ -210,17 +210,19 @@ records count as not judged.)
             of each local fixed drive (drives_model, list_drives: no process, no network drive)
   usage     the usage guard's record, rec["usage"] (usage_model): from lipok_usage.py beside this
             file (loaded by path) and only through its functions - the settings (load_config: an
-            error when they cannot be used, never "off"; off without a file or with enabled
-            false), and per account (all_accounts; its id, the folder's hash or "default") its gate
+            error when they cannot be used, never "off"; guard_switch: off because enabled was
+            never set, or is false), and per account (all_accounts; its id, the folder's hash or "default") its gate
             as a caller reads it at the page's clock (read_gate: state, reason, suspension, resume)
             and each window of window_view with its limit and thresholds (usage_marks, the rule of
             lipok_usage._level); the two remaining figures only from a fresh reading. Its resets,
-            each reading's last fresh second and the gate's fresh_until are wake turns. The
-            sessions its suspension holds or left to resume (usage_affected: state.json's, with
+            each reading's last fresh second and the gate's fresh_until are wake turns; a reset
+            time that has passed reads as passed, also in the reason written before it (usage_reason).
+            The sessions its suspension holds or left to resume (usage_affected: state.json's, with
             their project, task and lane; gate.json's ids when state.json cannot be read), each
-            with its state now from the registry (usage_live), and its suspensions and resumes
-            from read_history (usage_history: newest first, the newest USAGE_HISTORY). What the
-            next usage format adds is read in _usage_compat alone
+            with its state now from the registry (usage_live; one left to resume that has ended, or
+            has gone on without it - usage_gone_on -, is listed, not counted), and its suspensions
+            and resumes from read_history (usage_history: newest first, the newest USAGE_HISTORY).
+            The suspension's confirmed resets and the resume's ended_at are read in _usage_compat
 A log's torn, glued, invalid and other-schema lines are counted on the page and never stop it;
 a file that cannot be read is named in the page's notes. Of a report only its header's STATUS,
 KEY, TURN, PR, BRANCH/HEAD, CI, GATE and TESTS are shown, of a lane state the fields named above:
@@ -257,7 +259,8 @@ a bar a fresh reading fills with the limit and thresholds marked, and the figure
 fresh shows its last reading marked old, never as current; then the sessions it affects, counted
 by distinct session and project and folded with their state now, and its suspensions and resumes,
 folded, newest first; Overview has one line linking there, with those counts,
-when an account is in another state than NORMAL or DISABLED, or the settings cannot be used; then resources_html: the sample's state -
+when an account is in another state than NORMAL or DISABLED or has sessions still to resume, or
+the settings cannot be used; then resources_html: the sample's state -
 live, stale with its age, or "awaiting telemetry" -, CPU, memory, disk and Lipok's overhead as
 large tiles, the CPU and memory charts in inline SVG for the periods the history covers, chosen
 by radio inputs pe-<period> and CSS, a stretch with no sample a shaded band where the line
@@ -2667,35 +2670,44 @@ def resources_model(home, now, hub, machine, notes, memo=None, rows=None):
 
 # --- subscription usage (lipok_usage.py) ------------------------------------------------------
 
-USAGE_OFF_HINT = ("turn it on with `usage-guard set …`: usage_guard.enabled and a limit for each"
-                  " window, such as five_hour_limit and weekly_limit")
+# How a person turns the guard on, by usage_model's `off` (docs/usage-guard/commands.md): the first `set`
+# turns it on, but not after a `disable`, which keeps the limits
+USAGE_OFF_HINT = {"never set": "set limits to turn it on, in percent of the provider's allowance:"
+                               " `lipok.py usage-guard set --5h 90 --weekly 95`",
+                  "disabled": "turn it on with `lipok.py usage-guard enable`"}
 
 
-def _usage_compat(gate, state, has_config, limits=None):
-    """What lipok_usage's next format adds, read with today's fallbacks - the one place to change
-    when it lands: each exhausted window's `confirmed` (gate.json's window rows, today only in
-    state.json's suspension), the resume's `ended_at` (likewise), the windows the suspension
-    waits for (its reason; today its exhausted windows neither confirmed nor let go by a limit raised
-    or removed since, `limits` the ones in force, None when unknown), and "never set" against
-    "disabled" (today: whether config.json exists). Either of gate and state may be None."""
-    gate, state = gate or {}, state or {}
-    kept = (state.get("suspension") or {}).get("windows") or {}
-    confirmed = {}
-    for w in gate.get("windows") or []:
-        wid = w.get("id")
-        confirmed[wid] = w["confirmed"] if "confirmed" in w else (kept.get(wid) or {}).get("confirmed")
-    for wid, w in kept.items():
-        confirmed.setdefault(wid, w.get("confirmed"))
-    resume = gate.get("resume") or {}
-    ended = resume.get("ended_at") if "ended_at" in resume else (state.get("resume") or {}).get("ended_at")
-    noted = {w.get("id"): w.get("limit") for w in gate.get("windows") or []}
-    noted.update({wid: w.get("limit") for wid, w in kept.items() if wid not in noted})
-    raised = {wid for wid, at in noted.items() if limits is not None and (wid not in limits or
-              (num(at) and limits[wid] > at))}
-    waits = ([wid for wid, c in confirmed.items() if not c and wid not in raised]
-             if gate.get("suspension") or state.get("suspension") else [])
-    return {"confirmed": confirmed, "ended_at": ended, "waits_for": waits,
-            "off": "disabled" if has_config else "never set"}
+def _usage_compat(gate, state, limits):
+    """What the page reads of a suspension and of the resume it left, `gate` being read_gate's and
+    `state` read_state's or None: `confirmed` {window id: when its reset was confirmed, or None},
+    `waits_for`, the exhausted windows neither confirmed nor let go by a limit raised or removed
+    since (`limits` the ones in force, None when unknown), `by_limits`, whether each one was let go
+    so, and the resume's `ended_at`.
+    A gate.json written before `confirmed` and `ended_at` were added is read by read_gate with None
+    and its updated_at in their place, so state.json's own, of the same suspension, is taken: for
+    `ended_at` first, for `confirmed` where the gate has none."""
+    kept = (state or {}).get("suspension") or {}
+    same = gate["suspension"] and kept.get("id") == gate["suspension"]["id"]
+    rows = {w["id"]: w for w in gate["windows"]}
+    confirmed = {i: w["confirmed"] or (kept["windows"].get(i, {}).get("confirmed") if same else None)
+                 for i, w in rows.items()}
+    raised = {i for i, w in rows.items() if limits is not None and (i not in limits or limits[i] > w["limit"])}
+    ended, left = None, (state or {}).get("resume") or {}
+    if gate["resume"]:
+        ended = (left if left.get("suspension") == gate["resume"]["suspension"] else gate["resume"])["ended_at"]
+    return {"confirmed": confirmed, "ended_at": ended,
+            "waits_for": [i for i, at in confirmed.items() if not at and i not in raised],
+            "by_limits": bool(rows) and raised == set(rows)}
+
+
+def usage_reason(gate, passed):
+    """The gate's reason as it holds now. It was written with the gate, and nothing writes the gate
+    when a reset time comes: a reset of `passed` (window ids) that it names as ahead has passed."""
+    out = gate["reason"]
+    for w in gate["windows"]:
+        if w["id"] in passed:
+            out = out.replace(f"resets {w['resets_at']}", f"its reset time {w['resets_at']} has passed, waiting for a new reading")
+    return out
 
 
 def usage_marks(limit, config):
@@ -2755,22 +2767,50 @@ USAGE_EVENTS = ("suspension.", "window.", "reset.", "resume.")   # read_history'
 USAGE_BY = {"reset": "its reset was confirmed", "limits": "a limit was raised or removed",
             "disable": "the guard was turned off", "manual": "resumed by hand"}
 USAGE_SKIPPED = {"ended": "the session has ended", "paused": "its lane is paused by hand",
-                 "moved": "another account has resumed it"}
+                 "moved": "another account has resumed it",
+                 "worked": "it has worked by itself since"}
 
 
-def usage_counts(rows):
+USAGE_OVER = ("ended", "gone on")   # statuses of a session that was left to resume and is not to be resumed any more
+
+
+def usage_counts(every):
     """The affected rows by distinct session and project: {sessions, projects [names], unknown (sessions
-    with no project)}."""
+    with no project)}; apart, those left to resume that nobody has to resume any more: {ended, gone_on}."""
+    rows = [x for x in every if x["status"] not in USAGE_OVER]
     return {"sessions": len({x["id"] for x in rows}), "projects": sorted({x["project"] for x in rows if x["project"]}),
-            "unknown": len({x["id"] for x in rows if not x["project"]})}
+            "unknown": len({x["id"] for x in rows if not x["project"]}),
+            "ended": sum(x["status"] == "ended" for x in every), "gone_on": sum(x["status"] == "gone on" for x in every)}
+
+
+def usage_gone_on(um, accounts, states, now):
+    """Give each session left to resume that works again without its resume the status "gone on": it
+    has reported a model turn, on any account, since the suspension ended, or another account has
+    resumed it since it stopped (lipok_usage._skip's "worked" and "moved"). `states` are the
+    accounts' state.json as read, {(provider, account): state}; without one its sessions stay to resume."""
+    late = um.iso(now + um.CLOCK_SKEW)
+    for a in accounts:
+        f, mine = a["affected"], (states.get((a["provider"], a["account"])) or {}).get("resume")
+        if not f or not mine:
+            continue
+        for x in f["rows"]:
+            if x["status"] != "to resume":
+                continue
+            sid, stopped = x["id"], mine["sessions"][x["id"]]["stopped"]
+            for (provider, account), there in states.items():
+                if provider == a["provider"] and there and (
+                        max(mine["ended_at"], stopped) < there["worked"].get(sid, "") <= late
+                        or account != a["account"] and stopped < there["resumed"].get(sid, "") <= late):
+                    x["status"] = "gone on"
+        f.update(usage_counts(f["rows"]))
 
 
 def usage_affected(state, gate):
     """The sessions the suspension stops or has stopped, or that its end left to resume: state.json's,
     with their project, task and lane (as lipok_usage last synced them from the registry); gate.json's
     ids alone when state.json cannot be read. {rows [{id, project, task, lane, status: stopping |
-    stopped | to resume, live}], and usage_counts}, or None when there are none; `live` is "unknown"
-    until usage_live."""
+    stopped | to resume (usage_gone_on: gone on; usage_live: ended), live}], and usage_counts}, or None
+    when there are none; `live` is "unknown" until usage_live."""
     rows = []
     if state is not None:
         s, r = state.get("suspension"), state.get("resume")
@@ -2802,8 +2842,9 @@ def lane_file(home, s):
 def usage_live(usage, every, skipped, listed, home, now, stale_min):
     """Fill in each affected session from the registry the page read (build's sessions, the filters
     aside, and the files it skipped): its project, task and lane now (the guard's copy may be older),
-    and
-    `live`, its state now: its view on the page (view_of; for a session the filters left out, its
+    and `live`, its state now. One left to resume whose record has ended gets the status "ended": the
+    guard does not resume it. One with no record, or one that cannot be read, stays to resume.
+    `live` is its view on the page (view_of; for a session the filters left out, its
     lane's paused flag is read here), "unreadable" when its file cannot be used, None when the
     registry has no such session; "unknown" stays when the registry was not read (`listed` false).
     Returns when an active one turns lost with no file changing."""
@@ -2821,6 +2862,8 @@ def usage_live(usage, every, skipped, listed, home, now, stale_min):
             path = None if s.get("view") else lane_file(home, s)
             x["live"] = s.get("view") or view_of(s["state"], path is not None
                                                  and key_values(read_head(path)).get("paused") == "yes")
+            if x["live"] == "ended" and x["status"] in ("to resume", "gone on"):
+                x["status"] = "ended"
             if x["live"] == "active" and s["age"] is not None:
                 turns.append(now + stale_min * 60 - s["age"] + 1)
         if f:
@@ -2876,20 +2919,22 @@ def usage_history(um, events, labels, now):
     return {"rows": rows, "total": len(mine)}
 
 
-def usage_account(um, provider, account, config, now, home, has_config):
+def usage_account(um, provider, account, config, now, home):
     """One account's record: its gate (read_gate, which ages it), state and reason, windows
     (window_view, with the settings' limits), the last measurement, the suspension and the
     sessions left to resume, auto-resume, the sessions it affects (usage_affected), its history
-    (usage_history; `history_error` when it cannot be read) and `turns` (when it changes with no
-    file changing).
+    (usage_history; `history_error` when it cannot be read), and for usage_model alone `record`
+    (its state.json as read) and `turns` (when it changes with no file changing).
     What cannot be read is its `error`, never a number."""
     a = {"provider": provider, "account": account, "anchor": anchor("usage", provider, account),
          "state": "UNKNOWN", "reason": "", "error": None, "windows": [], "last_at": None, "age": None,
          "suspension": None, "resume": None, "auto_resume": None, "auto_why": None, "turns": [],
-         "fresh_until": None, "compat": _usage_compat(None, None, has_config), "affected": None,
-         "history": None, "history_error": None}
+         "fresh_until": None, "affected": None, "history": None, "history_error": None}
     gate = um.read_gate(provider, now, account=account, home=home)
-    a.update(state=gate["state"], reason=gate["reason"], fresh_until=gate["fresh_until"])
+    resets = {w["id"]: um.parse_time(w["resets_at"]) for w in gate["windows"] if not w["confirmed"]}
+    passed = {i for i, at in resets.items() if at is not None and at <= now}
+    a["turns"] += [at + 1 for at in resets.values() if at is not None]   # state.json's windows may name others, or be lost
+    a.update(state=gate["state"], reason=usage_reason(gate, passed), fresh_until=gate["fresh_until"])
     if gate["fresh_until"] is not None and um.parse_time(gate["fresh_until"]) is not None:
         a["turns"].append(um.parse_time(gate["fresh_until"]) + 1)
     try:
@@ -2903,6 +2948,7 @@ def usage_account(um, provider, account, config, now, home, has_config):
         state, why = None, f"cannot be read: {e}"
     if why is not None and why != "missing":
         a["error"] = f"its state.json {why}"
+    a["record"] = state
     limits = None if config is None else {}   # None: the settings cannot be used (usage_model says why)
     if config is not None and config["enabled"]:
         limits = um.limits_for(config, record)   # usage_model checked it: a ConfigError made config None
@@ -2915,19 +2961,21 @@ def usage_account(um, provider, account, config, now, home, has_config):
     if seen:
         at, a["last_at"] = max(seen)
         a["age"] = now - at
-    a["compat"] = _usage_compat(gate, state, has_config, limits)
+    compat = _usage_compat(gate, state, limits)
     s = gate["suspension"]
     if s:
         sessions = s.get("sessions") or {}
         labels = {w["id"]: w["label"] for w in gate["windows"]}
         a["suspension"] = {"since": s["since"], "ready": s["ready"],
-                           "waits_for": [labels.get(i, i) for i in a["compat"]["waits_for"]],
-                           "windows": [dict(w, confirmed=a["compat"]["confirmed"].get(w["id"])) for w in gate["windows"]],
+                           "waits_for": [labels.get(i, i) for i in compat["waits_for"]],
+                           "overdue": [labels.get(i, i) for i in compat["waits_for"] if i in passed],
+                           "windows": [dict(w, confirmed=compat["confirmed"].get(w["id"]), passed=w["id"] in passed)
+                                       for w in gate["windows"]],
                            "stopping": sum(v == "stopping" for v in sessions.values()),
                            "stopped": sum(v == "stopped" for v in sessions.values())}
     if gate["resume"]:
         a["resume"] = {"by": gate["resume"]["by"], "pending": len(gate["resume"]["pending"]),
-                       "ended_at": a["compat"]["ended_at"]}
+                       "ended_at": compat["ended_at"]}
     a["affected"] = usage_affected(state, gate)
     try:   # its own error: the rest of the account stands
         labels = {wid: w["label"] for wid, w in record["windows"].items()}
@@ -2940,31 +2988,33 @@ def usage_account(um, provider, account, config, now, home, has_config):
         a["auto_why"] = (None if auto else "off in the settings" if not cfg["auto_resume"] else
                          f"{provider} cannot confirm a reset" if record["confirm_reset"] != "yes" else
                          f"{provider} resumes by hand only")
+    if a["suspension"] and (compat["by_limits"] or a["auto_resume"]):   # with the guard off: by_limits
+        a["suspension"]["ready"] = False   # the settings changed by hand since: the next reading ends it
+        a["reason"] = a["reason"].replace("ready to resume by hand", "waiting for a new reading")
     return a
 
 
 def usage_model(home, now, notes):
     """The Resources view's Subscription usage, from lipok_usage.py beside this file (loaded by
     path; its functions only: load_config, all_accounts, read_gate, read_state, window_view,
-    get_provider, limits_for, read_history): {error (the module or the settings cannot be used: shown as an
-    error, never as off), config_error (it is the settings), has_config, settings (load_config's, or
-    None), limits [(provider, window label, percent)], off (no settings file, or
-    usage_guard.enabled false: why), accounts [usage_account], turns}. Reads only: no model, no
+    get_provider, limits_for, guard_switch, read_history): {error (the module or the settings cannot be used: shown as an
+    error, never as off), config_error (it is the settings), settings (load_config's, or
+    None), limits [(provider, window label, percent)], off (guard_switch: "never set", or "disabled"
+    when usage_guard.enabled is false; None when on), accounts [usage_account], turns}. Reads only: no model, no
     network, no file written."""
-    u = {"error": None, "config_error": False, "has_config": False, "settings": None, "limits": [],
+    u = {"error": None, "config_error": False, "settings": None, "limits": [],
          "off": None, "accounts": [], "turns": []}
     um, why = load_module("lipok_usage")
     if um is None:
         u["error"] = why
         return u
     home = pathlib.Path(home)
-    u["has_config"] = um.config_path(home).is_file()
     try:
         u["settings"] = um.load_config(home)
+        if not u["settings"]["enabled"]:
+            u["off"] = "never set" if um.guard_switch(home) is None else "disabled"
     except um.ConfigError as e:
         u["error"], u["config_error"] = f"the usage guard's settings cannot be used: {e}", True
-    if u["settings"] is not None and not u["settings"]["enabled"]:
-        u["off"] = _usage_compat(None, None, u["has_config"])["off"]
     if u["settings"] is not None:   # the limits in force, by the windows' labels where known
         for provider, windows in sorted(u["settings"]["limits"].items()):
             try:
@@ -2981,10 +3031,10 @@ def usage_model(home, now, notes):
             except um.ConfigError as e:
                 u["error"], u["config_error"] = f"the usage guard's settings cannot be used: {e}", True
                 break
-    config = None if u["config_error"] else u["settings"]
+    config, states = None if u["config_error"] else u["settings"], {}
     for provider, account in um.all_accounts(home):
         try:
-            a = usage_account(um, provider, account, config, now, home, u["has_config"])
+            a = usage_account(um, provider, account, config, now, home)
         except Exception as e:   # a file of a shape no check foresaw: this account only
             notes.append(f"usage of {provider}/{account} cannot be read: {type(e).__name__}: {e}")
             a = {"provider": provider, "account": account, "anchor": anchor("usage", provider, account),
@@ -2993,7 +3043,12 @@ def usage_model(home, now, notes):
                  "auto_resume": None, "auto_why": None, "turns": [], "fresh_until": None,
                  "affected": None, "history": None, "history_error": None}
         u["accounts"].append(a)
+        states[provider, account] = a.pop("record", None)
         u["turns"] += a.pop("turns")
+    try:
+        usage_gone_on(um, u["accounts"], states, now)
+    except Exception as e:   # a file of a shape no check foresaw: they stay to resume
+        notes.append(f"whether the usage guard's sessions have gone on cannot be told: {type(e).__name__}: {e}")
     return u
 
 
@@ -3123,7 +3178,7 @@ def build(home, now, repo=None, task=None, hub=None, cache=None):
         usage = usage_model(home, now, notes)
     except Exception as e:   # a file of a shape no check foresaw: this section only
         notes.append(f"the subscription's usage cannot be read: {type(e).__name__}: {e}")
-        usage = {"error": f"cannot be read ({type(e).__name__})", "config_error": False, "has_config": False,
+        usage = {"error": f"cannot be read ({type(e).__name__})", "config_error": False,
                  "settings": None, "limits": [], "off": None, "accounts": [], "turns": []}
     turns += usage.pop("turns")
     try:   # each affected session's state now, from the registry read above
@@ -3614,7 +3669,7 @@ USAGE_STATE = {"NORMAL": ("normal", "p-run"), "WARNING": ("warning", "p-warn"),
                "PAUSED_USAGE": ("paused: sessions stopping", "p-stop"),
                "WAITING_RESET": ("suspended: waiting for the reset", "p-wait"),
                "UNKNOWN": ("unknown", "p-nd"), "DISABLED": ("off", "p-idle")}
-USAGE_QUIET = ("NORMAL", "DISABLED")   # an account in any other state is on Overview's line
+USAGE_QUIET = ("NORMAL", "DISABLED")   # an account in any other state is on Overview's line, one of these only with sessions to resume
 USAGE_FRESH = {"fresh": "p-run", "stale": "p-warn", "expired": "p-warn", "none": "p-nd"}
 
 
@@ -3681,13 +3736,25 @@ def usage_window_html(w):
     return f'<div class="uw">{head}{bar}<div class="ums">{" · ".join(figs)}</div></div>'
 
 
+def usage_label(a):
+    """An account's state in words. A suspension with no reset ahead that it waits for says what it
+    does wait for: a resume by hand, or a reading (one that confirms a passed reset, or that shows a
+    raised limit or another window)."""
+    s = a["suspension"]
+    if a["state"] == "WAITING_RESET" and s and len(s["overdue"]) == len(s["waits_for"]):
+        return ("suspended: waiting for a resume by hand" if s["ready"] else
+                "suspended: reset time passed, waiting for a new reading" if s["overdue"] else
+                "suspended: waiting for a new reading")
+    return USAGE_STATE.get(a["state"], (a["state"],))[0]
+
+
 def usage_account_html(a):
-    label, cls = USAGE_STATE.get(a["state"], (a["state"], "p-nd"))
+    label, cls = usage_label(a), USAGE_STATE.get(a["state"], (a["state"], "p-nd"))[1]
     head = (f'<div class="uah"><b>{esc(a["provider"])}</b><span class="mono">{esc(a["account"])}</span>'
             f'<span class="pill {cls}">{esc(label)}</span><span class="mono">{esc(a["state"])}</span></div>')
     out = [head]
     if a["reason"]:
-        out.append(f'<div class="ad">{esc("why: " + a["reason"])}</div>')
+        out.append(f'<div class="ad">{esc("why: " + a["reason"] + (". Its figures are those of the last reading at the limit" if a["suspension"] else ""))}</div>')
     if a["error"] and not (a["reason"] and (a["error"] in a["reason"] or a["reason"] in a["error"])):   # said once
         out.append(f'<p class="bad small">{esc(a["error"])}</p>')
     facts = [("last measured " + (f"{usage_ago(a['age'])} ({short_ts(a['last_at'])} UTC)" if a["age"] is not None
@@ -3698,18 +3765,23 @@ def usage_account_html(a):
     s = a["suspension"]
     if s:
         ws = "; ".join(f"{w['label']} {upct(w['used_percent'])} of {upct(w['limit'])}"
-                       + (", reset confirmed" if w.get("confirmed") else f", resets {short_ts(w['resets_at'])} UTC"
+                       + (", reset confirmed" if w["confirmed"] else f", its reset time passed ({short_ts(w['resets_at'])} UTC)"
+                          if w["passed"] else f", resets {short_ts(w['resets_at'])} UTC"
                           if w["resets_at"] else ", reset time unknown") for w in s["windows"])
+        ahead = [x for x in s["waits_for"] if x not in s["overdue"]]
         out.append('<div class="usus"><span class="pill p-stop">suspended</span> '
                    + esc(f"since {short_ts(s['since'])} UTC · at its limit then: {ws} · {s['stopping']} stopping,"
                          f" {s['stopped']} stopped of its sessions"
-                         + (f" · waits for the reset of: {', '.join(s['waits_for'])}" if s["waits_for"] else "")
+                         + (f" · waits for the reset of: {', '.join(ahead)}" if ahead else "")
+                         + (f" · waiting for a new reading of: {', '.join(s['overdue'])}" if s["overdue"] else "")
                          + (" · ready: only a resume by hand is missing" if s["ready"] else "")) + "</div>")
     r = a["resume"]
     if r:
-        out.append('<div class="usus"><span class="pill p-wait">resuming</span> '
+        f = a["affected"]
+        left, gone = (f["sessions"], usage_over(f)) if f and usage_ended(f) else (r["pending"], "")
+        out.append(f'<div class="usus"><span class="pill {"p-wait" if left else "p-idle"}">{"resuming" if left else "over"}</span> '
                    + esc(f"the suspension ended ({r['by']}" + (f", {short_ts(r['ended_at'])} UTC" if r["ended_at"] else "")
-                         + f"); {r['pending']} of its sessions still to resume") + "</div>")
+                         + f"); {left or 'none'} of its sessions still to resume{gone}") + "</div>")
     out += [usage_window_html(w) for w in a["windows"]]
     out += usage_affected_html(a)
     out += usage_history_html(a)
@@ -3727,9 +3799,23 @@ def usage_count(f):
     return out
 
 
+def usage_over(f):
+    """Of the sessions an affected record left to resume, those nobody has to resume any more, as words."""
+    return ((f", {f['ended']} ended since" if f["ended"] else "")
+            + (f", {f['gone_on']} gone on without it" if f["gone_on"] else ""))
+
+
 def usage_ended(f):
     """Whether an affected record is what an ended suspension left to resume: nothing holds it now."""
-    return all(x["status"] == "to resume" for x in f["rows"])
+    return all(x["status"] in ("to resume", *USAGE_OVER) for x in f["rows"])
+
+
+def usage_affects(a):
+    """What Overview's line says of the sessions of an account: "" when it holds and leaves none."""
+    f = a.get("affected")
+    if not f or not f["sessions"]:
+        return ""
+    return f", {usage_count(f)} still to resume" if usage_ended(f) else f", affecting {usage_count(f)}"
 
 
 USAGE_LIVE = {None: ("not in the registry", "muted"), "active": ("active", "ok"), "paused": ("paused", "warn"),
@@ -3739,16 +3825,17 @@ USAGE_LIVE = {None: ("not in the registry", "muted"), "active": ("active", "ok")
 
 def usage_affected_html(a):
     """The sessions the suspension holds or left to resume (usage_affected), counted, then folded:
-    each with its project, task and lane, what the guard says of it and its state now."""
+    each with its project, task and lane, what the guard says of it and its state now; those not to be resumed any more last."""
     f = a.get("affected")
     if not f:
         return []
     rows = [(x["id"], x["project"] or "-", x["task"] or "-", x["lane"] or "-", x["status"],
-             USAGE_LIVE.get(x["live"], (x["live"], ""))) for x in f["rows"][:USAGE_AFFECTED]]
+             USAGE_LIVE.get(x["live"], (x["live"], ""))) for x in sorted(f["rows"], key=lambda x: x["status"] in USAGE_OVER)[:USAGE_AFFECTED]]
     return [f'<details class="uaff" id="{esc(a["anchor"])}-affected"><summary>'
-            + esc(f"{'Still to resume' if usage_ended(f) else 'Affected'}: {usage_count(f)}" + (f" ({', '.join(f['projects'][:5])}"
+            + esc(f"{'Still to resume' if usage_ended(f) else 'Affected'}: {usage_count(f) if f['sessions'] else 'none'}" + (f" ({', '.join(f['projects'][:5])}"
                                                     + (f" and {len(f['projects']) - 5} more" if len(f["projects"]) > 5 else "") + ")"
-                                                    if f["projects"] else ""))
+                                                    if f["projects"] else "")
+                  + usage_over(f))
             + "</summary>" + table(("session", "project", "task", "lane", "usage guard", "now"), rows)
             + more(min(len(f["rows"]), USAGE_AFFECTED), len(f["rows"]), "sessions") + "</details>"]
 
@@ -3785,9 +3872,9 @@ def usage_html(u):
     if u["error"]:
         out.append(f'<p class="bad small">{esc(u["error"])}</p>')
     elif u["off"]:
-        why = "no settings file" if u["off"] == "never set" else "usage_guard.enabled is false"
+        why = "usage_guard.enabled was never set" if u["off"] == "never set" else "usage_guard.enabled is false"
         out.append(f'<p class="small"><span class="pill p-idle">off</span> '
-                   + esc(f"The usage guard is off ({why}); {USAGE_OFF_HINT}."
+                   + esc(f"The usage guard is off ({why}); {USAGE_OFF_HINT[u['off']]}."
                          + (" An account's gate below holds as it was written until its next reading."
                             if any(a["state"] != "DISABLED" for a in u["accounts"]) else "")) + "</p>")
     elif u["settings"] is not None:
@@ -3802,16 +3889,16 @@ def usage_html(u):
 
 def usage_line(u):
     """Overview's line when the guard needs a look: the settings cannot be used, or an account is in
-    a state other than NORMAL or DISABLED, with the sessions it affects counted; else nothing."""
-    hot = [a for a in u["accounts"] if a["state"] not in USAGE_QUIET]
+    a state other than NORMAL or DISABLED, with the sessions it affects counted, or in one of these
+    with sessions still to resume (nothing holds them, and they sleep until resumed); else nothing."""
+    hot = [a for a in u["accounts"] if a["state"] not in USAGE_QUIET or usage_affects(a)]
     if not hot and not u["config_error"]:
         return []
-    parts = [f"{a['provider']} {a['account']}: {USAGE_STATE.get(a['state'], (a['state'],))[0]}"
-             + ("" if not a.get("affected") else f", {usage_count(a['affected'])} still to resume" if usage_ended(a["affected"])
-                else f", affecting {usage_count(a['affected'])}") for a in hot]
+    parts = [f"{a['provider']} {a['account']}: {usage_label(a)}{usage_affects(a)}" for a in hot]
     if u["config_error"]:
         parts.insert(0, "the usage guard's settings cannot be used")
-    worst = "p-stop" if any(a["state"] in ("DRAINING", "PAUSED_USAGE", "WAITING_RESET") for a in hot) or u["config_error"] else "p-warn"
+    worst = "p-stop" if any(a["state"] in ("DRAINING", "PAUSED_USAGE", "WAITING_RESET") for a in hot) or u["config_error"] else (
+        "p-warn" if any(a["state"] not in USAGE_QUIET for a in hot) else "p-wait")
     return [f'<div class="uline" id="usage-line"><span class="pill {worst}">usage</span> <span>{esc("; ".join(parts))}</span> '
             + go("Subscription usage →", "resources-usage", "resources") + "</div>"]
 
@@ -5106,7 +5193,13 @@ overflow-x:auto;gap:2px;padding:6px 8px;border-right:0;border-bottom:1px solid v
 .feed td{border:0;padding:0}.feed td:nth-child(5),.feed td:last-child{flex-basis:100%;min-width:0}
 .cols .plan,.aside{flex-basis:100%}.ib{padding-left:8px}details.item details.item{margin-left:12px}
 details.item>summary{flex-wrap:wrap}details.item>summary .r{flex-basis:100%;padding-left:24px;flex-wrap:wrap;white-space:normal}
-.uaccs{grid-template-columns:minmax(0,1fr)}.uwh .ur{margin-left:0;flex-basis:100%}}
+.uaccs{grid-template-columns:minmax(0,1fr)}.uwh .ur{margin-left:0;flex-basis:100%}
+.uaff table,.uaff tbody{display:block}.uaff thead{display:none}
+.uaff tr{display:flex;flex-wrap:wrap;gap:2px 12px;padding:6px 0;border-bottom:1px solid var(--line)}
+.uaff td{border:0;padding:0;overflow-wrap:anywhere;min-width:0}.uaff td:first-child{flex-basis:100%;font-weight:600}
+.uaff td:nth-child(3)::before{content:"task "}.uaff td:nth-child(4)::before{content:"lane "}
+.uaff td:nth-child(5)::before{content:"usage guard: "}.uaff td:nth-child(6)::before{content:"now: "}
+.uaff td:nth-child(n+3)::before{color:var(--muted)}}
 """
 
 
