@@ -33,22 +33,22 @@ let responseAt = 0      // when the newest model response of this session began
 let latest = null       // the newest response reading, { source, at, raw, account, worked }
 let published = null    // the last response reading the core answered
 let guard               // the core's word for its switch: on, off, unset, unusable
-let answered = null     // { raw, id }: the account of the last answer
 const waiting = new Map()   // source -> the reading to publish next
 let running = false     // a command of this session runs, or is about to
 let failures = 0
 let retry = null
-let shown               // the text of the status line
+let shown = null        // the text of the status line; null: not known, a copy before a reload may have set it
 let ticker = null
 
-/** A file's text, undefined when it cannot be read: a file being replaced is refused for an instant. */
+/** A file's text, undefined when there is none. A file being replaced can be refused for an instant:
+ *  it is read again, and one that stays refused is an error, not a missing file. */
 async function readText($, path) {
   for (let i = 0; i < 3; i++) {
     try { return await $.fs.read(path) } catch { /* missing, or refused for now */ }
-    if (!(await $.fs.exists(path).catch(() => false))) break
+    if (!(await $.fs.exists(path).catch(() => true))) return undefined
     await $.clock.sleep(REREAD_MS)
   }
-  return undefined
+  throw new Error('refused')
 }
 
 async function lipokHome($) {
@@ -70,27 +70,26 @@ async function ownId($) {
   return parent && parent !== own ? own : host
 }
 
-/** This session's id when Lipok runs it now, else null. The Manager registers a worker after its
+/** This session's id when Lipok runs it now, null when not, undefined when that cannot be read now
+ *  (`ours` stays as it was). The Manager registers a worker after its
  *  first line, and a session can end, so it is looked up again every time. */
 async function lipokSession($) {
-  let id = null
   try {
     const own = await ownId($)
-    if (isSessionId(own)) {
-      const text = await readText($, `${await lipokHome($)}/sessions/${own}.json`)
-      if (text !== undefined && runningSession(text, own) !== null) id = own
-    }
-  } catch { /* not known to be Lipok's */ }
-  ours = id !== null
-  return id
+    const text = isSessionId(own) ? await readText($, `${await lipokHome($)}/sessions/${own}.json`) : undefined
+    ours = text !== undefined && runningSession(text, own) !== null
+    return ours ? own : null
+  } catch {
+    return undefined
+  }
 }
 
-/** The gate of this session's account now: readGate's answer, never an exception. */
-async function currentGate($) {
+/** The gate now of `account`, an id, else of the one this session runs on: readGate's answer, never
+ *  an exception. */
+async function currentGate($, account) {
   const now = await $.clock.now()
   try {
-    const raw = await $.env.get('CLAUDE_CODE_ACCOUNT_UUID')
-    const id = answered !== null && answered.raw === raw ? answered.id : await accountId(raw)
+    const id = account ?? await accountId(await $.env.get('CLAUDE_CODE_ACCOUNT_UUID'))
     return readGate(await readText($, `${await lipokHome($)}/usage/claude/${id}/gate.json`), now)
   } catch {
     return readGate(undefined, now)
@@ -105,17 +104,19 @@ function show($, why) {
   $.ui.status(text)
 }
 
-const sameWindows = (a, b) => JSON.stringify(a.raw) === JSON.stringify(b.raw)
+const saysTheSame = (a, b) => a.account === b.account && JSON.stringify(a.raw) === JSON.stringify(b.raw)
 
 /** Whether `latest` is worth a command now, and not only at the next tick. */
 function isDue() {
-  if (published === null) return true
   if (guard === 'off' || guard === 'unset') return false
-  return !sameWindows(latest, published) || latest.at - published.at >= SAME_MS
+  if (published === null) return true
+  return !saysTheSame(latest, published) || latest.at - published.at >= SAME_MS
 }
 
 /** Runs `work` outside the hook that asks for it. */
 const soon = ($) => { $.clock.after(SOON_MS, () => void work($)) }
+
+const retryLater = ($) => { retry ??= $.clock.after(RETRY_MS, () => { retry = null; void work($) }) }
 
 /** Publishes what waits, one command at a time; what comes meanwhile is published after it. */
 async function work($) {
@@ -124,10 +125,14 @@ async function work($) {
   try {
     for (;;) {
       const session = await lipokSession($)
+      if (session === undefined) {
+        if (ours) retryLater($)
+        return
+      }
       if (session === null) {
         waiting.clear()
         latest = null
-        show($, undefined)
+        if (shown !== null) show($, undefined)
         return
       }
       const [reading] = waiting.values()
@@ -152,7 +157,7 @@ async function publish($, session, reading) {
   if (isMissing || ['locked', 'failed', 'no-answer'].includes(answer.reason)) {
     failures += 1
     if (isMissing || failures >= RETRIES) show($, REASONS[answer.reason])
-    else retry ??= $.clock.after(RETRY_MS, () => { retry = null; void work($) })
+    else retryLater($)
     return false
   }
   failures = 0
@@ -165,24 +170,23 @@ async function publish($, session, reading) {
     show($, `a reading was refused (${answer.reason})`)
     return true
   }
-  answered = { raw: account, id: answer.account }
+  if (waiting.size > 0) return true   // judged after the last one
   if (guard === 'off' || guard === 'unset') {
     show($, undefined)
   } else {
-    const gate = await currentGate($)
+    const gate = await currentGate($, answer.account)
     show($, gate.state === 'UNKNOWN' ? gate.reason : undefined)
   }
   return true
 }
 
-/** The timer: a response reading not published yet, or the app's when the session has been idle. */
+/** The timer: a response reading not published yet, and the app's when the session has been idle. */
 async function tick($) {
-  if (!running && (await lipokSession($)) !== null) {
+  if (!running && (await lipokSession($))) {
     failures = 0
     const now = await $.clock.now()
-    if (latest !== null && latest !== published) {
-      waiting.set('usage', latest)
-    } else if (now - responseAt >= TICK_MS) {
+    if (latest !== null && latest !== published) waiting.set('usage', latest)
+    if (now - responseAt >= TICK_MS) {
       const account = await $.env.get('CLAUDE_CODE_ACCOUNT_UUID')
       const raw = await $.mcp.call('ccd_session_mgmt', 'get_usage', {}).then(fromApp, () => null)
       if (raw !== null) waiting.set('get_usage', { source: 'get_usage', at: now, raw, account, worked: false })
@@ -227,7 +231,8 @@ export function register(on) {
     let began = null
     let isAnswering = false
     for await (const chunk of stream) {
-      // chunks of the engine's own come first, and may be of attempts that failed and are tried again
+      // chunks of the engine's own come first, and may be of attempts that failed and are tried again;
+      // after an attempt that failed in the middle of its answer the time is that of the attempt
       if (!isAnswering) began = $.clock.now().catch(() => 0)
       isAnswering ||= chunk.kind !== 'engine'
       yield chunk

@@ -231,6 +231,50 @@ await t('a reading goes out under the account it was taken with', async () => {
   h.env.CLAUDE_CODE_ACCOUNT_UUID = 'another'
   await h.advance(1)
   assert.equal(h.commands[0].stdin.account, RAW)
+  assert.deepEqual(h.shown, [])   // the gate is that account's too
+  await respond(h)
+  assert.equal(h.commands[1]?.stdin.account, 'another')   // the same numbers, but news there
+})
+await t('usage() that fails leaves the response as it is', async () => {
+  const h = await lipok()
+  h.rates = null
+  assert.deepEqual(await h.step(), { isSame: true, seen: ['a', 'b'] })
+  h.usageFails = true
+  assert.deepEqual(await h.step(), { isSame: true, seen: ['a', 'b'] })
+})
+await t('after a sleep the app is asked too, and what is old is not said to be all there is', async () => {
+  const h = await lipok()
+  h.app = () => appAnswer(app5(3, iso(h.now + 300 * MIN)), app7(24))
+  await respond(h)
+  h.now += 10_000
+  await respond(h)
+  h.now += 120 * MIN
+  await h.advance(1)
+  assert.deepEqual(h.commands.slice(0, 3).map((c) => c.stdin.source), ['usage', 'usage', 'get_usage'])
+  assert.deepEqual(h.shown, [])
+  assert.equal(h.gate().state, 'NORMAL')
+})
+await t('a registry that cannot be read for a while loses no reading', async () => {
+  const h = await lipok()
+  await h.step()
+  const began = h.now
+  h.refuseReads = 5
+  await h.advance(1)
+  assert.equal(h.commands.length, 0)
+  await h.advance(40_000)
+  assert.deepEqual(h.commands.map((c) => c.stdin.worked_at), [iso(began)])
+})
+await t('a line left by the copy before a reload is taken off once; a session that ends takes its own', async () => {
+  const h = await lipok()
+  for (let i = 0; i < 2; i++) { h.now += MIN; await respond(h) }
+  assert.equal(h.cleared, 1)
+  h.rates = [five(41)]
+  h.settings({ enabled: true, five_hour_limit: 900 })
+  await respond(h)
+  h.register('local_a', { ended: '2026-03-01T10:00:00Z' })
+  await h.advance(5 * MIN)
+  assert.equal(h.shown.length, 2)
+  assert.equal(h.shown[1], undefined)
 })
 await t('the same values again go out at most once a minute, new ones at once', async () => {
   const h = await lipok()
@@ -349,7 +393,7 @@ for (const [name, prepare] of Object.entries({
     }
     await assert.rejects(h.step({ fail: true }), /the request failed/)
     for (const call of ['process.run', 'mcp.call', 'session.usage']) assert.equal(h.count(call), 0, call)
-    assert.deepEqual(h.shown, [])
+    assert.deepEqual([h.shown, h.cleared], [[], 0])
     assert.deepEqual(files(h), before)
   })
 }
@@ -515,6 +559,12 @@ await t('the guard not set up: no notice, nothing written, commands only from th
   await h.advance(4 * MIN)
   assert.equal(h.commands.length, 2)
   assert.deepEqual(h.shown, [])
+  const off = await lipok({ isEarly: true })
+  fs.rmSync(`${off.home}/config.json`)
+  off.app = () => appAnswer(app5(42))
+  await off.advance(10_000)
+  await respond(off)
+  assert.equal(off.commands.length, 1)   // the timer has learned it already
 })
 await t('a limited window without a reading is said, and taken back when it comes', async () => {
   const h = await lipok()

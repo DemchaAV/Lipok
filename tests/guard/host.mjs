@@ -28,7 +28,7 @@ export async function host(opts) {
     base, home, now: opts.now, env: { LIPOK_HOME: home, ...opts.env }, id: opts.id ?? 'engine-id',
     names: opts.names, platform: 'linux', rates: [],
     app: () => { throw new Error('no such server') },
-    calls: [], commands: [], shown: [], most: 0, onCommand: null, refuseReads: 0,
+    calls: [], commands: [], shown: [], cleared: 0, most: 0, onCommand: null, refuseReads: 0,
   }
   const timers = []
   let flying = 0, open = 0
@@ -76,7 +76,10 @@ export async function host(opts) {
     session: {
       id: call('session.id', () => h.id),
       info: call('session.info', () => ({ platform: h.platform })),
-      usage: call('session.usage', () => ({ startedAt: 0, context: {}, rateLimits: h.rates })),
+      usage: call('session.usage', () => {
+        if (h.usageFails) throw new Error('no usage')
+        return { startedAt: 0, context: {}, rateLimits: h.rates }
+      }),
     },
     fs: {
       read: call('fs.read', (p) => {
@@ -93,7 +96,8 @@ export async function host(opts) {
       after: (ms, fn) => timer(ms, fn, 0),
       every: (ms, fn) => timer(ms, fn, ms),
     },
-    ui: { status: (text) => { h.shown.push(text) } },
+    // taking off a line that this copy of the mod never set is counted apart
+    ui: { status: (text) => { if (text === undefined && h.shown.length === 0) h.cleared += 1; else h.shown.push(text) } },
   }
 
   const hooks = {}
