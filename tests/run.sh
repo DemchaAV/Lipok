@@ -1764,6 +1764,134 @@ t d6-two-none-added 0 "0" -- Q "$DB/events.jsonl" item.added key=item-added:$KB/
 SA set "$SLB" status=MERGED >/dev/null
 t d6-two-both 0 "1:STATE item.started: $KB/both#1 names no item of the plan" -- lines item "$SLB" --chunk K1 --slug both --item "both — Parser and Renderer"
 t d6-two-both-added 0 "0" -- Q "$DB/events.jsonl" item.added key=item-added:$KB/both
+# (and that line says what would link: the ids and whole titles of the brief's items)
+SA set "$SLB" status=MERGED >/dev/null
+t d6-two-none-hint 0 'to link it, start the text after the slug with one id of the brief ("1: ...") or write one whole title in it: 1 "Parser" | 2 "Renderer"' -- lines item "$SLB" --chunk K1 --slug misc2 --item "misc2 — tidy up"
+SA set "$SLB" status=MERGED >/dev/null
+t d6-two-none-stdout 0 "" -- test "$(sout item "$SLB" --chunk K1 --slug misc3 --item "misc3 — tidy up" | tail -n 1)" = "KEY $KB/misc3#1"
+# a brief of several items: an id of the brief right after the slug names the item as its whole
+# title does (5.1 is not 5.10 or 5.1.1); two ids, or an id against a title, link nothing; a line
+# that links by its title alone does as before. link <task dir> <file of "<id|None> <item line>">
+printf '# P\n## Progress\n- [ ] 1. Lexer\n- [ ] 2. Printer\n- [ ] 5. Install\n  - [ ] 5.1. Install, update and doctor for the mod\n  - [ ] 5.2. Parser\n  - [ ] 5.3. Parser tests\n  - [ ] 5.10. Uninstall it\n' > "$SE/plans/LNK.md"
+LK=$(newtask "$SE/plans/LNK.md" "1. Lexer" "2. Printer" "5.1. Install, update and doctor for the mod" "5.2. Parser" "5.3. Parser tests" "5.10. Uninstall it"); KLK="$(basename "$LK")/L1/K1"
+cat > "$SE/link.py" <<'P'
+import importlib.util, pathlib, sys
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("lp", sys.argv[1]); lp = importlib.util.module_from_spec(spec); spec.loader.exec_module(lp)
+log = lp.state_log(pathlib.Path(sys.argv[2]), "worker", "item")
+ids = lp.brief_ids(log, "K1")
+bad = []
+for row in open(sys.argv[3], encoding="utf-8").read().splitlines():
+    want, line = row.split(" ", 1)
+    got = str(lp.brief_parent(log, ids, line))
+    if got != want:
+        bad.append(f"{ascii(line)}: {got}, not {want}")
+print("; ".join(bad) or f"LINKS OK {len(ids)}")
+P
+link() { LIPOK_HOME="$SE/home" python -I "$SE/link.py" "$PY" "$1" "$2" | tr -d '\r'; }
+cat > "$SE/link-id.txt" <<'P'
+5.1 install-guard — 5.1: install, update, doctor
+5.1 install-guard — 5.1 install and update
+5.1 install-guard — (5.1) install and update
+5.1 install-guard — 5.1. install and update
+5.1 install-guard — 5.1) install and update
+5.1 install-guard — 5.1 — install and update
+5.1 5.1: install and update
+5.1 #12 b2c3d4e install-guard — 5.1: install
+5.10 rm — 5.10: take it away
+1 lex — 1: the tokens
+1 lex — (1) the tokens
+5.3 pt — 5.3: Parser tests
+P
+cat > "$SE/link-none.txt" <<'P'
+None x — 5.1.1: a detail
+None x — 5.11: another
+None x — 5: the whole stage
+None x — v5.1: a version
+None x — 5.1, 5.2: both
+None x — 5.1/5.2 both
+None x — 5.1-5.3 all
+None x — 5.1 and 5.2: both
+None x — 5.1: install, then 5.2
+None x — 2 more tests
+None x — 5.1: Printer
+None x — 5.2: Printer
+None x — tidy up what 5.1 left
+None x — Lexer and Printer
+None x — 5.3: Lexer and Printer
+P
+cat > "$SE/link-title.txt" <<'P'
+5.1 a — 5.1. Install, update and doctor for the mod · touches: bin
+5.1 a — Install, update and doctor for the mod, after 5.2
+1 a — 2 fixes in the Lexer
+1 a — 1. Lexer: 2 passes
+2 a — Printer
+5.2 a — 7.7: Parser
+5.10 Uninstall it
+None a — Parser tests
+P
+t link-id 0 "LINKS OK 6" -- link "$LK" "$SE/link-id.txt"
+t link-none 0 "LINKS OK 6" -- link "$LK" "$SE/link-none.txt"
+t link-title 0 "LINKS OK 6" -- link "$LK" "$SE/link-title.txt"
+# a checklist whose numbers are not its ids (read in file order): a number a title keeps names no id
+printf '# P\n## Progress\n- [ ] 2.5 — speed\n- [ ] 2.5 — size\n- [ ] 2. Colors\n' > "$SE/plans/LNF.md"
+LF=$(newtask "$SE/plans/LNF.md" "2.5 — speed" "2.5 — size" "2. Colors")
+printf 'None x — 2: more\nNone x — 2.5: more\n3 x — 3: more\n' > "$SE/link-file.txt"
+t link-file-order 0 "LINKS OK 3" -- link "$LF" "$SE/link-file.txt"
+# the whole way of such a line: its sub-item, READY, the booking; CHUNK_DONE merges the item, and
+# names each of the brief's items that stay unmerged, with its title
+LK=$(newtask "$SE/plans/LNK.md" "1. Lexer" "2. Printer" "5.1. Install, update and doctor for the mod" "5.2. Parser" "5.3. Parser tests" "5.10. Uninstall it"); KLK="$(basename "$LK")/L1/K1"
+SLK="$LK/chunks/K1/lane-state.md"
+t link-item 0 "0:" -- lines item "$SLK" --chunk K1 --slug install-guard --item "install-guard — 5.1: install, update, doctor"
+t link-item-sub 0 "1" -- Q "$LK/events.jsonl" item.added id=5.1.1 parent=5.1 key=item-added:$KLK/install-guard
+vpbook "$LK" install-guard 61
+t link-item-ready 0 "1" -- Q "$LK/events.jsonl" item.ready id=5.1.1 pr=61
+t link-item-merged 0 "1" -- Q "$LK/events.jsonl" item.merged id=5.1.1 pr=61
+lines line "$LK/lanes/1/state.md" CHUNK_DONE "$KLK" > "$SE/link-done.txt"
+t link-done 0 "1:STATE item.merged: 5.2 stays handed_out (no merged sub-item with a PR)" -- cat "$SE/link-done.txt"
+t link-done-names 0 'UNMERGED in the plan: 1 "Lexer" | 2 "Printer" | 5.2 "Parser" | 5.3 "Parser tests" | 5.10 "Uninstall it"' -- cat "$SE/link-done.txt"
+t link-done-plan 0 "5.1:merged 5.2:handed_out 5:pending" -- pst "$LK/plan.json" 5.1 5.2 5
+# --- a plan's own parent line no brief names (a stage) is merged with its last sub-item ---
+stage_replay() { LIPOK_HOME="$SE/home" python -I "$(dirname "$PY")/lipok_state.py" replay "$1/events.jsonl" | cmp - "$1/plan.json"; }
+stage_chunk() { # stage_chunk <task dir> <chunk> <slug> <pr> <brief item>: a chunk of one item, to CHUNK_DONE
+  local d="$1" k="$2" ck; ck="$(basename "$d")/L1/$k"
+  if [ "$k" != K1 ]; then
+    SA set "$d/lanes/1/state.md" chunk-status=DONE >/dev/null; mkdir -p "$d/chunks/$k"
+    printf 'CHUNK: %s\nITEMS:\n- [ ] %s\nAREA: x\n' "$k" "$5" > "$d/chunks/$k/brief.md"
+    SA chunk "$d/lanes/1/state.md" --chunk "$k" >/dev/null 2>&1
+  fi
+  SA item "$d/chunks/$k/lane-state.md" --chunk "$k" --slug "$3" --item "$3 — work" >/dev/null 2>&1
+  mkdir -p "$d/chunks/$k/reports"; okrep "$d/chunks/$k/reports/$3.md"
+  okkey "$d/chunks/$k/lane-state.md" "$d/chunks/$k/reports/$3.md"
+  FAKE_GH_CASE=good LIPOK_HOME="$SE/home" $A verify-pr "$4" --repo o/r --report "$d/chunks/$k/reports/$3.md" --lane "$d/lanes/1/state.md" >/dev/null 2>&1
+  FAKE_GH_CASE=merged LIPOK_HOME="$SE/home" $A book "$d/lanes/1/state.md" "$4" --repo o/r >/dev/null 2>&1
+  lines line "$d/lanes/1/state.md" CHUNK_DONE "$ck"; }
+printf '# P\n## Progress\n- [ ] 1. Release\n  - [ ] 1.1. Core\n    - [ ] 1.1.1. Read\n    - [ ] 1.1.2. Write\n  - [ ] 1.2. Docs\n- [ ] 2. Later\n' > "$SE/plans/STG.md"
+SG=$(newtask "$SE/plans/STG.md" "1.1.1. Read")
+t stage-first 0 "0:" -- stage_chunk "$SG" K1 rd 101 "1.1.1. Read"
+t stage-first-plan 0 "1:pending 1.1:pending 1.1.1:merged" -- pst "$SG/plan.json" 1 1.1 1.1.1
+t stage-last 0 "0:" -- stage_chunk "$SG" K2 wr 102 "1.1.2. Write"
+t stage-last-plan 0 "1:pending 1.1:merged 1.1.2:merged" -- pst "$SG/plan.json" 1 1.1 1.1.2
+t stage-last-ev 0 "1" -- Q "$SG/events.jsonl" item.merged id=1.1 pr=102 sha=fedcba9 key=sub-items-merged:1.1
+t stage-last-mark 0 "  - [x] 1.1. Core" -- cat "$SE/plans/STG.md"
+# the last open sub-item dropped finishes the parent above it as well
+t stage-drop 0 "SET 1.2 dropped" -- SA plan set --repo o/r 1.2 dropped
+t stage-drop-plan 0 "1:merged 1.2:dropped 2:pending" -- pst "$SG/plan.json" 1 1.2 2
+t stage-replay 0 "" -- stage_replay "$SG"
+t stage-again 0 "0:" -- lines line "$SG/lanes/1/state.md" CHUNK_DONE "$(basename "$SG")/L1/K2"
+t stage-once 0 "1" -- Q "$SG/events.jsonl" item.merged id=1
+# a stage an older version left pending is merged by the CHUNK_DONE sent again; a parent a brief
+# names waits for its own chunk, and one set to blocked by hand stays
+printf '# P\n## Progress\n- [ ] 1. Release\n  - [ ] 1.1. Core\n- [ ] 2. Site\n  - [ ] 2.1. Pages\n- [ ] 3. Shop\n  - [ ] 3.1. Cart\n' > "$SE/plans/STO.md"
+SO=$(newtask "$SE/plans/STO.md" "1.1. Core" "2.1. Pages" "3.1. Cart"); KSO="$(basename "$SO")/L1/K1"
+mkdir -p "$SO/chunks/K9"; printf 'CHUNK: K9\nITEMS:\n- [ ] 2. Site\nAREA: x\n' > "$SO/chunks/K9/brief.md"
+SA plan set --repo o/r 3 working >/dev/null 2>&1; SA plan set --repo o/r 3 blocked >/dev/null 2>&1
+SA line "$SO/lanes/1/state.md" CHUNK_DONE "$KSO" >/dev/null 2>&1
+for i in 1.1 2.1 3.1; do LIPOK_HOME="$SE/home" python -I "$(dirname "$PY")/lipok_state.py" set o/r "$(basename "$SO")" $i merged pr=11${i%%.*} >/dev/null; done
+t stage-old 0 "1:pending 1.1:merged 2:pending 3:blocked" -- pst "$SO/plan.json" 1 1.1 2 3
+t stage-old-again 0 "0:" -- lines line "$SO/lanes/1/state.md" CHUNK_DONE "$KSO"
+t stage-old-plan 0 "1:merged 2:pending 3:blocked" -- pst "$SO/plan.json" 1 2 3
+t stage-old-ev 0 "1" -- Q "$SO/events.jsonl" item.merged id=1 pr=111 key=sub-items-merged:1
 # in a brief of several items, a sub-item whose hand-out and start failed is found again by the
 # next run of item, handed out and started; the brief's item is never started in its place
 printf '# P\n## Progress\n- [ ] 1. Alpha\n- [ ] 2. Beta\n' > "$SE/plans/D6C.md"

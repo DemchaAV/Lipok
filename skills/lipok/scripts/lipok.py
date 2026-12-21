@@ -242,10 +242,13 @@ repository's active task). Each event carries an idempotency key from what makes
 ready:<pr>:<sha>, book:<pr>[:item], chunk-done:<chunk key>[:<id>], task-close:<task>,
 watch-stopped:<watcher record id>, gate:<job>), so a command run again records nothing twice. A lane item is a sub-item of the
 brief's item it works: the brief's one item, or, of several, the one whose title stands whole
-in its line. item and bump add the sub-item when it has none (item.added, key
+in its line or whose id leads it right after the slug ("<slug> — 5.1: ..."; two ids, or an id
+against a title, name none, and item's STATE line then says what would). item and bump add the sub-item when it has none (item.added, key
 item-added:<chunk key>/<slug>, and its item.handed_out), so its merged PR finishes that piece
 only; the brief's item is merged at CHUNK_DONE, once every sub-item of it is merged or dropped
-(an item with one still open stays, and one STATE line names it). A lane item of a several-item
+(an item with one still open stays, and one STATE line names it). A plan's own parent line that
+no brief names (a stage) is merged with its last sub-item, by CHUNK_DONE, book or plan set ...
+dropped (item.merged, key sub-items-merged:<id>). A lane item of a several-item
 brief in flight with no sub-item (a 1.1.0 task's migration) gets one, and is started, by
 verify-pr --lane or book. One that maps to none records its history events only. A task
 without plan.json ran before its log existed (Lipok 1.1.0) and is migrated once, on its first
@@ -927,15 +930,74 @@ def item_id(log, chunk, slug, line):
     return sub["id"] if sub is not None else None
 
 
+# An id where a lane item's line starts, its slug left out: "5.1: ...", "5.1. ...", "5.1) ...",
+# "(5.1) ...", "5.1 ..."; never a part of a longer number or word ("5.1.1", "5.10", "5.1-5.3")
+LINE_ID = re.compile(r"(?:[(]([0-9]+(?:[.][0-9]+)*)[)]:?|([0-9]+(?:[.][0-9]+)*)([:.)]?))(?=\s|$)")
+
+
 def brief_parent(log, ids, line):
     """The brief's item a lane item with line `line` works: the brief's one item, or, of several
-    (`ids`), the one whose title stands whole in the line; None when not exactly one does."""
+    (`ids`), the one whose title stands whole in the line, or the one whose id leads the line
+    right after the slug (lead_id). None when neither gives exactly one, and when the leading id
+    is not the item a whole title names."""
     if len(ids) == 1:
         return ids[0]
-    titles = {e["id"]: e["title"] for e in plan_entries(log.plan() or {})}
-    named = [i for i in ids if titles.get(i) and re.search(
-        r"(?<!\w)" + re.escape(titles[i]) + r"(?!\w)", line or "")]
-    return named[0] if len(named) == 1 else None
+    line = line or ""
+    entries = plan_entries(log.plan() or {})
+    titles = {e["id"]: e["title"] for e in entries}
+
+    def within(title, text):
+        return re.search(r"(?<!\w)" + re.escape(title) + r"(?!\w)", text) is not None
+
+    named = [i for i in ids if titles.get(i) and within(titles[i], line)]
+    lead = lead_id(log, entries, ids, line)
+    if lead is None:
+        return named[0] if len(named) == 1 else None
+    if not named:   # by its id alone: a line that holds another item's id too names neither
+        others = [i for i in ids if i != lead and re.search(
+            r"(?<![\w.])" + re.escape(i) + r"(?!\w|[.][0-9])", line)]
+        return None if others else lead
+    # a title that is a part of the led item's own ("Parser" in "Parser tests") names no other item
+    return lead if lead in named and all(within(titles[i], titles[lead]) for i in named) else None
+
+
+def lead_id(log, entries, ids, line):
+    """The id of `ids` that leads `line` right after its slug (LINE_ID), or None. A number with no
+    dot needs a mark ("2: ...", "2. ...", "(2) ..."): "2 more tests" is a count. A number that
+    another item's title keeps (a checklist read in file order: docs/state/schema.md, "Numbers
+    that are not ids") is that line's number, not an id."""
+    m = SLUG_LEAD.match(line)
+    m = LINE_ID.match(line[m.end():] if m else line)
+    if m is None:
+        return None
+    num = m.group(1) or m.group(2)
+    if num not in ids or not (m.group(1) or m.group(3) or "." in num):
+        return None
+    for e in entries:
+        kept = log.st.LEAD_NUMBER_RE.match(e["title"])
+        if e["id"] != num and kept and kept.group(1) == num:
+            return None
+    return num
+
+
+def item_names(entries, ids):
+    """`ids` with their titles, in id order, for a STATE line: 1 "Parser" | 2 "Renderer"."""
+    titles = {e["id"]: e["title"] for e in entries}
+    return " | ".join(f'{i} "{titles.get(i, "")}"' for i in sorted(ids, key=id_sort))
+
+
+def link_hint(log, f):
+    """What to write so that the lane item `f` links to one of its brief's items: "" when its line
+    names one already (the item is then missing for another reason)."""
+    ids = brief_ids(log, f["chunk"])
+    if not ids:
+        return "; its chunk's brief.md names no item of the plan under ITEMS:"
+    if brief_parent(log, ids, f.get("item", "")) is not None:
+        return ""
+    ids = sorted(ids, key=id_sort)
+    return (f"; its PR will leave the brief's item unmerged; to link it, start the text after the "
+            f"slug with one id of the brief (\"{ids[0]}: ...\") or write one whole title in it: "
+            f"{item_names(plan_entries(log.plan() or {}), ids)}")
 
 
 def lane_item_id(log, f):
@@ -984,7 +1046,8 @@ def record(log, what, fn, *args):
 def record_item_started(log, f):
     """The lane item's sub-item under the brief's item it works (record_sub_item), then
     item.started for the lane item `f` (a lane-state.md's fields) at its attempt, key
-    item:<item key>; one STATE line when no plan item is that item. A brief that cannot be read
+    item:<item key>; one STATE line when no plan item is that item, saying what line would link
+    it (link_hint). A brief that cannot be read
     is item.started's one STATE line; a sub-item that cannot be recorded is one `STATE
     item.added` line, and nothing is started in its place."""
     owner = lane_worker(log.tdir, f["lane"])
@@ -997,7 +1060,7 @@ def record_item_started(log, f):
     iid = item_id(log, f["chunk"], f["slug"], f.get("item", ""))
     if iid is None:
         if plan_items(log):   # a plan with no items (none was given) has nothing to name
-            state_warn("item.started", f"{f['key']} names no item of the plan")
+            state_warn("item.started", f"{f['key']} names no item of the plan{link_hint(log, f)}")
         return
     log.emit("item.started", f"item:{f['key']}", id=iid, attempt=int(f["attempt"]),
              chunk=f["chunk"], lane=f["lane"], owner=owner)
@@ -1362,7 +1425,7 @@ def record_sub_item(log, f, ckey, owner):
     item, as a migration makes the lines of a chunk's plan.md (docs/state/schema.md, "What
     migrate reads"), so that its merged PR finishes only that piece and the brief's item is
     merged when its chunk is done (record_chunk_done). The brief's item is its one item, or, of
-    several, the one whose title stands whole in the lane item's line (brief_parent); with
+    several, the one its line names by whole title or leading id (brief_parent); with
     none of them, nothing is added. When the lane item has no sub-item (sub_item), lipok_state.add
     one (key item-added:<item key without the attempt>; add raises plan_version), titled by the
     item's line led by the slug ("<slug> — <line>" when the line does not start so); then
@@ -1776,8 +1839,10 @@ def record_chunk_done(log, chunk, lane, ck):
     says DROPPED, has its sub-item dropped first (record_dropped). When chunk.done is refused or
     fails (its STATE line), nothing is merged.
     A brief item with an unfinished sub-item, or with no merged one, stays as it is; one STATE
-    line names each such item and why. Sent again once those sub-items are finished, the line
-    merges it then (the chunk.done already recorded is not written twice)."""
+    line names each such item and why, then all of them with their titles. Sent again once those
+    sub-items are finished, the line merges it then (the chunk.done already recorded is not
+    written twice). Last, the plan's own parent lines above the brief's items are merged when
+    these were their last (record_parents)."""
     plan = log.plan()
     if plan is None:
         return
@@ -1796,7 +1861,7 @@ def record_chunk_done(log, chunk, lane, ck):
     entries = plan_entries(plan)
     status = {e["id"]: e["status"] for e in entries}
     final = ("merged", "dropped")
-    left = []
+    left, unmerged = [], []
     # deepest first, so a brief item named with its parent is merged before the parent is read
     for i in sorted(brief_ids(log, chunk), key=lambda x: -x.count(".")):
         if status.get(i) in final:
@@ -1809,6 +1874,8 @@ def record_chunk_done(log, chunk, lane, ck):
                 if not any(a in own and status.get(a) in final for a in ancestors(e["id"], i))]
         open_ = [e["id"] for e in subs if status.get(e["id"]) not in final]
         merged = [e for e in subs if status.get(e["id"]) == "merged" and e["pr"] is not None]
+        if open_ or not merged:
+            unmerged.append(i)
         if open_:
             left.append(f"{i} stays {status.get(i)} (sub-items not finished: {', '.join(open_)})")
         elif not merged:
@@ -1822,7 +1889,45 @@ def record_chunk_done(log, chunk, lane, ck):
                 entries = plan_entries(plan)
                 status = {e["id"]: e["status"] for e in entries}
     if left:
-        state_warn("item.merged", "; ".join(left))
+        state_warn("item.merged", f"{'; '.join(left)}. UNMERGED in the plan: "
+                                  f"{item_names(entries, unmerged)}")
+    record_parents(log, brief_ids(log, chunk))
+
+
+def record_parents(log, ids):
+    """item.merged (key sub-items-merged:<id>) for each of the plan's own parent lines above the
+    items `ids` (a stage of the checklist) whose sub-items are all merged or dropped, one at least
+    merged, the nearest first: no chunk delivers such a line, so nothing else would finish it. It
+    carries the PR (and sha) of the highest-numbered merged item under it. Left as they are: a
+    parent some chunk holds or a brief names (its CHUNK_DONE merges it), one that waits on a
+    decision or is blocked, and one with no PR under it. A made-up parent has a derived status."""
+    briefed = None
+    for i in sorted(ids, key=lambda x: -x.count(".")):
+        up = i.rpartition(".")[0]
+        while up:
+            plan = log.plan()
+            entries = plan_entries(plan) if plan is not None else []
+            e = next((e for e in entries if e["id"] == up), None)
+            if e is None:
+                break
+            if e["status"] not in ("merged", "dropped"):
+                if e["synthesized"] or e["chunk"] is not None or e["status"] in ("blocked", "decision"):
+                    break
+                kids = [k["status"] for k in entries if k["id"].rpartition(".")[0] == up]
+                prs = [k for k in entries if k["id"].startswith(up + ".")
+                       and k["status"] == "merged" and k["pr"] is not None]
+                if not prs or log.st.derived_status(kids) != "merged":
+                    break
+                if briefed is None:
+                    briefed = {b for d in (log.tdir / "chunks").glob("K*") for b in brief_ids(log, d.name)}
+                if up in briefed:
+                    break
+                last = max(prs, key=lambda k: k["pr"])
+                if not log.emit("item.merged", f"sub-items-merged:{up}", id=up, pr=last["pr"],
+                                sha=last["sha"]):
+                    break
+                log._plan = None   # the parent above reads this one merged
+            up = up.rpartition(".")[0]
 
 
 def ancestors(item, top):
@@ -1884,7 +1989,8 @@ def record_booked(log, pr, sha, item):
     carries the PR: the item of the plan, not final, whose pr it is (item.ready set it); of
     several such carriers, the one shared_carrier picks; with none, the lane's item when its
     lane-state.md names the PR. Without one, pr.merged alone (history) and a STATE line: "is
-    carried by <ids>" when several carry it and none is picked, else "is no item of the plan"."""
+    carried by <ids>" when several carry it and none is picked, else "is no item of the plan".
+    A plan's own parent line this was the last item of is merged too (record_parents)."""
     log.emit("pr.merged", f"book:{pr}", pr=pr, sha=sha)
     plan = log.plan()
     if plan is None:
@@ -1902,6 +2008,8 @@ def record_booked(log, pr, sha, item):
             state_warn("item.merged", f"PR #{pr} is no item of the plan")
         return
     log.emit("item.merged", f"book:{pr}:item", id=iid, pr=pr, sha=sha)
+    log._plan = None
+    record_parents(log, [iid])
 
 
 def shared_carrier(log, ids, item, pr):
@@ -4397,6 +4505,8 @@ def plan_set(args):
                       key=f"plan-set:{item_id}:{status}:{plan.get('events')}")
     except st.Refused as e:
         raise plan_refused(e)
+    if status == "dropped" and "." in item_id:   # perhaps the last open item of a stage
+        record(state_log(tdir, role, "plan set"), "item.merged", record_parents, [item_id])
     render_task(repo, tdir, st)
     print(f"ALREADY {status.upper()} {item_id}" if rec == st.DUPLICATE else f"SET {item_id} {status}")
     return 0
