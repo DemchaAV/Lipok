@@ -45,7 +45,7 @@ given or it is blank. Publishing answers it. The raw value is never written or p
 | `notifications` | `true` | for callers; the core sends nothing |
 
 No file means the guard is off, and so does a file whose `usage_guard` object is missing or empty, `{}`
-included: it counts as no settings. Unknown fields are kept. A file that cannot be used is an error
+included: it counts as no settings (the commands answer `guard: unset`). Unknown fields are kept. A file that cannot be used is an error
 (`ConfigError`), never "off". `set_config` judges every account again at once and returns in
 `missed` those it could not reach; each of these follows at its next publish, or when `set_config` is
 called again, also with no change. An edit by hand takes effect at each account's next publish.
@@ -182,18 +182,25 @@ line of JSON on stdout, also for a refusal or an error. They do what the functio
   `stopped` and `claim` take one lock, the account's (`state.json.lock`); `take` two, first the one of
   the provider's resumes (`usage/<provider>/resume.lock`), then the account's, so it can wait 4 seconds.
   The work itself usually takes about 0.3 seconds with Python's start. On Windows a file that another
-  process has open cannot be replaced or read for that while: `config.json` and each of the account's
-  own files (`state.json`, `gate.json`, `history.jsonl`) can then add up to 5 seconds, and each session
-  file up to 1 second. So there is no short upper bound: 10 seconds is ample in practice. A
-  reader of `gate.json` keeps it open as briefly as it can.
+  process has open cannot be read, replaced or deleted for that while: each read, replace or delete of
+  `config.json`, of one of the account's own files (`state.json`, `gate.json`, `history.jsonl`) or of a
+  lock file can then add up to 5 seconds, and each session file up to 1 second. So there is no short
+  upper bound: 10 seconds is ample in practice. A reader of `gate.json` keeps it open as briefly as it
+  can.
 - **Do not kill a command.** One killed while it holds a lock leaves the lock file behind: every command
   of that account (for `resume.lock`, every `take` of the provider) is then refused `locked` until the
   file is 120 seconds old, when the next command takes it over. A caller whose own time is shorter, such
-  as a hook, starts the command and lets it run to its end without waiting for it, rather than killing
-  it; an answer it did not wait for counts as none (below). Sending a report again does no harm.
+  as a hook, starts `publish` or `stopped` detached from its own process (a process group or job that
+  ends with the hook ends the command too) and lets it run to its end; an answer it did not wait for
+  counts as none (below). Sending a reading or a report again does no harm.
 - **Try again** after `locked`, `failed` (exit 1) or no answer. Above all `stopped`: a session whose
   report is lost is never resumed. Keep the report and send it again until it is answered `ok`, or
   refused for another reason.
+- **`take` is the exception: call it only where its answer can be waited for.** It marks the session's
+  message as sent before it answers, so a `take` that was answered `send: true` but whose answer was
+  lost has used that message up: asked again, it answers `send: false`, and the session is not resumed.
+  After `locked` nothing was marked, and `take` may be asked again. After `failed` it may have been
+  marked: asked again, it answers `send: false` then, and that message is lost, never doubled.
 
 | Command | In | Out, with `ok: true` and `guard` | Function |
 |---|---|---|---|
@@ -225,8 +232,9 @@ again.
 
 `guard` is `on`, `off`, `unset` (nobody has set `enabled`) or `unusable` (the settings cannot be used; the
 gate's `reason` says why). **While it is `unset`, nothing is written** for an account without a folder: the
-gate is DISABLED, `claim` null and `send` false. Only the shape of the message, the provider's name
-and the type of `account` are checked then, not the other values. An account that has one is served
+gate is DISABLED, `claim` null and `send` false. Only the shape of the message, the provider's name,
+that the strings are not empty and the form of `account` (in `publish` a string, elsewhere an id) are
+checked then, not the other values. An account that has one is served
 as with `off`, so that a suspension ends when the settings file is removed.
 
 ## Functions for callers
