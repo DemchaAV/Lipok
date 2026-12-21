@@ -573,19 +573,24 @@ session as `added_by`; and the `session.*` records, which carry the session's ow
 | `item` | `worker` | `item.dropped` for the lane item it replaces when that one's lane state is `DROPPED` (`drop:<item key>`; when the item is the lane item's own line, the lines under it that are not final first, deepest first, `drop:<item key>:<id>`); the chunk's hand-out, as `chunk`; the lane item's sub-item (below); `item.started` (`id`, `attempt`, `chunk`, `lane`, `owner`; `item:<item key>`) |
 | `bump` | `worker` | the lane item's sub-item (below), and `item.started` at the lane state's new attempt (`item:<item key>`) |
 | `verify-pr --lane`, on `VERIFY OK` | `manager` | `pr.verified` (`pr`, `sha` the PR's head, `verdict` `OK`, `id` when the lane item maps to an item; `verify:<pr>:<sha>`), then `item.ready` (`id`, `pr`, `sha`; `ready:<pr>:<sha>`) when it maps to one; verified again on the same head after the item left `ready` (a `BLOCKED` after READY, answered), `item.ready` again under `ready:<pr>:<sha>#<n>` (n from 2) |
-| `book`, on `BOOKED` | `manager` | `pr.merged` without an `id` (`pr`, `sha` the merge commit's first 7 hex digits; `book:<pr>`), then `item.merged` (`id`, `pr`, `sha`; `book:<pr>:item`) for the item, not final, whose `pr` it is — of several, the lane's item when its lane state names the PR and it is one of them, else the one that is a sub-item of all the others, else none (a `STATE` line names them); with no carrier, the lane's item when its lane state names the PR |
+| `book`, on `BOOKED` | `manager` | `pr.merged` without an `id` (`pr`, `sha` the merge commit's first 7 hex digits; `book:<pr>`), then `item.merged` (`id`, `pr`, `sha`; `book:<pr>:item`) for the item, not final, whose `pr` it is — of several, the lane's item when its lane state names the PR and it is one of them, else the one that is a sub-item of all the others, else none (a `STATE` line names them); with no carrier, the lane's item when its lane state names the PR; then the parent lines above it (below) |
 | `merge`, on a merge or a PR merged already | `manager` | what `book` records (it ends by running `book`); a refusal, or `NOT MERGED` after `MERGE OK`, records nothing |
-| `line … CHUNK_DONE` | `manager` | `chunk.done` (`chunk`, `lane`; `chunk-done:<chunk key>`) unless the plan has the chunk done; the chunk's last lane item dropped as `item` drops it; then, for each item its brief names (deepest first), `item.merged` (`chunk-done:<chunk key>:<id>`) once every sub-item of it is `merged` or `dropped` and one at least is merged with a PR: it carries the `pr` and `sha` of the merged sub-item with the highest PR number. Made-up parents are not counted as sub-items, and a line under a finished lane item's own line counts as finished with it. A brief item that does not qualify stays as it is (a `STATE` line names it); the line sent again later merges it then |
+| `line … CHUNK_DONE` | `manager` | `chunk.done` (`chunk`, `lane`; `chunk-done:<chunk key>`) unless the plan has the chunk done; the chunk's last lane item dropped as `item` drops it; then, for each item its brief names (deepest first), `item.merged` (`chunk-done:<chunk key>:<id>`) once every sub-item of it is `merged` or `dropped` and one at least is merged with a PR: it carries the `pr` and `sha` of the merged sub-item with the highest PR number. Made-up parents are not counted as sub-items, and a line under a finished lane item's own line counts as finished with it. A brief item that does not qualify stays as it is (one `STATE` line names each with the reason, then all of them with their titles, `UNMERGED in the plan: …`); the line sent again later merges it then. Last, the parent lines above the brief's items (below) |
 | `line DECISION\|BLOCKED <key>` | `manager` | `item.decision` or `item.blocked` (`id`; `<decision\|blocked>:<line key>:<id>#<n>`, n counting the times that line put the item there) for the lane's item when the key is an item key; for a chunk key or none, for each item the chunk's brief names that is out and not finished (its hand-out recorded first when the brief came after `chunk`, with `chunk`'s keys). An item already in that status is passed over |
 | `line ANSWERED` | `manager` | for each item of the lane's chunk, out to this lane, that waits on a decision or is blocked: `item.answered` when it was started since its hand-out, else `item.handed_out` to the same chunk and lane (`answered:<id>#<n>`) |
 | every `line` (not a `LATE` one) | the session's | `session_seen` of the lane's worker (`ANSWERED` excepted: the Manager's own mark), registering it when the lane state names its folder and it has no session file yet; and `session_seen` of the Manager that `task.json` names, when it is registered and has not ended |
 | `plan add` | `--role` | `item.added` (`plan-add:<parent>:<first 32 hex of sha256 of parent, title, sorted deps>`, or `plan-add:key:<K>` with `--key`) |
-| `plan set` | `--role` | the event `set_status` takes the item to `working`, `blocked`, `decision` or `dropped` with (`plan-set:<id>:<status>:<events>`, `events` the plan's count when the command read it) |
+| `plan set` | `--role` | the event `set_status` takes the item to `working`, `blocked`, `decision` or `dropped` with (`plan-set:<id>:<status>:<events>`, `events` the plan's count when the command read it); on `dropped`, then the parent lines above the item (below) |
 | `plan import` | `--role` | a migration (`migrate`) for a task with no `plan.imported`; else `import_plan` of `--plan FILE` or the plan `task.json` names into a log with an empty import. The migration's records carry its `migrate:` keys, the import's none |
 | `gate-run` | `worker` | `gate.passed` (`verdict` `PASS`) or `gate.failed` (`verdict` `KILLED`, `TIMEOUT`, `INVALID`, `FAIL` or `RESULT MISMATCH`), with `sha` (`gate:<job>`), in the log of the repository's active task; nothing without one |
 
 - **A lane item is a sub-item** of the brief's item it works: the brief's one item, or, of
-  several, the one whose title stands whole in the lane item's line. When it has none yet,
+  several, the one the lane item's line names: by its title, whole anywhere in the line, or by
+  its id right after the slug (`<slug> — 5.1: …`, `5.1 …`, `(5.1) …`; an id with no dot needs a
+  mark, `2: …`, since `2 more tests` is a count). It is never guessed: `5.1` is not `5.10` or
+  `5.1.1`; a line led by an id that holds another item's id too, an id against a whole title, two
+  titles, and a number that another item's title keeps (Numbers that are not ids) name none, and
+  the `STATE` line of `item` then lists the ids and titles that would. When it has none yet,
   `item` and `bump` add it with `add` under that item (`item.added`, no `source`, key
   `item-added:<chunk key>/<slug>`; its title the lane item's line, led by `<slug> — ` when the
   line is not led by the slug already; `plan_version` raised), then write its `item.handed_out`
@@ -593,6 +598,19 @@ session as `added_by`; and the `session.*` records, which carry the session's ow
   brief's item is merged by `CHUNK_DONE` (above). A lane item of a brief of several items, in
   flight with no sub-item (a migrated 1.1.0 task), gets one, and its `item.started`, from
   `verify-pr --lane` or `book`. A lane item that maps to no item records its history events only.
+- **A plan's own parent line** that no brief names (a stage of the checklist, `1. Contract`) is
+  merged with its last sub-item: when all its direct sub-items are `merged` or `dropped` (made-up
+  ones by their derived status) and one at least is merged, `CHUNK_DONE`, `book` and `plan set …
+  dropped` write its `item.merged` (`sub-items-merged:<id>`) with the `pr` and `sha` of the merged
+  item under it with the highest PR number, then look at the parent above it. A parent that a
+  chunk holds or a brief names waits for its own `CHUNK_DONE`; one that is `blocked` or waits on a
+  `decision`, or has no PR under it, stays as it is. A merged parent is final: later work in that
+  stage is a new item elsewhere (`final parent`). The merge is recorded, not derived at replay as
+  a made-up parent's status is: a parent of the checklist has events of its own, which set its
+  status (Replay), and whether a brief names it is in the chunk's files, not in the log, so
+  replay could not tell a stage from a brief's item that waits for its `CHUNK_DONE`. So
+  `REPLAY_RULES` stays 1 and every older log and snapshot reads as before; a stage an older
+  version left behind is merged by its chunk's `CHUNK_DONE` sent again.
 - **First touch.** Every command above but `task-new` and the `plan` commands migrates a task
   (`migrate`) before it records, when the task has no `plan.json` or its plan has no
   `plan.imported`. `plan add` and `plan set` answer `NO PLAN` for a task with no plan imported;

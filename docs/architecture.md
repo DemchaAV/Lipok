@@ -236,7 +236,9 @@ a writer reads only what came after it.
   sets `working`, `blocked`, `decision` or `dropped` by hand (the other statuses are refused, naming their command).
 - A lane item is a sub-item of the brief item it works in, so its PR merges that piece only; the
   brief item is merged when its chunk's `CHUNK_DONE` is recorded and all its sub-items are
-  merged or dropped.
+  merged or dropped. In a brief of several items the lane item's line names its item by the whole
+  title or by the id right after the slug (`<slug> — 5.1: …`).
+- A plan's own parent line that no brief names (a stage) is merged with its last sub-item.
 - A refusal or an error of the engine never changes a command's output or exit code: it is one
   `STATE …` line on stderr.
 - The Manager's watcher records each wake-up (`watch.notified`) and its acknowledgement
