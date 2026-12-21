@@ -13,8 +13,9 @@
 # resume, the gate and its readers, a suspension that outlives a broken file, a whole scripted run.
 # The examples in tests/fixtures/usage/, which other components read: written and read exactly. The
 # command line. `lipok.py usage-guard`, the entry for callers outside Python: what it answers with no
-# settings, its refusals and errors, lanes paused by hand, and that `lipok.py usage` is as it was.
-# The clock is passed in: no test waits for one.
+# settings, its refusals and errors, lanes paused by hand, how long it waits for a busy lock, and that
+# `lipok.py usage` is as it was.
+# The clock is passed in: no test waits for one, but `busy`, which waits for a lock (about 15 s).
 # Usage: bash tests/usage.sh <path to lipok_usage.py> <empty test dir>
 # (on Windows the test dir in drive-letter form, `cygpath -m`)
 set -u
@@ -1203,6 +1204,51 @@ elif check == "guard-switch":   # never set is not the same as turned off
         assert m.guard_switch(H) is want and m.load_config(H)["enabled"] is bool(want), text
     for text in ("{", guard(enabled=None), guard(warning_margin=-1)):
         put(text); config_error(m.guard_switch, H)
+elif check == "busy":   # a busy lock: a command waits COMMAND_WAIT for each, a function LOCK_WAIT
+    script = args[0]
+    def run(command, message):
+        p = subprocess.run([sys.executable, "-I", script, "usage-guard", command, "--now", iso(T0 + 5)],
+                           input=json.dumps(message).encode(), capture_output=True,
+                           env={**os.environ, "LIPOK_HOME": str(H)})
+        return p.returncode, json.loads(p.stdout)
+    put(guard(enabled=True, five_hour_limit=90, weekly_limit=95)); reg("a", provider=None)
+    rows = [{"kind": "five_hour", "percentUsed": 91, "resetsAt": iso(R1)}]
+    msg = {"provider": "claude", "source": "usage", "measured_at": iso(T0), "raw": {"rateLimits": rows}}
+    assert run("publish", msg)[0] == 0
+    one = {"provider": "claude", "account": "default"}
+    stop, take = {"provider": "claude", "session": "a"}, {**one, "holder": "w", "session": "a"}
+    folder = m.account_dir("claude", "default", H)
+    mine, both = folder / "state.json.lock", folder.parent / "resume.lock"
+    for lock, command, message in ((mine, "publish", msg), (mine, "stopped", stop),
+                                   (mine, "claim", {**one, "holder": "w"}), (both, "take", take), (mine, "take", take)):
+        lock.write_text(f"{os.getpid()} {iso(time.time())}\n")   # a live holder: this process
+        began = time.monotonic()
+        rc, out = run(command, message)
+        took = time.monotonic() - began   # the old wait was 30 s: a wide margin for a slow start
+        assert (rc, out["reason"]) == (4, "locked") and m.COMMAND_WAIT <= took < m.COMMAND_WAIT + 6, (command, took)
+        assert lock.read_text().startswith(f"{os.getpid()} "), command   # not taken over
+        lock.unlink()
+    # In process: the commands pass COMMAND_WAIT for each lock, the functions LOCK_WAIT, also after a
+    # command, and after one that was refused.
+    waits, real = [], m.lipok_state.file_lock
+    def spy(path, timeout=30):
+        waits.append(timeout)
+        return real(path, timeout)
+    def ask(command, message, now):
+        return m.answer(command, json.dumps(message).encode(), now, lambda r: False, H)
+    assert m.COMMAND_WAIT <= 3 < m.LOCK_WAIT
+    m.lipok_state.file_lock = spy
+    try:
+        ask("stopped", stop, T0 + 6); ask("claim", {**one, "holder": "w"}, R1 + 400); ask("take", take, R1 + 400)
+        assert ask("claim", {**one, "holder": "w"}, R1 + 400)[0] == 0
+        assert waits == [m.COMMAND_WAIT] * 5, waits
+        mine.write_text(f"{os.getpid()} {iso(time.time())}\n")
+        assert ask("stopped", stop, T0 + 7)[1]["reason"] == "locked"
+        mine.unlink(); del waits[:]
+        m.session_stopped("claude", "a", T0 + 7, home=H)
+        assert waits == [m.LOCK_WAIT], waits
+    finally:
+        m.lipok_state.file_lock = real
 elif check in ("entry", "entry-write"):   # lipok.py usage-guard, as a caller outside Python runs it
     script, fix = args[0], pathlib.Path(args[1])
     def run(command, message, now=T0, home=H, rest=None):
@@ -1310,6 +1356,10 @@ elif check in ("entry", "entry-write"):   # lipok.py usage-guard, as a caller ou
     assert out["guard"] == "unset" and flags(out["gate"]) == ("DISABLED", False, True), out
     run("publish", reading(91, T0 + 2, account="new"), T0 + 2, home)
     assert m.accounts("claude", home) == ["default"]
+    home = H / "emptied"                                          # and so does `{}`: no settings
+    limits(home); run("publish", reading(91), home=home); put("{}", home)
+    rc, out = run("publish", reading(91, T0 + 1), T0 + 1, home)
+    assert out["guard"] == "unset" and flags(out["gate"]) == ("DISABLED", False, True), out
     # Settings that cannot be used: said, and no reason to stop keeping the readings.
     home = H / "unusable"
     put("{", home); rc, out = run("publish", reading(91), home=home)
@@ -1699,7 +1749,8 @@ elif check == "scripted":   # the simulated provider from NORMAL to one resume, 
     assert len(events()) < 15, events()                              # changes, not one line a reading
 elif check == "no-model":   # the module can reach neither a network nor another program
     found = set(re.findall(r"(?m)^\s*(?:import|from) (\w+)", open(path, encoding="utf-8").read()))
-    assert found == {"contextlib", "datetime", "hashlib", "importlib", "json", "math", "pathlib", "re", "sys", "time"}, found
+    assert found == {"contextlib", "contextvars", "datetime", "hashlib", "importlib", "json", "math", "pathlib",
+                     "re", "sys", "time"}, found
 elif check in ("fixtures", "fixtures-write"):   # tests/fixtures/usage: what the other components read
     fix = pathlib.Path(args[0])
     def fixture(name):
@@ -1789,6 +1840,7 @@ t fixtures 0 "OK fixtures" -- "${P[@]}" fixtures "$T/w" "$HERE/fixtures/usage"
 t file-alone 0 "OK file-alone" -- "${P[@]}" file-alone "$T/w" "$HERE/fixtures/usage"
 # As for the fixtures: entry-write in place of entry, after a wanted change.
 t entry 0 "OK entry" -- python -I "$T/probe.py" "$C/lipok_usage.py" entry "$T/w" "$C/lipok.py" "$HERE/fixtures/usage" "$D/lipok.py"
+t busy 0 "OK busy" -- python -I "$T/probe.py" "$C/lipok_usage.py" busy "$T/w" "$C/lipok.py"
 t unknown-check 1 "unknown check nothing" -- "${P[@]}" nothing "$T/w"
 
 # lipok.py: the word alone, and `usage`, another command, which reads transcripts.

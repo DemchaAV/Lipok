@@ -112,7 +112,8 @@ Commands (each prints its result; the last line is the one to read):
                                                the usage guard for callers outside Python: one
                                                JSON object on stdin, one JSON line on stdout, also
                                                for a refusal or an error (docs/usage-guard/core.md,
-                                               "Commands"); not `usage`, which reads transcripts;
+                                               "Commands"); a busy lock is waited for 2 s, then
+                                               refused `locked`; not `usage`, which reads transcripts;
                                                --now: a clock for tests
   gate-run --repo R --out DIR [--dirty]       run the profile's gate in this worktree as a process
                                                tree the job runner (lipok_runner.py) owns, under
@@ -4670,7 +4671,8 @@ def cmd_plan(args):
 
 COMMANDS = {
     "plan": cmd_plan,
-    "usage": cmd_usage, "usage-guard": cmd_usage_guard, "cut-check": cmd_cut_check, "profile-set": cmd_profile_set,
+    "usage": cmd_usage, "usage-guard": cmd_usage_guard, "cut-check": cmd_cut_check,
+    "profile-set": cmd_profile_set,
     "root": cmd_root, "profile": cmd_profile, "task-new": cmd_task_new,
     "task-active": cmd_task_active, "task-set": cmd_task_set, "task-close": cmd_task_close,
     "item": cmd_item, "bump": cmd_bump, "get": cmd_get, "set": cmd_set, "show": cmd_show,

@@ -44,7 +44,8 @@ given or it is blank. Publishing answers it. The raw value is never written or p
 | `resume_delay_minutes` | 5 | 0 to 1440 |
 | `notifications` | `true` | for callers; the core sends nothing |
 
-No file means the guard is off. Unknown fields are kept. A file that cannot be used is an error
+No file means the guard is off, and so does a file whose `usage_guard` object is missing or empty, `{}`
+included: it counts as no settings. Unknown fields are kept. A file that cannot be used is an error
 (`ConfigError`), never "off". `set_config` judges every account again at once and returns in
 `missed` those it could not reach; each of these follows at its next publish, or when `set_config` is
 called again, also with no change. An edit by hand takes effect at each account's next publish.
@@ -114,7 +115,9 @@ optionally `account` (raw), `session` and `worked_at`.
   (`$.session.usage()`), the time of that response. Where the age of an answer is not known (the app's
   `get_usage`), it is the time of the call, taken before it. An old answer that names its reset time
   cannot end a suspension that way: by then that time has passed, and the reading does not count. An
-  answer with no reset time has no such guard.
+  answer with no reset time has no such guard: an old one that shows the window under its limit can
+  end a suspension. How old a `get_usage` answer can be has not been measured; a caller measures that
+  before it publishes such answers.
 - `worked_at` is when the `session` last had an answer of the model to a request of its own; leave it out
   when that is not known. A turn that the guard itself answered is none. It is the only proof that a
   session went on by itself ("Resuming").
@@ -141,6 +144,9 @@ A session that never published belongs to the only account there is; with severa
 Nor is one `stopping` that has been quiet for 6 hours, neither seen by the registry (`last_seen`) nor
 publishing: it may be dead. It may be idle too, so this changes only who is waited for: when it reports
 that it stopped it is among the stopped ones, and a stopped session stays there however quiet it is.
+A session that is idle but publishes, from a timer, is not quiet: it stays `stopping`, and the account
+PAUSED_USAGE, until it reports that it stopped or ends. So `stopping` includes idle sessions that have
+not been blocked yet.
 
 It ends only in these ways (`by`):
 
@@ -162,9 +168,32 @@ It ends only in these ways (`by`):
 
 ## Commands
 
-For callers outside Python: `python -I lipok.py usage-guard <command>`, one JSON object on stdin (UTF-8)
-and one line of JSON on stdout, also for a refusal or an error. They do what the function of the same
-row does ("Functions for callers"). `lipok.py usage` is another command, which reads transcripts.
+For callers outside Python: `lipok.py usage-guard <command>`, one JSON object on stdin (UTF-8) and one
+line of JSON on stdout, also for a refusal or an error. They do what the function of the same row does
+("Functions for callers"). `lipok.py usage` is another command, which reads transcripts.
+
+- **Run** `python -I`, or `python3 -I` where there is no `python` (as
+  `$(command -v python || command -v python3) -I <path of lipok.py> usage-guard <command>`). Many Linux
+  systems have no `python`; on Windows `python3` can be the Store's stub, which prints no JSON.
+- **Write the message and close stdin**: the command reads it to its end, and waits while it is open.
+- **The answer** is one line of JSON on stdout, ending in `\n` (`\r\n` on Windows); nothing goes to
+  stderr. Anything else, such as no output, a part of a line or text, is a failure: try again.
+- **How long.** A command waits 2 seconds for each lock it needs and is then refused `locked`. `publish`,
+  `stopped` and `claim` take one lock, the account's (`state.json.lock`); `take` two, first the one of
+  the provider's resumes (`usage/<provider>/resume.lock`), then the account's, so it can wait 4 seconds.
+  The work itself usually takes about 0.3 seconds with Python's start. On Windows a file that another
+  process has open cannot be replaced or read for that while: `config.json` and each of the account's
+  own files (`state.json`, `gate.json`, `history.jsonl`) can then add up to 5 seconds, and each session
+  file up to 1 second. So there is no short upper bound: 10 seconds is ample in practice. A
+  reader of `gate.json` keeps it open as briefly as it can.
+- **Do not kill a command.** One killed while it holds a lock leaves the lock file behind: every command
+  of that account (for `resume.lock`, every `take` of the provider) is then refused `locked` until the
+  file is 120 seconds old, when the next command takes it over. A caller whose own time is shorter, such
+  as a hook, starts the command and lets it run to its end without waiting for it, rather than killing
+  it; an answer it did not wait for counts as none (below). Sending a report again does no harm.
+- **Try again** after `locked`, `failed` (exit 1) or no answer. Above all `stopped`: a session whose
+  report is lost is never resumed. Keep the report and send it again until it is answered `ok`, or
+  refused for another reason.
 
 | Command | In | Out, with `ok: true` and `guard` | Function |
 |---|---|---|---|
@@ -176,8 +205,10 @@ row does ("Functions for callers"). `lipok.py usage` is another command, which r
 - **`account` is the raw value only in `publish`.** The others take the id that `publish` answers and
   `gate.json` holds, and refuse anything else (`bad-account`).
 - `gate` is the object of `gate.json`. `holder` is a name the caller makes up for itself and keeps.
-- `claim` and `take` leave alone a session whose lane is paused by hand (`paused: yes` in the lane's
-  `state.md`). While that file cannot be read, the session stays pending.
+- `claim` and `take` leave alone a session whose lane is paused by hand: `paused: yes` in the Manager's
+  record of the lane, `<task>/lanes/<N>/state.md`, the only file of a pause they read (not the
+  worker's `lane-state.md`). A pause by hand counts only once `paused: yes` is written there; until
+  then the session is resumed like any other. While that file cannot be read, the session stays pending.
 
 | Exit | Meaning | Out |
 |---|---|---|
@@ -189,13 +220,14 @@ row does ("Functions for callers"). `lipok.py usage` is another command, which r
 Reasons: `bad-message` (not a JSON object of these keys), `not-supported` and `bad-adapter` (the
 provider), `bad-account`, `bad-session`, `bad-source`, `bad-time`, `future-reading`, `bad-reading`,
 `no-reading`, `bad-holder`, `not-registered`, `no-account`, `no-suspension`, `claimed`, `not-claimed`,
-`newer-schema`, and `locked`: try again.
+`newer-schema`, and `locked`: another process held a lock for longer than the command waits; try
+again.
 
 `guard` is `on`, `off`, `unset` (nobody has set `enabled`) or `unusable` (the settings cannot be used; the
 gate's `reason` says why). **While it is `unset`, nothing is written** for an account without a folder: the
-gate is DISABLED, `claim` null and `send` false. Only the shape of the message is checked then, not its
-values. An account that has one is served as with `off`, so that a
-suspension ends when the settings file is removed.
+gate is DISABLED, `claim` null and `send` false. Only the shape of the message, the provider's name
+and the type of `account` are checked then, not the other values. An account that has one is served
+as with `off`, so that a suspension ends when the settings file is removed.
 
 ## Functions for callers
 
@@ -224,8 +256,9 @@ still counts: the session joins those to resume.
 **Resuming.** When `gate.resume` is not null, one caller takes `resume_claim`, then for each session
 calls `resume_take` and sends the message only on `True`. The session is marked before the message goes
 out, so a crash can lose one message and never doubles one. A claim is free again 120 seconds after its
-holder's last call, and at once when it was made under a clock that was ahead. Both calls can be refused
-with `locked`: try again. `paused(record)` gets the session's registry record and says whether its lane
+holder's last call, and at once when it expires more than 180 seconds from now (120, and the 60 a clock
+may be ahead): it was made under a clock that was ahead. Both calls can be refused with `locked`: try
+again. `paused(record)` gets the session's registry record and says whether its lane
 is paused by hand: that session, like one that has ended, is left alone. Both calls ask it, under a lock,
 so it must be quick and must not call this module; `None` means that it cannot tell now. Such a session,
 one whose record cannot be read at that moment, or one that now runs on another account that is

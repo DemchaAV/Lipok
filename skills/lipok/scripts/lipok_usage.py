@@ -49,6 +49,7 @@ Exit codes: 0 done, 1 a file cannot be read or used, 2 usage, 4 refused
 (REFUSED <reason>: <detail>).
 """
 import contextlib
+import contextvars
 import datetime
 import hashlib
 import importlib.util
@@ -91,6 +92,9 @@ DEFAULT_ACCOUNT = "default"
 DEFAULT_PROVIDER = "claude"   # the provider of a session record that names none
 CLAIM_SECONDS = 120     # a resume claim with no sign of its holder for this long can be taken over
 QUIET_SECONDS = 6 * 3600   # a session not heard from for this long is not waited for (_sync)
+LOCK_WAIT = 30          # seconds a function waits for each lock it takes, then Refused "locked"
+COMMAND_WAIT = 2        # the same for the commands (answer): a caller in a hook has seconds
+_lock_wait = contextvars.ContextVar("lock_wait", default=LOCK_WAIT)
 
 STATES = ("NORMAL", "WARNING", "DRAINING", "PAUSED_USAGE", "WAITING_RESET", "UNKNOWN", "DISABLED")
 _RANK = ("NORMAL", "UNKNOWN", "WARNING", "DRAINING", "PAUSED_USAGE")   # the strongest is last
@@ -763,7 +767,8 @@ def _restored(gate):
                          for i, v in s["sessions"].items()}}
     elif gate["resume"]:
         r = gate["resume"]
-        state["resume"] = {"suspension": r["suspension"], "by": r["by"], "ended_at": r["ended_at"], "claim": None,
+        state["resume"] = {"suspension": r["suspension"], "by": r["by"], "ended_at": r["ended_at"],
+                           "claim": None,
                            "sessions": {i: {**nobody, "stopped": kept["stopped"].get(i, at), "outcome": None,
                                             "at": at} for i in r["pending"]}}
     return state
@@ -789,7 +794,7 @@ def _changing(provider, account, now, home):
     it or, after resume_take, not send the message."""
     record = get_provider(provider)
     folder = account_dir(provider, account, home)
-    with lipok_state.file_lock(folder / "state.json"):
+    with lipok_state.file_lock(folder / "state.json", _lock_wait.get()):
         (state, broken), events = _open_state(provider, account, home), []
         before = state["state"]
         if state["updated_at"] is None and state["suspension"]:
@@ -1272,7 +1277,8 @@ def _try_end(record, state, limits, config, rows, now, events):
     if not all(raised or x["confirmed"] for raised, x in zip(by_limit, s["windows"].values())):
         s["ready"] = None
         return []
-    unread = [(rows[w]["label"], _NOT_FRESH[rows[w]["status"]]) for w in limits if rows[w]["status"] != "fresh"]
+    unread = [(rows[w]["label"], _NOT_FRESH[rows[w]["status"]])
+              for w in limits if rows[w]["status"] != "fresh"]
     if unread:   # of the others none is at its limit: _exhausted
         return unread
     by = "limits" if all(by_limit) else "reset"
@@ -1362,7 +1368,8 @@ def _gate(record, state):
         "state": state["state"], "block": s is not None and record["block"] == "hard",
         "launch": record["block"] == "none" or not (s or state["state"] == "DRAINING"),
         "reason": state["reason"],
-        "windows": [{"id": i, **{k: w[k] for k in ("label", "used_percent", "limit", "resets_at", "confirmed")}}
+        "windows": [{"id": i, **{k: w[k] for k in ("label", "used_percent", "limit", "resets_at",
+                                                    "confirmed")}}
                     for i, w in s["windows"].items()] if s else [],
         "suspension": {"id": s["id"], "since": s["since"], "ready": s["ready"] is not None,
                        "sessions": {i: e["status"] for i, e in s["sessions"].items()}} if s else None,
@@ -1390,10 +1397,12 @@ def _parse_gate(text, provider, account):
     s, r = g.get("suspension", 0), g.get("resume", 0)
     _need(s is None or (isinstance(s, dict) and _text(s.get("id")) and _stamp(s.get("since")) and g["windows"]
                         and isinstance(s.get("ready"), bool) and isinstance(s.get("sessions"), dict)
-                        and all(v in ("stopping", "stopped") for v in s["sessions"].values())), "bad suspension")
+                        and all(v in ("stopping", "stopped") for v in s["sessions"].values())),
+          "bad suspension")
     _need(r is None or (isinstance(r, dict) and _text(r.get("suspension")) and _text(r.get("by"))
                         and _stamp(r.setdefault("ended_at", g["updated_at"]))
-                        and isinstance(r.get("pending"), list) and all(map(_text, r["pending"]))), "bad resume")
+                        and isinstance(r.get("pending"), list) and all(map(_text, r["pending"]))),
+          "bad resume")
     kept = g.get("restore")
     _need(isinstance(kept, dict) and isinstance(kept.setdefault("worked", {}), dict)
           and all(isinstance(kept.get(k), dict) and all(map(_stamp, kept[k].values()))
@@ -1497,7 +1506,8 @@ def session_stopped(provider, session, now, account=None, home=None):
             e, sent = r["sessions"].get(session), state["resumed"].get(session, "")
             if (e["outcome"] in (None, "moved", "worked") if e
                     else not r["ended_at"] <= sent <= iso(now + CLOCK_SKEW)):
-                r["sessions"][session] = {**_details(rec), "stopped": iso(now), "outcome": None, "at": iso(now)}
+                r["sessions"][session] = {**_details(rec), "stopped": iso(now), "outcome": None,
+                                          "at": iso(now)}
         else:
             raise Refused("no-suspension", f"{provider}/{account} is not suspended")
         _evaluate(record, state, _settings(home), now, home, events)
@@ -1616,7 +1626,8 @@ def resume_take(provider, account, holder, session, now, paused, home=None):
     # A session may be left to resume on two accounts: one caller at a time looks at both. This is the
     # one place that holds two locks, and always this one first.
     both = account_dir(provider, account, home).parent / "resume"
-    with lipok_state.file_lock(both), _changing(provider, account, now, home) as (_, state, events):
+    with (lipok_state.file_lock(both, _lock_wait.get()),
+          _changing(provider, account, now, home) as (_, state, events)):
         r = state["resume"]
         e = r["sessions"].get(session) if r else None
         if e is None or e["outcome"] is not None:
@@ -1653,15 +1664,19 @@ def answer(command, data, now, paused, home=None):
     4  {"ok": false, "reason", "detail"}: a refusal, the reason of its Refused
     1  the same, with the reason "failed": a file cannot be read or written
 
+    Each lock is waited for COMMAND_WAIT seconds, not LOCK_WAIT: then "locked" (take has two).
     guard: on | off | unset (nobody has set `enabled`) | unusable (the settings cannot be used).
     While it is unset and the account has no folder, nothing is written, and the answer is that of a
     guard that is off."""
+    waits = _lock_wait.set(COMMAND_WAIT)
     try:
         return 0, {"ok": True, **_answered(command, data, now, paused, home)}
     except Refused as e:
         return 4, {"ok": False, "reason": e.reason, "detail": _line(e.detail)}
     except Exception as e:
         return 1, {"ok": False, "reason": "failed", "detail": _line(f"{type(e).__name__}: {e}")}
+    finally:
+        _lock_wait.reset(waits)
 
 
 def _answered(command, data, now, paused, home):
