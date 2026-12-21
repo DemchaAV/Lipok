@@ -88,15 +88,17 @@ replace_skill() {
 }
 # undo <what failed> <place> <old> <copy> <names before>: puts the old skill back, removes the copy
 # and stops. The old skill first: the copy may be held open. Where a rename is not possible (a lower
-# layer of a container's disk) mv copies and then deletes, so place and old may each be in part.
+# layer of a container's disk) mv copies and then deletes, so place and old may each be in part:
+# what is still in the place is never written over, and old goes only when both hold the same.
 undo() {
   local state="$2 is as it was"
   if there "$3"; then
-    if [ "$(names "$2")" != "$5" ]; then
-      if there "$2"; then cp -Rp "$3/." "$2/" || :; else mv "$3" "$2" || :; fi
-    fi
-    if [ "$(names "$2")" = "$5" ]; then drop "$3"
-    else state="the old skill could not be put back; it is in $3"; fi
+    if [ "$(names "$2")" = "$5" ]; then drop "$3"          # it never left
+    elif there "$2"; then
+      cp -Rpn "$3/." "$2/" 2>/dev/null || :                 # some versions fail when they skip a file
+      if diff -r "$3" "$2" >/dev/null 2>&1; then drop "$3"
+      else state="the old skill could not be put together again; its files are in $3 and $2"; fi
+    elif ! mv "$3" "$2"; then state="the old skill could not be put back; it is in $3"; fi
   fi
   drop "$4"
   stop "$1; $state"

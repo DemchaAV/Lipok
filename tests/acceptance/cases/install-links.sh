@@ -242,23 +242,29 @@ else for way in node sh; do
 done; fi
 chmod 755 "$D"
 
-# Every step made to fail, on every system: stand-ins for mv and rm on PATH, and for three calls
+# Every step made to fail, on every system: stand-ins for mv, cp and rm on PATH, and for three calls
 # of Node's fs. BREAK names the step: `aside` and `in` refuse the rename; `half` is a disk that
 # cannot rename the old folder and a delete that stops in the middle, `half-copy` that disk and a
 # copy that stops, `copied` that disk alone;
 # `half-in` stops while the new skill moves in; `in-held` and `half-held` are `in` and `half` when
-# the copy cannot be deleted either; `stuck` is `in` when the old skill cannot go back; `old-stays` cannot delete the old copy.
+# the copy cannot be deleted either; `half-full` is `half` when the disk fills up on the way back;
+# `stuck` is `in` when the old skill cannot go back; `old-stays` cannot delete the old copy.
 mkdir -p "$W/fail"
 cat > "$W/fail/mv" <<'S'
 #!/bin/sh
 case "$BREAK:$1:$2" in
   aside:*:*/.lipok.old-*|in*:*/.lipok.installing-*:*|stuck:*/.lipok.*:*) echo "mv: refused" >&2; exit 1 ;;
-  half:*:*/.lipok.old-*|half-held:*:*/.lipok.old-*) cp -R "$1" "$2"; /bin/rm -r "$1/sub" "$1/old-file"; exit 1 ;;
+  half:*:*/.lipok.old-*|half-full:*:*/.lipok.old-*|half-held:*:*/.lipok.old-*) cp -R "$1" "$2"; /bin/rm -r "$1/sub" "$1/old-file"; exit 1 ;;
   half-copy:*:*/.lipok.old-*) mkdir "$2"; cp "$1/SKILL.md" "$2/"; exit 1 ;;
   copied:*:*/.lipok.old-*) cp -R "$1" "$2" && /bin/rm -r "$1"; exit ;;
   half-in:*/.lipok.installing-*:*) mkdir "$2"; cp "$1/SKILL.md" "$2/new-only"; exit 1 ;;
 esac
 exec /bin/mv "$@"
+S
+cat > "$W/fail/cp" <<'S'
+#!/bin/sh
+case "$BREAK:$1" in half-full:-Rpn) mkdir -p "$3/sub"; : > "$3/old-file"; : > "$3/sub/a"; : > "$3/sub/b"; exit 1 ;; esac
+exec /bin/cp "$@"
 S
 cat > "$W/fail/rm" <<'S'
 #!/bin/sh
@@ -268,26 +274,27 @@ esac
 exec /bin/rm "$@"
 S
 mkdir -p "$W/no-find"; printf '#!/bin/sh\nexit 127\n' > "$W/no-find/find"
-chmod +x "$W/fail/mv" "$W/fail/rm" "$W/no-find/find"
+chmod +x "$W/fail/mv" "$W/fail/cp" "$W/fail/rm" "$W/no-find/find"
 cat > "$W/fail/fs.cjs" <<'S'
 const fs = require("fs"), path = require("path"), B = process.env.BREAK;
 const { renameSync, rmSync, cpSync } = fs;
 const no = (code) => { throw Object.assign(new Error(`${code}: refused`), { code }); };
 const is = (p, what) => path.basename(p).startsWith(`.lipok.${what}-`);
 fs.renameSync = (a, b) => {
-  if (is(b, "old")) { if (B === "aside") no("EPERM"); if (/^(half|half-copy|half-held|copied)$/.test(B)) no("EXDEV"); }
+  if (is(b, "old")) { if (B === "aside") no("EPERM"); if (/^(half|half-copy|half-held|half-full|copied)$/.test(B)) no("EXDEV"); }
   if (is(a, "installing") && /^(in|half-in|in-held|stuck)$/.test(B)) no("EPERM");
   if (is(a, "old") && B === "stuck") no("EPERM");
   return renameSync(a, b);
 };
 fs.cpSync = (a, b, o) => {
   if (B === "half-copy" && is(b, "old")) { fs.mkdirSync(b); fs.copyFileSync(path.join(a, "SKILL.md"), path.join(b, "SKILL.md")); no("EIO"); }
+  if (B === "half-full" && is(a, "old")) { fs.mkdirSync(path.join(b, "sub")); fs.writeFileSync(path.join(b, "sub", "a"), ""); no("ENOSPC"); }
   return cpSync(a, b, o);
 };
 fs.rmSync = (p, o) => {
   if (/^(old-stays|half-held)$/.test(B) && is(p, "old") && fs.existsSync(p)) no("EPERM");
   if (B === "in-held" && is(p, "installing") && fs.existsSync(p)) no("EPERM");
-  if (/^half(-held)?$/.test(B) && path.basename(p) === "lipok") { rmSync(path.join(p, "sub"), o); rmSync(path.join(p, "old-file"), o); no("EPERM"); }
+  if (/^half(-held|-full)?$/.test(B) && path.basename(p) === "lipok") { rmSync(path.join(p, "sub"), o); rmSync(path.join(p, "old-file"), o); no("EPERM"); }
   return rmSync(p, o);
 };
 S
@@ -309,6 +316,9 @@ for way in node sh; do
   t "$n" 1 "could not be put back; it is in " -- "broken_$way" stuck "$P" "$D"
   eq "$n-kept" "$before" "$(sum "$D"/.lipok.old-*)"
   eq "$n-copy-gone" "" "$(ls -A "$D" | grep installing)"
+  n="fail-half-full-$way"; D="$W/$n"; older "$D"; before=$(sum "$D/lipok")
+  t "$n" 1 "could not be put together again" -- "broken_$way" half-full "$P" "$D"
+  eq "$n-kept" "$before" "$(sum "$D"/.lipok.old-*)"
   D="$W/fail-first-$way"   # no older skill there: nothing at all is left
   t "fail-first-$way" 1 "could not move the new skill in" -- "broken_$way" in "$P" "$D"
   eq "fail-first-$way-empty" "" "$(ls -A "$D")"
