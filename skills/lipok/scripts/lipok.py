@@ -28,7 +28,9 @@ Commands (each prints its result; the last line is the one to read):
   chunk <state.md> --chunk K<n> [--force]     the Manager starts a chunk on a lane: chunk key,
                                                the chunk's folders and the worker's lane-state.md;
                                                refuses a lane whose chunk is not finished
-                                               (chunk-status other than none/DONE/DROPPED)
+                                               (chunk-status other than none/DONE/DROPPED), and
+                                               like item and bump a lane whose usage limit is
+                                               reached or near ("launch rules", exit 5)
   item  <lane-state.md> --chunk K<n> --slug S (--item "<plan line>" | --item-file F)
         [--attempts N] [--force]
                                                start an item on a lane: attempt=1, key, report;
@@ -213,6 +215,15 @@ A holder is <repo>:<key>, compared without its `#<attempt>`: o/r:t1/L1/K1/x#1 an
 are the same holder; o/r:t1/L1/K1/x and o/q:t1/L1/K1/x are not.
 item/bump/set/task-set/task-close serialise on a lock file beside the file they change.
 
+launch rules. chunk, item and bump start new work, so each first asks the usage guard
+(lipok_usage.py, docs/usage-guard/core.md) for the gate of the account the lane's worker session
+runs on. A gate that allows no new work is one line `REFUSED usage-guard: ...` on stdout and exit
+code 5, before anything is written: it names the windows and their resets, where they are known.
+--force does not pass it: change the limit (usage-guard set), end the suspension by hand (usage-guard
+resume) or turn the guard off (usage-guard disable). When the usage is not known, or the guard
+cannot be asked, one `WARNING usage-guard: ...` line on stderr says so and the command goes on. With the guard off or never set, nothing is said or refused. No other
+command asks: finished work can always be reported and merged.
+
 Execution state. The commands that change a task also record it in the task's log
 (events.jsonl and plan.json, docs/state/schema.md) through lipok_state.py beside this file, which
 only those commands load: task-new (task.created, then the import of the plan task.json names,
@@ -349,7 +360,8 @@ hash cannot be rebuilt. A record found decides alone. A file with no record besi
 rule (its last line is GATE PASS and it is newer than the head commit) while the profile's
 gate_record is "optional" (the default); with "required" it fails.
 
-Exit codes: 0 done, 1 a file could not be read or written, 2 usage, 3 not found, 4 refused.
+Exit codes: 0 done, 1 a file could not be read or written, 2 usage, 3 not found, 4 refused, 5 the usage
+guard allows no new work now (only chunk, item and bump: "launch rules"); lock run returns its own command's code.
 """
 import hashlib
 import json
@@ -405,6 +417,10 @@ class NotFound(Exception):
 
 
 class Refused(Exception):
+    pass
+
+
+class LaunchHeld(Exception):
     pass
 
 
@@ -1272,6 +1288,7 @@ def cmd_item(args):
     path = args[0]
     if not is_item_state(path):
         raise Usage("item works on the worker's chunks/<K>/lane-state.md (v6), not on lanes/<N>/state.md")
+    launch_gate(path)
     log = state_log(task_dir_of(path), "worker", "item") if pathlib.Path(path).is_file() else None
     with file_lock(path):
         f = read_fields(path)
@@ -1377,6 +1394,7 @@ def record_sub_item(log, f, ckey, owner):
 def cmd_bump(args):
     if len(args) != 1:
         raise Usage("bump <state.md>")
+    launch_gate(args[0])
     log = (state_log(task_dir_of(args[0]), "worker", "bump")
            if is_item_state(args[0]) and pathlib.Path(args[0]).is_file() else None)
     with file_lock(args[0]):
@@ -1529,6 +1547,7 @@ def cmd_chunk(args):
     path = args[0]
     if is_item_state(path):
         raise Usage("chunk works on the Manager's lanes/<N>/state.md")
+    launch_gate(path)
     tdir = task_dir_of(path)
     log = state_log(tdir, "manager", "chunk") if pathlib.Path(path).is_file() else None
     with file_lock(path):
@@ -3353,6 +3372,87 @@ def guard_people(command, args):
     return code
 
 
+def launch_gate(path):
+    """"launch rules" for the lane of the state file `path` (either kind). Raises LaunchHeld when the
+    guard allows no new work; writes no file. Whatever fails here is a warning: a fault of the guard
+    never stops a launch."""
+    try:
+        (HOME / "config.json").stat()
+    except (FileNotFoundError, NotADirectoryError):   # no settings: the guard is off, whatever usage/ holds
+        return
+    except OSError:
+        pass   # it is there: load_config says what is wrong with it
+    if not pathlib.Path(path).is_file():
+        return   # the command's own NO STATE FILE
+    held = None
+    try:
+        usage, at = load_beside("lipok_usage"), time.time()
+        config = problem = None
+        try:
+            config = usage.load_config(HOME)
+            if not config["enabled"]:
+                return
+        except usage.ConfigError as e:
+            problem = e
+        f = read_fields(path)
+        worker = f.get("worker") if not is_item_state(path) else lane_worker(task_dir_of(path), f.get("lane"))
+        gate = usage.session_gate(worker, at, HOME)   # no such session: claude's only account
+        limits = {}
+        if config and gate["state"] != "UNKNOWN":     # UNKNOWN: perhaps no such provider
+            try:
+                limits = usage.limits_for(config, usage.get_provider(gate["provider"]))
+            except usage.ConfigError as e:
+                problem = e
+        if not gate["launch"] and (gate["suspension"] or not problem):
+            held = held_text(usage, gate, config, limits, problem, at)
+        elif problem:
+            why = f"the settings cannot be used: {problem}"
+        elif gate["state"] == "UNKNOWN":
+            why = f"the usage is not known: {gate['reason']}"
+        else:
+            return
+    except (Exception, SystemExit) as e:   # SystemExit: from the code of a provider's file
+        why = f"it could not be asked: {type(e).__name__}: {e}"
+    if held:
+        raise LaunchHeld(" ".join(held.split()))
+    try:
+        if sys.stderr is not None:   # print(file=None) would write to stdout
+            print("WARNING " + " ".join(f"usage-guard: {why}; the guard does not stop this launch".split()),
+                  file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass
+
+
+def held_text(usage, gate, config, limits, problem, at):
+    """The refusal of a gate that allows no new work. No figure of the gate is in it: those are of
+    when the limit was reached."""
+    whose = f"{gate['provider']}/{gate['account']}"
+    if gate["suspension"]:
+        windows, what = gate["windows"], "reached"
+    else:   # DRAINING: the gate names no window
+        try:
+            state = usage.read_state(gate["provider"], gate["account"], HOME)[0]
+        except (OSError, usage.Refused):   # it is refused all the same, with no window named
+            state = None
+        rows = usage.window_view(usage.get_provider(gate["provider"]), state, at)
+        windows = [{**r, "confirmed": None} for r in rows if r["id"] in limits and r["status"] == "fresh"
+                   and usage._level(r["used_percent"], limits[r["id"]], config) in ("DRAINING", "PAUSED_USAGE")]
+        what = "nearly reached"
+    text = "; ".join(f"{w['label']}: {what}, {usage._reset_text(w, at)}" for w in windows) \
+        or "a limit is nearly reached"
+    by_hand = ""
+    if gate["suspension"]:
+        by_hand = f", end the suspension by hand (usage-guard resume {whose})"
+        if gate["suspension"]["ready"]:   # also with a window whose limit was raised, not confirmed
+            text += "; waits only for the resume by hand"
+        elif not problem and all(w["confirmed"] for w in windows):
+            text += "; the resume waits for a fresh reading of every limited window"
+    way = (f"correct the settings first, they cannot be used: {problem}" if problem else
+           f"change the limit (usage-guard set){by_hand} or turn the guard off (usage-guard disable)")
+    return (f"REFUSED usage-guard: no new work on {whose}: {text}. Finished work can still be reported and "
+            f"merged. --force does not pass this: {way}")
+
+
 def cmd_config(args):
     return guard_people("config", args)
 
@@ -4745,6 +4845,9 @@ def main(argv):
     except Refused as e:
         print(str(e))
         return 4
+    except LaunchHeld as e:
+        print(str(e))
+        return 5
     except Broken as e:
         print(str(e))
         return 1
