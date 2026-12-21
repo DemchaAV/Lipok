@@ -71,7 +71,7 @@ function doctorOtherCopy(dest) {
     let name;
     try { name = JSON.parse(fs.readFileSync(manifest(dir), "utf8")).name; } catch { continue; }
     if (name === "lipok-guard" && !sameFolder(realPath(dir), realPath(path.join(dest, name)))) {
-      warn(`CLAUDE_CODE_PLUGIN_DIRS names another copy of lipok-guard, ${dir}: sessions with that variable load it, not the one in ${dest}`);
+      warn(`CLAUDE_CODE_PLUGIN_DIRS names another copy of lipok-guard, ${dir}: sessions with that variable may load it instead of the one in ${dest}`);
     }
   }
 }
@@ -203,6 +203,7 @@ const removePlace = (p) => (isLink(p) ? fs.unlinkSync(p) : removeAll(p));
 // still in it, which was then named.
 function withSide(dest, work) {
   const side = path.join(dest, `.lipok-tmp-${process.pid}`);
+  try { fs.rmdirSync(side); } catch { /* none, or one that is not empty */ }   // a killed run had this pid
   try { fs.mkdirSync(side); } catch (e) {
     if (e.code === "EEXIST") throw new Error(`${side} is in the way (an earlier run may have left the old skill there)`);
     throw new Error(`could not make ${side}: ${e.message}; ${dest} is as it was`);
@@ -310,7 +311,7 @@ function install(args) {
       updated.push(to);
     }
   });
-  console.log(`\nlipok-guard is a Claude Code mod: ${RESTART}. It does nothing until the usage guard is turned on.`);
+  console.log(`\nlipok-guard is a Claude Code mod: ${RESTART}. It holds nothing back until the usage guard is turned on.`);
   console.log("Next: open a project in the Claude Code app and type  /lipok-task <plan or task>");
   if (!ready) console.log("The skills are in place, but fix the MISS lines above before the first task.");
 }

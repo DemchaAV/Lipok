@@ -148,8 +148,10 @@ done
 # This run's own folder for the copies on their way in or out: on the same disk, and one level too
 # deep for Claude Code, which would load a half-copied mod that lies directly in the skills folder.
 SIDE="$DEST/.lipok-tmp-$$"
+rmdir "$SIDE" 2>/dev/null || :     # an empty one: a killed run had this process id
 if there "$SIDE"; then stop "$SIDE is in the way (an earlier run may have left the old skill there)"; fi
 mkdir "$SIDE" || stop "could not make $SIDE; $DEST is as it was"
-trap 'rmdir "$SIDE" 2>/dev/null || :' EXIT     # stays when something is still in it, which was then named
+# It stays when something is still in it, also when the run is stopped by a signal
+trap 'rmdir "$SIDE" 2>/dev/null || echo "note: $SIDE still holds copies of this run; the old skill may be one of them" >&2' EXIT
 for s in $SKILLS; do replace_skill "$SRC/$s" "$DEST/$s" "$SIDE"; done
-echo "lipok-guard is a Claude Code mod: sessions that are already open load it after a restart, or after /reload-plugins typed in them. It does nothing until the usage guard is turned on."
+echo "lipok-guard is a Claude Code mod: sessions that are already open load it after a restart, or after /reload-plugins typed in them. It holds nothing back until the usage guard is turned on."

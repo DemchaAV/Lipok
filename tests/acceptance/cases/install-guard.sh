@@ -32,7 +32,7 @@ for way in node sh; do
   t "new-$way-whole" 0 "" -- all_whole "$D"
   eq "new-$way-only" "lipok lipok-guard lipok-task" "$(ls -A "$D" | LC_ALL=C sort | xargs)"
   t "new-$way-restart" 0 "after a restart, or after /reload-plugins" -- printf '%s\n' "$out"
-  t "new-$way-off" 0 "does nothing until the usage guard is turned on" -- printf '%s\n' "$out"
+  t "new-$way-off" 0 "holds nothing back until the usage guard is turned on" -- printf '%s\n' "$out"
   eq "new-$way-no-not-installed" 0 "$(printf '%s\n' "$out" | grep -c 'mod is not installed')"
   D="$W/update-$way"; older "$D"; mkdir "$D/other"; echo other > "$D/other/SKILL.md"
   t "update-$way" 0 "installed" -- "do_$way" "$P" "$D"
@@ -68,7 +68,7 @@ done
 # --- steps made to go wrong ---------------------------------------------------------------------
 # Stand-ins for cp and mv on PATH, and the same for three calls of Node's fs. BREAK is <what>:<folder>:
 # `copy` stops the copy of the new one half-way, `aside` and `in` refuse that rename, `kill` ends the
-# run when the old one was moved aside, `appears` puts a folder at the place then, `empty` an empty
+# run when the old one was moved aside, `term` asks it to end then, `appears` puts a folder at the place then, `empty` an empty
 # one, `late` right before the new one moves in, `file` a file then, `back` refuses the new one and
 # puts the folder there right before the old one goes back, `no-delete` keeps the old copy,
 # `exdev` is a disk that cannot rename the folder. With SEEN set, every step adds the mods in $AT.
@@ -89,6 +89,7 @@ cat > "$W/fail/mv" <<'S'
 theirs() { mkdir "$1"; echo theirs > "$1/theirs"; }
 case "$what:$1:$2" in
   aside:*:*"/.$name.old-"*|in:*"/.$name.installing-"*:*) echo "mv: refused" >&2; exit 1 ;;
+  term:*:*"/.$name.old-"*) /bin/mv "$@"; kill -TERM "$PPID"; exit ;;
   kill:*:*"/.$name.old-"*) /bin/mv "$@"; kill -9 "$PPID"; exit ;;
   appears:*:*"/.$name.old-"*) /bin/mv "$@" && theirs "$1"; exit ;;
   appears:*"/.$name.installing-"*:*) echo tried > "$2/tried" ;;   # the place is taken: not to be tried
@@ -194,6 +195,11 @@ t file-sh 1 "was left alone; the old skill is in " -- broken_sh file:lipok "$P" 
 eq file-sh-theirs theirs "$(cat "$D/lipok")"
 eq file-sh-old "$before" "$(sum "$(leftover "$D")/".lipok.old-*)"
 
+D="$W/term-sh"; older "$D"; before=$(sum "$D/lipok-guard")   # stopped by a signal it can hear: it says so
+out=$(broken_sh term:lipok-guard "$P" "$D" 2>&1); rc=$?
+t term-sh 1 "" -- test "$rc" = 0
+t term-sh-said 0 "still holds copies of this run" -- printf '%s\n' "$out"
+eq term-sh-kept "$before" "$(sum "$(leftover "$D")/".lipok-guard.old-*)"
 D="$W/back-sh"; older "$D"; before=$(sum "$D/lipok")   # Node's rename never puts a folder inside another
 t back-sh 1 "something else appeared at $(unix "$D")/lipok; the old skill is in " -- broken_sh back:lipok "$P" "$D"
 eq back-sh-old "$before" "$(sum "$D"/lipok/.lipok.old-*)"
@@ -208,6 +214,14 @@ for way in node sh un; do
     "$(printf '%s\n' "$out" | sed -n 's/.*[\\/]\(\.lipok[^ ]*\) belongs to another run.*/\1/p' | LC_ALL=C sort | xargs)"
   eq "earlier-$way-kept" 5 "$(cat "$D"/.lipok*/file | grep -c lipok)"
 done
+
+# an empty folder of a killed run that had the same process id is not in the way
+D="$W/same-pid"; older "$D"
+t same-pid-sh 0 "installed" -- env CLAUDE_SKILLS_DIR="$D" bash -c 'mkdir "$1/.lipok-tmp-$$"; exec bash "$2/install.sh"' - "$D" "$P"
+echo 'require("fs").mkdirSync(`${process.argv[4]}/.lipok-tmp-${process.pid}`);' > "$W/fail/same.cjs"
+t same-pid-node 0 "installed" -- node -r "$W/fail/same.cjs" "$P/bin/lipok.js" install --dir "$D"
+t same-pid-un 0 "removed" -- node -r "$W/fail/same.cjs" "$P/bin/lipok.js" uninstall --dir "$D"
+eq same-pid-gone "" "$(ls -A "$D")"
 
 # --- an uninstall that cannot finish ------------------------------------------------------------
 D="$W/un-held"; older "$D"; before=$(sum "$D/lipok")
@@ -268,7 +282,7 @@ claude_says "nothing to say"; t engine-odd 0 "no version from the claude command
 claude_says "2.1.300" 1; t engine-fails 0 "no version from the claude command" -- doc --dir "$D"
 rest=""; IFS=: read -ra dirs <<< "$PATH"   # PATH without any claude
 for d in "${dirs[@]}"; do
-  if ls "$d"/claude "$d"/claude.* >/dev/null 2>&1; then continue; fi
+  if [ -e "$d/claude" ] || ls "$d"/claude.* >/dev/null 2>&1; then continue; fi
   rest="$rest${rest:+:}$d"
 done
 if (PATH="$rest"; command -v node && command -v git && command -v python) >/dev/null 2>&1; then

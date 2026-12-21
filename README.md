@@ -55,20 +55,20 @@ npx github:DemchaAV/Lipok install
 
 It checks the requirements above, then copies three folders into `~/.claude/skills` and replaces
 only those: the skills `lipok` and `lipok-task`, and `lipok-guard`. Run the same command again to
-update. On Windows an update is refused while a bash script of the installed skill runs or a
-program's current folder is inside it: stop that program and run the command again. While the
-repository is private, npm fetches it with your git credentials; if it cannot, run
+update. On Windows an update or an uninstall is refused while a bash script of the installed skill
+runs or a program's current folder is inside it: stop that program and run the command again. While
+the repository is private, npm fetches it with your git credentials; if it cannot, run
 `gh auth setup-git` once.
 
 `lipok-guard` is a [Claude Code mod](https://code.claude.com/docs/en/plugins/mods/overview.md) for
 Lipok's usage guard: in the sessions Lipok runs, it reports how much of your plan's usage limits is
-spent and reads whether new work may start. It does nothing until the usage guard is turned on, and
-installing does not turn it on. Sessions that are already open load it after a restart, or after
-`/reload-plugins` typed in them. Mods need Claude Code 2.1.287 or newer in the terminal, or 2.1.286
-or newer in the desktop app, which has its own copy (`/status` in a session shows its version). They
-do not run in the app's WSL sessions, in its SSH sessions when installed only on your computer, or
-with `--bare`, `--safe-mode` or the `disableAllHooks` setting. Everything else in Lipok works
-without the mod.
+spent and reads whether new work may start. It holds nothing back until the usage guard is turned
+on, and installing does not turn it on. Sessions that are already open load it after a restart, or
+after `/reload-plugins` typed in them. Mods need Claude Code 2.1.287 or newer in the terminal, or
+2.1.286 or newer in the desktop app, which has its own copy (`/status` in a session shows its
+version). They do not run in the app's WSL sessions, in its SSH sessions when installed only on your
+computer, or with `--bare`, `--safe-mode` or the `disableAllHooks` setting. Everything else in Lipok
+works without the mod.
 
 ```bash
 npx github:DemchaAV/Lipok doctor
