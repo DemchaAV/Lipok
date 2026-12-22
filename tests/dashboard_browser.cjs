@@ -141,6 +141,11 @@ async function live(b) {
     });
     const port = await open(0), errs = [];
     const p = await b.newPage({ viewport: { width: 1440, height: 900 } }); p.on("pageerror", e => errs.push(e.stack));
+    // when a change was told and when its page was asked for and came: said when an update is late
+    await p.addInitScript(() => { window.__at = []; const E = EventSource, now = () => Math.round(performance.timeOrigin + performance.now()), F = window.fetch;
+      window.EventSource = class extends E { constructor(...a) { super(...a); for (const k of ["open", "changed", "error"]) this.addEventListener(k, () => window.__at.push([k, now()])); } };
+      window.fetch = (...a) => { window.__at.push(["fetch", now()]); return F(...a).then(x => { window.__at.push(["answer", now()]); return x; }); };
+      let last = now(); setInterval(() => { const n = now(); if (n - last > 700) window.__at.push(["stood still for " + (n - last), n]); last = n; }, 100); });
     await p.goto(`http://127.0.0.1:${port}/${u.search}`);
     const conn = w => p.waitForFunction(w => document.querySelector(".conn").textContent.trim() === w, w, { timeout: 20000 }).then(() => true, () => false);
     ok("live: connected", await conn("Live"));
@@ -165,7 +170,7 @@ async function live(b) {
     fs.appendFileSync(log, JSON.stringify({ schema: 1, ts: new Date().toISOString().slice(0, 19) + "Z", event: "gate.passed", task: "t1", session: null, role: "worker", id: "1.1", sha: "abc1234def", verdict: "PASS", key: "gate:browser" }) + "\n");
     ok("live: an appended event appears", await p.waitForFunction(() => /abc1234/.test(document.getElementById("view-activity").textContent), null, { timeout: 15000 }).then(() => true, () => false));
     // the first event too: a browser may hold back the first bytes of a quiet stream
-    const late = Date.now() - t0; console.log(`update latency ${late} ms`); ok("live: within 5 s", late < 5000, late);
+    const late = Date.now() - t0; console.log(`update latency ${late} ms`); ok("live: within 5 s", late < 5000, [late, ...(await p.evaluate(() => window.__at)).map(([k, x]) => `${k} ${x - t0}`)].join(", "));
     const now = await pos();
     ok("live: zoom, place and choice kept", Math.abs(now.z - was.z) < was.z * .02 && Math.abs(now.at - was.at) < 12 && now.sel === was.sel && !now.follow, [was, now]);
     ok("live: filter, fold and scroll kept", await p.evaluate(f => (!document.getElementById("fs-blocked") || document.getElementById("fs-blocked").checked) && document.getElementById(f).open && scrollY === 150, fold));

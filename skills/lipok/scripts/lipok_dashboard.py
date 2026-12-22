@@ -6340,8 +6340,15 @@ b.forEach(function(e){var q=e.id?by["#"+e.id]:free[0]&&free[0].nodeName==e.nodeN
 if(!q){o.insertBefore(d.adoptNode(e),at);return}
 delete by["#"+e.id];if(q==at)at=at.nextSibling;else o.insertBefore(q,at);mend(q,e)});
 free.forEach(function(e){e.remove()});for(var k in by)by[k].remove()}
+/* what the reader chose in a timeline is put on the new page's before it is mended: taken off and
+   put back, it would lay every run out twice */
+function dress(o,n){all(".tl",o).forEach(function(t){var u=n.querySelector('.tl[id="'+t.id+'"]'),v=V[t.id],c,z,a,b;if(!u||!v)return;
+["fs","act","nar","cmp","dim"].forEach(function(k){if(t.classList.contains(k))u.classList.add(k)});if(t.dataset.k)u.dataset.k=t.dataset.k;
+z=t.style.getPropertyValue("--lh");if(z)u.style.setProperty("--lh",z);c=one(".tlc",u);if(c&&v.q)c.style.setProperty("--z",v.q<0?1:Math.max(1,(u.dataset.e-u.dataset.s)/v.q));
+a=all(".lane",t);b=all(".lane",u);if(a.length==b.length)b.forEach(function(l,i){z=a[i].style.getPropertyValue("--k");if(z)l.style.setProperty("--k",z)});
+all(".run.sel,.run.rel,.mg.rel",t).forEach(function(e){var q=one((e.classList.contains("mg")?".mg":".run")+'[data-n="'+e.dataset.n+'"]',u);if(q)["sel","rel"].forEach(function(k){if(e.classList.contains(k))q.classList.add(k)})})})}
 /* a group of radios whose chosen one is gone takes the page's own choice */
-function patch(o,n){mend(o,n);var on={};all("input.f:checked",o).forEach(function(e){on[e.name]=1});all("input.f[checked]",o).forEach(function(e){if(!on[e.name])e.checked=true})}
+function patch(o,n){dress(o,n);mend(o,n);var on={};all("input.f:checked",o).forEach(function(e){on[e.name]=1});all("input.f[checked]",o).forEach(function(e){if(!on[e.name])e.checked=true})}
 function done(){busy=0;say();if(again){again=0;swap()}}
 function swap(){var got=0;if(busy){again=1;return}busy=1;setTimeout(function(){if(busy)say()},400);
 fetch(location.href,{cache:"no-store",credentials:"same-origin"})
