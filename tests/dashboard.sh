@@ -3786,7 +3786,7 @@ try:
                   'if(!v||c&&(c.dataset.view||c.id.slice(2))==k)return',
                   'd.addEventListener("click"', 'charAt(0)=="#")setTimeout(reveal,0)',
                   # the focus and the phone bar's sideways scroll
-                  'f:a&&a.id||""', 'b.scrollLeft=+s.x||0', 'e.focus({preventScroll:true})',
+                  'f:a&&a.id||""', 'b.scrollLeft=+s.x[0]||0;b.scrollTop=+s.x[1]||0', 'e.focus({preventScroll:true})',
                   # a bad #target (decodeURIComponent throws) must not stop the event stream
                   'try{e=location.hash?d.getElementById(decodeURIComponent(location.hash.slice(1))):null}catch(x){}'):
             assert x in scripts[0], x
