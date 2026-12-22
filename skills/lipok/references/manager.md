@@ -105,19 +105,23 @@ Read the state and answer in a few lines, one per lane, then what waits on the u
      (`lane.md`, "Supervision"; `--resume`: a batch it printed and you never acknowledged comes
      again). For each lane whose chunk is not `DONE`/`DROPPED`: send `RESUME <key>` with a note
      "restart: re-arm your PR watch if your item waits on CI before READY, check the PR against
-     GitHub, continue from lane-state". `pending` names a timer that is gone → act as on its exit,
-     but a lane with `pending="usage …"` gets no `RESUME` now: its wait starts again in step 6.
+     GitHub, continue from lane-state". A lane whose `pending` is `usage …` or `limit …` gets no
+     `RESUME` now: step 6 acts on it.
   5. `lipok.py lock show`. `lock run`'s self-reclaim on proof of death wins: `lock break
      <resource> --by manager` only on a lock with no meta.json (taken by `lock acquire`; `lock
      show` prints no `pid=` for it) held by a key of this task whose worker is not running. A
      lock that `lock show` marks `alive` or `unknown` is left alone; a `STALE` one is left to
      reclaim itself (the next `lock run` or `lock acquire` on it removes it).
   6. `set paused=no`, last. Only then, if a lane's `pending` is `usage …`, start the wait again
-     ("Usage limits"), one for all such lanes, and name it in each one's `pending`. On its exit a
-     lane among them with no chunk on it (its `chunk` of yours was refused) gets the next chunk;
-     the others as "Usage limits" says. Started after `paused=no`, the wait cannot end while a
-     lane still reads `paused: yes`, so no lane is skipped. Every step is safe to repeat
-     (`booked`, `last-line`).
+     ("Usage limits"), one for all such lanes, and name it in each one's `pending`, but only when the
+     background task its `pending` names no longer runs (a pause without a restart leaves it running:
+     never two waits). A lane whose `pending` is `limit <timer id>`: the timer still runs → its exit
+     sends the `RESUME`; it is gone and the reset has passed → `RESUME <key>` with step 4's note and
+     "limit lifted", `pending=none`; gone before the reset → a new timer (`lane.md`,
+     `SESSION-LIMIT`). On the wait's exit a lane among them with no chunk on it (its `chunk` of yours
+     was refused) gets the next chunk; the others as "Usage limits" says. Acted on after `paused=no`,
+     a wait or a timer cannot end while a lane still reads `paused: yes`, so no lane is skipped.
+     Every step is safe to repeat (`booked`, `last-line`).
 
   The usage guard's automatic message to this session after a reset is not "resume": look at the
   lanes ("Usage limits"), and leave `paused` as it is.

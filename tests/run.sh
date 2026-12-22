@@ -1330,7 +1330,7 @@ ok phrase-guard-wait-pending has '`$A set $L pending="usage <background task id>
 ok phrase-guard-by-hand has 'and only `$A usage-guard resume` ends it' "$RF/manager.md"
 ok phrase-guard-pause-first has '`$A set $L paused=yes` first (the usage guard then wakes none of its sessions), then `PAUSE <ck>`' "$RF/manager.md"
 ok phrase-guard-pause-old hasnt '(`lane.md`, "Stopping the watcher"); `set paused=yes`' "$RF/manager.md"
-ok phrase-guard-pending-resume has 'but a lane with `pending="usage …"` gets no `RESUME` now: its wait starts again in step 6' "$RF/manager.md"
+ok phrase-guard-pending-resume has 'A lane whose `pending` is `usage …` or `limit …` gets no `RESUME` now: step 6 acts on it.' "$RF/manager.md"
 ok phrase-guard-worker-own-msg has 'unless you are at work or wait for an answer (`PLAN`, `DECISION`, `BLOCKED`): then change nothing' "$RF/worker.md"
 ok phrase-guard-resume-last has '`set paused=no`, last.' "$RF/manager.md"
 ok phrase-guard-exit-paused has 'On its exit, a lane with `paused: yes` gets neither `chunk` nor `RESUME`: its `pending` stays for the user'"'"'s "resume".' "$RF/manager.md"
@@ -1370,6 +1370,18 @@ ok phrase-docs-core-old hasnt 'Nothing in Lipok does either yet' "$DG/core.md"
 ok phrase-docs-commands-old hasnt 'Nothing stops a session yet' "$DG/commands.md"
 ok phrase-docs-commands-resume has 'A live session'"'"'s mod resumes it within about 30 seconds' "$DG/commands.md"
 ok phrase-docs-mod-installed hasnt 'does not install this folder yet' "$RF/../../lipok-guard/README.md"
+# a lane paused by hand is not resumed by a timer's or a wait's exit; Resume acts on what they left,
+# and starts no second wait; who is not told to go on (each check fails on the texts before)
+ok phrase-pause-limit-timer has 'On the timer: a lane with `paused: yes` gets no `RESUME`, its `pending` stays for the user'"'"'s "resume"' "$RF/lane.md"
+ok phrase-pause-usage-resume has '"usage limit lifted, continue" (a lane with `paused: yes` by now gets none: the user'"'"'s "resume" sends it)' "$RF/lane.md"
+ok phrase-pause-stall-timer has 'as a dead turn (`RESUME`; none to a lane with `paused: yes` by then: the user'"'"'s "resume" sends it)' "$RF/lane.md"
+ok phrase-resume-limit-pending has 'A lane whose `pending` is `limit <timer id>`: the timer still runs → its exit sends the `RESUME`; it is gone and the reset has passed → `RESUME <key>`' "$RF/manager.md"
+ok phrase-resume-one-wait has 'but only when the background task its `pending` names no longer runs (a pause without a restart leaves it running: never two waits)' "$RF/manager.md"
+ok phrase-resume-old-timer hasnt '`pending` names a timer that is gone → act as on its exit' "$RF/manager.md"
+for f in "$HERE/../README.md" "$HERE/../CHANGELOG.md" "$DG/commands.md"; do
+  ok "phrase-told-once-but-$(basename "$f" .md)" has 'a session whose last turn you stopped (Stop, Esc), which waits for you to write in it, and, with `auto_resume` off, every session until `usage-guard resume`' "$f"
+done
+ok phrase-told-once-limit has '**Not every stopped session is told to go on:** a lane paused by hand stays paused' "$HERE/../CHANGELOG.md"
 # end instruction phrases
 
 # lipok.py hub: the arguments go to lipok_hub.py beside lipok.py unchanged; its stdout, stderr,

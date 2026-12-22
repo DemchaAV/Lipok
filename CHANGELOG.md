@@ -5,7 +5,9 @@
 The usage guard: one set of usage limits for every Lipok project and session, kept in
 `~/.lipok/config.json`. Near a limit Lipok starts no new work; at the limit the sessions it runs make
 no new model requests; after a reset that a newer reading confirms, each stopped session is told once
-to go on. **It is off until you set a limit**, and an install or an update never turns it on.
+to go on, but for a lane paused by hand, a session whose last turn you stopped (Stop, Esc), which
+waits for you to write in it, and, with `auto_resume` off, every session until `usage-guard resume`.
+**It is off until you set a limit**, and an install or an update never turns it on.
 Watching the usage calls no model. **It is not strict:** a request already sent when a limit is
 reached is still finished, so the use can pass a limit a little. Contract:
 [docs/usage-guard/core.md](docs/usage-guard/core.md); the commands:
@@ -100,6 +102,9 @@ reached is still finished, so the use can pass a limit a little. Contract:
   a little. Do not set a limit at 100.
 - **A turn that fails at the provider's own limit** before the guard has a reading was not stopped
   by the guard, so nothing wakes it.
+- **Not every stopped session is told to go on:** a lane paused by hand stays paused; a session
+  whose last turn you stopped (Stop, Esc) waits until you write in it; with `auto_resume` off nothing
+  goes on until `lipok.py usage-guard resume`.
 - **No live mod after a reset** (a terminal, a switch of accounts): the suspension does not end by
   itself; `lipok.py usage-guard resume` ends it.
 - **A `lipok-guard` folder that is not Lipok's, or one that is empty,** in the skills folder stops an
