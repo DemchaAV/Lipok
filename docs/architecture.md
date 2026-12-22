@@ -551,8 +551,10 @@ A share above 0 never reads 0 and one below 100 never 100: a tile shows "<1" and
 bar agrees. A filter choice that leaves a view (Tasks, Projects, Activity) with nothing shows one
 "nothing matches this filter" line.
 
-**The timeline** is drawn from the event log alone (`timeline_model`), at most the newest events and
-runs of a task. A run is one plan item on one lane, from its first `item.started` to its merge, its
+**The timeline** is drawn from the event log (`timeline_model`), with the lanes' state for what is
+still open and the chunk reports for a merge the log ties to no item (such a run's start is not
+recorded, and its time is not counted as work); at most the newest events and runs of a task, and
+the page says how many older ones it leaves out. A run is one plan item on one lane, from its first `item.started` to its merge, its
 drop or now; the waits inside it are its decisions, blocks and time ready for the merge. Lanes that
 wait for the user come first, then the working ones; the idle ones are under `main`. Merges closer
 than a leaf's width share one leaf with their count. With no script the range (3 h, 12 h, 24 h, 3 d,

@@ -25,24 +25,24 @@
 # is working" the same nodes); the Activity
 # view (its filters by project, task, agent and type applied as the page's CSS for every choice, plan.*,
 # lane.* and watch.* types of their own, each event's pill, the task view's label into Activity filtered
-# to the task; a task view that cannot be shown keeps its Overview tile, a feed that cannot be shown
-# takes the labels into it along); every filter choice that leaves a view nothing (Overview, Projects,
+# to the task; a task view that cannot be shown keeps its row on Tasks, a feed that cannot be shown
+# takes the labels into it along); every filter choice that leaves a view nothing (Tasks, Projects,
 # Activity) shows one "nothing matches this filter" line, by one :has() rule a view; the Resources
 # view (CPU and memory charts only for the periods the history covers, read through lipok_hub's
 # read_series, gaps drawn as gaps, clipped at now, average / current / peak; the processes by
 # category, cpu not measured never 0, partial marked; machine total apart from Lipok's overhead; builds
-# by project; drives; a stale sample and no sample marked, "awaiting telemetry"; the Overview strip
+# by project; drives; a stale sample and no sample marked, "awaiting telemetry"; the sidebar
 # saying the same; a share above 0 never "0", below 100 never "100", the bar agreeing); no secret, token or chat text on
 # the static or the served page. The layout: the sections in the approved order, each task in
 # its section by state with a card (or a completed line) that opens into its plan tree and who is
 # working, PR links, the filters by project and state (ids from names, so a project coming or
 # going or a state added moves none), a stale lane outranked by a running one named on the pill,
-# nothing loaded from outside, a size bound; the shell: five views and three themes on radios, a
+# nothing loaded from outside, a size bound; the shell: eight views and three themes on radios, a
 # sidebar label per view with its icon, the CSS for the checked view and theme, the phone's bar,
 # empty sections left out; every <details> with an id, and a link into another view a label for
 # that view's radio (anchors, views-links: no script needed); the served page's script never
-# reloads (a reload blinks): it fetches the page again and swaps #page and the filters' CSS
-# in place, keeping the view, the theme, the filters, every open or closed <details> and the
+# reloads (a reload blinks): it fetches the page again and puts the views that changed and the
+# filters' CSS in place, keeping the view, the theme, the filters, every open or closed <details> and the
 # scroll position
 # (serve-swap: the same radios and <details> ids after a change, and the script itself run in Node
 # against a small DOM - swap.cjs - with a plan row opened before the change and open after it).
@@ -375,11 +375,11 @@ t k1-sessions 0 "OK" -- "${C[@]}" has "$T/out/k1.html" '<label class="go" for="v
 t k1-session-history 0 "OK" -- "${C[@]}" has "$T/out/k1.html" "— 20 events" "— 5 events" "<td>item.started</td><td>id 1, attempt 1</td>"
 # the task view's newest events in words, with a link to the history, folded, which holds every
 # event as the log has it, newest first
-t k1-history 0 "OK" -- "${C[\"]}" has "$T/out/k1.html" '<li><span class="mono">01 Dec 12:30</span><span>Session seen <span class="muted">sid local_wk2</span></span></li>' \
+t k1-history 0 "OK" -- "${C[@]}" has "$T/out/k1.html" '<li><span class="mono">01 Dec 12:30</span><span>Session seen <span class="muted">sid local_wk2</span></span></li>' \
   '<p class="small lks tonly"><a href="#task-acme.2d.widgets-t1-events">All events</a> <label class="go" for="v-act-task-acme.2d.widgets-t1" data-to="activity-top" tabindex="0" role="link">Its events in Activity</label></p>' \
   '<details class="panel hist" id="task-acme.2d.widgets-t1-history"><summary><b>History</b> <span class="muted">29 events, newest first</span></summary><div id="task-acme.2d.widgets-t1-events"><div class="scroll">' \
   "<td>2026-12-01T11:45:00Z</td><td>item.decision</td><td>local_mgr</td><td>manager</td><td>id 3.1</td>"
-t k1-history-order 0 "OK" -- "${C[\"]}" before "$T/out/k1.html" "<td>2026-12-01T12:30:00Z</td><td>session.seen" "<td>2026-12-01T09:00:00Z</td><td>task.created</td><td>local_mgr"
+t k1-history-order 0 "OK" -- "${C[@]}" before "$T/out/k1.html" "<td>2026-12-01T12:30:00Z</td><td>session.seen" "<td>2026-12-01T09:00:00Z</td><td>task.created</td><td>local_mgr"
 t k1-history-once 0 "OK" -- python -I -c "
 import re, sys; p = open(sys.argv[1], encoding='utf-8').read()
 v = p[p.index('<section class=\"view\" id=\"view-task-acme.2d.widgets-t1\">'):]
@@ -3205,8 +3205,10 @@ s = importlib.util.spec_from_file_location('d', sys.argv[1]); m = importlib.util
 f = {'lipok': {'na': 'x'}, 'builds': {'na': 'x'}, 'docker': {'na': 'x'}, 'wsl': {'na': 'x'}, 'disk': {'na': 'x'}}
 mm = {'empty': False, 'figures': f, 'view': {'running': [], 'reservations': [], 'queue': []},
       'sample': {'t': 'x', 'memory': {'physical_total': float('nan'), 'physical_available': 1}, 'cpu': {'percent': float('inf')}}}
-h = ''.join(m.resources_html(mm, 0)) + ''.join(m.strip_html(mm, 0))
-assert h.count('<span class=\"muted\">not in the hub sample</span>') == 4, h
+side = m.foot_html({'machine': mm, 'now': 0, 'usage': {'error': None, 'off': True, 'accounts': []}})
+assert side.count(m.NA) == 3, side
+h = ''.join(m.resources_html(mm, 0)) + side
+assert h.count('<span class=\"muted\">not in the hub sample</span>') == 2, h
 assert 'nan' not in h.lower(), h
 print('OK')" "$T/a b/lipok_dashboard.py"
 t odd2-capped 0 "OK" -- python -I -c "import sys; p=open(sys.argv[1],encoding='utf-8').read(); n=p.count('<li class=\"session\"'); assert n == 200, n; print('OK')" "$T/out/odd2.html"
@@ -6299,6 +6301,94 @@ assert "lipok_watch" in sys.modules or not m.can_judge()
 print("OK")
 PYEOF
 t module 0 "OK" -- python -I "$T/mod.py" "$T/a b/lipok_dashboard.py" "$K/home"
+
+# --- the timeline on odd logs ---------------------------------------------------------------------
+cat > "$T/tl.py" <<'PYEOF'
+import importlib.util, json, pathlib, re, subprocess, sys
+sys.dont_write_bytecode = True
+path, maker, root = sys.argv[1], sys.argv[2], pathlib.Path(sys.argv[3])
+spec = importlib.util.spec_from_file_location("lipok_dashboard", path)
+m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+NOW = 1767225600   # 2026-01-01T00:00:00Z
+
+
+def home(name, *more, extra=(), done=False):
+    h = root / name
+    h.mkdir(parents=True)
+    subprocess.run([sys.executable, "-I", maker, str(h), "2", "--now", str(NOW), *more], check=True, stdout=subprocess.DEVNULL)
+    task = h / "projects" / "acme-orchard" / "tasks" / "t1"
+    with open(task / "events.jsonl", "a", encoding="utf-8", newline="\n") as f:
+        for e in extra:
+            f.write(json.dumps({"schema": 1, "task": "t1", "session": None, "role": "manager", **e}) + "\n")
+    return h, task
+
+
+def tl(h):
+    t = m.build(str(h), NOW)["projects"][0]["tasks"][0]
+    return t, t["timeline"]
+
+
+# a stamp before 1970 is a time like another: the task is shown (Windows' fromtimestamp fails on it)
+for ts in ("0001-01-01T00:00:00Z", "1969-12-31T00:00:00Z"):
+    h, _ = home("early" + ts[:4], extra=[{"ts": ts, "event": "gate.passed", "sha": "abc1234", "verdict": "PASS"}])
+    p = m.render(str(h), NOW)
+    assert "cannot be shown" not in p and 'class="tl panel' in p, ts
+# a run keeps its name on the page when an older one appears before it, and its name is in no other
+h, task = home("keys")
+_, a = tl(h)
+names = {r["name"]: r["key"] for r in a["runs"]}
+assert len(set(names.values())) == len(a["runs"])
+with open(task / "events.jsonl", "a", encoding="utf-8", newline="\n") as f:
+    f.write(json.dumps({"schema": 1, "ts": m.utc(a["start"] + 5).strftime("%Y-%m-%dT%H:%M:%SZ"), "event": "item.started", "task": "t1", "session": None, "role": "worker",
+                        "id": "9.9", "attempt": 1, "chunk": "K9", "lane": "2", "key": "item:t1/L2/K9/older-one#1"}) + "\n")
+_, b = tl(h)
+assert len(b["runs"]) == len(a["runs"]) + 1 and [r["n"] for r in b["runs"] if r["name"] in names] != [r["n"] for r in a["runs"]]
+assert {r["name"]: r["key"] for r in b["runs"] if r["name"] in names} == names
+# the count of merged PRs is the whole log's, each PR once, and what the timeline leaves out is said
+h, _ = home("many", extra=[{"ts": "2025-12-31T23:00:00Z", "event": "pr.merged", "pr": 1000 + i // 2, "sha": "abc1234"} for i in range(m.FLOW_ROWS - 20)])
+t, v = tl(h)
+own = len({r["pr"] for r in a["runs"] if r["state"] == "merged"})
+assert v["merged"] == m.FLOW_ROWS // 2 - 10 + own and v["cut"] > 0, (v["merged"], own, v["cut"])
+p = m.render(str(h), NOW)
+assert f'<span class="big">{v["merged"]}</span>' in p and "older ones are left out" in p
+# the machine's figures of a finished task end with it
+h, task = home("ended", "--done", "--samples")
+_, v = tl(h)
+day = h / "hub" / "samples" / "2026-01-01.jsonl"
+rec = json.loads(sorted((h / "hub" / "samples").glob("*.jsonl"))[-1].read_text(encoding="utf-8").splitlines()[-1])
+later = NOW + 3 * 3600
+with open(day, "a", encoding="utf-8", newline="\n") as f:
+    for x in range(NOW + 60, later, 60):
+        rec["t"], rec["cpu"]["percent"] = m.utc(x).strftime("%Y-%m-%dT%H:%M:%SZ"), 99.7
+        f.write(json.dumps(rec) + "\n")
+r = m.build(str(h), later)
+bars = m.tracks_html(r["projects"][0]["tasks"][0], r["machine"], "big")
+assert bars and "99%" not in bars and "99.7" not in bars, re.findall("[0-9.]+%</span>", bars)
+# a run known only from its report: no measured work
+t = {"flow": [(100.0, "chunk.handed_out", None, "1", "K1", None, None, None, None), (5000.0, "pr.merged", None, None, None, None, 7, "abc1234", None)],
+     "flow_total": 2, "merged_prs": 1, "chips": [], "repo": None, "status": "closed", "tree": [], "lanes": [],
+     "run_reports": [{"pr": 7, "key": "t1/L1/K1/one#1"}]}
+v = m.timeline_model(None, t, 9000.0)
+assert [(r["est"], r["worked_s"]) for r in v["runs"]] == [(True, 0.0)] and v["worked_s"] == 0 and v["loose"] == 0, v["runs"]
+# an item still ready stays open when its lane went on to another one
+ev = [(100.0, "item.started", "1", "1", "K1", 1, None, None, "item:t1/L1/K1/one#1"), (200.0, "item.ready", "1", None, None, None, 7, "abc1234", None),
+      (300.0, "item.started", "2", "1", "K1", 1, None, None, "item:t1/L1/K1/two#1")]
+node = {"deps": [], "title": "x"}
+t = {"flow": ev, "flow_total": 3, "merged_prs": 0, "repo": None, "status": "active", "lanes": [], "run_reports": [],
+     "chips": [{"lane": "1", "chunk": "K1", "held": True, "state": "Running", "stage": "working", "why": "", "pr": 7}],
+     "tree": [{"id": "1", "status": "ready", **node}, {"id": "2", "status": "working", **node}]}
+v = m.timeline_model(None, t, 900.0)
+assert [(r["name"], r["state"], r["end"]) for r in v["runs"]] == [("one", "review", None), ("two", "running", None)] and v["lanes"][0]["run"] == 1, v["runs"]
+# an event's words come from its fields, not from a title that looks like them; only a commit is shown as one
+e = m.event_row({"event": "item.added", "id": "77", "title": "Fix the parser, id tokens, pr 9 lines, lane 4 too"})
+assert m.event_about({"tree": []}, e) == "77", m.event_about({"tree": []}, e)
+assert "ghp_" not in m.event_about({"tree": []}, m.event_row({"event": "gate.passed", "sha": "ghp_" + "aB3" * 12}))
+assert m.natural("²") and sorted(["10", "2", "²"], key=m.natural)[:2] == ["2", "10"]
+print("OK")
+PYEOF
+t timeline-odd 0 "OK" -- python -I "$T/tl.py" "$T/a b/lipok_dashboard.py" "$(dirname "$0")/dashboard_home.py" "$T/tl"
+# a typo in an array's name makes bash skip a check without a word: none is left in this file
+t no-skipped-check 1 "" -- grep -nE '\[\\["]\]\}' "$0"
 
 DONE=1
 summary "$FAIL"

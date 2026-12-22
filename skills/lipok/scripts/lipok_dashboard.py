@@ -17,7 +17,7 @@ records count as not judged.)
             the records read_events gives for events.jsonl; otherwise the log is replayed in
             memory (replay), and plan.json is never written. A task with neither file (one from
             before the state engine) shows only its lanes and chunks
-  summary   the counts (summary_model, SUMMARY): tasks running (a PR waiting on the merge not
+  summary   the counts (summary_model): tasks running (a PR waiting on the merge not
             counted), waiting review, ready to close, agents working, PRs in progress, ready to
             merge, need you (the lines of needs_groups, below)
   needs     what waits for the user, each with the answer it waits for (Now names the first three, Inbox lists all): plan items in
@@ -420,7 +420,7 @@ import threading
 import time
 import urllib.parse
 import zlib
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 HISTORY_ROWS = 200      # events of a task's history shown, newest first
 ACTIVITY_ROWS = 200     # events of the page's activity feed (rec["activity"]), newest first
@@ -560,7 +560,7 @@ def listdir(folder, notes):
 
 def natural(name):
     """Sort key: K2 before K10, 2 before 10."""
-    return [(0, int(p), "") if p.isdigit() else (1, 0, p) for p in re.split(r"([0-9]+)", name)]
+    return [(0, int(p), "") if p.isdigit() and p.isascii() else (1, 0, p) for p in re.split(r"([0-9]+)", name)]
 
 
 def text(v):
@@ -821,6 +821,7 @@ class LogAgg:
         self.spans, self.bad_ts = {}, 0
         self.keys, self.last_started, self.handed = {}, {}, {}
         self.flow = []
+        self.merged = set()   # the PRs its pr.merged events name: the count, whatever the timeline leaves out
 
     def span(self, st, r, ev, iid):
         """One status event `r` (`ev`) of item `iid` into its spans."""
@@ -882,6 +883,8 @@ class LogAgg:
                 x = parse_ts(st, ts)
                 if x is not None:
                     n, pr = r.get("attempt"), r.get("pr")
+                    if ev == "pr.merged" and type(pr) is int:
+                        self.merged.add(pr)
                     self.flow.append((x, ev, text(iid), text(r.get("lane")), text(r.get("chunk")),
                                       n if type(n) is int and n > 0 else None, pr if type(pr) is int else None,
                                       text(r.get("sha")), text(r.get("key"))))
@@ -961,7 +964,7 @@ def task_model(st, home, folder, tid, sessions, notes, every=(), now=0, rule=DEF
                       if parse_ts(st, records[i].get("ts")) is not None), None)
                 for idx in (agg.stamped, reversed(agg.stamped))]
         bad_ts = agg.bad_ts
-        t["flow"], t["flow_total"] = agg.flow[-FLOW_ROWS:], len(agg.flow)   # for timeline_model, which takes it off
+        t["flow"], t["flow_total"], t["merged_prs"] = agg.flow[-FLOW_ROWS:], len(agg.flow), len(agg.merged)   # for timeline_model
         t["agent_src"] = {"keys": {k: [start(i) for i in agg.keys[k]] for k in lane_keys if k in agg.keys},
                           "starts": {k: start(agg.last_started[k]) for k in active if k in agg.last_started},
                           "handed": {k: text(records[i].get("ts")) for k, i in agg.handed.items()}}
@@ -2013,9 +2016,10 @@ def timeline_model(st, t, now):
     """t's execution timeline, from what its log (LogAgg.flow) and its chunk reports record:
     {start, end (seconds; the log's first event and now, or the last event of a closed task), live
     (now is on it), quiet_s, lanes, split, runs, gates, merges, loose (merges no run is known for),
-    dropped_runs (older ones left out), waited_s, worked_s}. Nothing is guessed silently:
+    dropped_runs (older ones left out), waited_s, worked_s (of the runs whose start the log has), merged
+    (the PRs the whole log says merged), cut (older events left out: FLOW_ROWS)}. Nothing is guessed silently:
       a run    one executor item on one lane, from its first item.started to its merge: {n (its
-               place), name (the slug of its key, else the item's id), title, ids (its plan items), lane, chunk,
+               place), key (its name on the page, from its executor key and start), name (the slug of its key, else the item's id), title, ids (its plan items), lane, chunk,
                attempts, start, end (None: still open), state (merged, dropped, or RUN_STATE of
                its lane; "open" when the log never ended it and its lane is not on it), waits [[a,
                b, kind]] (review: ready to merge; decision, blocked: until answered), gates [[at,
@@ -2031,11 +2035,11 @@ def timeline_model(st, t, now):
     then running and waiting ones, then the idle; `split` is how many stand above main."""
     flow = t.get("flow") or []
     out = {"start": None, "end": None, "live": False, "quiet_s": None, "lanes": [], "split": 0, "runs": [],
-           "gates": [], "merges": [], "loose": 0, "dropped_runs": 0, "waited_s": 0.0, "worked_s": 0.0, "cut": t.get("flow_total", 0) > len(flow)}
+           "gates": [], "merges": [], "loose": 0, "dropped_runs": 0, "waited_s": 0.0, "worked_s": 0.0, "merged": t.get("merged_prs", 0), "cut": t.get("flow_total", 0) - len(flow)}
     chips = {c["lane"]: c for c in t.get("chips") or []}
     repo = t["repo"] if t["repo"] and REPO_RE.fullmatch(t["repo"]) else None
     flow = [e for e in flow if e[0] <= now + FUTURE_S]
-    runs, cur, owner, by_pr, handed, shas, gates, orphans = [], {}, {}, {}, {}, {}, [], []
+    runs, cur, owner, by_pr, handed, shas, gates, orphans, landed = [], {}, {}, {}, {}, {}, [], [], set()
 
     def close(r, x, state):
         if r["wait"]:
@@ -2089,7 +2093,8 @@ def timeline_model(st, t, now):
             if r and pr is not None and r["pr"] is None:
                 r["pr"] = pr
                 by_pr[pr] = r
-        elif ev == "pr.merged" and pr is not None:
+        elif ev == "pr.merged" and pr is not None and pr not in landed:
+            landed.add(pr)
             r = by_pr.get(pr)
             if r is not None and r["end"] is None:
                 close(r, x, "merged")
@@ -2130,7 +2135,7 @@ def timeline_model(st, t, now):
         out["gates"].append([g[0], g[1], g[2], r])
     # the runs still open: each lane's newest is what the lane is on now, when it holds a chunk
     closed = t["status"] == "closed"
-    newest_open = {}
+    newest_open, items = {}, {n["id"]: n for n in t.get("tree") or []}
     for r in runs:
         if r["end"] is None:
             newest_open[r["lane"]] = r
@@ -2141,6 +2146,9 @@ def timeline_model(st, t, now):
         held = not closed and c is not None and c["held"] and newest_open[r["lane"]] is r and (not c["chunk"] or not r["chunk"] or c["chunk"] == r["chunk"])
         if held:
             r["state"] = RUN_STATE.get(c["state"], "unknown")
+            r["open"] = True
+        elif not closed and c is not None and r["wait"] and any(items.get(i, {}).get("status") == {"review": "ready"}.get(r["wait"][1], r["wait"][1]) for i in r["ids"]):
+            r["state"] = "review" if r["wait"][1] == "review" else "decision"   # its lane went on, its plan item still waits
             r["open"] = True
         else:   # the log never ended it and nothing works on it: drawn to its last event
             close(r, r["last"], None)
@@ -2155,10 +2163,13 @@ def timeline_model(st, t, now):
     if len(runs) > RUN_ROWS:
         keep = [r for r in runs[:-RUN_ROWS] if r["end"] is None] + runs[-RUN_ROWS:]
         out["dropped_runs"], runs = len(runs) - len(keep), keep
-    items = {n["id"]: n for n in t.get("tree") or []}
-    place = {}
+    place, used = {}, set()
     for i, r in enumerate(runs):
         r["n"] = i
+        # its name on the page: from what it is, never its place, so an update keeps the chosen one
+        k = hashlib.sha256(f"{r['base']}@{'est' if r['est'] else int(r['start'])}".encode("utf-8", "replace")).hexdigest()[:10]
+        r["key"] = k if k not in used else f"{k}{i}"
+        used.add(r["key"])
         for iid in r["ids"]:
             place.setdefault(iid, []).append(i)
     for r in runs:
@@ -2168,6 +2179,8 @@ def timeline_model(st, t, now):
         w = sum(b - a for a, b, _ in r["waits"])
         r["waited_s"], r["worked_s"] = w, max(0.0, end - r["start"] - w)
         out["waited_s"] += w
+        if r["est"]:   # when it began is taken from the lane, not measured
+            r["worked_s"] = 0.0
         out["worked_s"] += r["worked_s"]
         r["pr_url"] = pr_url(repo, r["pr"])
         r["needs"] = sorted({i for iid in r["ids"] for d in (items.get(iid) or {}).get("deps", ()) for i in place.get(d, ())} - {r["n"]})
@@ -2182,7 +2195,7 @@ def timeline_model(st, t, now):
     lanes = []
     for name in sorted(names, key=natural):
         mine = [r for r in runs if r["lane"] == name]
-        c, op = chips.get(name), next((r for r in mine if r["end"] is None), None)
+        c, op = chips.get(name), next((r for r in reversed(mine) if r["end"] is None), None)
         state = "idle" if closed or c is None or not c["held"] else RUN_STATE.get(c["state"], "unknown")
         lanes.append({"lane": name, "state": state, "stage": c["stage"] if c else "not in the task's lanes",
                       "why": c["why"] if c else None, "run": op["n"] if op else None, "runs": len(mine),
@@ -2195,8 +2208,8 @@ def timeline_model(st, t, now):
         up = busy if 1 < busy < len(lanes) - 1 else up
     out["lanes"], out["split"] = lanes, up
     for m_ in out["merges"]:
+        out["loose"] += m_[2] is None   # one whose run is only left out (RUN_ROWS) is not loose
         m_[2] = m_[2]["n"] if m_[2] is not None and id(m_[2]) in kept else None
-    out["loose"] = sum(m_[2] is None for m_ in out["merges"])
     for g in out["gates"]:
         g[3] = g[3]["n"] if g[3] is not None and id(g[3]) in kept else None
     for r in runs:
@@ -2221,7 +2234,8 @@ def event_row(r):
         what.append("migrated")
     return {"ts": text(r.get("ts")), "event": text(r.get("event")),
             "session": text(r.get("session")), "role": text(r.get("role")),
-            "what": ", ".join(what)}
+            "what": ", ".join(what),
+            "f": {k: text(r.get(k)) for k in ("id", "chunk", "lane", "pr", "sha") if text(r.get(k))}}
 
 
 FAMILIES = ("item", "plan", "pr", "gate", "chunk", "task", "session", "lane", "watch")   # an activity row's type; else other
@@ -3499,6 +3513,22 @@ def needs_row(t, tid, entries, activity):
     return row
 
 
+def open_prs(t):
+    """A task's PRs not merged yet, (ready to merge, in progress): those of its lanes holding a
+    chunk and of its plan items; none of a closed task."""
+    ready, going = set(), set()
+    if t["status"] != "closed":
+        for c in t.get("chips", []):
+            if c["pr"] is not None and c["held"]:
+                (ready if c["state"] == "Waiting for review" else going).add(c["pr"])
+        for n in t.get("tree", []):
+            if n["pr"] is not None and n["status"] == "ready":
+                ready.add(n["pr"])
+            elif n["pr"] is not None and n["status"] in ("handed_out", "working", "blocked", "decision"):
+                going.add(n["pr"])
+    return ready, going - ready
+
+
 def summary_model(tasks, sessions, groups):
     """The counts at the top of the page:
       tasks_running    tasks in Running, Waiting for resources or Waiting for CI (IN_FLIGHT); a
@@ -3512,24 +3542,12 @@ def summary_model(tasks, sessions, groups):
       ready_to_merge   the PRs of lanes with pr-status READY and of plan items ready: each once
       need_you         the lines of the grouped "Needs you" (needs_groups, need_lines): each
                        task's listed entries plus one per task folded as abandoned"""
-    ready, going = set(), set()
-    for t in tasks:
-        if t["status"] == "closed":
-            continue
-        k = (t["folder"], t["id"])
-        for c in t.get("chips", []):
-            if c["pr"] is not None:
-                (ready if c["state"] == "Waiting for review" and c["held"] else going if c["held"] else set()).add(k + (c["pr"],))
-        for n in t.get("tree", []):
-            if n["pr"] is not None and n["status"] == "ready":
-                ready.add(k + (n["pr"],))
-            elif n["pr"] is not None and n["status"] in ("handed_out", "working", "blocked", "decision"):
-                going.add(k + (n["pr"],))
+    ready, going = (sum(len(open_prs(t)[i]) for t in tasks) for i in (0, 1))
     return {"tasks_running": sum(t.get("state") in IN_FLIGHT for t in tasks),
             "waiting_review": sum(t.get("state") == "Waiting for review" for t in tasks),
             "ready_to_close": sum(t.get("state") == "Ready to close" for t in tasks),
             "agents_working": sum(s["view"] == "active" for s in sessions),
-            "prs_in_progress": len(going - ready), "ready_to_merge": len(ready),
+            "prs_in_progress": going, "ready_to_merge": ready,
             "need_you": need_lines(groups)}
 
 
@@ -4489,13 +4507,6 @@ def pct(done, total):
     return max(0, min(100, round(100 * done / total))) if total else 0
 
 
-def progress_html(pg):
-    if pg is None:
-        return f'<div class="prog"><span class="pt">progress {esc(NA)}</span></div>'
-    return (f'<div class="prog"><div class="bar"><i style="width:{pct(pg["done"], pg["total"])}%"></i></div>'
-            f'<span class="pt">{esc(pg["done"])} of {esc(pg["total"])}</span></div>')
-
-
 def minibar(done, total, label):
     """A small bar of spans (it goes inside a label or a summary): done of total, `label` beside it."""
     return (f'<span class="mb"><span class="bar"><i style="width:{pct(done, total)}%"></i></span>'
@@ -4843,9 +4854,8 @@ def task_view_html(t, name, back, fed=False, m=None, now=0, live=False):
     row of the task (`fed`): a label for its task filter, v-act-<its anchor>, which shows Activity
     with that task's rows - the feed's newest ones, no script needed (activity_html)); the executor
     attempts (attempts_html); the history, folded
-    (the events after the recent ones: newest first, up to HISTORY_ROWS in all, long text folded;
-    no event in both lists; no History block when every event fits in Recent events, a "no event"
-    one when the task has none); its technical details, folded (tech_html). The
+    (every event as the log has it, the recent ones too: newest first, up to HISTORY_ROWS, long text
+    folded; a "no event" one when the task has none); its technical details, folded (tech_html). The
     element with the task's anchor as its id is the view's head: every link to the task lands
     there."""
     ids = Ids()
@@ -5072,7 +5082,7 @@ def nomatch_css(view, row, hides, chosen):
 #
 # Drawn here, whole, as HTML: the page needs no script to show it, to change its range (radios) or to
 # open a run (a link to its details). Every x is a percent of the task's own span, so a zoom is one
-# CSS variable (--z) on the timeline; the served page's script only adds to it (LINDEN_JS).
+# CSS variable (--z) on the timeline; the served page's script only adds to it (LIVE_JS).
 
 RANGES = (("3h", 3), ("12h", 12), ("24h", 24), ("3d", 72))   # the time ranges offered, in hours, then all of it
 TICKS_H = (1 / 12, .25, .5, 1, 2, 3, 4, 6, 12, 24, 48, 96, 168)
@@ -5102,12 +5112,17 @@ def glyph(state):
     return f'<svg class="g g-{state}" viewbox="0 0 16 16" aria-hidden="true">{GLYPHS.get(state, GLYPHS["unknown"])}</svg>'
 
 
+def utc(x):
+    """Epoch seconds as a UTC datetime; before 1970 too, where fromtimestamp fails on Windows."""
+    return datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=x)
+
+
 def hhmm(x):
-    return datetime.fromtimestamp(x, timezone.utc).strftime("%H:%M")
+    return utc(x).strftime("%H:%M")
 
 
 def day_hm(x):
-    return datetime.fromtimestamp(x, timezone.utc).strftime("%d %b %H:%M")
+    return utc(x).strftime("%d %b %H:%M")
 
 
 def p_(v):
@@ -5177,14 +5192,15 @@ def tracks_html(t, m, height=""):
                     for g in v["gates"] if g[0] is not None for c in [clip_pct(g[0], g[1], a, span)] if c)
     for part, name in (("cpu", "CPU"), ("mem", "Memory")):
         pts, gaps = machine_points(series, part)
+        pts = [q for q in pts if a <= q[0] <= a + span]   # never what the machine did after the task's end
         svg = track_svg(pts, gaps, a, span)
         if svg is None:
             return ""
         lead = [[a, pts[0][0]]] if pts[0][0] > a + span / 200 else []
         nod = "".join(f'<i class="nod" style="left:{p_(c[0])};width:{p_(c[1])}" title="no samples"></i>'
                       for g in lead + gaps for c in [clip_pct(g[0], g[1], a, span)] if c and c[1] > .15)
-        last = f"{used_pct(pts[-1][1] * 100)}%"
-        peak = f"{used_pct(max(y for x, y in pts if x >= a) * 100)}%"
+        last = f"{used_pct(pts[-1][1] * 100)}%" + (" (old)" if v["live"] and v["end"] - pts[-1][0] > SAMPLE_STALE_S else "")
+        peak = f"{used_pct(max(y for _, y in pts) * 100)}%"
         out.append((part, name, last, peak, f"{bands}{nod}{svg}"))
     if height:   # Analytics' own, larger ones
         return "".join(f'<div class="ct m-{k}"><div class="cl0"><b>{n}</b><span>{esc(last)}</span><span class="mut">peak {esc(peak)}</span></div>'
@@ -5206,14 +5222,15 @@ def gates_text(r):
 
 
 def run_id(t, n):
-    return f"rd-{t['anchor']}-{n}"
+    """The id of the details of the run at place n."""
+    return f"rd-{t['anchor']}-{t['timeline']['runs'][n]['key']}"
 
 
 TIP = ' data-t=""'   # a fact the timeline's hover card shows too
 
 
 def run_facts(t, r, now):
-    """A run's facts, the same in its details, its hover card (LINDEN_JS copies the ones marked) and
+    """A run's facts, the same in its details, its hover card (LIVE_JS copies the ones marked) and
     the phone's history."""
     runs = t["timeline"]["runs"]
     end = now if r["end"] is None else r["end"]
@@ -5226,10 +5243,10 @@ def run_facts(t, r, now):
     rows = [("State", state, 1)]
     if r["ids"]:
         rows.append(("Plan item", esc(", ".join(r["ids"])) + (f' <span class="mut">{esc(cut_text(about(r["name"], r["title"]), 90))}</span>' if about(r["name"], r["title"]) else ""), 1))
-    rows.append(("Took", (since_time(r["start"], now) if r["end"] is None else esc(ago(end - r["start"])))
+    rows.append(("Took", (since_time(r["start"], now) if r["end"] is None else "Not recorded" if r["est"] else esc(ago(end - r["start"])))
                  + esc(f", lane {r['lane'] or '?'}, attempt {r['attempts']}"), 1))
     if r["est"]:
-        rows.append(("Start", "Not in the log: taken from when its lane became free", 0))
+        rows.append(("Start", "Not in the log: drawn from when its lane became free", 0))
     if r["waited_s"] >= 60:
         k = r["waits"][-1][2]
         rows.append(("Waited", f'<span class="hot">{esc(ago(r["waited_s"]))}</span> ' + esc(
@@ -5274,7 +5291,7 @@ def run_html(t, r, nxt, a, span, now):
     gates = "".join(f'<i class="gt {"ok" if ok else "no"}" style="left:{p_(min(100, (x - r["start"]) / w * 100))}"></i>' for x, ok in r["gates"])
     edge = r["end"] is None and wide < 9
     say = f"{r['name']}, lane {r['lane'] or '?'}, {word}, {ago(end - r['start'])}"
-    return (f'<a class="run s-{r["state"]}{" open" if r["end"] is None else ""}{" edge" if edge else ""}" href="#{esc(run_id(t, r["n"]))}" data-n="{r["n"]}"'
+    return (f'<a class="run s-{r["state"]}{" open" if r["end"] is None else ""}{" edge" if edge else ""}" href="#{esc(run_id(t, r["n"]))}" data-n="{r["key"]}"'
             f' data-a="{r["start"]:.0f}"' + ("" if r["end"] is None else f' data-b="{r["end"]:.0f}"')
             + f' style="left:{p_(left)};width:{p_(wide)}" aria-label="{esc(say)}">'
             f'<span class="nw" style="width:{p_(room / wide * 100)}"><span class="rn">{esc(cut_text(r["name"], 60))}</span></span>'
@@ -5330,9 +5347,9 @@ def runs_list_html(t, now, live=False):
 
     def one(r, rail):
         when = since_time(r["start"], now) if r["end"] is None else f"<time>{day_hm(r['end'])}</time>"
-        line = f"Lane {r['lane'] or '?'}, " + (RUN_WORD.get(r["state"], r["state"]) if r["end"] is None else ago(r["end"] - r["start"]))
+        line = f"Lane {r['lane'] or '?'}, " + (RUN_WORD.get(r["state"], r["state"]) if r["end"] is None else "start not recorded" if r["est"] else ago(r["end"] - r["start"]))
         cls = " def" if r is first else ""
-        return (f'<details class="rd s-{r["state"]}{cls}" id="r-{esc(t["anchor"])}-{r["n"]}" data-o="0"><summary>{rail}<span class="rb"><span class="r1">{glyph(r["state"])}'
+        return (f'<details class="rd s-{r["state"]}{cls}" id="r-{esc(t["anchor"])}-{r["key"]}" data-o="0"><summary>{rail}<span class="rb"><span class="r1">{glyph(r["state"])}'
                 f'<b>{esc(cut_text(r["name"], 80))}</b>{when}</span><span class="r2"><span>{esc(line)}'
                 + (f', <em>waited {esc(ago(r["waited_s"]))}</em>' if r["waited_s"] >= 1200 and r["end"] is not None else "") + "</span>"
                 + (f"<span>PR #{r['pr']}</span>" if r["pr"] is not None else "") + "</span></span></summary>"
@@ -5378,7 +5395,7 @@ def timeline_html(t, m, now, live=False):
         mine = sorted((r for r in runs if r["lane"] == ln["lane"]), key=lambda r: r["start"])
         high = i < split
         k = split - 1 - i if high else i - split
-        curves = "".join(f'<svg class="mg" data-n="{r["n"]}" viewbox="0 0 24 100" preserveaspectratio="none" style="left:{p_((r["end"] - a) / span * 100)}">'
+        curves = "".join(f'<svg class="mg" data-n="{r["key"]}" viewbox="0 0 24 100" preserveaspectratio="none" style="left:{p_((r["end"] - a) / span * 100)}">'
                          '<path d="M0 0C22 0 2 45 0 100"/></svg>' for r in mine if r["state"] == "merged")
         since_ = f" {since_time(ln['since'], now)}" if ln["since"] is not None and v["live"] else ""
         rows.append(f'<div class="tr lane l-{ln["state"]} {"above" if high else "below"}" data-lane="{esc(ln["lane"])}" style="--k:{k}">'
@@ -5389,9 +5406,8 @@ def timeline_html(t, m, now, live=False):
     merges = [(x, pr, n is not None and place.get(runs[n]["lane"], split) < split) for x, pr, n in v["merges"]]
     views = [("all", hours)] + [(k, hours / z) for k, z in zooms]
     nodes = "".join(f'<div class="ns ns-{k}">{nodes_html(merges, split, a, span, h)}</div>' for k, h in views)
-    data = " ".join(f"{x:.0f}:{pr}:{int(hi)}" for x, pr, hi in merges)
-    trunk = (f'<div class="tr trunk"><div class="lh"><span class="tn">main</span><span class="ts">{len(merges)} PRs merged</span></div>'
-             f'<div class="pl"><i class="stem"></i><div class="geo nodes" data-m="{data}">{nodes}</div></div></div>')
+    trunk = (f'<div class="tr trunk"><div class="lh"><span class="tn">main</span><span class="ts">{v["merged"]} PRs merged</span></div>'
+             f'<div class="pl"><i class="stem"></i><div class="geo nodes">{nodes}</div></div></div>')
     grids, axis = [], []
     for k, h in views:
         step = tick_step(h) * 3600
@@ -5411,7 +5427,7 @@ def timeline_html(t, m, now, live=False):
             if at / 100 * span / 3600 / h * 1000 < 20:   # cut by the lane's name
                 continue
             lab.append(f'<span{" class=" + chr(34) + "dy" + chr(34) if midnight else ""} style="left:{p_(at)}">'
-                       + (datetime.fromtimestamp(x, timezone.utc).strftime("%d %b").lstrip("0") if midnight else hhmm(x)) + "</span>")
+                       + (utc(x).strftime("%d %b").lstrip("0") if midnight else hhmm(x)) + "</span>")
         axis.append(f'<div class="ns ns-{k}">{"".join(lab)}</div>')
     now_ = '<i class="nowline"></i>' if v["live"] else ""
     nowl = '<span class="nwl">Now</span>' if v["live"] else f'<span class="nwl">{day_hm(v["end"])}</span>'
@@ -5429,7 +5445,8 @@ def timeline_html(t, m, now, live=False):
         '<span class="k6">Full gate on this computer</span>' if tracks and any(g[0] is not None for g in v["gates"]) else "")
     short = "".join(f" no-{k}" for k, _ in RANGES if k not in {x for x, _ in zooms})
     zv = "".join(f"--z{k}:{z:.3f};" for k, z in zooms)
-    note = (f'<p class="mut tln">{v["loose"]} merges on main belong to no recorded run.</p>' if v["loose"] else "")
+    note = (f'<p class="mut tln">{v["loose"]} merges on main belong to no recorded run.</p>' if v["loose"] else "") + (
+        f'<p class="mut tln">Drawn from the newest {FLOW_ROWS:,} events of this log; {v["cut"]:,} older ones are left out.</p>' if v["cut"] else "")
     return (f'<div class="tl panel{" many" if many else ""}{"" if v["live"] else " past"}{short}" id="tl-{key}" data-s="{a:.0f}" data-e="{v["end"]:.0f}" data-live="{int(v["live"])}"'
             f' style="--n:{len(lanes)};{zv}"><div class="tl-bar">{head}<span class="rng">{day_hm(a)} to {"now" if v["live"] else day_hm(v["end"])}, UTC</span>'
             f'<span class="ctl">{act}' + (f'<span class="seg rs" role="group" aria-label="Time range">{seg}</span>' if seg else "") + btn + f'</span><span class="lgd">{lgd}</span></div>'
@@ -5520,9 +5537,10 @@ def doing_text(t, now):
 def fhead_html(t, name, now, many, k):
     """Now's head for one task: its project and id, title, what it does now, plan progress and
     pull requests merged - two counts, never one."""
-    m = [x for x in (t.get("timeline") or {}).get("merges", ())]
+    v = t.get("timeline") or {}
+    m, going = v.get("merges") or (), len(set().union(*open_prs(t)))
     last = f"last #{m[-1][1]}, {day_hm(m[-1][0])}" if m else "none recorded"
-    prs = f'<div class="prm"><span class="big">{len(m)}</span><span class="pt">PRs merged,<br> {esc(last)}</span></div>' if m or t["has_state"] else ""
+    prs = f'<div class="prm"><span class="big">{v.get("merged", 0)}</span><span class="pt">PRs merged{f", {going} open" if going else ""}<br> {esc(last)}</span></div>' if m or t["has_state"] else ""
     title = t["title"] or "(no title)"
     return (f'<div class="head fh fh-{esc(k)}"><div class="hd"><p class="crumb">{esc(name)} <span>{esc(t["id"])}</span></p>'
             f'<h1{" class=" + chr(34) + "long" + chr(34) if len(title) > 40 else ""}>{go(esc(title), t["anchor"], t["anchor"])}</h1>'
@@ -5545,7 +5563,7 @@ def analytics_html(rec, name, t, m, now, live):
     gt = [g for g in v["gates"] if g[0] is not None]
     bad = sum(not g[2] for g in v["gates"])
     pg = t["progress"]
-    nums = [("Plan items done", f"{pg['done']} of {pg['total']}" if pg else NA, ""), ("PRs merged", len(v["merges"]), ""),
+    nums = [("Plan items done", f"{pg['done']} of {pg['total']}" if pg else NA, ""), ("PRs merged", v["merged"], ""),
             ("Agent work", ago(v["worked_s"]), ""), ("Waiting", ago(v["waited_s"]), "hot" if v["waited_s"] >= 3600 else ""),
             ("Median run", ago(med) if med is not None else NA, ""),
             ("Full gates", ago(sum(g[1] - g[0] for g in gt)) if gt else NA, ""), ("Failed gates", f"{bad} of {len(v['gates'])}", "")]
@@ -5581,7 +5599,7 @@ def analytics_html(rec, name, t, m, now, live):
         trs.append(f'<tr><td data-v="{esc(cut_text(r["name"], 60))}"><span class="stt">{glyph(r["state"])}<span class="id">{esc(", ".join(r["ids"]) or "")}</span><span>{esc(cut_text(r["name"], 60))}</span></span></td>'
                    f'<td data-v="{lane_}">{esc(r["lane"] or "?")}</td><td class="n" data-v="{r["attempts"]}">{r["attempts"]}</td><td{" class=" + chr(34) + "bad" + chr(34) if nbad else ""}>{esc(gates_text(r))}</td>'
                    f'<td class="tb"><span class="sb" style="width:{full / top * 100:.1f}%"><i class="s1" style="flex:{r["worked_s"]:.0f}"></i><i class="s2" style="flex:{r["waited_s"]:.0f}"></i></span></td>'
-                   f'<td class="n" data-v="{full:.0f}">{esc(ago(full)) if not r["est"] or full else "-"}</td><td class="n" data-v="{r["pr"] or 0}">{link(r["pr_url"], "#%d" % r["pr"]) if r["pr_url"] else "-"}</td>'
+                   f'<td class="n" data-v="{full:.0f}">{esc(ago(full)) if not r["est"] else "not recorded"}</td><td class="n" data-v="{r["pr"] or 0}">{link(r["pr_url"], "#%d" % r["pr"]) if r["pr_url"] else "-"}</td>'
                    f'<td class="n" data-v="{r["end"] or now + 1:.0f}">{day_hm(r["end"]) if r["end"] is not None else esc(RUN_WORD.get(r["state"], r["state"]))}</td></tr>')
     out.append(f'<div class="panel wide"><h3 class="ph">Runs <span class="v">{len(runs)}</span></h3><div class="scroll"><table class="rtab" id="rt-{k}"><thead><tr>{th}</tr></thead><tbody>'
                + "".join(trs) + "</tbody></table></div></div></div></div>")
@@ -5598,7 +5616,7 @@ def every_task_html(rec, names, where):
             g = v.get("gates") or []
             rows.append((t["state"] == "Completed", -last_activity(t), (
                 name, ("<a>", f'{t["id"]} {cut_text(t["title"], 60)}', t["anchor"], where[t["anchor"]]) if t["anchor"] in where else t["id"],
-                t["state"], f"{pg['done']}/{pg['total']}" if pg else "-", len(v.get("merges") or ()) or "-", len(v.get("runs") or ()) or "-",
+                t["state"], f"{pg['done']}/{pg['total']}" if pg else "-", v.get("merged") or "-", len(v.get("runs") or ()) or "-",
                 ago(v["worked_s"]) if timed else "-", ago(v["waited_s"]) if timed and v["waited_s"] >= 60 else "-",
                 f"{sum(not x[2] for x in g)} of {len(g)}" if g else "-")))
     rows.sort(key=lambda x: x[:2])
@@ -6033,16 +6051,22 @@ r=d.getElementById("v-"+k);if(r&&r.type=="radio")r.checked=true}
 function reveal(){var e=null,t,r;try{e=location.hash?d.getElementById(decodeURIComponent(location.hash.slice(1))):null}catch(x){}
 t=e;show(t);if(t&&t.id&&(r=d.getElementById("ib-"+t.id))&&r.type=="radio")r.checked=true;
 for(;e;e=e.parentElement)if(e.tagName=="DETAILS")e.open=true;if(t)t.scrollIntoView();lay()}
+/* a box that scrolls, or what holds the focus, found again after an update: by the nearest id above it and what it is */
+function spot(e){var p=e.parentElement&&e.parentElement.closest("[id]"),q=e.tagName,s=function(x){return[x.dataset.do,x.htmlFor,x.dataset.to,x.getAttribute("href"),x.getAttribute("aria-label")].join("|")};
+return p?[p.id,q,s(e),all(q,p).filter(function(x){return s(x)==s(e)}).indexOf(e)]:null}
+function find(k){var p=k&&d.getElementById(k[0]);return p?all(k[1],p).filter(function(x){return[x.dataset.do,x.htmlFor,x.dataset.to,x.getAttribute("href"),x.getAttribute("aria-label")].join("|")==k[2]})[k[3]]:null}
 function keep(){var o=[],c=[],w=null,a=d.activeElement,b=one(".side"),n=a&&a.closest?a.closest(".run"):null,t=n?n.closest(".tl"):null;
 all("details[id]").forEach(function(e){o.push([e.id,e.open,e.dataset.o||""])});
 all("input.f:checked").forEach(function(e){c.push(e.id);if(e.dataset.view)w=[e.id,"v-"+e.dataset.view]});
-return{o:o,c:c,w:w,y:scrollY,f:a&&a.id||"",r:t?[t.id,n.dataset.n]:null,x:b?b.scrollLeft:0,v:V,s:SORT}}
+return{o:o,c:c,w:w,y:scrollY,f:a&&a.id||"",a:a&&!a.id&&a!=d.body?spot(a):null,r:t?[t.id,n.dataset.n]:null,x:b?[b.scrollLeft,b.scrollTop]:null,
+l:all(".tree,.scroll").filter(function(e){return e.scrollTop||e.scrollLeft}).map(function(e){return[spot(e),e.scrollTop,e.scrollLeft]}),v:V,s:SORT}}
 function put(s){(s.o||[]).forEach(function(x){var e=d.getElementById(x[0]);if(e&&e.tagName=="DETAILS"&&(x[2]||"")==(e.dataset.o||""))e.open=!!x[1]});
 (s.c||[]).forEach(function(x){var e=d.getElementById(x);if(e&&e.type=="radio")e.checked=true});
 if(s.w&&!d.getElementById(s.w[0])){var v=d.getElementById(s.w[1]);if(v&&v.type=="radio")v.checked=true}
 V=s.v||V;SORT=s.s||SORT;theme();lay();scrollTo(0,+s.y||0);
-var b=one(".side"),e=s.r?run(d.getElementById(s.r[0]),s.r[1]):s.f?d.getElementById(s.f):null;
-if(b)b.scrollLeft=+s.x||0;if(e&&e.focus&&e!=d.activeElement)e.focus({preventScroll:true})}
+var b=one(".side"),e=s.r?run(d.getElementById(s.r[0]),s.r[1]):s.f?d.getElementById(s.f):find(s.a);
+(s.l||[]).forEach(function(x){var q=find(x[0]);if(q){q.scrollTop=x[1];q.scrollLeft=x[2]}});
+if(b&&s.x){b.scrollLeft=+s.x[0]||0;b.scrollTop=+s.x[1]||0}if(e&&e.focus&&e!=d.activeElement)e.focus({preventScroll:true})}
 
 /* time and connection */
 function two(n){return(n<10?"0":"")+n}
@@ -6179,13 +6203,13 @@ var old={},p=null;all(".main>section,.main>.note",a).forEach(function(e){old[e.i
 all(".main>section,.main>.note",b).forEach(function(e){var k=e.id||"note",q=old[k];delete old[k];if(!q||q.dataset.h!=e.dataset.h){e=d.adoptNode(e);if(q)q.replaceWith(e);else m.insertBefore(e,p?p.nextSibling:m.firstChild);q=e}p=q});
 for(var k in old)old[k].remove()}
 function done(){busy=0;say();if(again){again=0;swap()}}
-function swap(){if(busy){again=1;return}busy=1;setTimeout(function(){if(busy)say()},400);
+function swap(){var got=0;if(busy){again=1;return}busy=1;setTimeout(function(){if(busy)say()},400);
 fetch(location.href,{cache:"no-store",credentials:"same-origin"})
 .then(function(r){if(!r.ok)throw r.status;return r.text()})
-.then(function(h){if(drag){again=1;drag=null}var n=new DOMParser().parseFromString(h,"text/html"),p=n.getElementById("page"),f=n.getElementById("fcss"),o=d.getElementById("page"),c=d.getElementById("fcss"),s;
+.then(function(h){got=1;if(drag){again=1;drag=null}var n=new DOMParser().parseFromString(h,"text/html"),p=n.getElementById("page"),f=n.getElementById("fcss"),o=d.getElementById("page"),c=d.getElementById("fcss"),s;
 if(!p||!o)return;s=keep();hov=null;patch(o,p);if(f&&c&&c.textContent!=f.textContent)c.textContent=f.textContent;at=Date.now();bad="";put(s);tip();
 if(FS){if(d.getElementById(FS))all(".side").forEach(function(e){e.inert=true});else{FS=null;d.documentElement.classList.remove("lock")}}clock()})
-.then(done,function(e){if(typeof e=="number")bad="error "+e;done()})}
+.then(done,function(e){if(typeof e=="number")bad="error "+e;else if(got)bad="its content could not be shown";done()})}
 connect();say();setInterval(function(){clock();say()},1e3)})();"""
 LIVE_HASH = base64.b64encode(hashlib.sha256(LIVE_JS.encode("ascii")).digest()).decode("ascii")
 
@@ -6271,11 +6295,13 @@ def event_text(ev):
 def event_about(t, e):
     """What an event is about in a few words: its item by id and short title, its PR, its chunk and
     lane; the whole of what the log says is in the task's History."""
-    f = dict(re.findall(r"(?:^|, )(id|pr|chunk|lane|key|sha) ([^,]+)", e["what"] or ""))
+    f = {k: cut_text(v, 60) for k, v in e["f"].items()}
+    if not re.fullmatch(r"[0-9a-f]{7,64}", f.get("sha", "")):   # shown cut: only what is a commit
+        f.pop("sha", None)
     n = next((n for n in t["tree"] if n["id"] == f.get("id")), None)
     title = re.split(r" [—–-] |: ", text(n["title"]) or "")[0] if n else ""
     bits = [" ".join(x for x in (f.get("id"), cut_text(title, 60)) if x) if f.get("id") else "", "PR #" + f["pr"] if f.get("pr") else "", "commit " + f["sha"][:7] if f.get("sha") and not f.get("pr") and not f.get("id") else "",
-            "" if f.get("id") or f.get("pr") or f.get("sha") else f.get("key") or f.get("chunk") or cut_text(e["what"], 90), "lane " + f["lane"] if f.get("lane") else ""]
+            "" if f.get("id") or f.get("pr") or f.get("sha") else f.get("chunk") or cut_text(e["what"], 90), "lane " + f["lane"] if f.get("lane") else ""]
     return ", ".join(x for x in bits if x)
 
 

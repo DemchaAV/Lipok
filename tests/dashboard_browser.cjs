@@ -138,6 +138,11 @@ async function live(b) {
     await tl.locator(`.run[data-n="${dep}"]`).evaluate(e => e.click());
     ok("live: dependency lines", await tl.locator(".links path").count() > 0 && await tl.evaluate(t => t.classList.contains("dim")));
     await p.evaluate(V => { document.getElementById("fs-blocked") && (document.getElementById("fs-blocked").checked = true); document.getElementById(V).querySelector("details.item").open = true; scrollTo(0, 150); }, V);
+    // boxes that scroll inside the page and the place of the focus are kept too
+    await p.setViewportSize({ width: 1440, height: 520 }); await p.waitForTimeout(150);
+    await p.evaluate(V => { document.querySelector(".side").scrollTop = 60; const t = document.getElementById(V).querySelector(".tree"); t.style.maxHeight = "120px"; t.scrollTop = 90; }, V);
+    await tl.locator("[data-do=in]").focus({ preventScroll: true }); await p.evaluate(() => scrollTo(0, 150));
+    const box = await p.evaluate(V => [document.querySelector(".side").scrollTop, document.getElementById(V).querySelector(".tree").scrollTop], V);
     const was = await pos(), fold = await p.evaluate(V => document.getElementById(V).querySelector("details.item").id, V), t0 = Date.now();
     fs.appendFileSync(log, JSON.stringify({ schema: 1, ts: new Date().toISOString().slice(0, 19) + "Z", event: "gate.passed", task: "t1", session: null, role: "worker", id: "1.1", sha: "abc1234def", verdict: "PASS", key: "gate:browser" }) + "\n");
     ok("live: an appended event appears", await p.waitForFunction(() => /abc1234/.test(document.getElementById("view-activity").textContent), null, { timeout: 15000 }).then(() => true, () => false));
@@ -145,6 +150,8 @@ async function live(b) {
     const now = await pos();
     ok("live: zoom, place and choice kept", Math.abs(now.z - was.z) < was.z * .02 && Math.abs(now.at - was.at) < 12 && now.sel === was.sel && !now.follow, [was, now]);
     ok("live: filter, fold and scroll kept", await p.evaluate(f => (!document.getElementById("fs-blocked") || document.getElementById("fs-blocked").checked) && document.getElementById(f).open && scrollY === 150, fold));
+    ok("live: sidebar's place and focus kept", await p.evaluate(b => document.querySelector(".side").scrollTop === b[0] && b[0] > 0 && document.activeElement.dataset.do === "in", box), box);
+    await p.setViewportSize({ width: 1440, height: 900 }); await p.waitForTimeout(150);
     await tl.locator("[data-do=follow]").click(); ok("live: follow", (await pos()).follow && (await pos()).at === 0);
     await tl.locator("[data-do=fit]").click(); ok("live: fit", (await pos()).z === 1);
     await tl.locator("[data-do=full]").click(); await p.waitForTimeout(300);
