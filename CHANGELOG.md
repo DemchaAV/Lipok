@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.5.0 — unreleased
+## 1.5.0 — 2026-12-22
 
 The dashboard redesigned around the work in progress: an execution timeline where every lane runs
 beside `main` and each merge is a leaf on it. Design: [docs/architecture.md](docs/architecture.md),
@@ -16,19 +16,28 @@ beside `main` and each merge is a leaf on it. Design: [docs/architecture.md](doc
   details on hover and draws what a chosen run needs and unblocks; keys do the same. Readable from
   one lane to fifty; on a phone it is a list of runs that opens to the full drawing.
 - Plan items done and PRs merged are two figures.
-- An update replaces only the views whose content changed, and keeps the timeline's zoom, place and
-  chosen run besides the view, filters, folds and scroll. A failed update, a lost connection and the
+- An update mends the page in place: what did not change stays the same element, and the timeline's
+  zoom, place and chosen run are kept besides the view, filters, folds and scroll. A failed update, a lost connection and the
   way back are said on the page.
+- Session ids are short in Agents and Activity, longer where two would look alike; the whole one is
+  one click away, with a copy button on the served page.
+- On a phone the bar is Now, Inbox, Tasks, Agents and More, with nothing to scroll sideways.
+- Now's head counts the active lanes by state and lists them on demand; where an agent's state was
+  read from is under Details.
 - A new look in both themes, with text contrast of WCAG AA, 44 px targets on a phone and no motion
   when the system asks for less.
+- No absolute path of the computer on the page or in the saved file: the user's folder is written
+  `~`, of another path the last name stays. The page's note says when it was built and that it is
+  read-only.
 - Unchanged: `--html` is one file with no script and no request; `--serve` listens on 127.0.0.1 with
   a token and only reads; no dependency.
 
 ### Tests
-- `tests/dashboard_browser.cjs` checks every view in Chromium at six window sizes and both themes on
+- `tests/dashboard_browser.cjs` checks every view in Chromium, Firefox and WebKit at six window sizes and both themes on
   homes of 1 to 50 lanes, and the live page through an error and a lost connection; it needs
   Playwright, which only the tests use. `tests/dashboard_home.py` makes the homes and
-  `tests/bench/dashboard.cjs` compares two versions of the page.
+  `tests/bench/dashboard.cjs` compares two versions of the page; `tests/bench/timeline.cjs` measures
+  the timeline on 1 to 50 lanes: frames, zoom, updates, long tasks and memory.
 
 ## 1.4.0 — 2026-12-22
 

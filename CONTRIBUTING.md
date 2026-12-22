@@ -30,11 +30,12 @@ machine with a fake `gh`, in a temporary folder: `--self-test` tests the bench i
 `--smoke` runs the watcher's scripted timeline alone (about a minute), and with no flag it runs
 the full comparison (about 20 minutes).
 
-`dashboard_browser.cjs` checks the dashboard's views in Chromium and needs Playwright, which Lipok
-itself never uses (`npm i playwright && npx playwright install chromium`, or `PLAYWRIGHT_DIR` at an
-installed one). With `--baseline DIR --update` it keeps pictures of every view, and a later run
+`dashboard_browser.cjs` checks the dashboard's views in Chromium (`--browser firefox` or `webkit` for the
+others; CI runs all three) and needs Playwright, which Lipok itself never uses (`npm i playwright &&
+npx playwright install chromium`, or `PLAYWRIGHT_DIR` at an installed one). With `--baseline DIR --update` it keeps pictures of every view, and a later run
 with `--baseline DIR` on the same machine compares them; fonts differ between systems, so none are
-committed. `tests/bench/dashboard.cjs OLD NEW DIR` measures two versions of the dashboard.
+committed. `tests/bench/dashboard.cjs OLD NEW DIR` measures two versions of the dashboard, and
+`tests/bench/timeline.cjs DASHBOARD DIR` the timeline on 1 to 50 lanes: frames, zoom, updates, memory.
 
 On Windows (Git Bash) pass Windows-form paths, as CI does:
 

@@ -7,11 +7,10 @@ splits it into chunks that never touch the same files, runs each chunk in its ow
 with a worker session, and brings you only what needs a human: the cut to approve, decisions to
 answer, and pull requests to merge. Nothing is merged without you.
 
-> **Status — 1.4.0.** This release adds the usage guard: one set of usage limits for every project
-> and session, which stops new work near a limit and the sessions at it, and resumes them after the
-> reset. It is off until you set a limit. The resource hub is off for a repository until its
-> `hub.json` turns it on. Developed on Windows with Git Bash; CI runs on Ubuntu and Windows; macOS
-> and Node 18 are untested.
+> **Status — 1.5.0.** This release redesigns the dashboard around an execution timeline: every lane
+> beside `main`, each merge a leaf on it. The usage guard is off until you set a limit, the resource
+> hub is off for a repository until its `hub.json` turns it on. Developed on Windows with Git Bash;
+> CI runs on Ubuntu and Windows; macOS and Node 18 are untested.
 
 Lipok is a set of Claude Code skills plus a few scripts. There is no daemon, and no server but the
 optional dashboard: sessions talk to each other with one-line messages, and the state lives in
@@ -182,10 +181,11 @@ hand, gives an older task its log, and renders the marks on demand.
 
 `lipok.py hub dashboard --html --out FILE` writes one page of every project's tasks, plans,
 agents and the machine; `--serve` serves it live on 127.0.0.1 with a token. The page has eight
-views in a sidebar (a bar at the bottom on a phone), a dark, a light and a System theme, and
-works with no script:
+views in a sidebar (on a phone a bar at the bottom: Now, Inbox, Tasks, Agents and More, which leads
+to the rest), a dark, a light and a System theme, and works with no script:
 
-- **Now** — the working task: its state, plan items done and, apart, PRs merged; the first
+- **Now** — the working task: its state, the active lanes counted by state with the list one click
+  away, plan items done and, apart, PRs merged; the first
   decisions that wait for you; the execution timeline, where every lane runs beside `main` and each
   merge is a leaf on it, with waits, full gates and the machine's CPU and memory; the chosen run
   with what it needs and unblocks; the plan and the newest events.
@@ -198,7 +198,8 @@ works with no script:
   attempts, who is working, its events and history.
 - **Agents** — per open task the Manager, its workers and their executors, each with its state
   and what it waits for; "no data" where the files cannot tell, never shown as finished. The
-  watcher apart, then the sessions.
+  whole session id, with a copy button on the served page, and where the state was read from are
+  under Details. The watcher apart, then the sessions.
 - **Activity** — the newest events across the tasks, filtered by project, task, agent and type.
 - **Resources** — CPU, memory, disk and Lipok's own overhead, CPU and memory charts for 1 h, 3 h,
   24 h and 7 days (only the periods the samples cover; a stretch with no sample is a gap, never
@@ -216,7 +217,7 @@ To open it now, run the dashboard from the installed skill and open the link it 
 python -I ~/.claude/skills/lipok/scripts/lipok_dashboard.py --serve
 ```
 
-On a phone the sidebar becomes a bar at the bottom (right); "Phone through Tailscale" below
+On a phone the sidebar becomes a bar of five at the bottom (right); "Phone through Tailscale" below
 shows how to reach it from one. The screenshots show a made-up project.
 
 <br clear="right">
