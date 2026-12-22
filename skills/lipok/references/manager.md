@@ -90,7 +90,9 @@ Read the state and answer in a few lines, one per lane, then what waits on the u
 - **"pause"** — for each lane: `$A set $L paused=yes` first (the usage guard then wakes none of
   its sessions), then `PAUSE <ck>`; once every lane's `PAUSED` comes, stop the watcher
   (`lane.md`, "Stopping the watcher"). The watcher counts a paused lane as idle, so a `PAUSED`
-  that does not come → `get_session`. A merge that lands while paused is booked on "resume".
+  that does not come → `get_session`. A lane whose worker's account is suspended (`usage-guard
+  status`): its stopped worker cannot answer, so `paused=yes` is enough for it; the others get
+  `PAUSE` as above; then stop the watcher. A merge that lands while paused is booked on "resume".
 - **"resume" — Resume.** Also the answer after a restart or sleep, when every watch is gone:
   1. Read `task.json` and every lane's state, and each worker's `lane-state.md`.
   2. `list_sessions` (linked): is each lane's worker still there? A missing one is replaced now —
@@ -165,13 +167,15 @@ while sleep 60 && $A usage-guard status --json | grep -qE '"ok": false|"state": 
 It ends once no account is held (it waits on every account, so an old one left suspended after a
 switch of accounts holds it too: `usage-guard resume <account>`): `DRAINING` by itself, when its
 reading is too old (`claude`: 15 minutes) or its window resets, or a lower reading comes; a
-suspension by a reading after the reset, or by the user (a raised limit at the next reading,
-`disable` at once). On its exit: `pending=none` on those lanes; a `chunk` of yours that was refused,
-again (refused again → the wait again); and to each lane whose `BLOCKED` it answers `RESUME <key or
-ck>` "usage limit lifted, start it again", sent as the answer to a `BLOCKED` is ("Decisions", step
+suspension by a reading after the reset, or by the user (a limit raised above the last reading at
+once while that reading is fresh, else at the next one; `disable` at once). On its exit, a lane with `paused: yes`
+gets neither `chunk` nor `RESUME`: its `pending` stays for the user's "resume". The other lanes it
+holds: `pending=none`; a `chunk` of yours that was refused, again (refused again → the wait again); and to
+each lane whose `BLOCKED` it answers `RESUME <key or ck>` "usage limit lifted, start it again", sent as the answer to a `BLOCKED` is ("Decisions", step
 4: `chunk-status=WORKING`, `$A line $L ANSWERED`). Where no live mod publishes readings (a terminal, a switch of accounts), a
 suspension never ends by itself: `status --json` shows `by_hand` from the reset plus
-`resume_delay_minutes` on, and only `$A usage-guard resume` ends it. So at each refusal, your
+`resume_delay_minutes` on, and only `$A usage-guard resume` ends it. With `auto_resume` off the
+same after a confirmed reset: the state stays `WAITING_RESET` (`by_hand`). So at each refusal, your
 `chunk`'s or a worker's `BLOCKED`, tell the user the windows and resets, and that if nothing moves by the reset plus `resume_delay_minutes`
 (`config show`), `usage-guard resume` is theirs to ask for: while the account is suspended your own
 turns are stopped too, but for the ones the user starts.
