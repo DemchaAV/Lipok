@@ -16,7 +16,7 @@ Lipok is a set of Claude Code skills plus a few scripts. There is no daemon, and
 optional dashboard: sessions talk to each other with one-line messages, and the state lives in
 plain files under `~/.lipok`.
 
-![The dashboard's Overview: the counts, what needs you, the machine and the open tasks](assets/dashboard/overview.png)
+![The dashboard's Now view: what awaits a decision and the execution timeline, lanes merging into main](assets/dashboard/overview.png)
 
 ## Why Lipok
 
@@ -180,17 +180,20 @@ reads the live plan, adds items, sets an item `working`, `blocked`, `decision` o
 hand, gives an older task its log, and renders the marks on demand.
 
 `lipok.py hub dashboard --html --out FILE` writes one page of every project's tasks, plans,
-agents and the machine; `--serve` serves it live on 127.0.0.1 with a token. The page has five
-views in a sidebar (a bar across the top on a phone), a dark, a light and a System theme, and
+agents and the machine; `--serve` serves it live on 127.0.0.1 with a token. The page has eight
+views in a sidebar (a bar at the bottom on a phone), a dark, a light and a System theme, and
 works with no script:
 
-- **Overview** — the counts, then "Needs you": decisions, blocks, stalled lanes, lost sessions,
-  finished and idle tasks, grouped by project and task, each with the answer it waits for. A task
-  quiet for more than 72 hours folds into one "abandoned task?" line; in a live task every entry
-  stays, an unanswered decision or block of any age included. Then a short machine strip and a
-  tile per open task.
-- **Projects** — the tasks by repository, open ones first, completed ones folded under History.
-  Every task opens its own view: its plan tree with sub-items, deps, PR links, durations and
+- **Now** — the working task: its state, plan items done and, apart, PRs merged; the first
+  decisions that wait for you; the execution timeline, where every lane runs beside `main` and each
+  merge is a leaf on it, with waits, full gates and the machine's CPU and memory; the chosen run
+  with what it needs and unblocks; the plan and the newest events.
+- **Inbox** — everything that waits for you: PRs to review, decisions, blocks, stalled lanes, lost
+  sessions, finished and idle tasks, each with the answer it waits for. A task quiet for more than
+  72 hours moves under Inactive; in a live task every entry stays, whatever its age.
+- **Analytics** — run times, waits, gates and time per lane of a task, then every task in a table.
+- **Tasks** and **Projects** — every task, open ones first, as one list or by repository, with
+  filters by project and state. Every task opens its own view: its plan tree with sub-items, deps, PR links, durations and
   attempts, who is working, its events and history.
 - **Agents** — per open task the Manager, its workers and their executors, each with its state
   and what it waits for; "no data" where the files cannot tell, never shown as finished. The
@@ -204,7 +207,7 @@ works with no script:
 | --- | --- |
 | ![A task view with its plan tree, lanes and agents](assets/dashboard/task.png) | ![The Resources view with CPU and memory charts](assets/dashboard/resources.png) |
 
-<img src="assets/dashboard/mobile.png" alt="The Overview on a phone" width="260" align="right">
+<img src="assets/dashboard/mobile.png" alt="The Now view on a phone" width="260" align="right">
 
 To open it now, run the dashboard from the installed skill and open the link it prints:
 
@@ -212,17 +215,20 @@ To open it now, run the dashboard from the installed skill and open the link it 
 python -I ~/.claude/skills/lipok/scripts/lipok_dashboard.py --serve
 ```
 
-On a phone the sidebar becomes a bar across the top (right); "Phone through Tailscale" below
+On a phone the sidebar becomes a bar at the bottom (right); "Phone through Tailscale" below
 shows how to reach it from one. The screenshots show a made-up project.
 
 <br clear="right">
 
 A task's state is one of Running, Waiting for CI, Waiting for resources, Waiting for review,
 Blocked, Stalled, Stale, Ready to close, Idle, Completed, else Unknown, with the rule that gave it.
-A filter that leaves Overview, Projects or Activity empty says "nothing matches this filter".
+A filter that leaves Tasks, Projects or Activity empty says "nothing matches this filter".
 
 The served page updates in place when a file it reads changes, keeping the view, the filters, the
-open folds and the scroll. While a tab is open, the server also samples the machine every 15
+open folds, the scroll and the timeline's zoom and chosen run. On it the timeline zooms (buttons,
+Ctrl and the wheel, a drag over its overview, `+` `-` `0`), follows the present (`L`), fits the
+window, fills the screen (`F`) and moves between runs with the arrow keys. When the connection is
+lost the page says so, with the time of what it shows, and reconnects by itself. While a tab is open, the server also samples the machine every 15
 seconds through the resource hub, so the charts have a history; the Manager's watcher samples
 every 5 minutes while it runs, and the two together still write one sample per period. A second
 `--serve` for the same projects and task finds the running one and prints its link. The server

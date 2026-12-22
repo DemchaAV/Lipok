@@ -17,10 +17,10 @@ records count as not judged.)
             the records read_events gives for events.jsonl; otherwise the log is replayed in
             memory (replay), and plan.json is never written. A task with neither file (one from
             before the state engine) shows only its lanes and chunks
-  summary   at the top (summary_model, SUMMARY): tasks running (a PR waiting on the merge not
+  summary   the counts (summary_model, SUMMARY): tasks running (a PR waiting on the merge not
             counted), waiting review, ready to close, agents working, PRs in progress, ready to
             merge, need you (the lines of needs_groups, below)
-  needs     first on the page, "Needs you", each with the answer it waits for: plan items in
+  needs     what waits for the user, each with the answer it waits for (Now names the first three, Inbox lists all): plan items in
             decision or blocked; a chunk whose
             lane-state.md, or the report of its current key, says DECISION or BLOCKED; a lane
             whose chunk-status says so; a stalled lane
@@ -35,9 +35,8 @@ records count as not judged.)
             entries grouped by project and task (needs_groups:
             [{folder, tasks: [{id, title, href, entries, collapsed}]}], a lost session under its
             task), where a task quiet for longer than NEEDS_STALE_H hours folds all its entries into
-            one line with the count and how long it has been quiet (the page: an "abandoned" pill,
-            the count and kinds folded, the quiet time, the answer, and the folded entries in a
-            <details>). Quiet is per task (t["activity"]: the newest of its own last log event (none when
+            one line with the count and how long it has been quiet (the page: a row
+            under Inbox's "Inactive", with the quiet time, the answer and every folded entry). Quiet is per task (t["activity"]: the newest of its own last log event (none when
             lipok_state.py cannot be loaded), its lanes' progress-line, last-line and wait-since,
             its chunks' lane-state turn and its sessions' last_seen, ended ones included, a stamp
             more than FUTURE_S ahead left out; for a task not on the page, its sessions'): in a task
@@ -238,27 +237,33 @@ in a dark and a light theme (System, the default, follows the system's colour sc
 phone's width up.
 
 The layout (page): a sidebar with a link per view (inline icons), the theme switch and when the
-page was built; one view shown at a time, chosen by radio inputs and CSS (no script): Overview
-(the summary tiles; filters by project and by task state, also radio inputs and CSS, their ids
-from the project's folder and the state's name; "Needs you" by project and task, one line per
-entry with its pill and answer, a quiet task's one "abandoned" line; a short machine strip -
-CPU, memory, disk, Lipok's overhead - with the sample's age, "stale" past SAMPLE_STALE_S and Not
-available where nothing records a figure; "Open tasks", a tile per open task with its state's
-pill), Projects (the filters; a block per project, the one with an active session first: its
-open tasks, each a row with its state, title, "Now:" and progress, and its completed ones folded
-under "History"), Agents (per open task the Manager, its workers and their executors, each with
-its state and what it waits for as pills of their own - "no data" where the files cannot tell,
-never shown as ended -, its current work, duration and last activity; the Unified Watcher
-apart; the sessions), Activity (the activity feed, newest first, with filters by project, task,
-agent and type on radio inputs and CSS; a choice of the filters on Overview, Projects or Activity
-that leaves the view nothing shows one "nothing matches this filter" line) and Resources (first the Subscription usage
+page was built; one view shown at a time, chosen by radio inputs and CSS (no script): Now (the
+task chosen by a radio nt-<anchor>, an active one first: its state, its plan items done as a twig
+of leaves and, apart, its PRs merged; the first three decisions; the execution timeline
+(timeline_model, timeline_html): a lane per worker, a run per plan item from its start to its merge
+with its waits, full gates and end, each merge a leaf on main, CPU and memory under it, the lanes
+waiting for the user first, then the working ones, the idle ones under main, close merges one leaf
+with their count, the range by radios tr-<h>; the chosen run's details with what it needs and
+unblocks; the plan tree and the newest events), Inbox (what waits for the user on the left, the
+inactive tasks under it, the chosen one's question, entries and lanes on the right, by radios
+ib-<id>), Analytics (per task its counts, the machine over it, waits, time per lane and a row per
+run; then every task), Tasks (filters by project and task state, also radio inputs and CSS, their
+ids from the project's folder and the state's name; every open task a row with its state, "Now:"
+and progress, the completed ones folded), Projects (the same rows in a block per project, the one
+with an active session first, its completed ones folded under "History"), Agents (per open task
+the Manager, its workers and their executors, each with its state and what it waits for - "no
+data" where the files cannot tell, never shown as ended -, its current work, duration and last
+activity; the Unified Watcher apart; the sessions), Activity (the activity feed, newest first, with
+filters by project, task, agent and type on radio inputs and CSS; a choice of the filters on Tasks,
+Projects or Activity that leaves the view nothing shows one "nothing matches this filter" line)
+and Resources (first the Subscription usage
 (usage_html): the guard off with how to turn it on, an error, or the limits in force; a panel per
 account with its state's pill (USAGE_STATE, one for each of the seven), reason, last measurement,
 auto-resume, suspension and sessions left to resume, and per window its freshness, reset countdown,
 a bar a fresh reading fills with the limit and thresholds marked, and the figures - a window not
 fresh shows its last reading marked old, never as current; then the sessions it affects, counted
 by distinct session and project and folded with their state now, and its suspensions and resumes,
-folded, newest first; Overview has one line linking there, with those counts,
+folded, newest first; Now has one line linking there, with those counts,
 when an account is in another state than NORMAL or DISABLED or has sessions still to resume, or
 the settings cannot be used; then resources_html: the sample's state -
 live, stale with its age, or "awaiting telemetry" -, CPU, memory, disk and Lipok's overhead as
@@ -279,8 +284,9 @@ reader tells apart - Running, Waiting (for CI, resources or the merge), Blocked,
 Ready to close, Completed - each have their own pill colour (STATE_PILL). A section with nothing to
 show is left out. An event's text from a file longer than LONG_TEXT is folded in a <details>
 (long_text); an item's title that long is cut in its plan row's summary and shown whole in the
-row's body, redacted before the cut either way. The page uses the whole window's width; under 760 px the sidebar is a
-bar across the top.
+row's body, redacted before the cut either way. Under 1100 px the sidebar is a bar at
+the bottom; under 700 px the timeline is a list of runs with their joins to main, the drawing
+itself one button away.
 
 Every <details> has an id from what it shows, never from its place: a plan row anchor("i",
 folder, task, item id), a project's history hist-<project>, a folded text text_id's (its place,
@@ -290,7 +296,7 @@ only, so it works with no script: a link inside a view to an element in the same
 href="#id">; a link to an element in another view is a <label class="go" for="v-<view>"
 data-to="<id>"> (go), which checks that view's radio - an <a> would change the address and leave
 the view hidden. A task's view is the radio v-<the task's anchor>, its head the element with the
-task's anchor as its id: a tile, a row, a "Needs you" task, a session and an event link there by a
+task's anchor as its id: a row, a project in the sidebar, a task in Inbox, a session and an event link there by a
 label. The served page's script also opens and scrolls to data-to.
 
 render(home, now, repo=None, task=None, hub=None, live=False) returns the page as a string
@@ -336,9 +342,10 @@ file reports it only when that server is on its --port (when given) and accepts 
 Only GET and HEAD are answered (else 405). `/` is the page,
 built fresh on each request, with one inline script (allowed by its hash in the
 Content-Security-Policy, the only script it allows) that opens `/events` and, on `changed`,
-fetches `/` again and swaps the page's content in place - never a reload, which blinks (LIVE_JS) -
+fetches `/` again and puts each view whose content changed (data-h) in the old one's place - never
+a reload, which blinks (LIVE_JS) -
 keeping the view, the theme, the filters, which <details> are open (each has an id) and the
-scroll position. `/events` is a server-sent event stream: while one is open, one watcher (Watcher)
+scroll position, and the timeline's zoom, place and chosen run. `/events` is a server-sent event stream: while one is open, one watcher (Watcher)
 compares the sizes and modification times of the files the page reads about every POLL_SEC - every
 poll for the tasks with recent changes or an open session, once a minute for the rest - and each
 stream sends `changed` when they differ, and a keep-alive comment every KEEPALIVE_SEC. The page is
@@ -2432,19 +2439,20 @@ def period_model(hub, home, now, key, span, start=None):
         out.update(few=True, why=f"{'no sample' if not pts else 'one sample'} in the last {key}")
         return out
     out["first"] = next((b for a, b in cpu["gaps"] if a == since), pts[0])
+    gaps = sorted([max(a, since), min(b, now)] for a, b in cpu["gaps"] if min(b, now) > max(a, since))
+    mu = used(mv)
+    # a window the history does not cover is no period to choose, but the timeline draws what it holds
+    out.update(gaps=gaps, total=stat_of(mv["memory.physical_total"], "last"), cpu={"t": ct, "v": cv["cpu.percent"]}, mem={"t": mt, "v": mu})
     first = out["first"] if start is None else min(start, out["first"])
     if first - since > span * COVER:
         out["why"] = f"history starts {ago(now - first)} ago"
         return out
-    gaps = [[max(a, since), min(b, now)] for a, b in cpu["gaps"] if min(b, now) > max(a, since)]
-    mu = used(mv)
     lt, lc, lm = ct, cv["cpu.percent"], mu   # each bucket's own sample: the mean and the current value
     if max(cpu["samples"], mem["samples"]) > CHART_POINTS:
         last = hub.read_series(home, since, ["cpu.percent", "memory.physical_total", "memory.physical_available"],
                                CHART_POINTS, "last", now)
         lt, lv = clip(last, ["cpu.percent", "memory.physical_total", "memory.physical_available"])
         lc, lm = lv["cpu.percent"], used(lv)
-    total = stat_of(mv["memory.physical_total"], "last")
     (cat, cl), (mat, ml) = last_of(lt, lc), last_of(lt, lm)
     if lt is not ct:   # thinned: a point's time is its bucket's last sample, not its value's; read the newest bucket unthinned
         newest = max((x for x in (cat, mat) if x is not None), default=None)
@@ -2457,7 +2465,7 @@ def period_model(hub, home, now, key, span, start=None):
             # a value older than that read: the thinned one, its time at most the read's start (never newer than it is)
             (cat, cl), (mat, ml) = [g if g[0] is not None else ((min(t, edge), v) if t is not None else (t, v))
                                     for g, (t, v) in zip(got, ((cat, cl), (mat, ml)))]
-    out.update(offered=True, gaps=sorted(gaps), samples=max(cpu["samples"], mem["samples"]), total=total,
+    out.update(offered=True, samples=max(cpu["samples"], mem["samples"]),
                cpu={"t": ct, "v": cv["cpu.percent"], "avg": stat_of(lc, "mean"), "peak": stat_of(cv["cpu.percent"], "peak"),
                     "last": cl, "last_at": cat},
                mem={"t": mt, "v": mu, "avg": stat_of(lm, "mean"), "peak": stat_of(mu, "peak"), "last": ml, "last_at": mat})
@@ -3641,7 +3649,7 @@ CPU_WARN = 75   # CPU percent from which its bar is drawn in the warning colour
 
 
 def mtile(label, hint, value, unit, sub, bar=None, extra="", warn=False):
-    """A machine tile (Overview's strip, Resources' large tiles): its label and hint (HTML), the
+    """A machine tile (Resources): its label and hint (HTML), the
     value (HTML) and unit, a bar filled `bar` percent when that is a number (bar_pct: as used_pct
     says it; the warning colour when `warn`), the sub line (HTML) and `extra` (HTML: Resources'
     per-period lines)."""
@@ -3652,7 +3660,7 @@ def mtile(label, hint, value, unit, sub, bar=None, extra="", warn=False):
 
 
 def cpu_tile(s, hint, why, extra=""):
-    """The CPU tile of the sample `s` (Overview's strip and Resources: the same figure), hint HTML;
+    """The CPU tile of the sample `s` (Resources; the sidebar shows the same figure), hint HTML;
     Not available and `why` when the sample has no CPU percent."""
     cpu = sec(s, "cpu")
     if not num(cpu.get("percent")):
@@ -3691,7 +3699,7 @@ def sample_hint(age):
 
 
 def lipok_tile(m, tag=""):
-    """Lipok's own overhead as a tile, the same on Overview and Resources: the newest sample's
+    """Lipok's own overhead as a tile on Resources: the newest sample's
     categories block "lipok" (watchers + dashboard + hub: its private working set, its process
     count and its CPU where measured) when the sample has it, else the live watchers' own RSS
     and CPU (machine_figures); never 0 for what nothing records."""
@@ -3905,7 +3913,7 @@ USAGE_STATE = {"NORMAL": ("normal", "p-run"), "WARNING": ("warning", "p-warn"),
                "PAUSED_USAGE": ("paused: sessions stopping", "p-stop"),
                "WAITING_RESET": ("suspended: waiting for the reset", "p-wait"),
                "UNKNOWN": ("unknown", "p-nd"), "DISABLED": ("off", "p-idle")}
-USAGE_QUIET = ("NORMAL", "DISABLED")   # an account in any other state is on Overview's line, one of these only with sessions to resume
+USAGE_QUIET = ("NORMAL", "DISABLED")   # an account in any other state is on Now's line, one of these only with sessions to resume
 USAGE_FRESH = {"fresh": "p-run", "stale": "p-warn", "expired": "p-warn", "none": "p-nd"}
 
 
@@ -4047,7 +4055,7 @@ def usage_ended(f):
 
 
 def usage_affects(a):
-    """What Overview's line says of the sessions of an account: "" when it holds and leaves none."""
+    """What Now's line says of the sessions of an account: "" when it holds and leaves none."""
     f = a.get("affected")
     if not f or not f["sessions"]:
         return ""
@@ -4124,7 +4132,7 @@ def usage_html(u):
 
 
 def usage_line(u):
-    """Overview's line when the guard needs a look: the settings cannot be used, or an account is in
+    """Now's line when the guard needs a look: the settings cannot be used, or an account is in
     a state other than NORMAL or DISABLED, with the sessions it affects counted, or in one of these
     with sessions still to resume (nothing holds them, and they sleep until resumed); else nothing."""
     hot = [a for a in u["accounts"] if a["state"] not in USAGE_QUIET or usage_affects(a)]
@@ -4391,7 +4399,7 @@ def roles_html(t):
 OPEN = ' open=""'
 LONG_TEXT = 160         # a text from a file longer than this is folded (long_text)
 LONG_CUT = 120          # the characters of a folded text its summary shows
-SAMPLE_STALE_S = 600    # a machine sample older than this is stale (Overview's strip, Resources): "awaiting telemetry"
+SAMPLE_STALE_S = 600    # a machine sample older than this is stale (the sidebar, Resources): "awaiting telemetry"
 RECENT_ROWS = 8         # events in a task view's "Recent events"
 ITEM_ATTEMPT_ROWS = 10  # an item's attempt rows shown in its plan row (the newest; the model keeps ATTEMPT_ROWS)
 
@@ -4998,15 +5006,15 @@ def sel(x):
 
 def filters(rec, names):
     """The filters by project and by task state: radio inputs ahead of the page (no script: the
-    page's CSS hides every .t element without the chosen class: only an Overview tile, a Projects
+    page's CSS hides every .t element without the chosen class: only a Tasks row, a Projects
     row, a completed task's history row and a "Needs you" task carry the class t; the project
     filter also hides a whole project block, .rp: its Projects block and its "Needs you" group;
     a block under a heading, .fg (group_classes), hides when the filters chosen - the project, the
-    state or the two together - leave none of its tasks, so no heading stays over nothing), their labels in a bar (shown on Overview and Projects;
+    state or the two together - leave none of its tasks, so no heading stays over nothing), their labels in a bar (shown on Tasks and Projects;
     the first bar has the id). Ids and classes come from names, never from places: fp-<project_key>
     and fs-<state_key>, the "All" ones fp and fs, so a filter the served page keeps across an
     update names the same project or state after projects come and go or STATES grows. Only
-    anchor's and state_key's characters reach the CSS. A choice that leaves a view (Overview,
+    anchor's and state_key's characters reach the CSS. A choice that leaves a view (Tasks,
     Projects) no task shows its one "nothing matches this filter" line (nomatch_css). Returns
     (inputs, bars, css): bars the two bars' HTML, each followed by that line."""
     states = {}
@@ -5122,7 +5130,7 @@ def machine_points(series, part):
     """The CPU or memory series over all the periods read, each stretch from the finest read that
     covers it: ([(seconds, share 0-1)], gaps)."""
     pts, gaps, until = [], [], None
-    for p in (q for q in series.get("periods", ()) if q.get("offered")):   # the shortest first
+    for p in (q for q in series.get("periods", ()) if q.get("cpu")):   # the shortest first; one not offered (its window begins before the history) too
         top = 100 if part == "cpu" else p.get("total")
         if not num(top) or top <= 0:
             continue
@@ -5895,7 +5903,7 @@ h3{font-weight:600;margin:0 0 8px}h4{font-weight:600;color:var(--sec);margin:12p
 .run:is(:hover,:focus-visible,.sel) .bar{background:var(--acc2)}.run:is(:hover,.sel) .rn,.s-running .rn{font-weight:700}
 .gt{position:absolute;top:calc(var(--by) + var(--bh)/2);width:10px;height:10px;margin:-5px 0 0 -5px;border-radius:50%;background:var(--acc2);box-shadow:0 0 0 2px var(--surface)}.gt.no{background:var(--bad)}
 .cap{position:absolute;right:-9px;top:calc(var(--by) + var(--bh)/2 - 9px);width:18px;height:18px;background:var(--pop);box-shadow:inset 0 0 0 2px var(--acc2);border-radius:12px 2px 12px 12px;transform:rotate(45deg)}:is(.s-review,.s-waiting,.s-stalled,.s-decision,.s-idle,.s-unknown) .cap{background:var(--wt);box-shadow:none}
-.run .bar .flow{inset:0;overflow:hidden}.flow:before{content:"";position:absolute;inset:0 0 0 -32px;background:radial-gradient(circle at 16px 50%,var(--shine) 0 3px,transparent 3.6px) 0 0/32px 100%;animation:flow 1.6s linear infinite}@keyframes flow{to{transform:translateX(32px)}}
+.run .bar .flow{inset:0;overflow:hidden;background:none}.flow:before{content:"";position:absolute;inset:0 0 0 -32px;background:radial-gradient(circle at 16px 50%,var(--shine) 0 3px,transparent 3.6px) 0 0/32px 100%;animation:flow 1.6s linear infinite}@keyframes flow{to{transform:translateX(32px)}}
 .mg{position:absolute;width:24px;overflow:visible;pointer-events:none;z-index:-1;fill:none;stroke:var(--acc);opacity:.7;top:calc(var(--by) + var(--bh)/2);height:calc(var(--lh)*(var(--k) + 1) - var(--by) - var(--bh)/2 + var(--th)/2)}.mg path{stroke-width:2;vector-effect:non-scaling-stroke;stroke-linecap:round}
 .below .mg{top:auto;bottom:calc(var(--lh) - var(--by) - var(--bh)/2);height:calc(var(--lh)*var(--k) + var(--by) + var(--bh)/2 + var(--th)/2);transform:scaleY(-1)}.many .mg{stroke:var(--mut);opacity:.35}.many .mg path{stroke-width:1}
 .trunk{height:var(--th)}.trunk .lh{display:block;padding-top:8px}.stem{position:absolute;left:0;right:var(--pad);top:50%;height:8px;margin-top:-4px;border-radius:4px;background:var(--trunk)}

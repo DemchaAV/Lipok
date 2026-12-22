@@ -1,5 +1,35 @@
 # Changelog
 
+## 1.5.0 — unreleased
+
+The dashboard redesigned around the work in progress: an execution timeline where every lane runs
+beside `main` and each merge is a leaf on it. Design: [docs/architecture.md](docs/architecture.md),
+"Dashboard".
+
+### Dashboard
+- Eight views: Now, Inbox, Analytics, Tasks, Agents, Activity, Projects and Resources, plus a view
+  per task. Overview's parts are in Now (the working task and the first decisions), Inbox (all that
+  waits for you, inactive tasks apart), Tasks (every open task) and the sidebar (the machine and the
+  subscription limits).
+- The execution timeline: runs with their waits, full gates and merges, CPU and memory under them.
+  The served page zooms, follows the present, fits the window, fills the screen, shows a run's
+  details on hover and draws what a chosen run needs and unblocks; keys do the same. Readable from
+  one lane to fifty; on a phone it is a list of runs that opens to the full drawing.
+- Plan items done and PRs merged are two figures.
+- An update replaces only the views whose content changed, and keeps the timeline's zoom, place and
+  chosen run besides the view, filters, folds and scroll. A failed update, a lost connection and the
+  way back are said on the page.
+- A new look in both themes, with text contrast of WCAG AA, 44 px targets on a phone and no motion
+  when the system asks for less.
+- Unchanged: `--html` is one file with no script and no request; `--serve` listens on 127.0.0.1 with
+  a token and only reads; no dependency.
+
+### Tests
+- `tests/dashboard_browser.cjs` checks every view in Chromium at six window sizes and both themes on
+  homes of 1 to 50 lanes, and the live page through an error and a lost connection; it needs
+  Playwright, which only the tests use. `tests/dashboard_home.py` makes the homes and
+  `tests/bench/dashboard.cjs` compares two versions of the page.
+
 ## 1.3.0 — 2026-12-14
 
 The dashboard rebuilt as five views with themes, a phone layout and a page that updates in place,

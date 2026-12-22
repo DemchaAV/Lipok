@@ -2285,6 +2285,11 @@ if check == "periods":
     s = build(home("short", span(NOW - 2 * H, NOW - 10, 15)))[1]
     assert offered(s) == ["1h"] and s["default"] == "1h", (offered(s), s["default"])
     assert why(s) == {"3h": "history starts 2h00m ago", "24h": "history starts 2h00m ago", "7d": "history starts 2h00m ago"}, why(s)
+    # the timeline's tracks draw what those windows hold all the same, and shade only what no sample covers
+    for part in ("cpu", "mem"):
+        pts, gaps = m.machine_points(s, part)
+        assert abs(pts[0][0] - (NOW - 2 * H)) < 900 and pts == sorted(pts), (part, NOW - pts[0][0])
+        assert not any(b > NOW - 2 * H + 900 for a, b in gaps), (part, [(NOW - a, NOW - b) for a, b in gaps])
     s = build(home("full", span(NOW - 8 * 24 * H, NOW - 4 * H, 300) + span(NOW - 4 * H + 15, NOW - 10, 15)))[1]
     assert offered(s) == ["1h", "3h", "24h", "7d"] and s["default"] == "3h", (offered(s), s["default"])
     s = build(home("six", span(NOW - 6 * 24 * H, NOW - 10, 600)))[1]

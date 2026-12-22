@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""dashboard_home.py <empty folder> <lanes> [--now SECONDS] [--done] [--usage 5H,WEEK]: a made-up LIPOK_HOME for the
+"""dashboard_home.py <empty folder> <lanes> [--now SECONDS] [--done] [--usage 5H,WEEK] [--samples]: a made-up LIPOK_HOME for the
 dashboard's tests and its benchmark: one project, one task with <lanes> lanes, every run, wait, gate,
 dependency and merge written the way lipok_state writes them. The same arguments (and --now) make the
 same bytes. --done: every item merged and the task closed. --usage: the usage
-guard on (90 and 95), with a reading of these percentages published through lipok_usage. Nothing outside the folder is touched."""
+guard on (90 and 95), with a reading of these percentages published through lipok_usage. Nothing outside the folder is touched.
+--samples: machine samples every 5 minutes over the task's time, with a gap of an hour."""
 import argparse
 import importlib.util
 import json
@@ -27,6 +28,7 @@ def main():
     p.add_argument("--now", type=int, default=None)
     p.add_argument("--done", action="store_true")
     p.add_argument("--usage")
+    p.add_argument("--samples", action="store_true")
     a = p.parse_args()
     now, n, rnd = a.now or int(time.time()), a.lanes, random.Random(a.lanes)
     proj = pathlib.Path(a.home) / "projects" / "acme-orchard"
@@ -146,6 +148,24 @@ def main():
         um.publish("claude", "main", stamp(now - 60), {"rateLimits": [
             {"kind": "five_hour", "percentUsed": five, "resetsAt": stamp(now + 7200)},
             {"kind": "seven_day", "percentUsed": week, "resetsAt": stamp(now + 3 * 86400)}]}, now, home=a.home)
+    if a.samples:
+        d = pathlib.Path(a.home) / "hub" / "samples"
+        d.mkdir(parents=True)
+        gb, x, cpu, mem = 1024 ** 3, t0, 30.0, 15.0
+        while x < now:
+            cpu = min(98.0, max(4.0, cpu + rnd.uniform(-16, 16)))
+            mem = min(27.0, max(10.0, mem + rnd.uniform(-.8, .8)))
+            if not now - 9 * 3600 < x < now - 8 * 3600:
+                cat = {"count": 312, "ws": int(3 * gb), "private_ws": int(2.4 * gb), "commit": int(4 * gb), "cpu": 3.1, "cpu_rows": 300}
+                lip = {"count": 2, "ws": int(.09 * gb), "private_ws": int(.07 * gb), "commit": int(.09 * gb), "cpu": .3, "cpu_rows": 2}
+                rec = {"schema": 1, "t": stamp(x), "os": "linux", "interval_s": .5, "cpu": {"available": True, "percent": round(cpu, 1), "count": 12},
+                       "memory": {"available": True, "physical_total": 32 * gb, "physical_available": int((32 - mem) * gb)},
+                       "commit": {"available": True, "total": int((mem + 8) * gb), "limit": 64 * gb, "peak": 40 * gb},
+                       "categories": {"available": True, "count": 314, "cpu_interval_s": .5, "cpu_count": 12, "claude-code": dict(cat, count=n + 1, cpu=4.2),
+                                      "lipok-watchers": dict(lip, count=1), "lipok-dashboard": dict(lip, count=1), "other": cat, "lipok": lip}}
+                with open(d / (stamp(x)[:10] + ".jsonl"), "a", encoding="utf-8", newline="\n") as f:
+                    f.write(json.dumps(rec) + "\n")
+            x += 300
     print(f"HOME {a.home} lanes={n} items={len(items)} events={len(ev)}")
 
 

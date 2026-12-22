@@ -514,13 +514,17 @@ then (`verify-pr --lane` fails while the lane state is still `BLOCKED`).
 the machine under `~/.lipok` on one page, from the state files. Its contract in full is the
 script's docstring.
 
-**Views.** A sidebar (a bar across the top under 760 px, for a phone) switches between five views,
+**Views.** A sidebar (a bar at the bottom under 1100 px) switches between eight views,
 one shown at a time; views, filters and the theme (dark, light, or System, which follows the
 system) are radio inputs and CSS, so the static page works with no script.
 
-- **Overview**: the counts (tasks running, waiting review, ready to close, agents working, PRs in
-  progress, ready to merge, need you); "Needs you"; a short machine strip (CPU, memory, disk,
-  Lipok's overhead, the sample's age, "stale" past 10 minutes); a tile per open task.
+- **Now**: one task at a time (the active ones to choose from): its state, plan items done and PRs
+  merged as two figures, the first three decisions, one line on the subscription limits when they
+  need a look, the timeline, the chosen run, the plan tree and the newest events.
+- **Inbox**: what waits for the user, and the inactive tasks apart; the chosen entry beside the list.
+- **Analytics**: a task's counts, the machine over its time with the full gates shaded, the longest
+  waits, time per lane and a sortable row per run; then every task.
+- **Tasks**: every open task as a row with its state, "Now:" and progress, the completed ones folded.
 - **Projects**: a block per repository, the one with an active session first: its open tasks, each
   with its state, "Now:" and progress, and its completed ones folded under History.
 - **Agents**: per open task the Manager, a worker per lane and its executors, each with its state
@@ -538,14 +542,23 @@ system) are radio inputs and CSS, so the static page works with no script.
   sample (CPU "not measured" where the sample has none); the hub's builds by project; free space
   per local drive; the build queue and limits; the watchers and the hub's jobs, folded. The
   series come from the hub's `read_series` ([resource-hub](resource-hub/architecture.md)).
-- **A view per task**, opened from its tile, row or "Needs you" line: its state, lane chips with
-  their PRs, "Now:", the whole plan tree (each item with its sub-items' progress, deps, PR, working
+- **A view per task**, opened from its row, the sidebar or Inbox: its state, lane chips with
+  their PRs, "Now:", its timeline, the whole plan tree (each item with its sub-items' progress, deps, PR, working
   time, attempts and events), who is working, its durations, recent events, executor attempts and
   history.
 
 A share above 0 never reads 0 and one below 100 never 100: a tile shows "<1" and ">99", and its
-bar agrees. A filter choice that leaves a view (Overview, Projects, Activity) with nothing shows one
+bar agrees. A filter choice that leaves a view (Tasks, Projects, Activity) with nothing shows one
 "nothing matches this filter" line.
+
+**The timeline** is drawn from the event log alone (`timeline_model`), at most the newest events and
+runs of a task. A run is one plan item on one lane, from its first `item.started` to its merge, its
+drop or now; the waits inside it are its decisions, blocks and time ready for the merge. Lanes that
+wait for the user come first, then the working ones; the idle ones are under `main`. Merges closer
+than a leaf's width share one leaf with their count. With no script the range (3 h, 12 h, 24 h, 3 d,
+all) is a radio and a run's name is a link to its details; the served page's script adds zoom,
+follow, fit, full screen, hover details, dependency lines and keys. Under 700 px the runs are a
+list, and the drawing opens over the whole screen.
 
 **Task states.** Each task has one, with the rule that gave it: Running, Waiting for CI, Waiting
 for resources, Waiting for review, Blocked, Stalled (a lane that `stall-check`'s rule calls stalled),
@@ -554,12 +567,12 @@ Idle, Completed, else Unknown when the files cannot tell. They fall in five grou
 filters (running, waiting, attention, idle, done), and the seven a reader tells apart (Running,
 Waiting, Blocked, Stalled, Idle, Ready to close, Completed) have their own pill colour.
 
-**Needs you** lists what waits for the user, each entry with the answer it waits for: plan items in
+**Inbox** lists what waits for the user, each entry with the answer it waits for: plan items in
 decision or blocked, chunks and lanes that say `DECISION` or `BLOCKED`, stalled lanes, lost
 sessions, finished tasks (ready to close) and idle ones (items left, no lane holding a chunk, no
 session active). Entries are grouped by project and task. A task quiet for more than 72 hours (no
-event, lane line, chunk turn or session seen) folds into one "abandoned task? close it or resume
-it" line with the count and the quiet time; a task with activity inside that window folds nothing,
+event, lane line, chunk turn or session seen) moves under "Inactive" as one row with the quiet
+time and the answer "close the task, or resume it?"; a task with activity inside that window folds nothing,
 so an unanswered `DECISION` or `BLOCKED` stays visible at any age: the fold is per task, not per
 entry.
 
@@ -581,8 +594,10 @@ Agents never talk to it, and a task runs the same with it running, stopped or ki
   random token, and the Host header must be 127.0.0.1:<port> or localhost:<port>, or a name given with
   `--allow-host NAME` (repeatable) for a proxy on the same machine, such as `tailscale serve`
   (README, "Phone through Tailscale"). The page updates in place: its one script holds an event
-  stream, and on a change it fetches the page again and swaps the content, keeping the view, the
-  theme, the filters, the open folds and the scroll (never a reload, which blinks). It writes its URL
+  stream, and on a change it fetches the page again and puts the views whose content
+  changed in place, keeping the view, the theme, the filters, the open folds, the scroll and the
+  timeline's zoom, place and chosen run (never a reload, which blinks). A failed update, a lost
+  connection and the way back are said in the sidebar and in a line above the page. It writes its URL
   to a port file (`<LIPOK_HOME>/dashboard/serve[-<owner>+<name>][@t<n>].url`, or
   `--port-file FILE`); a second `--serve` of the same port file that finds the first answering
   starts nothing, prints its `DASHBOARD SERVE` line and `DASHBOARD LIVE <port file>`, exit 0 —

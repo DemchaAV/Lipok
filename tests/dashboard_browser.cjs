@@ -22,7 +22,7 @@ const BASE = opt("--baseline"), UPDATE = args.includes("--update"), SHOTS = args
 const PY = process.env.PYTHON || (process.platform === "win32" ? "python" : "python3"), NOW = 1767225600;   // 2026-01-01T00:00:00Z
 const VIEWS = ["now", "inbox", "analytics", "tasks", "agents", "activity", "projects", "resources"];
 const SIZES = [[1920, 1080], [1440, 900], [1366, 768], [768, 1024], [390, 844], [360, 800]], THEMES = ["dark", "light"];
-const HOMES = { h1: ["1"], h5: ["5"], h12: ["12", "--usage", "52,88"], h20: ["20"], h50: ["50"], done: ["3", "--done"], empty: null };
+const HOMES = { h1: ["1"], h5: ["5", "--samples"], h12: ["12", "--usage", "52,88", "--samples"], h20: ["20"], h50: ["50"], done: ["3", "--done"], empty: null };
 let pass = 0; const failed = [];
 const ok = (name, v, why) => { if (v) pass++; else { failed.push(name); console.log(`FAIL ${name}${why === undefined ? "" : ": " + (typeof why === "string" ? why : JSON.stringify(why))}`); } };
 const py = (...a) => cp.execFileSync(PY, ["-I", ...a], { encoding: "utf8", env: { ...process.env, LIPOK_DASHBOARD_SAMPLE: "0" } });
@@ -59,6 +59,8 @@ function audit(phone) {
     if (phone && e.matches("button,.nav,.filters label,.sw label,.per label,.seg label")) { const r = e.getBoundingClientRect(); if (r.height < 43.5) bad.push(`target ${Math.round(r.height)}px high: ${e.textContent.trim().slice(0, 30)}`); }
   }
   for (const e of document.querySelectorAll("img,svg[role=img]")) if (!(e.getAttribute("alt") || e.getAttribute("aria-label") || e.querySelector("title"))) bad.push("a picture without a name");
+  // a running bar is the running colour, never the waits': its moving layer has no ground of its own
+  if ([...document.querySelectorAll(".run .flow")].some(e => e.getClientRects().length && rgb(getComputedStyle(e).backgroundColor)[3] > 0)) bad.push("a running bar in the colour of a wait");
   const h = [...document.querySelectorAll("h1")].filter(e => e.getClientRects().length).length;
   if (h !== 1) bad.push(`${h} h1 shown`);
   return [...new Set(bad)].slice(0, 6);
