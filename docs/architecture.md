@@ -620,7 +620,7 @@ Agents never talk to it, and a task runs the same with it running, stopped or ki
 
 ### What the served page costs
 
-Measured with `tests/acceptance/overhead.sh <dir> --parts served` (stages of 60 s, the machine
+Measured on 1.3 with `tests/acceptance/overhead.sh <dir> --parts served` (stages of 60 s, the machine
 sample at its default 15 s) on a laptop with a 6-core, 12-thread x86-64 CPU from 2019, 32 GB of
 memory, Windows 11 and Python 3.14, over a world of 10 projects. The server process alone:
 
@@ -630,6 +630,26 @@ memory, Windows 11 and Python 3.14, over a world of 10 projects. The server proc
 | one tab, its first minute (60 s) | 55 / 45 MB | 4.3 % | 8 | 224 | 4 |
 | three tabs (60 s) | 56 / 46 MB | 5.7 % | 10 | 234 | 4 |
 | tabs closed, after the sampler's grace (20 s) | 55 / 45 MB | 0.2 % | 4 | 211 | 0 |
+
+What the eight views and the timeline of 1.5 add, old and new version on the same data one after the
+other (`tests/bench/dashboard.cjs`; same laptop, Chromium, an event every 5 s; a copy of a home with a
+long history over 60 s, and 12 made-up lanes over 600 s):
+
+| | long history, before | after | 12 lanes, before | after |
+|---|---|---|---|---|
+| model and page written | 1174 ms | 1305 ms | 122 ms | 202 ms |
+| page | 2.3 MB | 2.8 MB | 0.4 MB | 0.7 MB |
+| page ready | 1242 ms | 1440 ms | 406 ms | 445 ms |
+| event to screen | 1703 ms | 1934 ms | 905 ms | 911 ms |
+| server CPU, share of one core | 24.3 % | 26.0 % | 3.6 % | 4.2 % |
+| server CPU, no event | 4.1 % | 4.2 % | 0.9 % | 0.6 % |
+| tab CPU | 5.2 % | 7.2 % | 1.2 % | 7.3 % |
+| server memory at the end | 65 MB | 73 MB | 57 MB | 62 MB |
+
+- Nothing grows: over the 600 s the server's memory, the tab's heap and its DOM nodes stay where they
+  began. The tab's CPU is mostly the motion of running paths, which reduced motion turns off.
+
+Of 1.3:
 
 - At most one sample per period: three tabs write the same 4 samples a minute as one (the hub's
   14 s floor holds it whoever samples). After the last tab the sampler takes 3 more in its grace
