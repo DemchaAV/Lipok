@@ -144,8 +144,9 @@ async function live(b) {
     // when a change was told and when its page was asked for and came: said when an update is late
     await p.addInitScript(() => { window.__at = []; const E = EventSource, now = () => Math.round(performance.timeOrigin + performance.now()), F = window.fetch;
       window.EventSource = class extends E { constructor(...a) { super(...a); for (const k of ["open", "changed", "error"]) this.addEventListener(k, () => window.__at.push([k, now()])); } };
-      window.fetch = (...a) => { window.__at.push(["fetch", now()]); return F(...a).then(x => { window.__at.push(["answer", now()]); return x; }); };
-      let last = now(); setInterval(() => { const n = now(); if (n - last > 700) window.__at.push(["stood still for " + (n - last), n]); last = n; }, 100); });
+      window.fetch = (...a) => { window.__at.push(["fetch", now()]); return F(...a).then(x => { window.__at.push(["answer", now()]); const X = x.text.bind(x); x.text = () => X().then(s => { window.__at.push(["read", now()]); return s; }); return x; }); };
+      let last = now(); setInterval(() => { const n = now(); if (n - last > 700) window.__at.push(["stood still for " + (n - last), n]); last = n; const v = document.getElementById("view-activity"); if (!window.__shown && v && /abc1234/.test(v.textContent)) window.__shown = window.__at.push(["shown", n]); }, 100);
+      let q = 0; const f = () => { const n = now(); if (q && n - q > 700) window.__at.push(["no frame for " + (n - q), n]); q = n; requestAnimationFrame(f); }; requestAnimationFrame(f); });
     await p.goto(`http://127.0.0.1:${port}/${u.search}`);
     const conn = w => p.waitForFunction(w => document.querySelector(".conn").textContent.trim() === w, w, { timeout: 20000 }).then(() => true, () => false);
     ok("live: connected", await conn("Live"));

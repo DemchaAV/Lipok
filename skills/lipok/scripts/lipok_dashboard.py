@@ -6176,11 +6176,13 @@ for(;e;e=e.parentElement)if(e.tagName=="DETAILS")e.open=true;if(t)t.scrollIntoVi
 function spot(e){var p=e.parentElement&&e.parentElement.closest("[id]"),q=e.tagName,s=function(x){return[x.dataset.do,x.htmlFor,x.dataset.to,x.getAttribute("href"),x.getAttribute("aria-label")].join("|")};
 return p?[p.id,q,s(e),all(q,p).filter(function(x){return s(x)==s(e)}).indexOf(e)]:null}
 function find(k){var p=k&&d.getElementById(k[0]);return p?all(k[1],p).filter(function(x){return[x.dataset.do,x.htmlFor,x.dataset.to,x.getAttribute("href"),x.getAttribute("aria-label")].join("|")==k[2]})[k[3]]:null}
+/* a box in a closed <details> is not asked for its scroll: the browser would lay it out to answer,
+   hundreds of them for one update */
 function keep(){var o=[],c=[],w=null,a=d.activeElement,b=one(".side"),n=a&&a.closest?a.closest(".run"):null,t=n?n.closest(".tl"):null;
 all("details[id]").forEach(function(e){o.push([e.id,e.open,e.dataset.o||""])});
 all("input.f:checked").forEach(function(e){c.push(e.id);if(e.dataset.view)w=[e.id,"v-"+e.dataset.view]});
 return{o:o,c:c,w:w,y:scrollY,f:a&&a.id||"",a:a&&!a.id&&a!=d.body?spot(a):null,r:t?[t.id,n.dataset.n]:null,x:b?[b.scrollLeft,b.scrollTop]:null,
-l:all(".tree,.scroll,.filters,.filters>div").filter(function(e){return e.scrollTop||e.scrollLeft}).map(function(e){return[spot(e),e.scrollTop,e.scrollLeft]}),v:V,s:SORT}}
+l:all(".tree,.scroll,.filters,.filters>div").filter(function(e){return!e.closest("details:not([open])")&&(e.scrollTop||e.scrollLeft)}).map(function(e){return[spot(e),e.scrollTop,e.scrollLeft]}),v:V,s:SORT}}
 function put(s){(s.o||[]).forEach(function(x){var e=d.getElementById(x[0]);if(e&&e.tagName=="DETAILS"&&(x[2]||"")==(e.dataset.o||"")&&e.open!=!!x[1])e.open=!!x[1]});
 (s.c||[]).forEach(function(x){var e=d.getElementById(x);if(e&&e.type=="radio"&&!e.checked)e.checked=true});
 if(s.w&&!d.getElementById(s.w[0])){var v=d.getElementById(s.w[1]);if(v&&v.type=="radio")v.checked=true}
@@ -7535,9 +7537,7 @@ class Handler(http.server.BaseHTTPRequestHandler):
             given = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("g", [])
             seen = int(given[0]) if len(given) == 1 and re.fullmatch(r"[0-9]{1,18}", given[0]) else gen
             quiet = time.monotonic()
-            # 2 KB of comment first: WebKit holds back the first bytes of a stream, and with them
-            # the first change (seen: 16 s, until the keep-alives had filled its buffer)
-            self.wfile.write(b"retry: 3000\n:" + b" " * 2048 + b"\n: ready\n\n"
+            self.wfile.write(b"retry: 3000\n: ready\n\n"
                              + (b"event: changed\ndata: changed\n\n" if seen != gen else b""))
             self.wfile.flush()
             while True:
