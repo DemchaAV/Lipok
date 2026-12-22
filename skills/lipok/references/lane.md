@@ -81,7 +81,8 @@ Both set, lipok.py registers the worker's session (`task-set manager=` registere
 ## Hand out a chunk
 
 1. **Pick it** from the task's cut (`<task>/decomposition/cut.md`) as `decomposition.md`, "Handing out by waves", says. A chunk is handed out when `<task>/chunks/<K>/brief.md` exists, and `DONE` when `<task>/chunks/<K>/done.md` exists. `paused: yes` — hand nothing out.
-2. `$A chunk $L --chunk K<n>` → `BRIEF`, `PLAN`, `LANE-STATE`, `CHUNK-KEY`.
+2. `$A chunk $L --chunk K<n>` → `BRIEF`, `PLAN`, `LANE-STATE`, `CHUNK-KEY`; exit 5
+   (`REFUSED usage-guard: …`) → `manager.md`, "Usage limits".
 3. **The dashboard**: rebuild it if the profile has one. The plan's marks are not yours
    (SKILL.md, "Plan marks"); the chunk's items turn `[~]` at the worker's first `item`.
 4. **The brief** to `BRIEF` (a quoted heredoc):
@@ -160,7 +161,7 @@ a `PLAN`, `READY`, `MERGED` or `CHUNK_DONE`), clears `death-turn`, opens the dec
 - **`DECISION <key> — <report>`** — read the report's `DECISION:` block (a chunk-level
   `DECISION <ck> — <note>` from the plan stage: the note holds it); `$A set $L
   chunk-status=DECISION`; `manager.md`, "Decisions".
-- **`BLOCKED <key> — <report>`** — read the report's user block (or the chunk note); `$A set $L chunk-status=BLOCKED`; post it; `PushNotification` "Blocked: <item>"; ask the user. **The answer** goes back the way a decision does (`manager.md`, "Decisions", steps 3–4; a DR only when it decides something), as `RESUME <key> — <note with the answer>` (or `DECISION <key> — <DR>`). The answer is to drop it: for an item, `REDIRECT <key> — <note: drop this item, mark it dropped in plan.md, go on with the next>`; for the chunk, `STOP <ck>` and `$A set $L chunk-status=DROPPED`, and each of its items no later chunk will take, open sub-items first, deepest first: `$A plan set --repo <repo> <id> dropped` (an item another live item depends on is refused: re-plan that one first) (`$A plan show --repo <repo> --chunk K<n>` lists the chunk's items and sub-items).
+- **`BLOCKED <key> — <report>`** — read the report's user block (or the chunk note); `$A set $L chunk-status=BLOCKED`. One held by the usage guard (it quotes `REFUSED usage-guard`, or a subagent the guard did not start) → `manager.md`, "Usage limits", and nothing more here. Otherwise post it; `PushNotification` "Blocked: <item>"; ask the user. **The answer** goes back the way a decision does (`manager.md`, "Decisions", steps 3–4; a DR only when it decides something), as `RESUME <key> — <note with the answer>` (or `DECISION <key> — <DR>`). The answer is to drop it: for an item, `REDIRECT <key> — <note: drop this item, mark it dropped in plan.md, go on with the next>`; for the chunk, `STOP <ck>` and `$A set $L chunk-status=DROPPED`, and each of its items no later chunk will take, open sub-items first, deepest first: `$A plan set --repo <repo> <id> dropped` (an item another live item depends on is refused: re-plan that one first) (`$A plan show --repo <repo> --chunk K<n>` lists the chunk's items and sub-items).
   A `BLOCKED` after READY (`pr-status: READY`, or `REDIRECTED` by a lane-guard point): before the line, the worker wrote
   `status=BLOCKED` into its lane-state and `STATUS: BLOCKED` into the report, with the same key —
   so a line that never arrives still reaches you as the watcher's `UNSEEN-BLOCKED`. The PR stays
@@ -176,7 +177,8 @@ a `PLAN`, `READY`, `MERGED` or `CHUNK_DONE`), clears `death-turn`, opens the dec
 - **`CHUNK_DONE <ck> — <done.md>`** — read `done.md`; `$A set $L chunk-status=DONE` (the
   watcher keeps the lane, but reports no session event and no stall for a done chunk). `$A line`
   merged in the plan each brief item whose sub-items are all merged or dropped; a `STATE
-  item.merged: <id> stays …` line names one that is not. Sub-items open → once they are finished
+  item.merged: <id> stays …` line names one that is not, and its end, `UNMERGED in the plan: …`,
+  lists them: act on each. Sub-items open → once they are finished
   (one the user drops: `$A plan set --repo <repo> <sub> dropped`), `$A line $L CHUNK_DONE <ck>`
   again, before the lane's next `chunk`; no merged sub-item with a PR → ask the user: drop it or
   hand it out again. Tell the user in three to five lines (what was done, PRs, decisions, `P1:` found);
@@ -247,12 +249,17 @@ read, every PR a lane's `pr` names that `booked` does not list. A change to the 
 poll.
 
 It ends on the first poll that finds something to act on, with one line,
-`WATCH <seq> <subject>:<EVENT> <ref> [report=<path>] · …` — `<subject>` is `lane<N>`, `pr<N>` or
-`github`; `report=` names the item report a part concerns (`STALL-LOOP`, `UNSEEN-*`, `pr<N>`),
-spaces in it written as `-`. Act on every part, then re-arm with `--resume --ack <seq>`; nothing is watched
+`WATCH <seq> <subject>:<EVENT> <ref> [report=<path>] · …` — `<subject>` is `lane<N>`, `pr<N>`,
+`github` or `usage`; `report=` names the item report a part concerns (`STALL-LOOP`, `UNSEEN-*`,
+`pr<N>`), spaces in it written as `-`. Act on every part, then re-arm with `--resume --ack <seq>`; nothing is watched
 until you do. A part that stands is not notified again while it stands; one that clears and comes
 back is. A batch that ends in `· +<K> more` gives the rest in the next one. A batch not acknowledged
 is printed again, the same seq, by the next arm (`--resume` alone re-arms without acknowledging).
+
+While the account of your session is suspended by the usage guard, the watcher prints nothing and
+does not end by itself (no `WATCH END hours`): that silence is no fault. After the suspension comes one batch, if it held anything
+back or resumed a session: those, and the `USAGE-RESUME` parts. Its stderr lines that start with `WATCH usage-guard:` name a fault of
+the guard; the watch goes on.
 
 Check the worker (`get_session`) and its `lane-state.md` before saying anything.
 
@@ -265,11 +272,12 @@ ticket or hub job of the lane, running or waiting in the hub queue while the hub
 
 | Part of a `WATCH` line | What to do |
 |---|---|
-| `lane<N>:SESSION-LIMIT <transcript>@…` | a usage limit, not a dead turn; you are limited too. A **timer** until the reset plus 5 minutes (60 minutes if no reset is known — the last record of that transcript, that line only, or `get_session` may name it), `$A set $L pending="limit <timer id>"`, one `PushNotification` with the reset time. On the timer: `RESUME <key>` with a note "limit lifted, continue"; `pending=none` |
+| `lane<N>:USAGE-RESUME <session>`, `usage:USAGE-RESUME <session>` | a usage guard's suspension has ended and this session was not woken within 10 minutes; the watcher has already claimed and taken its one message, so no `usage-guard claim` or `take` of yours. Tell it to go on, once: a lane → `RESUME <key>` with a note "usage limit lifted, continue" (a lane with `paused: yes` by now gets none: the user's "resume" sends it); `usage` with your own session → look at your lanes (`manager.md`, "Usage limits"); `usage` with another session (one without a numbered lane) → send it one message to go on |
+| `lane<N>:SESSION-LIMIT <transcript>@…` | the provider's own limit: the usage guard did not stop this turn, so it does not wake it either. A usage limit, not a dead turn; you are limited too. A **timer** until the reset plus 5 minutes (60 minutes if no reset is known — the last record of that transcript, that line only, or `get_session` may name it), `$A set $L pending="limit <timer id>"`, one `PushNotification` with the reset time. On the timer, while `pending` still names it: a lane with `paused: yes` gets no `RESUME`, its `pending` stays for the user's "resume"; any other `RESUME <key>` with a note "limit lifted, continue"; `pending=none` |
 | `lane<N>:SESSION-ERROR <transcript>@…` | the turn died on the model. `death-turn` equals the lane-state's `key` (it died on this item before, with no line from the worker since — every line resets `death-turn`) → the second death: switch the worker's model (`set_session_model`) and tell the user. Otherwise `$A set $L death-turn=<key>`; `RESUME <key>` with a note: what killed the turn, that it was the model, not the content; one chat line |
 | `lane<N>:SESSION-QUIET <transcript>@…` | nothing written for `quiet_window_min`. Facts, not words. `get_session` running → nothing more. The lane-state says `REVIEWED` while `pr-status` is `REDIRECTED` (a second `READY` lost, or the line that sent the PR back never arrived) → `RESUME <key>` with a note naming that line — the latest line that put the worker back on the PR (a `REDIRECT`, a `SYNC`, or a `RESUME`/`DECISION` answering a `BLOCKED` or a closed PR), with its type, key and note: "if your READY answers this line, send READY again; if you never got it, act on it now"; the second in a row for the same line → tell the user. A **silent idle** (above) → `RESUME <key>` "report and a line up, please"; the second in a row → tell the user the worker is losing the protocol. Anything else → `PING <key>` |
 | `lane<N>:SESSION-GONE <transcript or folder>` | `get_session`. Gone → "Replace a worker". There → `RESUME` with a note asking for one line `LANE <N> <folder>`, set `worker-dir` from the answer |
-| `lane<N>:STALL-QUIET <stamp>` | no progress line (`PLAN`, `READY`, `MERGED`, `CHUNK_DONE`; an `ALIVE` answer is not progress) for `progress_window_h`. Right after you booked a merge, sent a `SYNC` or `REDIRECT` on a READY PR, answered a `BLOCKED` after READY, or answered a closed PR (each leaves `progress-line` at the old `READY`; `$A book` stamps no progress) → a **timer** of `quiet_window_min`; a line from the worker by then → nothing more; none → for a booking send `MERGED <key>` once more with a new timer, and when that one runs out too, `PING <key>` as below; otherwise `PING <key>` as below. Otherwise `PING <key>` and a **timer** of `quiet_window_min`; no `ALIVE` by the timer → as a dead turn (`RESUME`), and tell the user |
+| `lane<N>:STALL-QUIET <stamp>` | no progress line (`PLAN`, `READY`, `MERGED`, `CHUNK_DONE`; an `ALIVE` answer is not progress) for `progress_window_h`. Right after you booked a merge, sent a `SYNC` or `REDIRECT` on a READY PR, answered a `BLOCKED` after READY, or answered a closed PR (each leaves `progress-line` at the old `READY`; `$A book` stamps no progress) → a **timer** of `quiet_window_min`; a line from the worker by then → nothing more; none → for a booking send `MERGED <key>` once more with a new timer, and when that one runs out too, `PING <key>` as below; otherwise `PING <key>` as below. Otherwise `PING <key>` and a **timer** of `quiet_window_min`; no `ALIVE` by the timer → as a dead turn (`RESUME`; none to a lane with `paused: yes` by then: the user's "resume" sends it), and tell the user |
 | `ALIVE` answer | read it against the facts above. Moving → nothing more. Waiting on a PR `$L`'s `booked` already lists → send `MERGED <key>` again (its key: the lane-state's) with a timer of `quiet_window_min`; no `MERGED` answer by then → tell the user. Waiting after a `READY` while `pr-status` is `REDIRECTED` → as in the `SESSION-QUIET` row. The same fix again and again, or work outside the chunk → `REDIRECT` or a decision for the user |
 | `lane<N>:STALL-LOOP <key>` | the item goes round in circles — past its planned attempts plus `max_attempts - 1` retries, or past `max_attempts` above `loop-ack` (planned attempts are the batches the chunk plan declares with `· attempts: <n>`; check them at `PLAN`): `PAUSE <ck>`, read the report, tell the user what was tried, `PushNotification`; the next step is the user's. If they say go on: `$A set $L loop-ack=<key>` (the key with its attempt), `RESUME` — the next alarm comes `max_attempts` attempts later |
 | `lane<N>:UNSEEN-READY <key>`, `UNSEEN-DECISION <key>`, `UNSEEN-BLOCKED <key>`, `UNSEEN-CHUNK_DONE <ck>` | the worker's files show that line (its lane-state or report; `done.md`) and `$L` has not stamped it — 10 minutes after the change; a `DECISION` or `BLOCKED` after READY at once: the line was lost or never sent. Already acted on (the line came meanwhile) → nothing more. Otherwise `$A line $L <TYPE> <key or ck>`, then act as on `<TYPE> <key> — <the lane-state's report>` (`CHUNK_DONE <ck> — <done.md>`), as "When the worker sends a line" says |

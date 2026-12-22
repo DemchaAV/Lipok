@@ -6,7 +6,8 @@ Sessions that Lipok does not run are never stopped.
 
 The limits and every decision belong to the usage guard's core, `lipok_usage.py`
 ([docs/usage-guard/core.md](../../docs/usage-guard/core.md)). With no limits set, the mod stops nothing.
-Lipok's installer does not install this folder yet.
+Lipok's installer copies this folder beside `lipok` and `lipok-task` (README, "Install"); a session that is
+already open loads it after a restart or `/reload-plugins`.
 
 > **Tried live once**, in a Manager's session in the desktop app on Windows. The tests run it in an imitation
 > of Claude Code. [What was seen](#what-was-seen-live) is listed at the end; the rest is *unverified*.

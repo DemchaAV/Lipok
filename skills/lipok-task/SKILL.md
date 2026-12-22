@@ -68,6 +68,7 @@ that from now on they approve chunk plans when asked, merge, and answer decision
 ## Phrases in this session
 
 "status", "merged", "pause", "resume", "stop task", "CI ready", "next chunk", "profile" — see
-`manager.md`.
+`manager.md`. The usage limits ("set the limits to 90/95", "usage status", the guard on or off), in
+any language: `manager.md`, "Usage limits".
 "Next item" means "next chunk" when the lane is free; inside a chunk the worker takes the next item
 by itself. An older loop's "stop the loop" means "stop task": confirm once which one is meant.

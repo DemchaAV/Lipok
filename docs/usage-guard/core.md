@@ -2,9 +2,21 @@
 
 `skills/lipok/scripts/lipok_usage.py` keeps one picture of how much of a provider's usage limit is
 spent, shared by every project and session, and says what may be done now. It measures nothing and
-stops nothing itself: something outside publishes readings, and callers ask for the gate. Nothing in
-Lipok does either yet. This file is its contract; the measurements behind it are in
-[spike.md](spike.md). What a person types is in [commands.md](commands.md).
+stops nothing itself: something outside publishes readings, and callers ask for the gate. This file is
+its contract; the measurements behind it are in [spike.md](spike.md). What a person types is in
+[commands.md](commands.md).
+
+**Its callers in Lipok.**
+
+- The mod `skills/lipok-guard` ([its README](../../skills/lipok-guard/README.md)), in each session that
+  Lipok runs: it publishes readings, reads `gate.json` before the session's requests, reports `stopped`,
+  and resumes its own session with `claim` and `take` under the holder `lipok-guard`.
+- `lipok.py chunk`, `item` and `bump` ask `session_gate` for the account of the lane's worker before
+  they write anything, and refuse new work from DRAINING on (exit 5; `lipok.py` help, "launch rules").
+- The Manager's watcher, `lipok_watch.py`, holds its batches while the Manager's account is suspended.
+  It also resumes this task's sessions that are still pending 10 minutes after their suspension ended,
+  with `claim` and `take` under the holder `lipok-watch <watcher id>`, and prints `USAGE-RESUME
+  <session>` for each one the core gives out.
 
 **Two ways in.** Python code calls the functions ("Functions for callers"). Everything else, such as a
 mod in JavaScript, runs `lipok.py usage-guard` ("Commands") and may read `gate.json` itself. The
@@ -308,3 +320,16 @@ a reset can be confirmed, whether it may resume by itself, how long a reading co
 with its `option` for `usage-guard set`, by default its id), and `normalize(raw)`, which turns the
 provider's answer into windows. A name without such a file is "not supported" and never has a number.
 `simulated` reads scripted readings from a file (`simulated_readings`), for tests.
+
+## Known limits
+
+- A request already sent when a limit is reached is not called back, so the use can pass the limit a
+  little.
+- A DRAINING gate holds only while its reading is fresh (`fresh_until`). Once that reading is too old,
+  the gate reads UNKNOWN, and the next launch goes on with only a warning, on a usage nobody knows. A
+  suspension holds however old its reading is.
+- A watcher first armed during a suspension with settings that cannot be used does not hold.
+- A held account whose files are deleted keeps the watcher's hold until they are back or the guard is
+  off; the watcher's stderr says so.
+- The core cannot give a claim back. While sessions of other tasks stay pending, the watcher's claim
+  keeps other callers out for up to 120 seconds.
