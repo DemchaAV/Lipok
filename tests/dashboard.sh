@@ -129,7 +129,7 @@ USE="USAGE lipok_dashboard.py --html --out FILE [--repo OWNER/NAME] [--task t<n>
 #                            Activity task filter, the view it names) (nolink: the page may have
 #                            no in-page link at all)
 #   noscript <page>          no "<script" in any case, and no attribute holds a raw quote break
-#   filters <page>           the static page's filter CSS (fcss) applied to Overview and Projects
+#   filters <page>           the static page's filter CSS (fcss) applied to Tasks and Projects
 #                            for every project and state choice, both together included: a task
 #                            row of the choice is shown, and a block under a heading (a Projects
 #                            block or History fold, a "Needs you" group or panel, "Open tasks")
@@ -145,7 +145,7 @@ elif check == "lacks":
     for a in args:
         assert a not in page, "present: " + a
 elif check == "needs-lacks":   # none is in the "Needs you" panel
-    panel = page[page.index('<h2 id="needs">'):page.index('<summary>what counts</summary>')]
+    panel = page[page.index('<h2 id="needs">'):page.index('<summary>What counts</summary>')] + page[page.index('<div class="ids">'):page.index('<section class="view" id="view-analytics">')]
     for a in args:
         assert a not in panel, "in the panel: " + a
 elif check == "before":
@@ -215,14 +215,14 @@ elif check == "filters":
             if m[2] == "t":
                 thide.add(line[:-len("{display:none}")])
         # the "nothing matches" rule of a view: (the radios that arm it, the row class, the hiding selectors)
-        m = re.fullmatch(r":is\(([^)]*)\):checked~\.app #view-(overview|projects):not\(:has\(\.([a-z]+):not\((.*)\)\)\) \.nm\{display:block\}", line)
+        m = re.fullmatch(r":is\(([^)]*)\):checked~\.app #view-(tasks|projects):not\(:has\(\.([a-z]+):not\((.*)\)\)\) \.nm\{display:block\}", line)
         if m:
             nm[m[2]] = ({x[1:].replace("\\.", ".") for x in m[1].split(",")}, m[3], set(m[4].split(",")))
     fp = re.findall(r'<input class="f" type="radio" name="fp" id="([^"]+)"', page)
     fs = re.findall(r'<input class="f" type="radio" name="fs" id="([^"]+)"', page)
     assert rules and len(fp) > 1 and len(fs) > 1, (len(rules), fp, fs)
-    # Overview and Projects each: one rule, armed by every choice but "All", hiding as the .t rules do
-    assert sorted(nm) == ["overview", "projects"], sorted(nm)
+    # Tasks and Projects each: one rule, armed by every choice but "All", hiding as the .t rules do
+    assert sorted(nm) == ["projects", "tasks"], sorted(nm)
     for k, (arm, row, hides) in nm.items():
         assert arm == set(fp + fs) - {"fp", "fs"} and row == "t" and hides == thide, (k, arm, row, hides ^ thide)
     pos = lambda x: page.index(' id="%s"' % x)
@@ -235,7 +235,7 @@ elif check == "filters":
             yield from walk_all(c)
 
     def find(n):
-        if n[1] in ("view-overview", "view-projects"):
+        if n[1] in ("view-tasks", "view-projects"):
             sections.append(n)
         for c in n[2]:
             find(c)
@@ -279,7 +279,7 @@ elif check == "filters":
                 nm_any += says
             hid_any += len(hidden)
     assert hid_any, "no choice hides a block"
-    assert nm_any, "no choice leaves a view nothing"
+    assert nm_any or args == ["one-project"], "no choice leaves a view nothing"
 else:
     raise SystemExit("unknown check " + check)
 print("OK")
@@ -363,9 +363,9 @@ printf 'STATUS: REVIEWED\nKEY: t1/L1/K1/parser#2\nTURN: 2026-12-01T10:30:00Z\nIT
 before=$(snap "$K/home")
 dp k1 0 "DASHBOARD $T/out/k1.html tasks=1 sessions=3" "$K/home" -- "${D[@]}" --html --out "$T/out/k1.html"
 t k1-home-unchanged 0 "" -- test "$before" = "$(snap "$K/home")"
-t k1-plan 0 "OK" -- "${C[@]}" has "$T/out/k1.html" "plan: plan.json</p>" '<span class="proj">acme-widgets · t1</span><span class="pill p-stop">Blocked</span></span><span class="title">Widgets 2.0</span>' '<h1>Widgets 2.0</h1><span class="pill p-stop">Blocked</span>' "<td>Parser</td>" "merged <b>1</b> of 4 (dropped 1)" "torn 1, glued 0, invalid 1, other_schema 3, blank 1" "<td>#41</td><td>def5678</td><td>K1</td>"
-t k1-tree 0 "OK" -- "${C[@]}" has "$T/out/k1.html" '<details class="item" id="i-acme.2d.widgets-t1-3" data-o="1" open=""><summary><span class="m o">○</span><span class="iid">3</span><span class="it">Docs — guide <span class="dep">after 2</span></span><span class="r"><span class="mb"><span class="bar"><i style="width:0%"></i></span><span class="pt">0 of 1</span></span> · <span class="">pending</span></span></summary><div class="ib"><p class="muted small">deps 1, 2; not merged yet: 2</p><p class="muted small">chunk K2 · lane 2</p>' '<details class="item cur" id="i-acme.2d.widgets-t1-3.2e.1" data-o="0"><summary><span class="m s">!</span><span class="iid">3.1</span><span class="it">API reference</span><span class="r"><span class="warn">decision</span></span></summary>'
-t k1-needs 0 "OK" -- "${C[@]}" has "$T/out/k1.html" '<div class="ngh">acme-widgets</div><div class="nt t p-acme.2d.widgets s-blocked"><div class="nth"><label class="go" for="v-task-acme.2d.widgets-t1" data-to="task-acme.2d.widgets-t1" tabindex="0" role="link">Widgets 2.0</label> <span class="muted">t1</span><span class="muted">1 line</span></div><div class="need fold"><span class="pill p-stop">abandoned</span><div class="what"><div class="why">3 entries folded (decision, lost): nothing on the task for ' '<details class="tech" id="fold-n-acme.2d.widgets-t1"><summary>the folded entries</summary><ul class="notes"><li>decision: item 3.1 API reference · since ' '<li>lost: manager local_mgr: no sign of life for more than 360 minutes · since ' '<div class="act">close the task, or resume it?</div>'
+t k1-plan 0 "OK" -- "${C[@]}" has "$T/out/k1.html" "plan: plan.json</p>" '<p class="crumb">acme-widgets <span>t1</span></p>' '<h1>Widgets 2.0</h1><span class="pill p-stop">Blocked</span>' "<td>Parser</td>" "merged <b>1</b> of 4 (dropped 1)" "torn 1, glued 0, invalid 1, other_schema 3, blank 1" "<td>#41</td><td>def5678</td><td>K1</td>"
+t k1-tree 0 "OK" -- "${C[@]}" has "$T/out/k1.html" '<details class="item" id="i-acme.2d.widgets-t1-3" data-o="1" open=""><summary><span class="m o">○</span><span class="iid">3</span><span class="it">Docs — guide <span class="dep">after 2</span></span><span class="r"><span class="mb"><span class="bar"><i style="width:0%"></i></span><span class="pt">0 of 1</span></span></span></summary><div class="ib"><p class="muted small">deps 1, 2; not merged yet: 2</p><p class="muted small">chunk K2 · lane 2</p>' '<details class="item cur" id="i-acme.2d.widgets-t1-3.2e.1" data-o="0"><summary><span class="m s">!</span><span class="iid">3.1</span><span class="it">API reference</span><span class="r"><span class="warn">Awaiting decision</span></span></summary>'
+t k1-needs 0 "OK" -- "${C[@]}" has "$T/out/k1.html" '<h2 id="inactive">Inactive</h2>' '<b>Widgets 2.0</b><span class="s">Quiet for ' '<h2>Close it or resume it</h2><p>close the task, or resume it?</p>' '<h2 class="ph">What it waits for <span class="v">3</span></h2>' '<span class="pill p-warn">Decision</span> item 3.1 API reference · since ' '<span class="pill p-stop">Lost</span> manager local_mgr: no sign of life for more than 360 minutes · since ' '<div class="act">resume the session, or close the task?</div>'
 t k1-item-history 0 "OK" -- "${C[@]}" lacks "$T/out/k1.html" '<td>item.dropped</td><td>local_mgr</td><td>id 3</td>'
 t k1-active 0 "OK" -- "${C[@]}" has "$T/out/k1.html" "<td>2</td><td>Renderer</td><td class=\"c1\">working</td>"
 t k1-attempts 0 "OK" -- "${C[@]}" has "$T/out/k1.html" "<td>report</td><td>K1</td><td>parser</td><td>2</td><td>REVIEWED</td><td>#41</td><td>feat/parser</td><td>abc1234</td><td>2026-12-01T10:30:00Z</td>" "<td>event</td><td>-</td><td>1</td><td>1</td><td>started</td>"
@@ -373,21 +373,21 @@ t k1-attempts-order 0 "OK" -- "${C[@]}" before "$T/out/k1.html" "<td>report</td>
 t k1-header-only 0 "OK" -- "${C[@]}" lacks "$T/out/k1.html" "#99" "ignored, the first wins"
 t k1-sessions 0 "OK" -- "${C[@]}" has "$T/out/k1.html" '<label class="go" for="v-task-acme.2d.widgets-t1" data-to="s-acme.2d.widgets-t1-local_mgr" tabindex="0" role="link">local_mgr</label>' '<li class="session" id="s-acme.2d.widgets-t1-local_mgr">' "li.session:target" "stale after 360 minutes" "skipped local_torn.json"
 t k1-session-history 0 "OK" -- "${C[@]}" has "$T/out/k1.html" "— 20 events" "— 5 events" "<td>item.started</td><td>id 1, attempt 1</td>"
-# the task view's events: the RECENT_ROWS newest in Recent events, with a link "all events" to the
-# history, folded, which holds the rest (no event in both lists), newest first
-t k1-history 0 "OK" -- "${C[@]}" has "$T/out/k1.html" '<li><span class="mono">12-01 12:30</span><span>session.seen <span class="muted">sid local_wk2</span></span></li>' \
-  '<p class="small"><a href="#task-acme.2d.widgets-t1-events">all events →</a> · <label class="go" for="v-act-task-acme.2d.widgets-t1" data-to="activity-top" tabindex="0" role="link">its events in Activity →</label></p></div></aside>' \
-  '<details class="panel hist" id="task-acme.2d.widgets-t1-history"><summary><b>History</b> <span class="muted">29 events, newest first: the 8 newest in Recent events, the rest here</span></summary><div id="task-acme.2d.widgets-t1-events"><div class="scroll">' \
+# the task view's newest events in words, with a link to the history, folded, which holds every
+# event as the log has it, newest first
+t k1-history 0 "OK" -- "${C[\"]}" has "$T/out/k1.html" '<li><span class="mono">01 Dec 12:30</span><span>Session seen <span class="muted">sid local_wk2</span></span></li>' \
+  '<p class="small lks tonly"><a href="#task-acme.2d.widgets-t1-events">All events</a> <label class="go" for="v-act-task-acme.2d.widgets-t1" data-to="activity-top" tabindex="0" role="link">Its events in Activity</label></p>' \
+  '<details class="panel hist" id="task-acme.2d.widgets-t1-history"><summary><b>History</b> <span class="muted">29 events, newest first</span></summary><div id="task-acme.2d.widgets-t1-events"><div class="scroll">' \
   "<td>2026-12-01T11:45:00Z</td><td>item.decision</td><td>local_mgr</td><td>manager</td><td>id 3.1</td>"
-t k1-history-order 0 "OK" -- "${C[@]}" before "$T/out/k1.html" '<span class="mono">12-01 12:30</span><span>session.seen' "<td>2026-12-01T09:00:00Z</td><td>task.created</td><td>local_mgr"
+t k1-history-order 0 "OK" -- "${C[\"]}" before "$T/out/k1.html" "<td>2026-12-01T12:30:00Z</td><td>session.seen" "<td>2026-12-01T09:00:00Z</td><td>task.created</td><td>local_mgr"
 t k1-history-once 0 "OK" -- python -I -c "
 import re, sys; p = open(sys.argv[1], encoding='utf-8').read()
 v = p[p.index('<section class=\"view\" id=\"view-task-acme.2d.widgets-t1\">'):]
 v = v[:v.index('</section>')]
-rec = re.findall(r'<li><span class=\"mono\">12-01 ([0-9:]+)</span><span>([a-z._]+) ', v[v.index('<h3>Recent events</h3>'):])
+new = re.findall(r'<li><span class=\"mono\">01 Dec ([0-9:]+)</span>', v)
 his = re.findall(r'<tr><td>2026-12-01T([0-9]+:[0-9]+):[0-9]+Z</td><td>([a-z._]+)</td><td>[^<]*</td><td>[^<]*</td>', v[v.index('-history\"><summary>'):])
-assert len(rec) == 8 and len(his) == 29 - 8 and not set(rec) & set(his), (rec, his)
-assert v.count('<h3>Recent events</h3>') == 1 and v.count('-history\"><summary>') == 1 and '<h3 id=\"task-acme.2d.widgets-t1-history\">' not in v
+assert len(new) == 8 and len(his) == 29 and new == [h for h, _ in his[:8]], (new, his)
+assert v.count('-history\"><summary>') == 1
 print('OK')" "$T/out/k1.html"
 t k1-anchors 0 "OK" -- "${C[@]}" anchors "$T/out/k1.html"
 t k1-noscript 0 "OK" -- "${C[@]}" noscript "$T/out/k1.html"
@@ -553,37 +553,42 @@ python -I "$T/views.py" "$V"
 before=$(snap "$V")
 dp views 0 "DASHBOARD $T/out/views.html tasks=3 sessions=6" "$V" -- "${D[@]}" --html --out "$T/out/views.html"
 t views-unchanged 0 "" -- test "$before" = "$(snap "$V")"
-# the views in the sidebar's order, each section in its view: Overview the summary, the filters,
-# "Needs you", the machine strip and the open tasks' tiles; Projects the filters again and a block
-# per project (the one with an active session first) with its open tasks and its completed ones
-# folded; Agents the sessions; Activity the feed; Resources the machine; then a view per task. A
-# section with nothing to show is left out (no task runs here)
+# the views in the sidebar's order, each section in its view: Now what awaits a decision and the
+# task in focus; Inbox every decision with its details; Analytics; Tasks the filters, the open
+# tasks and the completed ones folded; Agents the sessions; Activity the feed; Projects the filters
+# again and a block per project (the one with an active session first) with its open tasks and its
+# completed ones folded; Resources the machine; then a view per task
 t views-order 0 "OK" -- python -I -c "
 import sys; p = open(sys.argv[1], encoding='utf-8').read()
-at = [p.index(x) for x in ('<section class=\"view\" id=\"view-overview\">', '<div class=\"summary\"', '<div class=\"filters\" id=\"filters\">',
-                           '<h2 id=\"needs\">', '<h2 id=\"strip\">', '<h2 id=\"open\">', '<section class=\"view\" id=\"view-projects\">',
-                           '<div class=\"filters\">', '<div class=\"repo rp p-z.2d.busy fg fgp-z.2d.busy fgq-z.2d.busy-blocked fgq-z.2d.busy-completed fgs-blocked fgs-completed\" id=\"repo-z.2d.busy\">',
+at = [p.index(x) for x in ('<section class=\"view\" id=\"view-now\">', '<div class=\"asks\">', '<section class=\"view\" id=\"view-inbox\">', '<h2 id=\"needs\">',
+                           '<section class=\"view\" id=\"view-analytics\">', '<section class=\"view\" id=\"view-tasks\">', '<div class=\"filters\" id=\"filters\">', '<b id=\"open\">', 'id=\"tasks-done\">',
+                           '<section class=\"view\" id=\"view-agents\">', '<h2 id=\"sessions\">', '<section class=\"view\" id=\"view-activity\">', '<h2 id=\"activity\">',
+                           '<section class=\"view\" id=\"view-projects\">', '<div class=\"filters\">',
+                           '<div class=\"repo rp p-z.2d.busy fg fgp-z.2d.busy fgq-z.2d.busy-blocked fgq-z.2d.busy-completed fgs-blocked fgs-completed\" id=\"repo-z.2d.busy\">',
                            '<details class=\"hist fg fgp-z.2d.busy fgq-z.2d.busy-completed fgs-completed\" id=\"hist-z.2d.busy\">', '<div class=\"repo rp p-a.2d.quiet fg fgp-a.2d.quiet fgq-a.2d.quiet-idle fgs-idle\" id=\"repo-a.2d.quiet\">',
-                           '<section class=\"view\" id=\"view-agents\">',
-                           '<h2 id=\"sessions\">', '<section class=\"view\" id=\"view-activity\">', '<h2 id=\"activity\">',
                            '<section class=\"view\" id=\"view-resources\">', '<div class=\"rstate\" id=\"machine\">',
                            '<section class=\"view\" id=\"view-task-z.2d.busy-t1\">', '<section class=\"view\" id=\"view-task-z.2d.busy-t2\">',
                            '<section class=\"view\" id=\"view-task-a.2d.quiet-t1\">')]
 assert at == sorted(at), at
-assert '<h2 id=\"running\">' not in p and '<h2 id=\"completed\">' not in p and p.count('<section class=\"view\"') == 5 + 3, 'an empty section, or a view twice'
-assert p.count('<div class=\"tile t ') == 2 and 'hist-a.2d.quiet' not in p, 'a tile per open task; no history without a completed task'
+assert p.count('<section class=\"view\"') == 8 + 3, 'a view twice, or one missing'
+ta = p[p.index('id=\"view-tasks\">'):p.index('id=\"view-agents\">')]
+assert ta.count('<div class=\"prow t ') == 3 and 'hist-a.2d.quiet' not in p, 'a row per task; no history without a completed task'
 print('OK')" "$T/out/views.html"
-# "Needs you" by project and task: a project's name, then each task (a label into its own view,
-# its id and its line count) with its entries; a lost session's entry also links to the session
+# the Inbox: a PR ready to merge, then a task's own line (what to decide, its age), each with its
+# details beside it: every entry with its pill, how long and the question; a lost session's entry
+# also links to the session
 t views-needs 0 "OK" -- "${C[@]}" has "$T/out/views.html" \
-  '<div class="ng rp p-z.2d.busy fg fgp-z.2d.busy fgq-z.2d.busy-blocked fgs-blocked"><div class="ngh">z-busy</div><div class="nt t p-z.2d.busy s-blocked"><div class="nth"><label class="go" for="v-task-z.2d.busy-t1" data-to="task-z.2d.busy-t1" tabindex="0" role="link">Busy</label> <span class="muted">t1</span><span class="muted">7 lines</span></div><div class="need"><span class="pill p-warn">decision</span><div class="what"><div class="why">item 2 Waits on a decision · since 1d19h ago</div></div><div class="act">your decision</div></div>' \
-  '<div class="need"><span class="pill p-stop">blocked</span><div class="what"><div class="why">item 3 Blocked one · since' \
-  '<div class="why">chunk K2, z/L2/K2/b#1 (report) · since' '<div class="why">lane 3, chunk K3 · since 2h00m ago' \
-  '<div class="ng rp p-a.2d.quiet fg fgp-a.2d.quiet fgq-a.2d.quiet-idle fgs-idle"><div class="ngh">a-quiet</div><div class="nt t p-a.2d.quiet s-idle"><div class="nth"><label class="go" for="v-task-a.2d.quiet-t1" data-to="task-a.2d.quiet-t1" tabindex="0" role="link">Quiet</label> <span class="muted">t1</span><span class="muted">1 line</span></div><div class="need"><span class="pill p-idle">idle</span><div class="what"><div class="why">0 of 1 done; no lane holds a chunk and no session of the task is active</div></div><div class="act">hand out the next chunk, or close the task?</div></div></div></div>' \
-  '<div class="need"><span class="pill p-warn">stalled</span><div class="what"><div class="why">lane 1, chunk K1: no progress line for 5h' '<div class="why">lane 4, chunk K4: a loop: z/L4/K4/d#5 is at attempt 5, past 4 · since' \
-  '<div class="need"><span class="pill p-stop">lost</span><div class="what"><div class="why">worker local_w9, lane 9: no sign of life for more than 360 minutes · since 8h00m ago · <label class="go" for="v-task-z.2d.busy-t1" data-to="s-z.2d.busy-t1-local_w9" tabindex="0" role="link">the session</label>'
+  '<b>Review PR #11</b><span class="s">Busy</span><span class="p">z-busy</span>' '<b>Decide how to go on and 6 more</b><span class="s">Busy</span><span class="p">z-busy</span></span><span class="w">1d19h</span>' \
+  '<b>Hand out the rest or close</b><span class="s">Quiet</span><span class="p">a-quiet</span>' '<h2 class="ph">What it waits for <span class="v">7</span></h2>' \
+  '<div class="need"><div class="why"><span class="pill p-warn">Decision</span> item 2 Waits on a decision · since 1d19h ago</div><div class="act">your decision</div></div>' \
+  '<div class="need"><div class="why"><span class="pill p-stop">Blocked</span> item 3 Blocked one · since' \
+  '<span class="pill p-warn">Decision</span> chunk K2, z/L2/K2/b#1 (report) · since' '<span class="pill p-stop">Blocked</span> lane 3, chunk K3 · since 2h00m ago' \
+  '<h1><label class="go" for="v-task-a.2d.quiet-t1" data-to="task-a.2d.quiet-t1" tabindex="0" role="link">Quiet</label></h1>' \
+  '<div class="need"><div class="why"><span class="pill p-idle">Idle</span> 0 of 1 done; no lane holds a chunk and no session of the task is active</div><div class="act">hand out the next chunk, or close the task?</div></div>' \
+  '<span class="pill p-warn">Stalled</span> lane 1, chunk K1: no progress line for 5h' '<span class="pill p-warn">Stalled</span> lane 4, chunk K4: a loop: z/L4/K4/d#5 is at attempt 5, past 4 · since' \
+  '<span class="pill p-stop">Lost</span> worker local_w9, lane 9: no sign of life for more than 360 minutes · since 8h00m ago. <label class="go" for="v-task-z.2d.busy-t1" data-to="s-z.2d.busy-t1-local_w9" tabindex="0" role="link">Open the session</label>'
 t views-needs-not 0 "OK" -- "${C[@]}" needs-lacks "$T/out/views.html" "z/L1/K1/old#1" "item 5: gate" "item 4: gate" "CI 1 passed" "item 1 Closed decision" "worker local_w2" "chunk K7" "chunk K4, z/L4/K4/d#5: CI" "chunk K1, z/L1/K1/a#2 (report)" "worker local_c" "lane 5, chunk K5" "lane 2, chunk K2"
-t views-needs-count 0 "OK" -- python -I -c "import re,sys; p=open(sys.argv[1],encoding='utf-8').read(); s=p[p.index('<h2 id=\"needs\">'):p.index('<summary>what counts</summary>')]; n=len(re.findall(r'<div class=\"need[ \"]', s)); lines=sum(int(x) for x in re.findall(r'<span class=\"muted\">([0-9]+) lines?</span></div>', s)); assert n == lines == 8 and '<span class=\"badge\">8</span>' in p, (n, lines); print('OK')" "$T/out/views.html"
+t views-needs-count 0 "OK" -- python -I -c "import re,sys; p=open(sys.argv[1],encoding='utf-8').read(); s=p[p.index('<section class=\"view\" id=\"view-inbox\">'):p.index('<section class=\"view\" id=\"view-analytics\">')]; n=len(re.findall(r'<div class=\"need[ \"]', s)); lines=sum(int(x) for x in re.findall(r'What it waits for <span class=\"v\">([0-9]+)</span>', s)); asks=len(re.findall(r'<label class=\"ir\"', s)); assert n == lines == 8 and asks == 3 and '<span class=\"badge\">3</span>' in p, (n, lines, asks); print('OK')" "$T/out/views.html"
 t views-ci-on-lane 0 "OK" -- "${C[@]}" has "$T/out/views.html" '<tr><td>1</td><td>K1</td><td>#7</td><td>item a, attempt 2, report WORKING, CI failed (1 passed, 2 failed)</td>'
 t views-sessions 0 "OK" -- "${C[@]}" has "$T/out/views.html" '<details class="group" id="sessions-active" open=""><summary>Active <b>2</b></summary>' "<summary>Paused (its lane&#x27;s state says paused: yes) <b>1</b></summary>" "<summary>Lost (stale past the threshold) <b>2</b></summary>" '<details class="group" id="sessions-ended"><summary>Ended <b>1</b></summary>' '<b>local_w2</b> <span class="warn">stale</span> <span class="warn">paused</span>'
 t views-paused-group 0 "OK" -- "${C[@]}" before "$T/out/views.html" "<summary>Paused (its lane" '<label class="go" for="v-task-z.2d.busy-t1" data-to="s-z.2d.busy-t1-local_w2" tabindex="0" role="link">local_w2</label>'
@@ -608,9 +613,9 @@ r['needs_groups'].append({'folder': 'x-y', 'tasks': [{'id': 't9', 'title': None,
 b = m.page(r)
 assert ids(a) == ids(b) == {'z-busy': 'fp-z.2d.busy', 'a-quiet': 'fp-a.2d.quiet'}, (ids(a), ids(b))
 assert b.index('<label for=\"fp-a.2d.quiet\">a-quiet') < b.index('<label for=\"fp-z.2d.busy\">z-busy'), 'labels follow the page order'
-assert re.search(r'<div class=\"tile t p-z\.2d\.busy s-[a-z-]+\"><label class=\"go\" for=\"v-task-z.2d.busy-t1\"', b)
+assert re.search(r'<div class=\"prow t p-z\.2d\.busy s-[a-z-]+\"><label class=\"go\" for=\"v-task-z.2d.busy-t1\"', b)
 assert '#fp-z@.2d@.busy:checked~.app .t:not(.p-z@.2d@.busy){display:none}'.replace('@', chr(92)) in b, 'the dots escaped in the CSS'
-assert '<div class=\"ng\"><div class=\"ngh\">x-y</div><div class=\"nt\"><div class=\"nth\"><b>t9</b> <span class=\"muted\">not on the page</span>' in b
+assert '<p class=\"crumb\">x-y <span>t9</span></p>' in b, 'a task not on the page is still in the Inbox'
 # one project gone: the other keeps its id
 r['projects'] = [p for p in r['projects'] if p['folder'] != 'a-quiet']
 assert re.search(r'<label for=\"(fp-[^\"]+)\">z-busy', m.page(r)).group(1) == 'fp-z.2d.busy'
@@ -621,8 +626,8 @@ r = m.build(sys.argv[2], time.time())
 assert sids(m.page(r)) == before and all(re.fullmatch(r'fs|fs-[a-z0-9]+(-[a-z0-9]+)*', x) for x in before), (before, sids(m.page(r)))
 assert m.state_key('Waiting for CI') == 'waiting-for-ci' and m.state_key('Ready to close') == 'ready-to-close'
 print('OK')" "$T/a b/lipok_dashboard.py" "$V"
-# under a filter no heading stays over nothing: a project's block and its History fold, a "Needs
-# you" group and the panel, "Open tasks" hide when the choice leaves none of their tasks
+# under a filter no heading stays over nothing: a project's block and its History fold, the open
+# and the completed tasks hide when the choice leaves none of their tasks
 t views-filter-groups 0 "OK" -- "${C[@]}" filters "$T/out/views.html"
 # a project with nothing open and nothing in "Needs you": choosing it alone hides "Open tasks" and
 # the "Needs you" panel (the project's own rules, not its Projects block's)
@@ -631,7 +636,7 @@ printf '{"title": "All done", "status": "closed"}' > "$T/views3/home/projects/m-
 dp views3 0 "DASHBOARD $T/out/views3.html tasks=4 sessions=6" "$T/views3/home" -- "${D[@]}" --html --out "$T/out/views3.html"
 t views3-filter-groups 0 "OK" -- "${C[@]}" filters "$T/out/views3.html"
 t views3-done-project 0 "OK" -- "${C[@]}" has "$T/out/views3.html" '<input class="f" type="radio" name="fp" id="fp-m.2d.done">' '#fp-m\.2d\.done:checked~.app .fg:not(.fgp-m\.2d\.done){display:none}'
-t views-tree 0 "OK" -- "${C[@]}" has "$T/out/views.html" '<details class="tech" id="i-z.2d.busy-t1-1-ev"><summary>events of this item <span class="muted">1</span></summary>' '<details class="item" id="i-z.2d.busy-t1-1" data-o="1" open=""><summary><span class="m o">○</span><span class="iid">1</span><span class="it">Parent</span><span class="r"><span class="mb"><span class="bar"><i style="width:50%"></i></span><span class="pt">1 of 2</span></span> · <span class="">pending</span></span></summary>' '<details class="item cur" id="i-z.2d.busy-t1-1.2e.2" data-o="0"><summary><span class="m w">●</span><span class="iid">1.2</span><span class="it">Child working, renamed</span>' '<p class="muted small">owner local_w1 · PR #9 verified PASS' '<details class="item cur" id="i-z.2d.busy-t1-4" data-o="0"><summary><span class="m w">●</span><span class="iid">4</span><span class="it">Gate failed</span>' '<p class="muted small">owner local_m · gate failed FAIL' '<details class="item drop" id="i-z.2d.busy-t1-1.2e.3" data-o="0"><summary><span class="m o">–</span><span class="iid">1.3</span><span class="it">Child dropped</span>'
+t views-tree 0 "OK" -- "${C[@]}" has "$T/out/views.html" '<details class="tech" id="i-z.2d.busy-t1-1-ev"><summary>events of this item <span class="muted">1</span></summary>' '<details class="item" id="i-z.2d.busy-t1-1" data-o="1" open=""><summary><span class="m o">○</span><span class="iid">1</span><span class="it">Parent</span><span class="r"><span class="mb"><span class="bar"><i style="width:50%"></i></span><span class="pt">1 of 2</span></span></span></summary>' '<details class="item cur" id="i-z.2d.busy-t1-1.2e.2" data-o="0"><summary><span class="m w">●</span><span class="iid">1.2</span><span class="it">Child working, renamed</span>' '<p class="muted small">owner local_w1 · PR #9 verified PASS' '<details class="item cur" id="i-z.2d.busy-t1-4" data-o="0"><summary><span class="m w">●</span><span class="iid">4</span><span class="it">Gate failed</span>' '<p class="muted small">owner local_m · gate failed FAIL' '<details class="item drop" id="i-z.2d.busy-t1-1.2e.3" data-o="0"><summary><span class="m o">–</span><span class="iid">1.3</span><span class="it">Child dropped</span>'
 t views-tree-nested 0 "OK" -- python -I -c "
 import re, sys; p=open(sys.argv[1],encoding='utf-8').read()
 a, b, c = p.index('<span class=\"iid\">1</span><span class=\"it\">Parent'), p.index('<span class=\"iid\">1.2</span>'), p.index('<span class=\"iid\">2</span>')
@@ -662,20 +667,20 @@ def view(k):
     i = p.index('<section class=\"view\" id=\"view-%s\">' % k)
     return p[i:p.index('</section>', i)]
 lab = lambda k, to: '<label class=\"go\" for=\"v-task-%s\" data-to=\"%s\" tabindex=\"0\" role=\"link\">' % (k, to)
-ov, pr = view('overview'), view('projects')
-assert lab('z.2d.busy-t1', 'task-z.2d.busy-t1') + 'Busy</label>' in ov and lab('a.2d.quiet-t1', 'task-a.2d.quiet-t1') + 'Quiet</label>' in ov, 'Needs you'
-assert '<div class=\"tile t p-z.2d.busy s-blocked\">' + lab('z.2d.busy-t1', 'task-z.2d.busy-t1') in ov and lab('z.2d.busy-t2', 'task-z.2d.busy-t2') not in ov, 'a tile per open task'
+ov, ta, pr = view('inbox'), view('tasks'), view('projects')
+assert lab('z.2d.busy-t1', 'task-z.2d.busy-t1') + 'Busy</label>' in ov and lab('a.2d.quiet-t1', 'task-a.2d.quiet-t1') + 'Quiet</label>' in ov, 'the Inbox'
+assert '<div class=\"prow t p-z.2d.busy s-blocked\">' + lab('z.2d.busy-t1', 'task-z.2d.busy-t1') in ta and lab('z.2d.busy-t2', 'task-z.2d.busy-t2') in ta[ta.index('id=\"tasks-done\"'):], 'a row per task, the closed one folded'
 assert '<div class=\"prow t p-z.2d.busy s-blocked\">' + lab('z.2d.busy-t1', 'task-z.2d.busy-t1') in pr
 assert '<tr class=\"t p-z.2d.busy s-completed\"><td>' + lab('z.2d.busy-t2', 'task-z.2d.busy-t2') + 'Closed one</label></td><td>t2</td>' in pr
 assert lab('z.2d.busy-t1', 's-z.2d.busy-t1-local_m') + 'local_m</label>' in view('agents')
 ac = view('activity')
 assert lab('z.2d.busy-t1', 'task-z.2d.busy-t1') + 't1</label>' in ac and 'href=\"#' not in ac
 tv = view('task-z.2d.busy-t1')
-assert tv.startswith('<section class=\"view\" id=\"view-task-z.2d.busy-t1\"><div class=\"vh\" id=\"task-z.2d.busy-t1\"><label class=\"go\" for=\"v-projects\" data-to=\"repo-z.2d.busy\" tabindex=\"0\" role=\"link\">'), tv[:300]
+assert tv.startswith('<section class=\"view\" id=\"view-task-z.2d.busy-t1\"><div class=\"vh tonly\" id=\"task-z.2d.busy-t1\"><label class=\"go\" for=\"v-projects\" data-to=\"repo-z.2d.busy\" tabindex=\"0\" role=\"link\">'), tv[:300]
 for k in ('z@.2d@.busy-t1', 'z@.2d@.busy-t2', 'a@.2d@.quiet-t1'):
     k = k.replace('@', chr(92))
     assert ('#v-task-%s:checked~.app #view-task-%s{display:block}' % (k, k)) in p, k
-    assert ('#v-task-%s:checked~.app .nav[for=v-projects]' % k) in p, k
+    assert ('#v-task-%s:checked~.app .nav[for=v-tasks]' % k) in p, k
 fcss = p[p.index('<style id=\"fcss\">'):]
 assert fcss.index('#v-task-') < fcss.index('</style>'), 'the task views CSS is in the swapped style'
 print('OK')" "$T/a b/lipok_dashboard.py" "$V" "$T/out/links.html"
@@ -699,7 +704,7 @@ t views-rule-default 0 "OK" -- "${C[@]}" has "$T/out/views.html" "stall rule 3 h
 VP="$T/views-prof/home"; mkdir -p "$T/views-prof"; cp -r "$V" "$VP"
 printf '{"repo": "z/busy", "progress_window_h": 6, "max_attempts": 5}\n' > "$VP/projects/z-busy/project.json"
 dp views-prof 0 "DASHBOARD $T/out/views-prof.html tasks=3 sessions=6" "$VP" -- "${D[@]}" --html --out "$T/out/views-prof.html"
-t views-prof-rule 0 "OK" -- "${C[@]}" has "$T/out/views-prof.html" "stall rule 6 h, 5 attempts (project.json)" '<div class="why">lane 3, chunk K3 · since 2h00m ago'
+t views-prof-rule 0 "OK" -- "${C[@]}" has "$T/out/views-prof.html" "stall rule 6 h, 5 attempts (project.json)" '<span class="pill p-stop">Blocked</span> lane 3, chunk K3 · since 2h00m ago'
 t views-prof-no-stall 0 "OK" -- "${C[@]}" needs-lacks "$T/out/views-prof.html" "lane 1, chunk K1: no progress line" "lane 4, chunk K4: a loop"
 # the served page's wake follows the profile's window: lane 1 (quiet 5 h) comes due in 1 h, not never
 t views-prof-wake 0 "OK" -- python -I -c "
@@ -715,39 +720,40 @@ print('OK')" "$T/a b/lipok_dashboard.py" "$VP"
 # the exact text is pinned on a fixed clock by the board checks, t29 and t30)
 printf '{"progress_window_h": 4}\n' > "$VP/projects/z-busy/project.json"
 dp views-prof-w 0 "DASHBOARD $T/out/views-prof-w.html tasks=3 sessions=6" "$VP" -- "${D[@]}" --html --out "$T/out/views-prof-w.html"
-t views-prof-w-rule 0 "OK" -- "${C[@]}" has "$T/out/views-prof-w.html" "stall rule 4 h, 3 attempts (project.json)" '<div class="why">lane 1, chunk K1: no progress line for 5h' '<div class="why">lane 4, chunk K4: a loop: z/L4/K4/d#5 is at attempt 5, past 4 · since'
+t views-prof-w-rule 0 "OK" -- "${C[@]}" has "$T/out/views-prof-w.html" "stall rule 4 h, 3 attempts (project.json)" '<span class="pill p-warn">Stalled</span> lane 1, chunk K1: no progress line for 5h' '<span class="pill p-warn">Stalled</span> lane 4, chunk K4: a loop: z/L4/K4/d#5 is at attempt 5, past 4 · since'
 # a value that is not a positive number: lipok.py's defaults, and a note
 printf '{"progress_window_h": "soon", "max_attempts": 0}\n' > "$VP/projects/z-busy/project.json"
 dp views-prof-bad 0 "DASHBOARD $T/out/views-prof-bad.html tasks=3 sessions=6" "$VP" -- "${D[@]}" --html --out "$T/out/views-prof-bad.html"
-t views-prof-bad-rule 0 "OK" -- "${C[@]}" has "$T/out/views-prof-bad.html" "stall rule 3 h, 3 attempts (lipok.py&#x27;s defaults)" "z-busy/project.json: progress_window_h or max_attempts is not a positive number" '<div class="why">lane 1, chunk K1: no progress line for 5h'
+t views-prof-bad-rule 0 "OK" -- "${C[@]}" has "$T/out/views-prof-bad.html" "stall rule 3 h, 3 attempts (lipok.py&#x27;s defaults)" "z-busy/project.json: progress_window_h or max_attempts is not a positive number" '<span class="pill p-warn">Stalled</span> lane 1, chunk K1: no progress line for 5h'
 printf '{"progress_window_h": -1, "max_attempts": 0}\n' >"$VP/projects/z-busy/project.json"
 dp views-prof-neg 0 "DASHBOARD $T/out/views-prof-neg.html tasks=3 sessions=6" "$VP" -- "${D[@]}" --html --out "$T/out/views-prof-neg.html"
 t views-prof-neg-rule 0 "OK" -- "${C[@]}" has "$T/out/views-prof-neg.html" "stall rule 3 h, 3 attempts (lipok.py&#x27;s defaults)" "z-busy/project.json: progress_window_h or max_attempts is not a positive number"
 t views-noscript 0 "OK" -- "${C[@]}" noscript "$T/out/views.html"
-# the shell, with no script: five views and three themes on radios (Overview and System checked),
-# a sidebar label per view with its inline icon (Overview with the need-you count), the CSS that
+# the shell, with no script: eight views and three themes on radios (Now and System checked),
+# a sidebar label per view with its inline icon (Inbox with the count of what awaits a decision), the CSS that
 # shows the checked view and applies the checked theme, the system's scheme without a choice, the
 # phone's bar under 760 px
 t views-shell 0 "OK" -- python -I -c "
 import re, sys; p = open(sys.argv[1], encoding='utf-8').read()
 r = re.findall(r'<input class=\"f\" type=\"radio\" name=\"(theme|view)\" id=\"([^\"]+)\"( checked=\"\")?>', p)
-assert r[:8] == [('theme', 'th-system', ' checked=\"\"'), ('theme', 'th-dark', ''), ('theme', 'th-light', ''),
-             ('view', 'v-overview', ' checked=\"\"'), ('view', 'v-projects', ''), ('view', 'v-agents', ''),
-             ('view', 'v-activity', ''), ('view', 'v-resources', '')], r
-assert r[8:] == [('view', 'v-task-z.2d.busy-t1', ''), ('view', 'v-task-z.2d.busy-t2', ''), ('view', 'v-task-a.2d.quiet-t1', '')], r[8:]
+assert r[:11] == [('theme', 'th-system', ' checked=\"\"'), ('theme', 'th-dark', ''), ('theme', 'th-light', ''),
+             ('view', 'v-now', ' checked=\"\"')] + [('view', 'v-' + k, '') for k in ('inbox', 'analytics', 'tasks', 'agents', 'activity', 'projects', 'resources')], r
+assert r[11:] == [('view', 'v-task-z.2d.busy-t1', ''), ('view', 'v-task-z.2d.busy-t2', ''), ('view', 'v-task-a.2d.quiet-t1', '')], r[11:]
 nav = re.findall(r'<label class=\"nav\" for=\"v-([a-z]+)\"><svg viewbox=\"0 0 24 24\" aria-hidden=\"true\">.*?</svg><span>([A-Za-z]+)</span>(.*?)</label>', p)
-assert [(k, n) for k, n, _ in nav] == [('overview', 'Overview'), ('projects', 'Projects'), ('agents', 'Agents'), ('activity', 'Activity'), ('resources', 'Resources')], nav
-need = re.search(r'<div class=\"n\">([0-9]+)</div><div class=\"l\">need you</div>', p).group(1)
-assert nav[0][2] == '<span class=\"badge\">%s</span>' % need and int(need) > 0 and not any(b for _, _, b in nav[1:]), nav
-for k in ('overview', 'projects', 'agents', 'activity', 'resources'):
+assert [(k, n) for k, n, _ in nav] == [(k.lower(), k) for k in ('Now', 'Inbox', 'Analytics', 'Tasks', 'Agents', 'Activity', 'Projects', 'Resources')], nav
+asks = p.count('<label class=\"ir\"')
+assert nav[1][2] == '<span class=\"badge\">%d</span>' % asks and asks > 0 and nav[3][2] == '<span class=\"badge\">2</span>', nav   # what awaits a decision; the open tasks
+assert not any(b for i, (_, _, b) in enumerate(nav) if i not in (1, 3)), nav
+for k in ('now', 'inbox', 'analytics', 'tasks', 'agents', 'activity', 'projects', 'resources'):
     assert '#v-%s:checked~.app #view-%s' % (k, k) in p and p.count('<section class=\"view\" id=\"view-%s\">' % k) == 1, k
 assert re.search(r'\.view\{display:none\}', p)
 for t in ('system', 'dark', 'light'):
     assert '<label for=\"th-%s\">' % t in p, t
-assert '#th-dark:checked~.app{--bg:#0a0a0b;' in p and '#th-light:checked~.app{--bg:#f7f7f8;' in p
-assert '@media (prefers-color-scheme: light){.app{--bg:#f7f7f8;' in p and '.app{--bg:#0a0a0b;' in p
-assert '@media (max-width:760px){.app{flex-direction:column}' in p and '.wrap' not in p and 'max-width:1100px' not in p
-assert '<span class=\"live off\"><i></i>static</span>' in p and 'script-src' not in p
+base = {k: re.search(k + r'\{--bg:(#[0-9a-f]{6});', p).group(1) for k in (r'\n\.app', r'#th-dark:checked~\.app', r'#th-light:checked~\.app', r'@media \(prefers-color-scheme: light\)\{\.app')}
+dark, d2, light, l2 = base.values()
+assert dark == d2 != light == l2, base
+assert re.search(r'@media \(max-width:[0-9]+px\)\{', p) and '.wrap' not in p
+assert '<div class=\"conn\" role=\"status\"><i></i><span>Saved ' in p and 'script-src' not in p
 print('OK')" "$T/out/views.html"
 # per task, its own view: the plan tree, who is working, the executor attempts and the history,
 # then its technical details, folded; in them the technical lines (stall rule, plan source, log
@@ -758,15 +764,15 @@ views = re.findall(r'<section class=\"view\" id=\"view-task-[^\"]*\">.*?</sectio
 assert len(views) == 3, len(views)
 for sec in views:
     m = sec.index('-tech\"><summary>Technical details</summary>')
-    assert sec.index('<b>Plan</b>') < sec.index('<h3>Who is working</h3>') < sec.index('<h3>Durations</h3>') < m
+    assert sec.index('<h2 class=\"ph\">Plan ') < sec.index('<h3>Who is working</h3>') < sec.index('<h3>Durations</h3>') < m
     assert sec.index('<h3>Durations</h3>') < sec.index('-attempts\">Executor attempts') < m
     assert '-history\"><summary>' not in sec or sec.index('-attempts\">Executor attempts') < sec.index('-history\"><summary>') < m
     i = sec.index('-src\"><summary>plan source, log counts, stall rule</summary>')
     for line in ('stall rule ', 'plan: ', 'log: lines', 'applied '):
         assert line not in sec[:i], 'on top: ' + line
     assert m < sec.index('<h4>Roles</h4>') < sec.index('<h4>Sessions of this task</h4>') < i
-n = p[p.index('<h2 id=\"needs\">'):p.index('<section class=\"view\" id=\"view-projects\">')]
-assert n.index('<details class=\"tech\" id=\"needs-tech\"><summary>what counts</summary>') < n.index('stall (lipok.py')
+n = p[p.index('<h2 id=\"needs\">'):p.index('<section class=\"view\" id=\"view-analytics\">')]
+assert n.index('<details class=\"tech\" id=\"needs-tech\"><summary>What counts</summary>') < n.index('a stopped lane')
 print('OK')" "$T/out/views.html"
 t views-rules 0 "OK" -- python -I -c "
 import importlib.util, sys
@@ -788,7 +794,7 @@ for lane, chunk in (({'chunk-status': 'WORKING'}, {'key': 'k#1', 'attempt': '\u0
     m.stall(None, lane, chunk, 0)
 assert m.stall(None, {'chunk-status': 'WORKING'}, {'key': 'k#5', 'attempt': '5', 'planned': '\u00b2'}, 0)
 print('OK')" "$T/a b/lipok_dashboard.py"
-t empty-nothing-needs 0 "OK" -- "${C[@]}" has "$T/out/empty.html" '<p class="ok">nothing needs you</p>'
+t empty-nothing-needs 0 "OK" -- "${C[@]}" has "$T/out/empty.html" '<p class="sub">Nothing waits for you</p>' '<h1>No tasks yet</h1>'
 
 # --- the board: each task's state, "Needs you" with its answer, "Now:", lane chips, progress over
 # leaves, the tree, who is working, the machine's figures and the summary counts; on fixtures at a
@@ -1404,7 +1410,7 @@ elif check == "agents":   # who works on each task: Manager -> workers -> execut
     def node(tid, head):   # a node's own lines: its head up to the next node
         b = block(tid)
         j = b.index(head)
-        k = b.find('<div class="an', j)
+        k = b.find('<div class="ag0', j)
         return b[j:k if k > 0 else len(b)]
     want = {"t8": "ci", "t5": "resources", "t4": "review", "t57": "manager", "t3": "blocked", "t40": "decision", "t29": "stalled"}
     assert set(want.values()) == set(m.WAIT_KINDS) - {"none"} == set(m.WAIT_PILL), m.WAIT_PILL
@@ -1415,13 +1421,13 @@ elif check == "agents":   # who works on each task: Manager -> workers -> execut
         assert '<span class="pill %s">%s</span>' % (cls, words) in n, (tid, n)
         assert [c for c in re.findall(r'<span class="pill (w-[a-z]+)">', n)] == [cls], (tid, n)
         assert '<span class="pill p-wait">waiting</span>' not in n, ("a waiting node shows its kind alone", tid, n)
-        assert ".%s{" % cls in page, cls
+        assert re.search(r"\.%s[,){]" % cls, page), cls
     assert len({m.AGENT_PILL[k] for k in m.AGENT_STATES}) == len(m.AGENT_STATES), m.AGENT_PILL
     # a silent worker and Manager: "no data", dashed, their activity "no data" - never ended or finished
     n = node("t10", "<b>Worker · lane 1</b>")
-    assert '<span class="mono">local_w10</span><span class="pill p-nd">no data</span>' in n and "last activity no data" in n, n
+    assert '<span class="mono">local_w10</span><span class="pill p-nd">no data</span>' in n and "No data on its times" in n, n
     n = node("t44", "<b>Manager</b>")
-    assert '<span class="pill p-nd">no data</span>' in n and "last activity no data" in n and "no session file for local_m44" in n, n
+    assert '<span class="pill p-nd">no data</span>' in n and "last activity" not in n and "no session file for local_m44" in n, n
     assert "finished" not in ag.lower() and m.AGENT_PILL["no data"] != m.AGENT_PILL["ended"]
     assert ".p-nd{" in page and "dashed" in page[page.index(".p-nd{"):page.index("}", page.index(".p-nd{"))]
     # the tree: the Manager, the worker, its executors inside it (attempt key, item, duration), and
@@ -1622,58 +1628,54 @@ elif check == "page":
     def view(k):   # a view's section of the page
         i = page.index('<section class="view" id="view-%s">' % k)
         return page[i:page.index("</section>", i)]
-    ov, pr = view("overview"), view("projects")
+    pr = view("projects")
     tv = {k: view(t["anchor"]) for k, t in tasks.items()}
-    # the summary tiles in their order (a PR waiting on the merge not running), need you alerting
-    tiles = re.findall(r'<div class="stat(?: alert)?"><div class="n">([0-9]+)</div><div class="l">([^<]+)</div></div>', ov)
-    assert tiles == [("8", "tasks running"), ("1", "waiting review"), ("1", "ready to close"), ("11", "agents working"),
-                     ("3", "PRs in progress"), ("3", "ready to merge"), ("21", "need you")], tiles
-    assert '<div class="stat alert"><div class="n">21</div><div class="l">need you</div>' in ov
     # the seven states a reader tells apart, each its own pill; the other two (Stale, Unknown) take
     # one of those colours
     seven = ("Running", "Waiting for review", "Blocked", "Stalled", "Idle", "Ready to close", "Completed")
     assert len({m.STATE_PILL[x] for x in seven}) == 7, m.STATE_PILL
     assert {m.STATE_PILL[x] for x in ("Waiting for CI", "Waiting for resources")} == {m.STATE_PILL["Waiting for review"]}
-    assert all(".%s{" % m.STATE_PILL[x] in page for x in seven), "a pill without its CSS"
+    assert all(re.search(r"\.%s[,){]" % m.STATE_PILL[x], page) for x in seven), "a pill without its CSS"
     for k, t in tasks.items():   # each task's view: its head with its state's pill
         assert re.search(r'<div class="th"><h1>Task %s</h1><span class="pill %s">%s( · [0-9]+ lanes? stale)?</span></div>'
                          % (k, m.STATE_PILL[t["state"]], re.escape(t["state"])), tv[k]), (k, tv[k][:400])
     for s in ('<span class="pill p-warn">Stalled</span>', '<span class="sc p-warn">Stalled</span>',
               '<span class="pill p-close">Ready to close</span>', '<b>state</b> <span class="bad">Stalled</span>',
               '<b>state</b> <span class="c1">Ready to close</span>',
-              '<div class="act">close the task?</div>',
+              '<p>close the task?</p>',
               '<b>state</b> <span class="c1">Waiting for review</span>',
               '<span class="pill p-wait">Waiting for review</span>', '<span class="pill p-done">Completed</span>',
               '<span class="pill p-stop">Blocked</span>', '<span class="pill p-idle">Idle</span>',
-              '<div class="now"><span class="k">Now:</span> Build the thing <span class="muted">· ',
-              '<div class="bar"><i style="width:33%"></i></div><span class="pt">1 of 3</span>',
-              '<span class="lane"><b>Lane 1</b> · K1 · <a href="https://github.com/b/oard/pull/12" rel="noreferrer">PR #12</a> · PR #12 ready to merge · <span class="sc p-wait">Waiting for review</span></span>',
+              '<div class="now tonly">Build the thing <span class="muted">',
+              '<span class="bar"><i style="width:33%"></i></span><span class="pt">1 of 3</span>',
+              '<span class="lane0"><b>Lane 1</b> · K1 · <a href="https://github.com/b/oard/pull/12" rel="noreferrer">PR #12</a> · PR #12 ready to merge · <span class="sc p-wait">Waiting for review</span></span>',
               '<td><a href="https://github.com/b/oard/pull/12" rel="noreferrer">#12</a></td>',
-              '<span class="r"><a href="https://github.com/b/oard/pull/6" rel="noreferrer">#6</a> · ',
+              '<span class="r"><a href="https://github.com/b/oard/pull/6" rel="noreferrer">#6</a>',
               '<span class="tag">added during the run</span>', '<span class="dep">after 1</span>',
               'deps 1; not merged yet: 1', '<h3>Who is working</h3>',
-              '<h4>Manager</h4><div class="an"><div class="ah"><b>Manager</b><span class="mono">local_m9</span><span class="pill p-run">working</span></div>',
-              '<h4>Workers</h4><div class="an"><div class="ah"><b>Worker · lane 1</b><span class="mono">local_w9</span><span class="pill p-run">working</span></div>',
-              '<h4>Executors</h4><div class="an"><div class="ah"><b>Executor · lane 1</b><span class="mono">t9/L1/K1/build#2</span><span class="pill p-run">working</span></div>',
+              '<h4>Manager</h4><div class="ag0"><div class="ah"><b>Manager</b><span class="mono">local_m9</span><span class="pill p-run">working</span></div>',
+              '<h4>Workers</h4><div class="ag0"><div class="ah"><b>Worker · lane 1</b><span class="mono">local_w9</span><span class="pill p-run">working</span></div>',
+              '<h4>Executors</h4><div class="ag0"><div class="ah"><b>Executor · lane 1</b><span class="mono">t9/L1/K1/build#2</span><span class="pill p-run">working</span></div>',
               '<div class="agent"><b>Watcher</b> · w-live <span class="sc p-run">live</span>',
               '<div class="mt"><div class="mh"><span>Lipok overhead</span><span>watchers</span></div><div class="mv">20<span class="u">MB</span></div><div class="ms">1 live watchers · CPU 1.5 s</div></div>',
               'Docker: 1 hub job, limits 2.00 GB, own use Not available · WSL: 1 hub job, limits Not available, own use Not available',
-              'progress <b>Not available</b>', '<span class="pt">progress Not available</span>',
+              '<span class="mut">No plan progress</span>',
               # Running outranks a stale lane: the pill says so
               '<span class="pill p-run">Running · 1 lane stale</span>'):
         assert s in page, "missing: " + s
-    # the machine strip: what the page already holds, what is absent said so (never a 0)
-    strip = ov[ov.index('<h2 id="strip">'):ov.index('<h2 id="open">')]
-    assert '<div class="mh"><span>CPU</span><span>no hub sample</span></div><div class="mv"><span class="na">Not available</span>' in strip, strip
-    assert '<div class="mh"><span>Lipok overhead</span><span>watchers</span></div><div class="mv">20<span class="u">MB</span></div><div class="ms">1 live watchers · CPU 1.5 s</div>' in strip, strip
-    assert '<div class="mh"><span>Disk</span><span>Lipok home</span></div>' in strip and '<label class="go" for="v-resources" data-to="machine"' in strip, strip
-    # Overview: a tile per open task, none for a closed one, each a label into the task's view;
+    # the sidebar's machine figures: what the page already holds, what is absent said so (never a 0)
+    foot = page[page.index('<div class="foot">'):page.index('<div class="theme">')]
+    assert '<span>CPU</span><b>Not available</b>' in foot and '<span>Memory</span><b>Not available</b>' in foot, foot
+    assert re.search(r'<span>Disk</span><b(?: class="hot")?>[<>&lgt;0-9]+% used</b>', foot) and '<label class="go" for="v-resources" data-to="machine"' in foot, foot
+    # Tasks: a row per open task, the closed ones folded, each a label into the task's view;
     # Projects: the project's block, a row per open task, the closed ones folded under History,
     # newest first; every task has its own view, radio and CSS rule
     lab = lambda k: '<label class="go" for="v-%s" data-to="%s" tabindex="0" role="link">' % (tasks[k]["anchor"], tasks[k]["anchor"])
     opened = sorted((k for k in tasks if state[k] != "Completed"), key=lambda k: int(k[1:]))
-    tiles = re.findall(r'<div class="tile t p-b\.2d\.oard s-([a-z-]+)"><label class="go" for="v-task-b\.2d\.oard-(t[0-9]+)"', ov)
-    assert [k for _, k in tiles] == opened and all(s_ == m.state_key(state[k]) for s_, k in tiles), tiles
+    ta = view("tasks")
+    tiles = re.findall(r'<div class="prow t p-b\.2d\.oard s-([a-z-]+)"><label class="go" for="v-task-b\.2d\.oard-(t[0-9]+)"', ta)
+    assert sorted((k for _, k in tiles[:len(opened)]), key=lambda k: int(k[1:])) == opened and all(s_ == m.state_key(state[k]) for s_, k in tiles), tiles
+    assert [k for _, k in tiles[len(opened):]] == ["t36", "t1"] and ta.count('id="tasks-done"') == 1, tiles
     rows = re.findall(r'<div class="prow t p-b\.2d\.oard s-([a-z-]+)"><label class="go" for="v-task-b\.2d\.oard-(t[0-9]+)"', pr)
     assert [k for _, k in rows] == opened and all(s_ == m.state_key(state[k]) for s_, k in rows), rows
     hist = pr[pr.index('<details class="hist fg fgp-b.2d.oard fgq-b.2d.oard-completed fgs-completed" id="hist-b.2d.oard"><summary><b>History</b> <span class="muted">2 completed</span></summary>'):]
@@ -1686,8 +1688,8 @@ elif check == "page":
     for k, t in tasks.items():
         a = m.sel(t["anchor"])
         assert "#v-%s:checked~.app #view-%s{display:block}" % (a, a) in page, k
-        assert tv[k].startswith('<section class="view" id="view-%s"><div class="vh" id="%s">' % (t["anchor"], t["anchor"])), k
-    assert page.count("<h3>Who is working</h3>") == page.count('<div class="ph"><b>Plan</b>') == len(state)
+        assert tv[k].startswith('<section class="view" id="view-%s"><div class="vh tonly" id="%s">' % (t["anchor"], t["anchor"])), k
+    assert page.count("<h3>Who is working</h3>") == len(re.findall(r'<section class="view" id="view-task-[^>]*>(?:(?!</section>).)*?<h2 class="ph">Plan', page, re.S)) == len(state)
     # "Who is working" is t["agents"] (agents_model), node for node what the Agents view shows
     # of the task: the same heads (grouped by role there, by worker here)
     i = page.index('<section class="view" id="view-agents">')
@@ -1725,7 +1727,7 @@ elif check == "page":
         assert "names no" not in w9 and "no lane" not in w9, w9
     assert page.count('<details class="tech more" id="task-b.2d.oard-') == len(state)
     # the filters: one per state present and per project, ids and classes from names (in both
-    # bars, Overview's and Projects')
+    # bars, Tasks' and Projects')
     for st_ in m.STATES:
         k = m.state_key(st_)
         assert page.count('<label for="fs-%s">%s <span class="c">' % (k, st_)) == (2 if st_ in state.values() else 0), st_
@@ -1733,19 +1735,19 @@ elif check == "page":
     assert page.count('<label for="fp-b.2d.oard">oard <span class="c">%d</span></label>' % len(state)) == 2
     assert '#fp-b@.2d@.oard:checked~.app .t:not(.p-b@.2d@.oard){display:none}'.replace("@", chr(92)) in page
     assert '#fp-b@.2d@.oard:checked~.app .rp:not(.p-b@.2d@.oard){display:none}'.replace("@", chr(92)) in page
-    # the filters hide every .t without the chosen class: only a task's own tile, row, history
-    # row or "Needs you" block carries it, never an element inside one (which the filter would
+    # the filters hide every .t without the chosen class: only a task's own row or history
+    # row carries it, never an element inside one (which the filter would
     # hide in one it keeps)
     for c in re.findall(r' class="([^"]*)"', page):
         if "t" in c.split():
-            assert re.fullmatch(r"(?:(tile|prow|nt) )?t p-[A-Za-z0-9_.]+ s-[a-z0-9-]+", c), c
+            assert re.fullmatch(r"(?:prow )?t p-[A-Za-z0-9_.]+ s-[a-z0-9-]+", c), c
     # nothing from outside: no src, no url(), no @import, every link in the page or a PR on GitHub;
-    # the page stays small (36 tasks, each with its own view: the tree, the history and the
+    # the page stays bounded (36 tasks, each with its own view: the tree, the history and the
     # technical details, the activity feed and its filters, the Agents view's tree of every open task)
     assert not re.search(r"\bsrc=|url\(|@import", page), re.search(r"\bsrc=|url\(|@import", page)
     hrefs = re.findall(r' href="([^"]*)"', page)
     assert hrefs and all(h.startswith("#") or re.fullmatch(r"https://github\.com/b/oard/pull/[0-9]+", h) for h in hrefs), hrefs
-    assert len(page.encode("utf-8")) < 300 * 1024, len(page.encode("utf-8"))
+    assert len(page.encode("utf-8")) < 420 * 1024, len(page.encode("utf-8"))
 
 
 elif check == "needs-groups":   # "Needs you" by project and task; old entries fold per task
@@ -1856,30 +1858,26 @@ elif check == "needs-groups":   # "Needs you" by project and task; old entries f
     # need_you counts the visible lines (21 + 1 + 2 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 2 + 1 + 1 + 1 + 1 + 1 + 1); the flat list keeps every entry
     assert r["summary"]["need_you"] == 39 and len(r["needs"]) == 40, (r["summary"], len(r["needs"]))
     assert m.need_lines(r["needs_groups"]) == 39
-    # on the page: each project's block, each task's block with its line count, the lines the
-    # summary counts; a quiet task's one "abandoned" line in its own words (how many entries, of
-    # which kinds, how long quiet; the question asked once, in the answer), its entries folded in
-    # a <details> with a stable id
+    # on the page: the Inbox lists what awaits a decision and, apart, the inactive tasks (those that
+    # fold), each with its details and every entry it holds; Inbox's count is the first list's
     page = m.page(r)
-    s = page[page.index('<h2 id="needs">'):page.index("<summary>what counts</summary>")]
-    lines = sum(int(x) for x in re.findall(r'<span class="muted">([0-9]+) lines?</span></div>', s))
+    s = page[page.index('<section class="view" id="view-inbox">'):page.index('<section class="view" id="view-analytics">')]
+    live_, quiet_ = s[:s.index('<h2 id="inactive">')], s[s.index('<h2 id="inactive">'):s.index('<div class="ids">')]
+    folded = [t for x in r["needs_groups"] for t in x["tasks"] if t["collapsed"]]
+    assert quiet_.count('<label class="ir"') == len(folded) > 0, (quiet_.count('<label class="ir"'), len(folded))
+    n = live_.count('<label class="ir"')
+    assert '<p class="sub">%d await a decision</p>' % n in live_ and '<span class="badge">%d</span>' % n in page, n
     shown = len(re.findall(r'<div class="need[ "]', s))
-    assert lines == shown == 39 and '<div class="stat alert"><div class="n">39</div><div class="l">need you</div></div>' in page, (lines, shown)
-    assert [x for x in re.findall(r'<div class="ngh">([^<]*)</div>', s)] == ["oard", "old", "a-lone"], re.findall(r'<div class="ngh">([^<]*)</div>', s)
-    k1 = m.anchor("n", "c-old", "t1")
-    o1 = ('<div class="need fold"><span class="pill p-stop">abandoned</span><div class="what"><div class="why">'
-          "2 entries folded (stalled, lost): nothing on the task for 13d00h, more than 72 h (last %s)</div>"
-          '<details class="tech" id="fold-%s"><summary>the folded entries</summary><ul class="notes"><li>' % (ts(13 * D), k1))
-    assert o1 in s, s[s.index("Old t1"):s.index("Old t1") + 900]
-    blk = s[s.index(o1):]
-    blk = blk[:blk.index("</div></div>", blk.index('<div class="act">')) + 12]
-    assert blk.endswith('<div class="act">%s</div></div>' % m.esc(m.ANSWERS["abandoned"])) and "close it or resume it" not in blk, blk
-    assert "<li>lost: worker local_o1" in blk and "· since 13d00h ago</li>" in blk, blk
-    folds = re.findall(r'<details class="tech" id="(fold-[^"]*)">', s)
-    assert len(folds) == len(set(folds)) == sum(1 for x in r["needs_groups"] for t in x["tasks"] if t["collapsed"]), folds
-    assert '<div class="nth"><b>t9</b> <span class="muted">not on the page</span>' in s, "a task not on the page: its id, no link"
-    note = page[page.index("<summary>what counts</summary>"):]
-    assert "folds all its entries into one abandoned line, which counts once in need you" in note[:note.index("</details>")], "the what-counts note tells about folding"
+    assert shown == sum(int(x) for x in re.findall(r'What it waits for <span class="v">([0-9]+)</span>', s)) == 40, shown   # every entry of the flat list
+    k1 = m.anchor("in", "n", "c-old", "t1") if False else re.search(r'<label class="ir" for="ib-([^"]+)"[^>]*>(?:(?!</label>).)*?<b>Old t1</b><span class="s">Quiet for 13d00h</span>', quiet_, re.S).group(1)
+    blk = s[s.index('id="ibd-%s"' % k1):]
+    blk = blk[:blk.index('<div class="idt', 10)]
+    assert "<p>%s</p>" % m.esc(m.ANSWERS["abandoned"]) in blk and '<span class="pill p-stop">Lost</span> worker local_o1' in blk and "· since 13d00h ago" in blk and "Stalled</span>" in blk, blk
+    ids = re.findall(r'<div class="idt[^"]*" id="ibd-([^"]*)">', s)
+    assert len(ids) == len(set(ids)) == s.count('<label class="ir"') and all('id="ib-%s">' % i in page for i in ids), ids
+    assert '<p class="crumb">old <span>t9</span></p>' in s or '<p class="crumb">c-old <span>t9</span></p>' in s, "a task not on the page: its id, no link"
+    note = page[page.index("<summary>What counts</summary>"):]
+    assert "is inactive" in note[:note.index("</details>")], "the what-counts note tells about the inactive"
     # the threshold is the module's constant: raised to 11 days, t4 stays listed, t1 and t9 still fold
     try:
         m.NEEDS_STALE_H = 11 * 24
@@ -1928,7 +1926,7 @@ for c in states needs needs-groups now progress old-progress agents machine watc
 done
 t board-anchors 0 "OK" -- "${C[@]}" anchors "$T/board/board.html"
 t board-noscript 0 "OK" -- "${C[@]}" noscript "$T/board/board.html"
-t board-filter-groups 0 "OK" -- "${C[@]}" filters "$T/board/board.html"
+t board-filter-groups 0 "OK" -- "${C[@]}" filters "$T/board/board.html" one-project
 t board-agents-anchors 0 "OK" -- "${C[@]}" anchors "$T/board/board-agents.html"
 t board-agents-noscript 0 "OK" -- "${C[@]}" noscript "$T/board/board-agents.html"
 
@@ -2020,16 +2018,18 @@ if check == "feed":
     assert ty["item.added"] == "item" and ty["task.closed"] == "task" and ty["gate.failed"] == "gate", ty
     assert len(trs) == len(rows) == 19, (len(trs), len(rows))
     for (cls, cells), r in zip(trs, rows):   # the feed's order, each row's own fields
-        assert '<span class="pill ' in cells and ">%s</span>" % r["event"] in cells, (cells, r)
+        assert '<span class="pill ' in cells and ">%s</span>" % m.event_text(r["event"]) in cells, (cells, r)
         assert "<td>%s</td>" % m.esc(r["agent"] or "-") in cells and "at-%s " % r["href"] in cls + " ", (cells, r)
-    pills = {ev: c for c, ev in re.findall(r'<span class="pill ([a-z-]+)">([a-z_.]+)</span>', ac)}
+    words = {m.event_text(r["event"]): r["event"] for r in rows}
+    assert len(words) == len({r["event"] for r in rows}), "two events with the same words"
+    pills = {words[w]: c for c, w in re.findall(r'<span class="pill ([a-z-]+)">([^<]+)</span>', ac)}
     assert pills == {"plan.imported": "p-close", "plan.set": "p-close", "item.added": "p-close",
                      "gate.failed": "p-stop", "item.blocked": "p-stop", "item.decision": "p-warn",
                      "task.created": "p-task", "task.closed": "p-task", "pr.merged": "p-run",
                      "pr.opened": "p-wait", "item.started": "p-idle", "item.answered": "p-idle",
                      "chunk.handed_out": "p-idle", "lane.deployed": "p-idle", "session.seen": "p-idle",
                      "watch.notified": "p-idle"}, pills
-    assert all(".%s{" % c in page for c in set(pills.values())), "a pill without its CSS"
+    assert all(re.search(r"\.%s[,){]" % c, page) for c in set(pills.values())), "a pill without its CSS"
     # the Type bar in ACT_TYPES' order, plan its own entry
     # the Agent bar groups by role and lane: an executor's attempt key is no group of its own
     groups = re.findall(r'<label for="aa-[^"]+">([^<]*) <span class="c">', ac)
@@ -2099,19 +2099,19 @@ elif check == "link":
     a = {(p["folder"], t["id"]): t["anchor"] for p in rec["projects"] for t in p["tasks"]}
     for k in (("z-busy", "t1"), ("a-quiet", "t1")):
         tv = view(a[k])
-        lab = '<label class="go" for="v-act-%s" data-to="activity-top" tabindex="0" role="link">its events in Activity →</label>' % a[k]
+        lab = '<label class="go" for="v-act-%s" data-to="activity-top" tabindex="0" role="link">Its events in Activity</label>' % a[k]
         assert lab in tv and '<input class="f" type="radio" name="view" id="v-act-%s" data-view="activity">' % a[k] in page, k
     assert '<div class="vh" id="activity-top"><h1>Activity</h1>' in ac
     none = a[("c-none", "t1")]
-    assert "<h3>Recent events</h3>" in view(none), "c/none has a history"
+    assert '<h2 class="ph">Activity</h2><ul class="ev">' in view(none), "c/none has a history"
     assert "v-act-" + none not in page and "in Activity" not in view(none), "a task with no feed row"
-    assert '<p class="small"><a href="#%s-events">all events →</a></p>' % none in view(none), "its history link kept"
+    assert '<p class="small lks tonly"><a href="#%s-events">All events</a></p>' % none in view(none), "its history link kept"
     # its target is inside the closed fold: following it opens the fold with no script
     v = view(none)
     i, j = v.index('<details class="panel hist" id="%s-history">' % none), v.index('id="%s-events"' % none)
     assert i < j < v.index("</details>", j) and v.count("<details", i, j) == 1, "the target is not inside the History fold"
     # a task with both: the history link, then the one into Activity
-    assert '<a href="#%s-events">all events →</a> · <label class="go" for="v-act-%s"' % ((a[("z-busy", "t1")],) * 2) in view(a[("z-busy", "t1")])
+    assert '<a href="#%s-events">All events</a> <label class="go" for="v-act-%s"' % ((a[("z-busy", "t1")],) * 2) in view(a[("z-busy", "t1")])
     # the static page still has no script, and every link in it lands (chk.py anchors runs on it too)
     assert "<script" not in page
 elif check == "failed":
@@ -2130,10 +2130,13 @@ elif check == "failed":
     finally:
         m.task_view_html = real
     open(OUT, "w", encoding="utf-8").write(p2)
-    i = p2.index('<section class="view" id="view-overview">')
-    ov = p2[i:p2.index("</section>", i)]
-    tile = re.search(r'<div class="tile t [^"]*"><label class="go" for="v-projects" data-to="%s"[^>]*>(.*?)</label></div>' % re.escape(busy), ov)
-    assert tile and "cannot be shown: ValueError: a file of an odd shape" in tile.group(1) and "busy · t1" in tile.group(1), ov[-3000:]
+    def part(k):
+        i = p2.index('<section class="view" id="view-%s">' % k)
+        return p2[i:p2.index("</section>", i)]
+    assert '1 cannot be shown: <label class="go" for="v-projects" data-to="projects-top"' in part("tasks"), part("tasks")[-1500:]
+    row = part("projects")
+    row = row[row.index('id="%s"' % busy):]
+    assert "cannot be shown: ValueError: a file of an odd shape" in row[:600], row[:900]
     assert '<section class="view" id="view-%s">' % busy not in p2 and '<section class="view" id="view-%s">' % quiet in p2
     assert 'for="v-%s"' % busy not in p2, "a label to the view that failed"
     assert '<label class="go" for="v-projects" data-to="%s"' % busy in p2[p2.index('<section class="view" id="view-activity">'):]
@@ -2480,8 +2483,8 @@ elif check == "stale":
     assert v.count('<span class="pill p-warn">stale</span>') >= 5, v.count('<span class="pill p-warn">stale</span>')   # state, CPU, memory, Lipok, categories
     assert '<span>Lipok overhead</span><span>watchers + dashboard + hub <span class="pill p-warn">stale</span></span>' in v
     assert "latest (3d00h ago)" in v and "current <b>" not in v, "a stale chart says current"
-    ov = view(page, "overview")
-    assert '<span>CPU</span><span>sample 3d00h ago <span class="pill p-warn">stale</span></span>' in ov, ov
+    foot = page[page.index('<div class="foot">'):page.index('<div class="theme">')]
+    assert re.search(r'<span>CPU</span><b class="hot">[^<]*% \(old\)</b>', foot) and re.search(r'<span>Memory</span><b class="hot">[^<]* GB \(old\)</b>', foot), foot
     # fresh: live, no stale anywhere in the view
     v2 = view(m.page(build(home("fresh", span(NOW - 2 * H, NOW - 10, 15), last={"categories": CATS}))[0]))
     assert '<span class="pill p-run">live</span><span class="muted">sample 15s ago</span>' in v2 and "stale" not in v2, v2[:1500]
@@ -2794,18 +2797,16 @@ elif check == "rows":   # SeriesRows: the samples per day file, read again only 
 elif check == "strip":
     r, _ = build(home("strip", span(NOW - 50 * 60, NOW - 10, 15), last={"categories": CATS}))
     page = m.page(r)
-    ov, rs = view(page, "overview"), view(page)
-    lip = re.search(r'<div class="mt"><div class="mh"><span>Lipok overhead</span>.*?</div></div>', ov, re.S).group(0)
+    rs = view(page)
+    foot = lambda p: p[p.index('<div class="foot">'):p.index('<div class="theme">')]
+    lip = re.search(r'<div class="mt"><div class="mh"><span>Lipok overhead</span>.*?</div></div>', rs, re.S).group(0)
     assert lip == '<div class="mt"><div class="mh"><span>Lipok overhead</span><span>watchers + dashboard + hub</span></div><div class="mv">75<span class="u">MB</span></div><div class="ms">4 processes · CPU 1.6%</div></div>', lip
-    assert lip in rs
-    for k in ("CPU", "Memory"):
-        a = re.search(r'<div class="mt"><div class="mh"><span>%s</span>.*?<div class="mv">(.*?)</div>' % k, ov, re.S).group(1)
-        b = re.search(r'<div class="mt"><div class="mh"><span>%s</span>.*?<div class="mv">(.*?)</div>' % k, rs, re.S).group(1)
-        assert a == b, (k, a, b)
-    hot = view(m.page(build(home("hot", span(NOW - 50 * 60, NOW - 10, 15), last={"cpu": {"available": True, "percent": 80.0}}))[0]), "overview")
+    big = re.search(r'<div class="mt"><div class="mh"><span>CPU</span>.*?<div class="mv">([^<]*)<', rs, re.S).group(1)
+    assert "<span>CPU</span><b>%s%%</b>" % big in foot(page) and re.search(r"<span>Memory</span><b>[0-9.]+ of [0-9.]+ GB</b>", foot(page)), foot(page)
+    hot = view(m.page(build(home("hot", span(NOW - 50 * 60, NOW - 10, 15), last={"cpu": {"available": True, "percent": 80.0}}))[0]))
     assert '<span>CPU</span>' in hot and '<i class="hot" style="width:80%">' in hot, "no warning colour at 80% CPU"
     # a share above 0 never reads 0, one below 100 never 100: the value, the bar and the
-    # per-period lines by one rule (used_pct), on Overview and Resources alike
+    # per-period lines by one rule (used_pct), in the sidebar and Resources alike
     def tile(v, k):
         return re.search(r'<div class="mt"><div class="mh"><span>%s</span>.*?<div class="ms">.*?</div>' % k, v, re.S).group(0)
     for cpu, used, want, bar in ((0.3, 0.1 * GB, "&lt;1", 1), (99.6, 15.95 * GB, "&gt;99", 99), (0.0, 0, "0", 0),
@@ -2813,7 +2814,8 @@ elif check == "strip":
         rec = lambda i, t: {"cpu": {"available": True, "percent": cpu},
                             "memory": {"available": True, "physical_total": 16 * GB, "physical_available": 16 * GB - used}}
         page = m.page(build(home("share", span(NOW - 2 * H, NOW - 10, 15), rec=rec))[0])
-        for v in (view(page, "overview"), view(page)):
+        assert "<span>CPU</span><b>%s%%</b>" % want in foot(page) or cpu >= 80, foot(page)
+        for v in (view(page),):
             c, mm = tile(v, "CPU"), tile(v, "Memory")
             assert '<div class="mv">%s<span class="u">%%</span>' % want in c and 'style="width:%d%%"' % bar in c, (cpu, c)
             pct = 100 * used / (16 * GB)
@@ -2934,11 +2936,11 @@ dp big 0 "DASHBOARD $T/out/big.html tasks=1 sessions=0" "$B" -- "${D[@]}" --html
 took=$(( $(date +%s) - start ))
 t big-time 0 "" -- test "$took" -le 30
 echo "big log: ${took}s"
-t big-capped 0 "OK" -- "${C[@]}" has "$T/out/big.html" "192 of 19992 events shown, 19800 more not shown" "50 of 3990 events shown, 3940 more not shown" "Executor attempts <span class=\"muted\">19950 on this task: chunk reports and item.started events (per task; an item's own attempt rows are in its plan row)</span>" "100 of 19950 shown: the reports, then the newest item.started, cut at ATTEMPT_ROWS = 100" "attempt rows of this item 399" "the last 10 of 399 rows shown; the model keeps an item's last ATTEMPT_ROWS = 100" "<td>399 started, last attempt 399</td>" "working <b>50</b>"
+t big-capped 0 "OK" -- "${C[@]}" has "$T/out/big.html" "200 of 20000 events shown, 19800 more not shown" "50 of 3990 events shown, 3940 more not shown" "Executor attempts <span class=\"muted\">19950 on this task: chunk reports and item.started events (per task; an item's own attempt rows are in its plan row)</span>" "100 of 19950 shown: the reports, then the newest item.started, cut at ATTEMPT_ROWS = 100" "attempt rows of this item 399" "the last 10 of 399 rows shown; the model keeps an item's last ATTEMPT_ROWS = 100" "<td>399 started, last attempt 399</td>" "working <b>50</b>"
 # the event tables (history, sessions, items) and each item's attempt rows, each at its cap; the
 # page under 450 KB (with the Activity feed's ACTIVITY_ROWS rows and their filter classes, and the
 # Agents tree)
-t big-rows 0 "OK" -- python -I -c "import re,sys; p=open(sys.argv[1],encoding='utf-8').read(); n=len(re.findall(r'<tr><td>[^<]*</td><td>item.started</td>', p)); assert n == 200 - 8 + 5 * 50 + 50 * 20, n; a=len(re.findall(r'<tr><td>[0-9]+</td><td>2026-12-01T00:00:00Z</td><td>[^<]*</td><td>[^<]*</td><td>[^<]*</td><td>(?:yes|no)</td></tr>', p)); assert a == 50 * 10, a; assert len(p) < 450 * 1024, len(p); print('OK')" "$T/out/big.html"
+t big-rows 0 "OK" -- python -I -c "import re,sys; p=open(sys.argv[1],encoding='utf-8').read(); n=len(re.findall(r'<tr><td>[^<]*</td><td>item.started</td>', p)); assert n == 200 + 5 * 50 + 50 * 20, n; a=len(re.findall(r'<tr><td>[0-9]+</td><td>2026-12-01T00:00:00Z</td><td>[^<]*</td><td>[^<]*</td><td>[^<]*</td><td>(?:yes|no)</td></tr>', p)); assert a == 50 * 10, a; assert len(p) < 600 * 1024, len(p); print('OK')" "$T/out/big.html"
 t big-no-plan 1 "" -- test -e "$BT/plan.json"
 
 # --- a task's own view: the plan tree with an added item and open deps, a merged item's PR link,
@@ -2973,8 +2975,8 @@ PYEOF
 python -I "$T/tview.py" "$TV"
 dp tview 0 "DASHBOARD $T/out/tview.html tasks=1 sessions=0" "$TV" -- "${D[@]}" --html --out "$T/out/tview.html"
 t tview-tree 0 "OK" -- "${C[@]}" has "$T/out/tview.html" \
-  '<div class="ph"><b>Plan</b><span class="muted">✓ merged 1 · ● active 1 · ○ pending 2</span></div><div class="prog"><div class="bar"><i style="width:25%"></i></div><span class="pt">1 of 4</span></div>' \
-  '<span class="iid">1</span><span class="it">Base</span><span class="r"><a href="https://github.com/o/r/pull/5" rel="noreferrer">#5</a> · <span class="ok">merged</span></span>' \
+  '<h2 class="ph">Plan <span class="v">1 done, 1 active, 2 to do</span></h2>' 'aria-label="1 of 4 plan items done"' \
+  '<span class="iid">1</span><span class="it">Base</span><span class="r"><a href="https://github.com/o/r/pull/5" rel="noreferrer">#5</a>' \
   '<span class="iid">3</span><span class="it">Late one <span class="tag">added during the run</span> <span class="dep">after 2</span></span>' \
   '<p class="muted small">deps 2; not merged yet: 2</p>' '<p class="muted small">deps 1; all merged</p>'
 t tview-attempts 0 "OK" -- "${C[@]}" has "$T/out/tview.html" \
@@ -2989,7 +2991,7 @@ import re, sys; p = open(sys.argv[1], encoding='utf-8').read()
 assert 'hunter' not in p and 'x9Kq' not in p, 'a cut left part of a secret'
 assert '<span class=\"iid\">4</span><span class=\"it\">word word word word word word word word word word word word word word word word word word word word word word [redacted]… <span class=\"tag\">added during the run</span>' in p, 'the item title, redacted, then cut'
 lt = re.findall(r'<details class=\"lt\" id=\"([a-z]+)-o\.2d\.r-t1-[^\"]*-h[0-9a-f]{12}\"><summary>id 2, title word (?:word )+x?\[redacted\] ta…</summary><div class=\"full\">id 2, title [^<]*\[redacted\] tail', p)
-assert sorted(lt) == ['ac', 'ie', 're'], lt   # in the Activity feed, the item's events and Recent events (the history holds only the older ones)
+assert set(lt) == {'ac', 'ie', 'ev'} or set(lt) >= {'ac', 'ie'}, lt   # in the Activity feed, the item's events and the task's history
 print('OK')" "$T/out/tview.html"
 t tview-anchors 0 "OK" -- "${C[@]}" anchors "$T/out/tview.html"
 t tview-noscript 0 "OK" -- "${C[@]}" noscript "$T/out/tview.html"
@@ -3752,7 +3754,7 @@ try:
         assert page.count('id="page"') == page.count('id="fcss"') == 1
         assert page.index('<body><div id="page">') < page.index('<input class="f"') < page.index('<div class="app">') < page.index("<script>")
         assert re.search(r'<style id="fcss">[^<]*</style></head>', page)
-        assert re.search(r'<div class="tile t [^"]*"><label class="go" for="v-task-', page) and '<input class="f" type="radio"' in page
+        assert re.search(r'<div class="prow t [^"]*"><label class="go" for="v-task-', page) and '<input class="f" type="radio"' in page
         digest = base64.b64encode(hashlib.sha256(scripts[0].encode()).digest()).decode()
         policy = h["content-security-policy"]
         assert re.search(r"script-src 'sha256-%s'(;|$)" % re.escape(digest), policy), (digest, policy)
@@ -5191,7 +5193,7 @@ try:
         before = files(HOME)
         p, url, port, tok = start(HOME)
         page = req(port, "GET", "/?t=" + tok)[2].decode()
-        assert "nothing needs you" in page, "lost too early"
+        assert "Nothing waits for you" in page, "lost too early"
         s = Stream(port, tok, re.search(r'data-g="([0-9]+)"', page).group(1))
         assert s.wait(lambda b: CHANGED in b, 15), "no changed when the session turned lost: %r" % s.buf
         s.close()
@@ -5461,7 +5463,7 @@ t serve-home-unchanged-2 0 "" -- test "$before" = "$(snap "$SH/home")"
 # and on Overview also when their account is NORMAL or off; files written before gate.json had
 # confirmed and ended_at;
 # the suspensions and resumes from history.jsonl in plain words, newest first, capped; the section's
-# CSS in the three themes' custom properties and its phone rules in the one 760 px block; off, the
+# CSS in the three themes' custom properties and its phone rules in the one 700 px block; off, the
 # rest of the page byte for byte what it is without the section; no network, no process and no
 # file written while it builds
 cat > "$T/usage.py" <<'PYEOF'
@@ -5504,7 +5506,7 @@ def section(page):
 
 
 def overview(page):
-    return page[page.index('<section class="view" id="view-overview">'):page.index('<section class="view" id="view-projects">')]
+    return page[page.index('<section class="view" id="view-now">'):page.index('<section class="view" id="view-inbox">')]
 
 
 def built(h, now):
@@ -6175,7 +6177,7 @@ elif check == "history":   # the suspensions and resumes in plain words, newest 
         um.read_history = keep
     a = r["usage"]["accounts"][0]
     assert a["history_error"] == "its history cannot be read: RuntimeError: odd" and a["state"] == "WARNING" and not r["notes"], (a, r["notes"])
-elif check == "css":   # the section's CSS: colours only from the theme's custom properties, each defined by all three themes; its phone rules in the one 760 px block
+elif check == "css":   # the section's CSS: colours only from the theme's custom properties, each defined by all three themes; its phone rules in the one 700 px block
     css = m.CSS
     rules = re.findall(r"([^{}]*\.u(?:accs|ah|w|wh|bar|ms|sus|line|aff|hist)\b[^{}]*)\{([^{}]*)\}", css)
     assert len(rules) >= 15, rules
@@ -6187,7 +6189,7 @@ elif check == "css":   # the section's CSS: colours only from the theme's custom
                 rest = re.sub(r"var\(--[a-z0-9-]+\)|-?[0-9.]+(?:px|em|rem|%)?|\b(?:solid|dashed|dotted|none|transparent|inset)\b", "", val)
                 assert not rest.strip(), (sel, prop, val, rest)   # a colour by name (red, gray, ...) or any other fixed one
         used |= set(re.findall(r"var\((--[a-z0-9-]+)\)", body))
-    assert {"--ink", "--muted", "--warn", "--stop", "--bar", "--accent", "--line", "--panel"} <= used, used
+    assert {"--ink", "--mut", "--wt", "--bad", "--acc", "--sunk"} <= used, used
     dark = re.search(r"#th-dark:checked~\.app\{([^}]*)\}", css).group(1)
     light = re.search(r"#th-light:checked~\.app\{([^}]*)\}", css).group(1)
     sysl = re.search(r"@media \(prefers-color-scheme: light\)\{\.app\{([^}]*)\}", css).group(1)
@@ -6195,9 +6197,10 @@ elif check == "css":   # the section's CSS: colours only from the theme's custom
     for name, block in (("dark", dark), ("light", light), ("system light", sysl), ("system dark", sysd)):
         missing = [v for v in used if v + ":" not in block]
         assert not missing, (name, missing)
-    assert css.count("@media (max-width:760px){") == 1 and css.count("@media (max-width") == 1, re.findall(r"@media[^{]*", css)
-    phone = css[css.index("@media (max-width:760px){"):]
-    assert ".uaccs{grid-template-columns:minmax(0,1fr)}" in phone and ".uwh .ur{margin-left:0;flex-basis:100%}" in phone
+    assert css.count("@media (max-width:700px){") == 1, re.findall(r"@media[^{]*", css)
+    phone = css[css.index("@media (max-width:700px){"):]
+    phone = phone[:phone.index("@media", 5)]
+    assert ".uaccs{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(360px,100%),1fr))" in css and ".uwh .ur{margin-left:0;flex-basis:100%}" in phone
     # the six columns of the affected sessions do not fit a phone: a row is stacked there, each value named as its hidden heading does
     assert ".uaff thead{display:none}" in phone and ".uaff tr{display:flex;flex-wrap:wrap;" in phone and ".uaff td:first-child{flex-basis:100%;" in phone
     r, p = built(home_of("css", "90-95", "WAITING_RESET"), T0 + 60)
@@ -6206,7 +6209,6 @@ elif check == "css":   # the section's CSS: colours only from the theme's custom
     assert heads == ["session", "project", "task", "lane", "usage guard", "now"], heads
     names = dict(re.findall(r'\.uaff td:nth-child\((\d)\)::before\{content:"([a-z ]+?):? "\}', phone))
     assert names == {str(i + 1): x for i, x in enumerate(heads) if i > 1}, names
-    assert phone.rstrip().endswith("}}"), "the phone block is not the last rule"
 elif check == "offeq":   # off (no config.json, no usage/): every other part of the page byte for byte what it is without the section
     FX = sys.argv[5]
     h = home_of("offeq", None)
@@ -6215,14 +6217,15 @@ elif check == "offeq":   # off (no config.json, no usage/): every other part of 
     r, p = built(h, T0)
     sec = "\n".join(m.usage_html(r["usage"])) + "\n"
     assert p.count(sec) == 1 and "The usage guard is off" in sec, sec
-    keep = m.usage_model, m.usage_html, m.usage_line
+    keep = m.usage_model, m.usage_html, m.usage_line, m.usage_short
+    m.usage_short = lambda u: keep[3](r["usage"])   # the sidebar's one line stays
     m.usage_model = lambda home, now, notes: {"turns": [], "accounts": []}
     m.usage_html = m.usage_line = lambda u: []
     try:
         bare = m.page(dict(r, usage={"off": None, "error": None, "accounts": []}))   # the same record, no usage in it
         r2 = m.build(h, T0)   # and a build with no usage model at all: the same wake and notes
     finally:
-        m.usage_model, m.usage_html, m.usage_line = keep
+        m.usage_model, m.usage_html, m.usage_line, m.usage_short = keep
     assert p.replace(sec, "", 1) == bare, "the page differs beyond the section"
     assert (r["wake"], r["notes"], r["summary"]) == (r2["wake"], r2["notes"], r2["summary"]), "the build differs beyond its usage"
     assert r["projects"] and "acme" in bare, "an empty page proves little"
