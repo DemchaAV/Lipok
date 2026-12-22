@@ -17,7 +17,7 @@ task. Your context may have been compacted; the files have not.
 | `task.json` (`lipok.py task-set`) | Manager |
 | `lanes/<N>/state.md` (`lipok.py chunk`, `set`) | Manager |
 | the task's plan: note lines, never marks (SKILL.md, "Plan marks"); its items through `$A plan add` / `plan set` | Manager |
-| `chunks/<K>/brief.md`, `chunks/<K>/notes/*` | Manager (the worker adds `notes/decision-<n>.md` at the plan stage) |
+| `chunks/<K>/brief.md`, `chunks/<K>/notes/*` | Manager (the worker adds `notes/decision-<n>.md` at the plan stage, and `notes/usage-<n>.md` for a launch the usage guard held) |
 | `decisions/DR-NNN.md` | Manager, append only |
 | `reviews/GR-NNN.md` | the chunk reviewer the Manager starts |
 | `chunks/<K>/plan.md`, `lane-state.md`, `briefs/`, `done.md` | the worker |
@@ -82,13 +82,17 @@ Read the state and answer in a few lines, one per lane, then what waits on the u
 - lane `N`: alive / turn running / idle since <time> (`get_session`, the lane-state's `turn`);
   the last line from the worker and its time; chunk, item, attempt; PR and `pr-status`;
 - waiting on the user: READY PRs in queue order, open decisions;
-- the plan's position: the last line of `$A plan show --repo <repo>` (`PLAN <tid> all items=<n> merged=<n> …`).
+- the plan's position: the last line of `$A plan show --repo <repo>` (`PLAN <tid> all items=<n> merged=<n> …`);
+- an account the usage guard holds, with its reset ("Usage limits").
 
 ## Pause, resume, stop
 
-- **"pause"** — for each lane: `PAUSE <ck>`; once every lane's `PAUSED` comes, stop the watcher
-  (`lane.md`, "Stopping the watcher"); `set paused=yes`. A merge that lands while paused is
-  booked on "resume".
+- **"pause"** — for each lane: `$A set $L paused=yes` first (the usage guard then wakes none of
+  its sessions), then `PAUSE <ck>`; once every lane's `PAUSED` comes, stop the watcher
+  (`lane.md`, "Stopping the watcher"). The watcher counts a paused lane as idle, so a `PAUSED`
+  that does not come → `get_session`. A lane whose worker's account is suspended (`usage-guard
+  status`): its stopped worker cannot answer, so `paused=yes` is enough for it; the others get
+  `PAUSE` as above; then stop the watcher. A merge that lands while paused is booked on "resume".
 - **"resume" — Resume.** Also the answer after a restart or sleep, when every watch is gone:
   1. Read `task.json` and every lane's state, and each worker's `lane-state.md`.
   2. `list_sessions` (linked): is each lane's worker still there? A missing one is replaced now —
@@ -99,13 +103,16 @@ Read the state and answer in a few lines, one per lane, then what waits on the u
   4. A lane whose `stall-watch` or `worker-watch` is not `none` still names an older watch:
      `TaskStop` it (an id already gone is fine) and set both to `none`. Then arm the watcher (`lane.md`, "Supervision"; `--resume`: a batch it printed and you never
      acknowledged comes again). For each lane whose chunk is not `DONE`/`DROPPED`: send
-     `RESUME <key>` with a note "restart: re-arm your PR watch if your item waits on CI before READY, check the PR against GitHub, continue from lane-state". `pending` names a timer that is gone → act as on its exit.
+     `RESUME <key>` with a note "restart: re-arm your PR watch if your item waits on CI before READY, check the PR against GitHub, continue from lane-state". `pending` names a timer that is gone → act as on its exit, but `pending="usage …"` → start the wait again ("Usage limits"), name the new one in `pending`, and send no `RESUME` to a lane it holds.
   5. `lipok.py lock show`. `lock run`'s self-reclaim on proof of death wins: `lock break
      <resource> --by manager` only on a lock with no meta.json (taken by `lock acquire`; `lock
      show` prints no `pid=` for it) held by a key of this task whose worker is not running. A
      lock that `lock show` marks `alive` or `unknown` is left alone; a `STALE` one is left to
      reclaim itself (the next `lock run` or `lock acquire` on it removes it).
-  6. `set paused=no`. Every step is safe to repeat (`booked`, `last-line`).
+  6. `set paused=no`, last. Every step is safe to repeat (`booked`, `last-line`).
+
+  The usage guard's automatic message to this session after a reset is not "resume": look at the
+  lanes ("Usage limits"), and leave `paused` as it is.
 - **"stop task"** — what "pause" does except stopping the watcher, and `STOP <key>` to every worker; `lane_teardown` for
   each lane if the profile has it; write `<task>/final.md` (what was merged, what is open,
   decisions, and the three metrics: time from deployment to the last merge, PRs merged, time lanes
@@ -128,6 +135,51 @@ that would leave the profile invalid. A running task's watcher picks up `max_att
 `progress_window_h`, `quiet_window_min` and `required_checks` at its next poll; `max_lanes` matters
 at the next cut.
 
+## Usage limits
+
+One set of limits for every project, kept by the usage guard (docs/usage-guard/commands.md in the
+Lipok repository). The user's words, in any language, go in as numbers:
+- "set the limits to 90/95" → `$A usage-guard set --5h 90 --weekly 95` (`90`, never `90%`). One limit
+  named → only its option (`--weekly 85`); the other stays. "No limit" → `none`.
+- Limits already set but `GUARD unset` (stored by `config set`; the guard was never on), and the user
+  wants it on → `$A usage-guard enable`: typing the 90/95 again would replace their numbers. "Off" →
+  `disable`, which keeps the limits; after it, `set` leaves the guard off (its last line says so).
+- After each change, show what the command printed back, in the user's language: both limits, on or
+  off (its last line `GUARD …`), automatic resume (`auto_resume`). The first time, also what the guard
+  cannot do: a request already sent passes the limit a little, and 100 leaves no reserve; a turn that
+  fails at the provider's own limit before the guard has a reading is not woken by it
+  (`SESSION-LIMIT`, `lane.md`); nor is a session of which only a subagent was stopped.
+- "usage status" → `$A usage-guard status --json`, in a few lines: each account's `state`, each
+  window's use, limit and reset, the sessions stopped, and `by_hand` when it is not null.
+
+**A held launch.** `chunk`, `item` and `bump` are refused while the account the lane's worker runs
+on is `DRAINING` (near a limit) or suspended (`PAUSED_USAGE`, `WAITING_RESET`): exit 5, `REFUSED
+usage-guard: …`, nothing written. Your `chunk` refused → hand nothing out. A worker's `BLOCKED`
+that quotes such a line, or a subagent the guard did not start ("Lipok usage guard (automatic, not
+the user): no new subagent is started now") → no question for the user. Either way, one wait in
+the background, which calls no model while it waits, named by `$A set $L pending="usage
+<background task id>"` on each lane it holds:
+
+```bash
+while sleep 60 && $A usage-guard status --json | grep -qE '"ok": false|"state": "(DRAINING|PAUSED_USAGE|WAITING_RESET)"'; do :; done
+```
+
+It ends once no account is held (it waits on every account, so an old one left suspended after a
+switch of accounts holds it too: `usage-guard resume <account>`): `DRAINING` by itself, when its
+reading is too old (`claude`: 15 minutes) or its window resets, or a lower reading comes; a
+suspension by a reading after the reset, or by the user (a limit raised above the last reading at
+once while that reading is fresh, else at the next one; `disable` at once). On its exit, a lane with `paused: yes`
+gets neither `chunk` nor `RESUME`: its `pending` stays for the user's "resume". The other lanes it
+holds: `pending=none`; a `chunk` of yours that was refused, again (refused again → the wait again); and to
+each lane whose `BLOCKED` it answers `RESUME <key or ck>` "usage limit lifted, start it again", sent as the answer to a `BLOCKED` is ("Decisions", step
+4: `chunk-status=WORKING`, `$A line $L ANSWERED`). Where no live mod publishes readings (a terminal, a switch of accounts), a
+suspension never ends by itself: `status --json` shows `by_hand` from the reset plus
+`resume_delay_minutes` on, and only `$A usage-guard resume` ends it. With `auto_resume` off the
+same after a confirmed reset: the state stays `WAITING_RESET` (`by_hand`). So at each refusal, your
+`chunk`'s or a worker's `BLOCKED`, tell the user the windows and resets, and that if nothing moves by the reset plus `resume_delay_minutes`
+(`config show`), `usage-guard resume` is theirs to ask for: while the account is suspended your own
+turns are stopped too, but for the ones the user starts.
+
 ## When something breaks
 
 | Failure | What to do |
@@ -135,6 +187,7 @@ at the next cut.
 | Worker's turn died, quiet, stalled, looping | `lane.md`, "Supervision" |
 | Worker session gone | on the user's turn: `lane.md`, "Replace a worker"; the chunk continues from its files and PR |
 | Usage limit (`lane<N>:SESSION-LIMIT`) | `lane.md`, "Supervision" — a timer until the reset, then `RESUME`; tell the user "resume" after the reset does the same if the timer is lost |
+| A launch held by the usage guard (`REFUSED usage-guard`), `USAGE-RESUME` | "Usage limits"; `lane.md`, "Supervision" |
 | A dead worker holds a lock | `lock run`'s self-reclaim on proof of death wins. A lock with no meta.json (taken by `lock acquire`) whose worker is not running: `lipok.py lock break <resource> --by manager` (logged in `~/.lipok/locks/broken.log`). A lock that `lock show` marks `alive` or `unknown`: left alone; a `STALE` one: left to reclaim itself |
 | PR closed without merge | before READY the worker reports `BLOCKED`; after READY the watcher's `pr<N>:CLOSED` (`lane.md`, "Supervision"); ask: reopen, redo, drop |
 | Base branch red after a merge | hand out nothing new; tell the user with the failing run; a fix is a new item after their yes |

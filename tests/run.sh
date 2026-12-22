@@ -1300,6 +1300,58 @@ blocked_ready_again() {
   has 'lane-state status is {st}, not REVIEWED' "$LP"
 }
 ok phrase-blocked-ready-again blocked_ready_again
+# the usage guard: exit 5, the Manager's commands and wait, the watcher's USAGE-RESUME, what each role does when held
+TK="$RF/../../lipok-task/SKILL.md"
+ok phrase-guard-exit5 has '5 held by the usage guard (`chunk`, `item`, `bump` only: one line `REFUSED usage-guard: …`' "$SK1"
+ok phrase-guard-hub-timeout has '`hub run`'"'"'s own 5 is `TIMEOUT`' "$SK1"
+ok phrase-guard-cmds has '`usage-guard set|enable|disable|status [--json]|resume`, `config show|set`' "$SK1"
+ok phrase-guard-watch-part has '`USAGE-RESUME <session>` among them after a usage limit' "$SK1"
+ok phrase-guard-set has '`$A usage-guard set --5h 90 --weekly 95` (`90`, never `90%`). One limit named → only its option (`--weekly 85`); the other stays.' "$RF/manager.md"
+ok phrase-guard-enable has '`$A usage-guard enable`: typing the 90/95 again would replace their numbers' "$RF/manager.md"
+ok phrase-guard-readback has 'After each change, show what the command printed back, in the user'"'"'s language: both limits, on or off (its last line `GUARD …`), automatic resume (`auto_resume`)' "$RF/manager.md"
+ok phrase-guard-cannot has 'a request already sent passes the limit a little, and 100 leaves no reserve' "$RF/manager.md"
+ok phrase-guard-cannot-wake has 'nor is a session of which only a subagent was stopped' "$RF/manager.md"
+ok phrase-guard-status has '"usage status" → `$A usage-guard status --json`' "$RF/manager.md"
+ok phrase-guard-wait has "while sleep 60 && \$A usage-guard status --json | grep -qE '\"ok\": false|\"state\": \"(DRAINING|PAUSED_USAGE|WAITING_RESET)\"'; do :; done" "$RF/manager.md"
+# the wait in manager.md, as written there, matches a held account in `usage-guard status --json` and lets go once it is not
+guard_wait_grep() {
+  local h re rc=1; h=$(mktemp -d) || return 1
+  re=$(grep -o "status --json | grep -qE '[^']*'" "$RF/manager.md" | head -1 | sed "s/^status --json | grep -qE '//; s/'\$//")
+  if [ -n "$re" ] && LIPOK_HOME="$h" $A usage-guard set --5h 90 --weekly 95 --now 2030-01-01T10:00:00Z > /dev/null &&
+     printf '%s' '{"provider":"claude","source":"usage","measured_at":"2030-01-01T10:00:00Z","raw":{"rateLimits":[{"kind":"five_hour","percentUsed":89,"resetsAt":"2030-01-01T12:00:00Z"},{"kind":"seven_day","percentUsed":10,"resetsAt":"2030-01-05T10:00:00Z"}]}}' |
+       LIPOK_HOME="$h" $A usage-guard publish --now 2030-01-01T10:00:00Z > /dev/null &&
+     LIPOK_HOME="$h" $A usage-guard status --json --now 2030-01-01T10:01:00Z | grep -qE "$re" &&
+     ! LIPOK_HOME="$h" $A usage-guard status --json --now 2030-01-01T10:16:00Z | grep -qE "$re"; then rc=0; fi
+  rm -rf "$h"; return $rc
+}
+ok phrase-guard-wait-works guard_wait_grep
+ok phrase-guard-wait-pending has '`$A set $L pending="usage <background task id>"`' "$RF/manager.md"
+ok phrase-guard-by-hand has 'and only `$A usage-guard resume` ends it' "$RF/manager.md"
+ok phrase-guard-pause-first has '`$A set $L paused=yes` first (the usage guard then wakes none of its sessions), then `PAUSE <ck>`' "$RF/manager.md"
+ok phrase-guard-pause-old hasnt '(`lane.md`, "Stopping the watcher"); `set paused=yes`' "$RF/manager.md"
+ok phrase-guard-pending-resume has 'but `pending="usage …"` → start the wait again ("Usage limits"), name the new one in `pending`, and send no `RESUME` to a lane it holds' "$RF/manager.md"
+ok phrase-guard-worker-own-msg has 'unless you are at work or wait for an answer (`PLAN`, `DECISION`, `BLOCKED`): then change nothing' "$RF/worker.md"
+ok phrase-guard-resume-last has '`set paused=no`, last.' "$RF/manager.md"
+ok phrase-guard-exit-paused has 'On its exit, a lane with `paused: yes` gets neither `chunk` nor `RESUME`: its `pending` stays for the user'"'"'s "resume".' "$RF/manager.md"
+ok phrase-guard-exit-others has 'The other lanes it holds: `pending=none`' "$RF/manager.md"
+ok phrase-guard-auto-resume-off has 'With `auto_resume` off the same after a confirmed reset: the state stays `WAITING_RESET` (`by_hand`).' "$RF/manager.md"
+ok phrase-guard-raised-limit has 'a limit raised above the last reading at once while that reading is fresh, else at the next one' "$RF/manager.md"
+ok phrase-guard-pause-suspended has 'A lane whose worker'"'"'s account is suspended (`usage-guard status`): its stopped worker cannot answer, so `paused=yes` is enough for it; the others get `PAUSE` as above; then stop the watcher.' "$RF/manager.md"
+ok phrase-guard-not-resume has 'The usage guard'"'"'s automatic message to this session after a reset is not "resume"' "$RF/manager.md"
+ok phrase-guard-usage-resume has '| `lane<N>:USAGE-RESUME <session>`, `usage:USAGE-RESUME <session>` |' "$RF/lane.md"
+ok phrase-guard-no-claim has 'so no `usage-guard claim` or `take` of yours' "$RF/lane.md"
+ok phrase-guard-silence has 'Its stderr lines that start with `WATCH usage-guard:` name a fault of the guard' "$RF/lane.md"
+ok phrase-guard-limit-row has 'the provider'"'"'s own limit: the usage guard did not stop this turn, so it does not wake it either' "$RF/lane.md"
+ok phrase-guard-blocked-row has 'One held by the usage guard (it quotes `REFUSED usage-guard`, or a subagent the guard did not start)' "$RF/lane.md"
+ok phrase-guard-chunk-refused has 'exit 5 (`REFUSED usage-guard: …`) → `manager.md`, "Usage limits"' "$RF/lane.md"
+ok phrase-guard-worker-held has '**Exit 5** (`REFUSED usage-guard: …`, nothing written): the usage guard holds new work.' "$RF/worker.md"
+ok phrase-guard-worker-fix has 'no executor, and no FIX or SYNC of an open PR either' "$RF/worker.md"
+ok phrase-guard-worker-line has '(after `item` there is no new key: `BLOCKED <ck> — <note>`' "$RF/worker.md"
+ok phrase-guard-worker-executor has 'An executor the guard does not start is held the same way, with the guard'"'"'s words' "$RF/worker.md"
+ok phrase-guard-worker-finished has 'Finished work needs no launch and is still reported' "$RF/worker.md"
+ok phrase-guard-item-agent has 'An `Agent` call that the usage guard denies' "$RF/item.md"
+ok phrase-item-wsl-bash has 'From Python on Windows a bare `bash` in `subprocess` is WSL'"'"'s' "$RF/item.md"
+ok phrase-guard-task has '("set the limits to 90/95", "usage status", the guard on or off)' "$TK"
 # end instruction phrases
 
 # lipok.py hub: the arguments go to lipok_hub.py beside lipok.py unchanged; its stdout, stderr,
