@@ -177,9 +177,13 @@ jobs:
           [ "$rc" = 0 ] && echo "$out" | tail -1 | grep -q ' FAIL=0$'
 
   dashboard-browser:
-    # the dashboard's views in Chromium; Playwright is a tool of this job only, never of Lipok.
+    # the dashboard's views in Chromium, Firefox and WebKit; Playwright is a tool of this job only, never of Lipok.
     # 24.04 by name: the pinned Playwright has no browser for a newer one
     runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        browser: [chromium, firefox, webkit]
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -191,14 +195,14 @@ jobs:
       - name: Playwright
         run: |
           mkdir "$RUNNER_TEMP/pw" && cd "$RUNNER_TEMP/pw" && npm init -y >/dev/null
-          npm install --no-audit --no-fund playwright@1.58.2 && npx playwright install --with-deps chromium
+          npm install --no-audit --no-fund playwright@1.58.2 && npx playwright install --with-deps ${{ matrix.browser }}
       - name: Dashboard browser tests
         run: |
           PLAYWRIGHT_DIR="$RUNNER_TEMP/pw/node_modules/playwright" node tests/dashboard_browser.cjs \
-            skills/lipok/scripts/lipok_dashboard.py "$RUNNER_TEMP/dashboard-browser" --shots
+            skills/lipok/scripts/lipok_dashboard.py "$RUNNER_TEMP/dashboard-browser" --shots --browser ${{ matrix.browser }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: dashboard-shots
+          name: dashboard-shots-${{ matrix.browser }}
           path: ${{ runner.temp }}/dashboard-browser/shots
           retention-days: 14

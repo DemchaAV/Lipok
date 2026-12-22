@@ -570,7 +570,7 @@ at = [p.index(x) for x in ('<section class=\"view\" id=\"view-now\">', '<div cla
                            '<section class=\"view\" id=\"view-task-z.2d.busy-t1\">', '<section class=\"view\" id=\"view-task-z.2d.busy-t2\">',
                            '<section class=\"view\" id=\"view-task-a.2d.quiet-t1\">')]
 assert at == sorted(at), at
-assert p.count('<section class=\"view\"') == 8 + 3, 'a view twice, or one missing'
+assert p.count('<section class=\"view\"') == 9 + 3, 'a view twice, or one missing'
 ta = p[p.index('id=\"view-tasks\">'):p.index('id=\"view-agents\">')]
 assert ta.count('<div class=\"prow t ') == 3 and 'hist-a.2d.quiet' not in p, 'a row per task; no history without a completed task'
 print('OK')" "$T/out/views.html"
@@ -738,8 +738,8 @@ import re, sys; p = open(sys.argv[1], encoding='utf-8').read()
 r = re.findall(r'<input class=\"f\" type=\"radio\" name=\"(theme|view)\" id=\"([^\"]+)\"( checked=\"\")?>', p)
 assert r[:11] == [('theme', 'th-system', ' checked=\"\"'), ('theme', 'th-dark', ''), ('theme', 'th-light', ''),
              ('view', 'v-now', ' checked=\"\"')] + [('view', 'v-' + k, '') for k in ('inbox', 'analytics', 'tasks', 'agents', 'activity', 'projects', 'resources')], r
-assert r[11:] == [('view', 'v-task-z.2d.busy-t1', ''), ('view', 'v-task-z.2d.busy-t2', ''), ('view', 'v-task-a.2d.quiet-t1', '')], r[11:]
-nav = re.findall(r'<label class=\"nav\" for=\"v-([a-z]+)\"><svg viewbox=\"0 0 24 24\" aria-hidden=\"true\">.*?</svg><span>([A-Za-z]+)</span>(.*?)</label>', p)
+assert r[11:] == [('view', 'v-more', ''), ('view', 'v-task-z.2d.busy-t1', ''), ('view', 'v-task-z.2d.busy-t2', ''), ('view', 'v-task-a.2d.quiet-t1', '')], r[11:]
+nav = re.findall(r'<label class=\"nav(?: mo)?\" for=\"v-([a-z]+)\"><svg viewbox=\"0 0 24 24\" aria-hidden=\"true\">.*?</svg><span>([A-Za-z]+)</span>(.*?)</label>', p)
 assert [(k, n) for k, n, _ in nav] == [(k.lower(), k) for k in ('Now', 'Inbox', 'Analytics', 'Tasks', 'Agents', 'Activity', 'Projects', 'Resources')], nav
 asks = p.count('<label class=\"ir\"')
 assert nav[1][2] == '<span class=\"badge\">%d</span>' % asks and asks > 0 and nav[3][2] == '<span class=\"badge\">2</span>', nav   # what awaits a decision; the open tasks
@@ -1646,7 +1646,7 @@ elif check == "page":
               '<b>state</b> <span class="c1">Waiting for review</span>',
               '<span class="pill p-wait">Waiting for review</span>', '<span class="pill p-done">Completed</span>',
               '<span class="pill p-stop">Blocked</span>', '<span class="pill p-idle">Idle</span>',
-              '<div class="now tonly">Build the thing <span class="muted">',
+              '<div class="now tonly">Build the thing<details class="tech det" id="',
               '<span class="bar"><i style="width:33%"></i></span><span class="pt">1 of 3</span>',
               '<span class="lane0"><b>Lane 1</b> · K1 · <a href="https://github.com/b/oard/pull/12" rel="noreferrer">PR #12</a> · PR #12 ready to merge · <span class="sc p-wait">Waiting for review</span></span>',
               '<td><a href="https://github.com/b/oard/pull/12" rel="noreferrer">#12</a></td>',
@@ -2077,7 +2077,7 @@ elif check == "filters":
     checked = {i for _, i, c, _ in radios if c}
     assert {"ap", "aa", "ay"} <= checked, checked
     for i, n, c in opts["Task"][:-1]:
-        assert "#%s:checked~.app #view-activity" % m.sel(i) in fcss and "#%s:checked~.app .nav[for=v-activity]" % m.sel(i) in fcss, i
+        assert "#%s:checked~.app #view-activity" % m.sel(i) in fcss and "#%s:checked~.app .nav:is([for=v-activity],[for=v-more])" % m.sel(i) in fcss, i
     combos = empty = 0
     assert nm[0][0] == {i for os_ in opts.values() for i, n, c in os_ if n is not None}, nm[0][0]
     for choice in itertools.product(*opts.values()):
@@ -3272,11 +3272,21 @@ const read = f => fs.readFileSync(f, "utf8");
 const twoHtml = read(twoHtmlF);
 function fail(m) { console.log("FAIL " + m); process.exit(1); }
 let active = null;
+class Txt {   // a text node
+  constructor(s, doc) { this.nodeType = 3; this.nodeName = "#text"; this.data = s; this.doc = doc; this.parentElement = null; }
+  get textContent() { return this.data; }
+  get nextSibling() { const c = this.parentElement.children; return c[c.indexOf(this) + 1] || null; }
+  isEqualNode(o) { return o.nodeType === 3 && o.data === this.data; }
+  remove() { const c = this.parentElement.children; c.splice(c.indexOf(this), 1); this.parentElement = null; }
+  replaceWith(n) { El.prototype.replaceWith.call(this, n); }
+}
+const isT = c => c.nodeType === 3;
 class El {
   constructor(n, doc) {
     this.tagName = n.t.toUpperCase(); this.attrs = n.a; this.doc = doc; this.parentElement = null;
     this.open = "open" in n.a; this._checked = "checked" in n.a; this.scrollLeft = 0;
-    this.children = n.c.map(c => { if (typeof c === "string") return c; const e = new El(c, doc); e.parentElement = this; return e; });
+    this.nodeType = 1; this.nodeName = this.tagName;
+    this.children = n.c.map(c => { const e = typeof c === "string" ? new Txt(c, doc) : new El(c, doc); e.parentElement = this; return e; });
   }
   get id() { return this.attrs.id || ""; }
   get type() { return this.attrs.type || ""; }
@@ -3287,11 +3297,19 @@ class El {
     if (v && this.type === "radio") for (const e of this.doc.all()) if (e.type === "radio" && e.name === this.name) e._checked = false;
     this._checked = !!v;
   }
-  get textContent() { return this.children.map(c => typeof c === "string" ? c : c.textContent).join(""); }
-  set textContent(v) { this.children = [String(v)]; }
-  getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
-  setAttribute(k, v) { this.attrs[k] = String(v); }
-  removeAttribute(k) { delete this.attrs[k]; }
+  get textContent() { return this.children.map(c => c.textContent).join(""); }
+  set textContent(v) { const e = new Txt(String(v), this.doc); e.parentElement = this; this.children = [e]; }
+  get childNodes() { return this.children; }
+  hasAttribute(k) { return k === "open" ? this.open : k in this.attrs; }
+  getAttributeNames() { return Object.keys(this.attrs).filter(k => k !== "open").concat(this.open ? ["open"] : []); }
+  isEqualNode(o) {
+    if (o.nodeType !== 1 || o.nodeName !== this.nodeName || o.children.length !== this.children.length) return false;
+    const a = this.getAttributeNames(), b = o.getAttributeNames();
+    return a.length === b.length && a.every(k => o.hasAttribute(k) && String(this.attrs[k]) === String(o.attrs[k])) && this.children.every((c, i) => c.isEqualNode(o.children[i]));
+  }
+  getAttribute(k) { return k === "open" ? this.open ? "" : null : k in this.attrs ? this.attrs[k] : null; }
+  setAttribute(k, v) { this.attrs[k] = String(v); if (k === "open") this.open = true; }
+  removeAttribute(k) { delete this.attrs[k]; if (k === "open") this.open = false; }
   get className() { return this.attrs.class || ""; }
   set className(v) { this.attrs.class = v; }
   get classList() {
@@ -3299,7 +3317,7 @@ class El {
     return { contains: c => cs().includes(c), add: c => put([...new Set([...cs(), c])]), remove: c => put(cs().filter(x => x !== c)),
              toggle: (c, on) => { if (on === undefined ? !cs().includes(c) : on) put([...new Set([...cs(), c])]); else put(cs().filter(x => x !== c)); } };
   }
-  get elements() { return this.children.filter(c => typeof c !== "string"); }
+  get elements() { return this.children.filter(c => !isT(c)); }
   get firstChild() { return this.children[0] || null; }
   get firstElementChild() { return this.elements[0] || null; }
   get lastElementChild() { return this.elements.slice(-1)[0] || null; }
@@ -3307,10 +3325,10 @@ class El {
   get nextElementSibling() { const c = this.parentElement.elements; return c[c.indexOf(this) + 1] || null; }
   getClientRects() { return []; }
   remove() { const c = this.parentElement.children; c.splice(c.indexOf(this), 1); this.parentElement = null; }
-  insertBefore(n, at) { this.children.splice(at ? this.children.indexOf(at) : this.children.length, 0, n); n.parentElement = this; return n; }
+  insertBefore(n, at) { if (n.parentElement) n.remove(); this.children.splice(at ? this.children.indexOf(at) : this.children.length, 0, n); n.parentElement = this; return n; }
   querySelectorAll(sel) { return [...this.walk()].filter(e => e !== this && e.matches(sel)); }
   querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
-  *walk() { yield this; for (const c of this.children) if (typeof c !== "string") yield* c.walk(); }
+  *walk() { yield this; for (const c of this.children) if (!isT(c)) yield* c.walk(); }
   matches(sel) { return sel.split(",").some(s => this.fits(s.trim().replace(/\s*>\s*/g, ">"))); }
   fits(sel) {   // compound selectors (tag, .class, #id, [attr], [attr="v"], :checked) joined by " " or ">"
     const m = /^(?:(.*)([ >]))?([a-z]*)((?:[.#][A-Za-z0-9_-]+|\[[a-z-]+(?:="[^"]*")?\]|:checked)*)$/.exec(sel);
@@ -3345,7 +3363,7 @@ class Doc {
   querySelectorAll(sel) { return [...this.all()].filter(e => e.matches(sel)); }
   querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
   get activeElement() { return active; }
-  adoptNode(n) { for (const e of n.walk()) e.doc = this; return n; }
+  adoptNode(n) { if (n.parentElement) n.remove(); if (isT(n)) n.doc = this; else for (const e of n.walk()) e.doc = this; return n; }
   addEventListener(k, f) { (this.listeners[k] = this.listeners[k] || []).push(f); }
 }
 const document = new Doc(JSON.parse(read(oneF)).tree);
@@ -3395,19 +3413,21 @@ const tick = () => new Promise(r => setTimeout(r, 20));
   $("pe-1h").checked = true;   // Resources' period: kept as the other radios are
   win.scrollTo(0, 420);
   const page = $("page"), was = {}, want = document.querySelectorAll("input.f:checked").map(e => e.id).sort().join(" ");
-  document.querySelectorAll(".main>section").forEach(e => { was[e.id] = [e, e.dataset.h]; });
+  document.querySelectorAll(".main>section").forEach(e => { was[e.id] = [e, e.dataset.h, [...e.walk()]]; });
   if (!/Widgets 2\.0/.test(page.textContent) || /swapped in place/.test(page.textContent)) fail("first page");
   $("fcss").textContent = "/* stale */";   // the filters' CSS must come from the new page
   streams[0].l.changed({});
   await tick();
   if (fetches !== 1 || reloads !== 0 || win.marker !== "kept") fail(`fetches ${fetches} reloads ${reloads}`);
-  // the views whose content changed (data-h) are the new page's, every other element is the same one
+  // every view is the same element, mended in place: its content the new page's, untouched where data-h is the same
   if ($("page") !== page || !/Widgets swapped in place/.test(page.textContent) || document.querySelectorAll(".title").some(e => e.textContent === "Widgets 2.0")) fail("the page not updated");
-  let same = 0;
+  let same = 0; const fresh = new Doc(JSON.parse(read(twoF)).tree);
   document.querySelectorAll(".main>section").forEach(e => {
-    const [o, h] = was[e.id] || [];
-    if (!e.dataset.h || (o === e) !== (h === e.dataset.h)) fail("view " + e.id + (o === e ? " kept though it changed" : " replaced though it did not change"));
-    if (o === e) same++;
+    const [o, h, els] = was[e.id] || [], n = fresh.getElementById(e.id), now = [...e.walk()];
+    if (!e.dataset.h || o !== e) fail("view " + e.id + " replaced");
+    if (h === e.dataset.h) { same++; if (els.length !== now.length || els.some((x, i) => x !== now[i])) fail("view " + e.id + " touched though it did not change"); }
+    else if (e.textContent !== n.textContent || now.length !== [...n.walk()].length) fail("view " + e.id + " is not the new page's");
+    else if (!els.some(x => x !== e && now.includes(x))) fail("view " + e.id + " drawn anew");
   });
   if (!same || same === Object.keys(was).length) fail("views kept: " + same);
   if (!$(row).open) fail("the plan row folded");
@@ -3768,7 +3788,7 @@ try:
         assert "reload" not in scripts[0] and "location.assign" not in scripts[0] and "location.href=" not in scripts[0], scripts[0]
         assert '.addEventListener("changed",swap)' in scripts[0]
         for x in ('fetch(location.href,{cache:"no-store",credentials:"same-origin"})', 'new DOMParser().parseFromString(h,"text/html")',
-                  'n.getElementById("page")', 'q.dataset.h!=e.dataset.h', 'q.replaceWith(e)', 'c.textContent=f.textContent',
+                  'n.getElementById("page")', 'if(x.h&&x.h==y.h', 'o.replaceWith(n)', 'p.isEqualNode(q)', 'c.textContent=f.textContent',
                   # a change during a fetch: one more fetch after it, never two at once
                   'if(busy){again=1;return}', '.then(done,function(e){',
                   # the reader's place across the swap: open <details>, every checked radio of
@@ -6281,6 +6301,42 @@ for c in states stale thresholds off contract sleeping passed gone broken accoun
   t "usage-$c" 0 "OK" -- python -I "$T/usage.py" "$c" "$T/a b/lipok_dashboard.py" "$FXU" "$T/usage" "$FX"
 done
 t usage-unknown-check 1 "unknown check nothing" -- python -I "$T/usage.py" nothing "$T/a b/lipok_dashboard.py" "$FXU" "$T/usage"
+
+# --- session ids, Now's head, More -----------------------------------------------------------------
+# the short form: 8 characters of the uuid; two ids that share them are told apart by their ends
+t short-forms 0 "OK" -- python -I -c "
+import importlib.util, sys
+s = importlib.util.spec_from_file_location('d', sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+u = ['local_3f9c1a2b-1111-4222-8333-444455556666', '9a8b7c6d-1111-4222-8333-444455556666', '9a8b7c6d-1111-4222-8333-444455556666'.replace('9a8b', '9a8b')]
+f = m.short_forms(u); assert f == {u[0]: '3f9c1a2b', u[1]: '9a8b7c6d'}, f
+a, b, c = ('local_aaaaaaaa-0000-4000-8000-0000%s' % x for x in ('11110001', '22220001', '22220002'))
+f = m.short_forms([a, b, c]); assert len(set(f.values())) == 3 and f[a] == 'aaaa\u202610001' and f[b] == 'aaaa\u202620001', f
+assert m.short_forms(['local_' + u[1], u[1]]) == {'local_' + u[1]: '9a8b7c6d', u[1]: '9a8b7c6d'}
+many = ['local_00000000-0000-4000-8000-%012d' % i for i in range(3000)]; assert len(set(m.short_forms(many).values())) == 3000
+assert m.sid('w-1') == 'w-1' and m.sid('<b>') == '&lt;b&gt;'
+h = m.short_sids([('x', m.sid(a) + m.sid(b, False) + 'x\x02y\x03')], False)[0][1]
+assert a in h and 'data-do' not in h and h.count('<details') == 1 and '\x04' not in h, h
+assert 'data-do=\"copy\"' in m.short_sids([('x', m.sid(a))], True)[0][1]
+t = m.sids_in(m.esc('owner ' + a + ', sha ' + 'ab' * 20)); assert t.startswith('owner \x02') and t.endswith('ab' * 20), t
+print('OK')" "$PY"
+# the head: one open run named, several counted by state (what waits for the user first), all of them listed closed
+t head-lanes 0 "OK" -- python -I -c "
+import importlib.util, sys
+s = importlib.util.spec_from_file_location('d', sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+def task(*st): return {'state': 'Running', 'anchor': 'a', 'progress': None, 'now': 'idle now', 'timeline': {'runs': [{'end': None, 'lane': str(i + 1), 'name': 'n%d <x>' % i, 'start': 0, 'state': s} for i, s in enumerate(st)]}}
+assert m.doing_text(task(), 60) == 'idle now' and m.lanes_html(task(), 60) == ''
+assert m.doing_text(task('running'), 7200) == 'Lane 1: n0 <x>, 2h00m' and m.lanes_html(task('running'), 60) == ''
+t = task('running', 'review', 'running', 'decision', *['running'] * 46)
+assert m.doing_text(t, 60) == '50 active lanes: 1 awaiting decision, 48 running, 1 awaiting review', m.doing_text(t, 60)
+h = m.lanes_html(t, 60); assert h.count('<li>') == 50 and ' open' not in h.split('>')[0] and '<x>' not in h
+print('OK')" "$PY"
+# More: a view of its own with a label per view that is not in the bar, and the themes
+t more-view 0 "OK" -- python -I -c "
+import re, sys; p = open(sys.argv[1], encoding='utf-8').read()
+s = re.search(r'<section class=\"view\" id=\"view-more\">.*?</section>', p, re.S)[0]
+assert re.findall(r'for=\"(v-[a-z]+)\"', s) == ['v-analytics', 'v-activity', 'v-projects', 'v-resources'] and re.findall(r'for=\"(th-[a-z]+)\"', s) == ['th-system', 'th-dark', 'th-light'], s
+assert p.count('for=\"v-more\"') == 1 and 'overflow-x:auto;padding:4px 8px' not in p and '#v-resources:checked~.app .nav[for=v-more]' in p
+print('OK')" "$T/out/views.html"
 
 # --- the module: no lipok module imported at import time; render() is the page ------------------
 cat > "$T/mod.py" <<'PYEOF'

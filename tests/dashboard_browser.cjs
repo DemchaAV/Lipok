@@ -1,5 +1,5 @@
-// dashboard_browser.cjs <lipok_dashboard.py> <empty folder> [--only WORDS] [--shots] [--baseline DIR] [--update]
-// The dashboard in a real browser (Chromium through Playwright, a development tool only: the module
+// dashboard_browser.cjs <lipok_dashboard.py> <empty folder> [--browser chromium|firefox|webkit] [--only WORDS] [--shots] [--baseline DIR] [--update]
+// The dashboard in a real browser (Chromium, or --browser, through Playwright, a development tool only: the module
 // is looked for in NODE_PATH and in PLAYWRIGHT_DIR). Homes are made up by dashboard_home.py and the
 // clock is pinned, so the same code draws the same pixels on the same machine.
 //   pages   1, 5, 12, 20 and 50 lanes, a finished plan and an empty home: every view at six window
@@ -19,8 +19,9 @@ if (!pw) { console.log("browser tests: playwright is not installed (npm i playwr
 const args = process.argv.slice(2), opt = k => args.includes(k) ? args[args.indexOf(k) + 1] : null;
 const [DASH, OUT] = args.map(x => path.resolve(x)), only = (opt("--only") || "pages live shots").split(/[ ,]+/);
 const BASE = opt("--baseline"), UPDATE = args.includes("--update"), SHOTS = args.includes("--shots") || !!BASE;
+const BROWSER = opt("--browser") || "chromium";
 const PY = process.env.PYTHON || (process.platform === "win32" ? "python" : "python3"), NOW = 1767225600;   // 2026-01-01T00:00:00Z
-const VIEWS = ["now", "inbox", "analytics", "tasks", "agents", "activity", "projects", "resources"];
+const VIEWS = ["now", "inbox", "analytics", "tasks", "agents", "activity", "projects", "resources", "more"];
 const SIZES = [[1920, 1080], [1440, 900], [1366, 768], [768, 1024], [390, 844], [360, 800]], THEMES = ["dark", "light"];
 const HOMES = { h1: ["1"], h5: ["5", "--samples"], h12: ["12", "--usage", "52,88", "--samples"], h20: ["20"], h50: ["50"], done: ["3", "--done"], empty: null };
 let pass = 0; const failed = [];
@@ -90,6 +91,23 @@ async function pages(b, name) {
       }
     }
   }
+  // the bar of a phone: five of one size, nothing to scroll; what More leads to is marked by More
+  for (const w of [390, 360]) {
+    await p.setViewportSize({ width: w, height: 800 }); await show(p, "resources", "dark");
+    const bar = await p.evaluate(() => { const s = document.querySelector(".side"), n = [...s.querySelectorAll(".nav")].filter(e => e.getClientRects().length), R = n.map(e => e.getBoundingClientRect());
+      return { names: n.map(e => e.querySelector("span:not(.badge)").textContent).join(), over: s.scrollWidth - s.clientWidth, in: R.every(r => r.left >= 0 && r.right <= innerWidth && r.height >= 44 && r.width >= 44), on: n.filter(e => getComputedStyle(e).fontWeight === "600").map(e => e.textContent).join() }; });
+    ok(`${name}: the phone's bar at ${w}`, bar.names === "Now,Inbox,Tasks,Agents,More" && bar.over === 0 && bar.in && bar.on === "More", bar);
+    await p.locator('.nav[for="v-more"]:visible').click(); await p.locator('.mrow[for="v-analytics"]').click();
+    ok(`${name}: More leads on, with no script, at ${w}`, await p.evaluate(() => document.getElementById("v-analytics").checked && document.getElementById("view-more").getClientRects().length === 0));
+    await show(p, "now", "dark");
+    const head = await p.evaluate(() => { const e = [...document.querySelectorAll(".fh")].find(e => e.getClientRects().length); return e ? e.getBoundingClientRect().height : 0; });
+    ok(`${name}: Now's head is at most 300 px high at ${w}`, head <= 300, head);
+  }
+  // ids of sessions: short ones all different, no whole one shown before it is asked for
+  const ids = await p.evaluate(() => { const out = {}; for (const v of ["agents", "activity"]) { document.getElementById("v-" + v).checked = true; const q = document.getElementById("view-" + v), by = {};
+    q.querySelectorAll("[title].sid,.sid>[title]").forEach(e => { (by[e.textContent] = by[e.textContent] || new Set()).add(e.title.slice(-36)); });
+    out[v] = { long: (q.innerText.match(/[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}/g) || []).length, twice: Object.values(by).filter(s => s.size > 1).length, n: Object.keys(by).length }; } return out; });
+  ok(`${name}: short session ids`, Object.values(ids).every(x => !x.long && !x.twice) && (name === "empty" || name === "done" || ids.agents.n > 0), ids);
   ok(`${name}: no error, no request`, !errs.length, errs.slice(0, 3).join("; "));
   await c.close();
 }
@@ -164,6 +182,23 @@ async function live(b) {
     // the views by the keyboard alone: a radio group
     await p.locator("#v-now").focus(); await p.keyboard.press("ArrowDown"); ok("live: views by arrow keys", await p.evaluate(() => document.getElementById("view-inbox").getClientRects().length > 0));
     await p.keyboard.press("ArrowUp");
+    // a session's whole id: closed at first, opened, copied, still open after an update
+    await p.evaluate(() => document.getElementById("v-agents").click());
+    const det = p.locator("#view-agents details.det").first(), code = det.locator(".fid code");
+    ok("live: an agent's details are closed", !await code.isVisible()); await det.locator("summary").click();
+    const whole = await code.innerText(); ok("live: the whole id", /^local_[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(whole), whole);
+    await det.locator("[data-do=copy]").click(); ok("live: it is copied", await p.waitForFunction(() => /Copied|Selected/.test(document.querySelector("#view-agents .det[open] [data-do=copy]").textContent), null, { timeout: 3000 }).then(() => true, () => false) && await p.evaluate(() => getSelection().toString()) === whole);
+    // an update leaves the elements that did not change in place
+    await p.evaluate(() => { window.__kept = [document.querySelector("#view-agents .det"), document.querySelector(".side"), document.querySelector("details.item")]; });
+    fs.appendFileSync(log, JSON.stringify({ schema: 1, ts: new Date().toISOString().slice(0, 19) + "Z", event: "gate.passed", task: "t1", session: null, role: "worker", id: "1.1", sha: "dca4321fed", verdict: "PASS", key: "gate:browser2" }) + "\n");
+    await p.waitForFunction(() => /dca4321/.test(document.getElementById("view-activity").textContent), null, { timeout: 15000 });
+    ok("live: an update is made in place", await p.evaluate(() => window.__kept.every(e => e.isConnected) && window.__kept[0].open));
+    // the page mended step by step is the page as it is loaded anew
+    const text = () => p.evaluate(() => ["now", "inbox", "agents", "activity", "tasks", "projects"].map(v => document.getElementById("view-" + v).textContent.replace(/\d+[smhd]\d*[mh]?/g, "~").replace(/Cop(y|ied)|Selected/g, "")).join("\n"));
+    const mended = await text(); await p.evaluate(() => sessionStorage.clear()); const q = await b.newPage(); await q.goto(p.url());
+    const fresh = await q.evaluate(() => ["now", "inbox", "agents", "activity", "tasks", "projects"].map(v => document.getElementById("view-" + v).textContent.replace(/\d+[smhd]\d*[mh]?/g, "~").replace(/Cop(y|ied)|Selected/g, "")).join("\n")); await q.close();
+    ok("live: a mended page equals a new one", mended === fresh, [...mended].findIndex((c, i) => c !== fresh[i]) + ": " + mended.slice(Math.max(0, [...mended].findIndex((c, i) => c !== fresh[i]) - 40)).slice(0, 120));
+    await p.evaluate(() => document.getElementById("v-now").click());
     // the page cannot be updated: said so, what is shown stays, and the way back
     broken = true; fs.appendFileSync(log, "\n"); fs.utimesSync(log, new Date(), new Date());
     ok("live: an error is said", await conn("Error") && /could not be updated/.test(await p.locator("#ban").innerText()));
@@ -178,15 +213,15 @@ async function live(b) {
     const bad = await m.evaluate(audit, true); ok("live: the phone's full timeline", !bad.filter(x => !/h1 shown/.test(x)).length && await m.locator(".tl.fs").count() === 1, bad.join("; "));
     ok("live: nothing moves with reduced motion", await m.evaluate(() => document.getAnimations().filter(a => a.playState === "running").length) === 0);
     if (await m.locator(".tl.fs").count()) await m.keyboard.press("Escape");
-    await m.evaluate(() => document.getElementById("v-activity").click());
-    ok("live: the phone's bar shows the chosen view", await m.evaluate(() => { const r = document.querySelector('.nav[for="v-activity"]').getBoundingClientRect(); return r.left >= 0 && r.right <= innerWidth; }));
+    await m.locator('.nav[for="v-more"]:visible').click(); await m.locator('.mrow[for="v-activity"]').click();
+    ok("live: Activity through More", await m.evaluate(() => document.getElementById("view-activity").getClientRects().length > 0 && getComputedStyle(document.querySelector('.nav[for="v-more"]')).fontWeight === "600"));
     ok("live: a filter is one line on the phone", await m.evaluate(() => [...document.querySelectorAll("#view-activity .filters")].every(f => f.getBoundingClientRect().height < 60)));
     ok("live: no page error on the phone", !errs.length, errs[0]);
   } finally { srv.kill(); if (front) front.close(); socks.forEach(k => k.destroy()); }
 }
 (async () => {
   fs.mkdirSync(OUT, { recursive: true });
-  const b = await pw.chromium.launch();
+  const b = await pw[BROWSER].launch();
   try {
     const jobs = [];
     if (only.includes("pages")) for (const n of Object.keys(HOMES)) jobs.push(() => pages(b, n));
@@ -194,5 +229,5 @@ async function live(b) {
     const run = async () => { while (jobs.length) await jobs.pop()(); };
     await Promise.all([run(), run(), run(), run()]);
   } finally { await b.close(); }
-  console.log(`browser tests: PASS=${pass} FAIL=${failed.length}`); process.exit(failed.length ? 1 : 0);
+  console.log(`browser tests${BROWSER === "chromium" ? "" : ` (${BROWSER})`}: PASS=${pass} FAIL=${failed.length}`); process.exit(failed.length ? 1 : 0);
 })().catch(e => { console.log("FAIL " + (e.stack || e)); console.log(`browser tests: PASS=${pass} FAIL=${failed.length + 1}`); process.exit(1); });

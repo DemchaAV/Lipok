@@ -397,6 +397,7 @@ import bisect
 import contextlib
 import copy
 import errno
+import functools
 import gzip
 import hashlib
 import hmac
@@ -573,9 +574,14 @@ def text(v):
 def parse_ts(st, v):
     """Seconds since the epoch of a YYYY-MM-DDTHH:MM:SSZ string (lipok_state.parse_ts; the same
     format read here when it cannot be loaded), or None."""
+    return stamp_s(st, v) if isinstance(v, str) else None
+
+
+@functools.lru_cache(maxsize=1 << 15)   # a log's stamps are read again on every build
+def stamp_s(st, v):
     if st is not None:
         return st.parse_ts(v)
-    if not isinstance(v, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", v):
+    if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", v):
         return None
     try:
         return datetime.strptime(v, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc).timestamp()
@@ -3556,7 +3562,11 @@ def summary_model(tasks, sessions, groups):
 def esc(v):
     """HTML-escaped text with what looks like a secret redacted (redact); a lone surrogate (a
     non-UTF-8 name on POSIX) becomes "?". Every value the page shows passes here."""
-    s = "" if v is None else str(v)
+    return esc_text("" if v is None else str(v))
+
+
+@functools.lru_cache(maxsize=1 << 15)   # three values in four repeat on one page, nearly all on the next one
+def esc_text(s):
     return html.escape(redact(s.encode("utf-8", "replace").decode("utf-8")), quote=True)
 
 
@@ -3598,6 +3608,72 @@ def table(headers, rows):
     body = "".join("<tr>" + "".join(cell(c) for c in r) + "</tr>" for r in rows)
     return (f'<div class="scroll"><table><thead><tr>{head}</tr></thead>'
             f"<tbody>{body}</tbody></table></div>")
+
+
+# A session id on the page: its first 8 characters, the whole one to see and copy behind it. Which
+# short form is free is known only when every id of the page is, so the renderers leave marks
+# (control characters, which short_sids alone reads) and page() puts the forms in at the end.
+SID_RE = re.compile(r"(?<![0-9A-Za-z_-])(?:local_)?[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}(?![0-9A-Za-z_-])")
+SID_MARK = re.compile("([\x02\x04])(" + SID_RE.pattern + ")\x03")
+SID_WHOLE = re.compile("\x05(" + SID_RE.pattern + ")\x03")
+
+
+def sid(v, fold=True):
+    """A session id as HTML: a mark for short_sids when it is a uuid - its short form that opens to
+    the whole id (`fold`), or the short form alone (inside a link, or where the whole one is near) -
+    else as it is (such an id is short already)."""
+    v = v or ""
+    return Raw(f"\x02{v}\x03" if fold else f"\x04{v}\x03") if SID_RE.fullmatch(v) else Raw(esc(v))
+
+
+def short_forms(ids):
+    """{id: its short form}: the uuid's first 8 characters; where two ids of the page share them,
+    the first 4, an ellipsis and as many of the last characters (4 or more) as tell all of those
+    apart. An id with and without "local_" is the same session."""
+    heads, out = {}, {}
+    for x in ids:
+        u = x[-36:]
+        heads.setdefault(u[:8], set()).add(u)
+    for head, us in heads.items():
+        n = 4
+        while len(us) > 1 and n < 36 and len({u[-n:] for u in us}) < len(us):
+            n += 1
+        for u in us:
+            out[u] = head if len(us) == 1 else f"{u[:4]}…{u[-n:]}" if n < 28 else u
+    return {x: out[x[-36:]] for x in ids}
+
+
+def full_id(v, live):
+    """The whole id: one click selects it; the served page has a button that copies it."""
+    return (f'<span class="fid"><code>{esc(v)}</code>'
+            + ('<button type="button" data-do="copy">Copy</button>' if live else "") + "</span>")
+
+
+def short_sids(parts, live):
+    """The parts of the page (key, HTML) with every mark sid() left in place of the short id."""
+    parts = [(k, SID_WHOLE.sub(lambda m: full_id(m[1], live), h) if "\x05" in h else h) for k, h in parts]
+    forms = short_forms({m[2] for _, h in parts for m in SID_MARK.finditer(h)})
+
+    def one(key):
+        ids = Ids()
+
+        def put(m):
+            s = esc(forms[m[2]])
+            if m[1] == "\x04":
+                return f'<span class="sid" title="{m[2]}">{s}</span>'
+            return (f'<details class="sid" id="{esc(ids(text_id("sid", key, m[2])))}"><summary title="{m[2]}">{s}</summary>'
+                    f"{full_id(m[2], live)}</details>")
+        return put
+    return [(k, SID_MARK.sub(one(k), h) if "\x03" in h else h) for k, h in parts]
+
+
+def sids_in(h):
+    """HTML of a text from a log (long_text's) with the ids in it short: whole and foldable in a text
+    shown as it is, short alone in a folded one's summary (its body has them whole)."""
+    if h.startswith("<details"):
+        a, b, c = h.partition("</summary>")
+        return SID_RE.sub(lambda m: f"\x04{m[0]}\x03", a) + b + c
+    return SID_RE.sub(lambda m: f"\x02{m[0]}\x03", h)
 
 
 def nodata(why):
@@ -4345,6 +4421,15 @@ SESSION_GROUPS = (("active", "Active"), ("paused", "Paused (its lane's state say
                   ("lost", "Lost (stale past the threshold)"), ("ended", "Ended"))
 
 
+def session_cell(s, where):
+    """A session in the Agents view's list: its short id (a link to its entry in its task's view, when
+    the page has one) and the whole one behind "ID"."""
+    if not SID_RE.fullmatch(s["id"]) or s["href"] not in where:
+        return sid(s["id"]) if s["href"] not in where else Raw(go(esc(s["id"]), s["href"], where[s["href"]]))
+    return Raw(f'{go(sid(s["id"], False), s["href"], where[s["href"]])}<details class="sid" id="{esc(text_id("sid", "list", s["id"]))}">'
+               f'<summary>ID</summary>\x05{s["id"]}\x03</details>')
+
+
 def sessions_html(rec, where=None):
     """The Agents view's sessions, by group (SESSION_GROUPS); a session's link goes to its entry
     in its task's view (the technical details), the view `where` (anchor -> view key) gives; a
@@ -4361,14 +4446,14 @@ def sessions_html(rec, where=None):
         if not group:
             continue
         rows = table(["state", "session", "role", "project", "task", "lane", "last seen"],
-                     [((s["state"], STATUS_CSS.get(s["state"], "")), ("<a>", s["id"], s["href"] if s["href"] in where else None, where.get(s["href"])),
+                     [((s["state"], STATUS_CSS.get(s["state"], "")), session_cell(s, where),
                        s["role"], s["project"], s["task"] or "-", s["lane"] or "-",
                        f"{ago(s['age'])} ago ({s['last_seen']})" if s["age"] is not None
                        else f"? ({s['last_seen']})")
                       for s in group[:ROWS]]) + more(min(len(group), ROWS), len(group), "sessions")
         head = f'{esc(title)} <b>{esc(len(group))}</b>'
         out.append(f'<details class="group" id="sessions-{view}"{OPEN if view != "ended" else ""}>'
-                   f"<summary>{head}</summary>{rows}</details>")
+                   f'<summary>{head}</summary><div class="feed ses">{rows}</div></details>')
     if rec["skipped"]:
         out.append('<ul class="notes">' + "".join(
             f"<li>skipped {esc(s['file'])}: {esc(s['why'])}</li>" for s in rec["skipped"][:ROWS])
@@ -4847,7 +4932,7 @@ def task_view_html(t, name, back, fed=False, m=None, now=0, live=False):
     its own radio v-<its anchor> of name "view": VIEWS' pattern, so it works with no script, and a
     link to it is a label, go): a link back to its project on Projects (`back`, that block's id),
     its title and state, repository, id, progress and dates; a chip per lane holding a chunk (its
-    PR a link); "Now:" and the rule that gave the state; the plan (its items by mark, the progress
+    PR a link); "Now:" with the rule that gave the state under Details; the plan (its items by mark, the progress
     bar and the whole tree, tree_view_html) beside who is working (who_html), the durations
     (durations_html) and the recent events (the RECENT_ROWS newest, with a link "all events" to
     the history when there are more, and "its events in Activity" when the Activity feed holds a
@@ -4869,7 +4954,8 @@ def task_view_html(t, name, back, fed=False, m=None, now=0, live=False):
     out = [f'<div class="vh tonly" id="{esc(t["anchor"])}">' + go("Back to Projects", back, "projects")
            + f'<div class="th"><h1{" class=" + chr(34) + "long" + chr(34) if len(title) > 40 else ""}>{esc(title)}</h1>{pill(t["state"], stale_note(t))}</div>'
            f'<div class="sub">{esc(sub)}</div></div>',
-           f'<div class="now tonly">{esc(t["now"])} <span class="muted">{esc(t["why"])}</span></div>']
+           f'<div class="now tonly">{esc(t["now"])}' + (f'<details class="tech det" id="{esc(t["anchor"])}-why"><summary>Details</summary>'
+              f'<div class="am">State read from: {sids_in(esc(t["why"]))}</div></details>' if t["why"] else "") + "</div>"]
     try:
         out.append(timeline_html(t, m, now, live))
     except Exception as e:   # a log of a shape no check foresaw: the timeline only
@@ -5454,9 +5540,9 @@ def timeline_html(t, m, now, live=False):
     note = (f'<p class="mut tln">{v["loose"]} merges on main belong to no recorded run.</p>' if v["loose"] else "") + (
         f'<p class="mut tln">Drawn from the newest {FLOW_ROWS:,} events of this log; {v["cut"]:,} older ones are left out.</p>' if v["cut"] else "")
     return (f'<div class="tl panel{" many" if many else ""}{"" if v["live"] else " past"}{short}" id="tl-{key}" data-s="{a:.0f}" data-e="{v["end"]:.0f}" data-live="{int(v["live"])}"'
-            f' style="--n:{len(lanes)};{zv}"><div class="tl-bar">{head}<span class="rng">{day_hm(a)} to {"now" if v["live"] else day_hm(v["end"])}, UTC</span>'
+            f' style="--n:{len(lanes)}"><div class="tl-bar">{head}<span class="rng">{day_hm(a)} to {"now" if v["live"] else day_hm(v["end"])}, UTC</span>'
             f'<span class="ctl">{act}' + (f'<span class="seg rs" role="group" aria-label="Time range">{seg}</span>' if seg else "") + btn + f'</span><span class="lgd">{lgd}</span></div>'
-            f'<div class="tls" tabindex="-1"><div class="tlc"><div class="tr gridr"><span></span><div class="pl"><div class="geo">{"".join(grids)}{now_}</div></div></div>'
+            f'<div class="tls" tabindex="-1"><div class="tlc" style="{zv}"><div class="tr gridr"><span></span><div class="pl"><div class="geo">{"".join(grids)}{now_}</div></div></div>'
             + "".join(rows[:split]) + trunk + "".join(rows[split:]) + tracks
             + f'<div class="tr axis"><span class="lh"><span class="ts">UTC</span></span><div class="pl"><div class="geo">{"".join(axis)}{nowl}</div></div></div></div></div>'
             + ('<div class="tr brush"><div class="lh"><span class="ts">Drag to select</span></div><div class="pl" aria-hidden="true"></div></div>' if live else "")
@@ -5529,15 +5615,39 @@ def need_id(folder, tid):
     return "in-" + anchor("n", folder, tid)
 
 
+def open_runs(t):
+    return [r for r in (t.get("timeline") or {}).get("runs", ()) if r["end"] is None]
+
+
 def doing_text(t, now):
-    """What a task does now in one line: its open runs with their lanes, else its "Now:"."""
-    going = [r for r in (t.get("timeline") or {}).get("runs", ()) if r["end"] is None]
+    """What a task does now in one line: its open run with its lane; for more than one, how many
+    lanes and how many of the runs are in each state (lanes_html lists them); else its "Now:"."""
+    going = open_runs(t)
     if t["state"] == "Completed":
         return "Every plan item is done" if t["progress"] and t["progress"]["done"] == t["progress"]["total"] else ""
     if not going:
         return cut_text(t["now"], 110)
-    return "; ".join(f"Lane {r['lane'] or '?'}: {cut_text(r['name'], 40)}, {ago(now - r['start'])}" for r in going[:3]) + (
-        f"; {len(going) - 3} more" if len(going) > 3 else "")
+    if len(going) == 1:
+        r = going[0]
+        return f"Lane {r['lane'] or '?'}: {cut_text(r['name'], 60)}, {ago(now - r['start'])}"
+    by, lanes = {}, len({r["lane"] for r in going})
+    for r in going:
+        by[r["state"]] = by.get(r["state"], 0) + 1
+    # what waits for the user first, then what runs
+    order = ("decision", "stalled", "running", "review", "waiting")
+    said = sorted(by, key=lambda s: order.index(s) if s in order else len(order))
+    return f"{lanes} active lane{'' if lanes == 1 else 's'}: " + ", ".join(f"{by[s]} {RUN_WORD.get(s, s).lower()}" for s in said)
+
+
+def lanes_html(t, now):
+    """Under the head's one line, closed: every open run, by lane. Nothing for fewer than two."""
+    going = open_runs(t)
+    if len(going) < 2 or t["state"] == "Completed":
+        return ""
+    return (f'<details class="tech fl0" id="fl-{esc(t["anchor"])}"><summary>Show lanes</summary><ul>'
+            + "".join(f'<li>{glyph(r["state"])}<span><b>Lane {esc(r["lane"] or "?")}</b> {esc(cut_text(r["name"], 60))}</span>'
+                      f'<span class="muted">{esc(RUN_WORD.get(r["state"], r["state"]))}, {esc(ago(now - r["start"]))}</span></li>'
+                      for r in sorted(going, key=lambda r: natural(r["lane"] or ""))) + "</ul></details>")
 
 
 def fhead_html(t, name, now, many, k):
@@ -5550,7 +5660,7 @@ def fhead_html(t, name, now, many, k):
     title = t["title"] or "(no title)"
     return (f'<div class="head fh fh-{esc(k)}"><div class="hd"><p class="crumb">{esc(name)} <span>{esc(t["id"])}</span></p>'
             f'<h1{" class=" + chr(34) + "long" + chr(34) if len(title) > 40 else ""}>{go(esc(title), t["anchor"], t["anchor"])}</h1>'
-            f'<p class="sub">{glyph(TASK_GLYPH.get(t["state"], "unknown"))}<b>{esc(t["state"] + stale_note(t))}</b> <span>{esc(doing_text(t, now))}</span></p></div>'
+            f'<p class="sub">{glyph(TASK_GLYPH.get(t["state"], "unknown"))}<b>{esc(t["state"] + stale_note(t))}</b> <span>{esc(doing_text(t, now))}</span></p>{lanes_html(t, now)}</div>'
             + twig_html(t) + prs + "</div>")
 
 
@@ -5814,22 +5924,21 @@ def page_css():
     """The page's CSS: the palettes (dark by default, light under the system's light scheme, each
     theme radio its own), the rules that show the checked view and mark the checked theme and view
     in the sidebar (from VIEWS and THEMES), then the rest (CSS_REST)."""
-    views = [k for k, _, _ in VIEWS]
+    views = [k for k, _, _ in VIEWS] + ["more"]
     themes = [k for k, _ in THEMES]
     on = "{background:var(--deep2);color:var(--ond);font-weight:600}"
     pick = "{background:var(--tint);color:var(--acc2);font-weight:600}"
     focus = "{outline:2px solid var(--focus);outline-offset:1px}"
-    return ("\n.app{" + palette("dark") + "}\n"
+    return ("\n" + "".join(f"@property --z{k}{{syntax:\"<number>\";inherits:false;initial-value:1}}" for k in ["", *(k for k, _ in RANGES)]) + "\n.app{" + palette("dark") + "}\n"
             "@media (prefers-color-scheme: light){.app{" + palette("light") + "}}\n"
             + "".join(f"#th-{k}:checked~.app{{{palette(k)}}}\n" for k in themes if k in PALETTES)
             + "body{margin:0;background:" + PALETTES["dark"]["bg"] + ";font:14.5px/21px var(--ui);"
             '--ui:"Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,Roboto,sans-serif;'
             '--dis:Candara,Optima,"Segoe UI Variable Display","Gill Sans",system-ui,sans-serif}\n'
             "@media (prefers-color-scheme: light){body{background:" + PALETTES["light"]["bg"] + "}}\n"
-            + "".join(f"body:has(#th-{k}:checked){{background:{PALETTES[k]['bg']}}}" for k in themes if k in PALETTES)
             + "\n.view{display:none}\n"
             + ",".join(f"#v-{k}:checked~.app #view-{k}" for k in views) + "{display:block}\n"
-            + ",".join(f"#v-{k}:checked~.app .nav[for=v-{k}]" for k in views) + ",\n"
+            + ",".join([f"#v-{k}:checked~.app .nav[for=v-{k}]" for k in views] + [f"#v-{k}:checked~.app .nav[for=v-more]" for k in MORE]) + ",\n"
             + ",".join(f"#th-{k}:checked~.app label[for=th-{k}]" for k in themes) + on + "\n"
             + ",".join(f"#v-{k}:focus-visible~.app .nav[for=v-{k}]" for k in views) + ",\n"
             + ",".join(f"#th-{k}:focus-visible~.app label[for=th-{k}]" for k in themes) + focus + "\n"
@@ -5838,7 +5947,7 @@ def page_css():
             + ",".join(f"#pe-{k}:checked~.app .per label[for=pe-{k}]" for k, _ in PERIODS) + pick + "\n"
             + ",".join(f"#pe-{k}:focus-visible~.app .per label[for=pe-{k}]" for k, _ in PERIODS) + focus + "\n"
             # the timeline's range: its zoom (a task too short for one shows all of it) and its labels
-            + "".join(f"#tr-{k}:checked~.app .tl{{--z:var(--z{k},1)}}#tr-{k}:checked~.app .ns-{k},#tr-{k}:checked~.app .no-{k} .ns-all"
+            + "".join(f"#tr-{k}:checked~.app .tlc{{--z:var(--z{k},1)}}#tr-{k}:checked~.app .ns-{k},#tr-{k}:checked~.app .no-{k} .ns-all"
                       "{display:block}" for k, _ in RANGES) + "#tr-all:checked~.app .ns-all{display:block}\n"
             + ",".join(f"#tr-{k}:checked~.app .rs label[for=tr-{k}]" for k in [k for k, _ in RANGES] + ["all"]) + pick + "\n"
             + ",".join(f"#tr-{k}:focus-visible~.app .rs label[for=tr-{k}]" for k in [k for k, _ in RANGES] + ["all"]) + focus
@@ -5870,6 +5979,7 @@ clip-path:polygon(50% 0%,58% 8%,67% 16%,76% 24%,85% 33%,93% 44%,98% 55%,100% 69%
 .nav{position:relative;display:flex;align-items:center;gap:10px;height:40px;padding:0 12px;border-radius:12px 4px 12px 12px;color:var(--ondm);font-size:15px;cursor:pointer;white-space:nowrap}
 .nav:hover{background:var(--deep2);color:var(--ond)}.nav svg{width:16px;height:16px;flex:none;fill:none;stroke:currentColor;stroke-width:1.8;stroke-linecap:round;stroke-linejoin:round}
 .badge{margin-left:auto}.nav[for=v-inbox] .badge{color:var(--pop);font-weight:600}
+.mlist{padding:4px 8px}.mrow{height:auto;min-height:60px;padding:8px 12px;color:var(--ink);white-space:normal}.mrow b,.mrow .s{display:block}.mrow .s{color:var(--mut);font-size:14px;line-height:20px}.mrow:hover{background:var(--tint);color:var(--ink)}.mth{max-width:360px;margin:0 40px}.mth label{display:grid;place-items:center;min-height:44px}
 .pj{padding-top:20px}.pj h2{color:var(--ondm);font-size:14px;line-height:20px;padding:0 12px 4px}
 .pj label.go{display:flex;align-items:center;gap:10px;min-height:32px;padding:0 12px;color:var(--ondm);font-size:14px;border-radius:8px}
 .pj label.go:hover{color:var(--ond);background:var(--deep2);text-decoration:none}.pj .el{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
@@ -5888,6 +5998,8 @@ clip-path:polygon(50% 0%,58% 8%,67% 16%,76% 24%,85% 33%,93% 44%,98% 55%,100% 69%
 h1{font:700 34px/40px var(--dis);letter-spacing:-.01em;text-wrap:balance;overflow-wrap:anywhere}h1.long{font-size:28px;line-height:34px}h1 label.go{color:inherit}
 .crumb{color:var(--acc2);font-weight:600;font-size:14px;line-height:20px}.crumb span{color:var(--mut);font-weight:400;margin-left:4px}
 .sub{color:var(--sec);font-size:15px;line-height:22px;margin-top:4px;overflow-wrap:anywhere}.head .sub{display:flex;gap:8px;align-items:flex-start}.sub .g,.sub .lf{margin-top:3px}.sub b{font-weight:600;color:var(--ink);white-space:nowrap}
+.head h1{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}.head .sub>span:last-child{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}
+.fl0{margin-top:4px}.fl0 ul{list-style:none;margin:4px 0 0;padding:0;max-height:240px;overflow:auto}.fl0 li{display:grid;grid-template-columns:16px minmax(0,1fr) auto;gap:0 8px;align-items:center;min-height:28px;font-size:14px;line-height:20px}.fl0 li b{font-weight:600}
 .vh .th{display:flex;flex-wrap:wrap;gap:8px 16px;align-items:baseline;margin-top:4px}
 .view>h2,.ph,.sh h2,.nsec>h2,.more0>h2{font:700 19px/28px var(--dis)}.view>h2,.more0>h2{margin-top:28px;margin-bottom:8px}.ph{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap}.ph .v,.ph label.go{margin-left:auto}.ph label.go{font:400 14px/20px var(--ui)}
 .sh{display:flex;justify-content:space-between;align-items:baseline;gap:12px;margin-top:28px;margin-bottom:8px}
@@ -5928,7 +6040,7 @@ h3{font-weight:600;margin:0 0 8px}h4{font-weight:600;color:var(--sec);margin:12p
 .run:is(:hover,:focus-visible,.sel) .bar{background:var(--acc2)}.run:is(:hover,.sel) .rn,.s-running .rn{font-weight:700}
 .gt{position:absolute;top:calc(var(--by) + var(--bh)/2);width:10px;height:10px;margin:-5px 0 0 -5px;border-radius:50%;background:var(--acc2);box-shadow:0 0 0 2px var(--surface)}.gt.no{background:var(--bad)}
 .cap{position:absolute;right:-9px;top:calc(var(--by) + var(--bh)/2 - 9px);width:18px;height:18px;background:var(--pop);box-shadow:inset 0 0 0 2px var(--acc2);border-radius:12px 2px 12px 12px;transform:rotate(45deg)}:is(.s-review,.s-waiting,.s-stalled,.s-decision,.s-idle,.s-unknown) .cap{background:var(--wt);box-shadow:none}
-.run .bar .flow{inset:0;overflow:hidden;background:none}.flow:before{content:"";position:absolute;inset:0 0 0 -32px;background:radial-gradient(circle at 16px 50%,var(--shine) 0 3px,transparent 3.6px) 0 0/32px 100%;animation:flow 1.6s linear infinite}@keyframes flow{to{transform:translateX(32px)}}
+.run .bar .flow{inset:0;overflow:hidden;background:none}.flow:before{content:"";position:absolute;inset:0 0 0 -32px;background:radial-gradient(circle at 16px 50%,var(--shine) 0 3px,transparent 3.6px) 0 0/32px 100%;animation:flow 1.6s steps(32) infinite}html[data-g] .flow:not(.on):before{animation:none}@keyframes flow{to{transform:translateX(32px)}}
 .mg{position:absolute;width:24px;overflow:visible;pointer-events:none;z-index:-1;fill:none;stroke:var(--acc);opacity:.7;top:calc(var(--by) + var(--bh)/2);height:calc(var(--lh)*(var(--k) + 1) - var(--by) - var(--bh)/2 + var(--th)/2)}.mg path{stroke-width:2;vector-effect:non-scaling-stroke;stroke-linecap:round}
 .below .mg{top:auto;bottom:calc(var(--lh) - var(--by) - var(--bh)/2);height:calc(var(--lh)*var(--k) + var(--by) + var(--bh)/2 + var(--th)/2);transform:scaleY(-1)}.many .mg{stroke:var(--mut);opacity:.35}.many .mg path{stroke-width:1}
 .trunk{height:var(--th)}.trunk .lh{display:block;padding-top:8px}.stem{position:absolute;left:0;right:var(--pad);top:50%;height:8px;margin-top:-4px;border-radius:4px;background:var(--trunk)}
@@ -5978,7 +6090,8 @@ th button{font-weight:600}th button:hover{color:var(--ink)}th[aria-sort=ascendin
 .rstate,.per{display:flex;flex-wrap:wrap;align-items:center;gap:4px 8px;margin-top:20px;margin-bottom:8px}.pc{display:none}.charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(440px,100%),1fr));gap:16px}.cs{color:var(--mut)}.cs b{color:var(--ink)}svg.chart{display:block;width:100%;height:140px;margin-top:8px}svg.chart .line{fill:none;stroke:var(--acc);stroke-width:1.8;vector-effect:non-scaling-stroke}svg.chart .area{fill:var(--acc);opacity:.14}svg.chart .gap{fill:var(--line)}.gapk{display:inline-block;width:10px;height:10px;background:var(--line)}.ax{display:flex;justify-content:space-between;color:var(--mut)}
 .rcols,.uaccs{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(360px,100%),1fr));gap:16px;margin-top:16px;margin-bottom:16px}.dk{display:flex;gap:12px;padding:6px 0}.dk .muted{flex:1}
 .uah,.uwh{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 12px}.uw{margin-top:16px}.uwh .ur{margin-left:auto;color:var(--mut)}.ubar{position:relative;height:10px;background:var(--sunk);border-radius:4px;margin:8px 0}.ubar .uf{position:absolute;inset:0 auto 0 0;background:var(--acc);border-radius:4px}.ubar .uf.warn{background:var(--wt)}.ubar .uf:is(.drain,.stop){background:var(--bad)}.ubar .mk{position:absolute;top:-3px;bottom:-3px;width:2px;margin-left:-1px;background:var(--ink)}.ubar .mk-w{background:var(--ask)}.ubar .mk-s{background:var(--bad)}.ums{color:var(--mut)}.ums b{color:var(--ink)}.usus,.uaff,.uhist{margin-top:8px}.uline{margin-bottom:20px}
-.ngh{font-weight:600;color:var(--sec);margin-top:20px;margin-bottom:8px}.agg{columns:480px 2;column-gap:16px}.agt{break-inside:avoid;margin:0 0 16px}.agh{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 12px;font-weight:600}.agh .muted{font-weight:400}.agh .pill{margin-left:auto}.ag0{padding:10px 0;border-top:1px solid var(--line)}.ag0.ex{margin-left:20px}.ah{display:flex;flex-wrap:wrap;gap:0 12px;align-items:baseline}.ah .mono{overflow-wrap:anywhere}.ad,.am{overflow-wrap:anywhere}.am{color:var(--mut);font-size:14px;line-height:20px}.agent{padding:8px 0;border-top:1px solid var(--line)}
+.ngh{font-weight:600;color:var(--sec);margin-top:20px;margin-bottom:8px}.agg{columns:480px 2;column-gap:16px}.agt{break-inside:avoid;margin:0 0 16px}.agh{display:flex;flex-wrap:wrap;align-items:baseline;gap:4px 12px;font-weight:600}.agh .muted{font-weight:400}.agh .pill{margin-left:auto}.ag0{padding:10px 0;border-top:1px solid var(--line)}.ag0.ex{margin-left:20px}.ah{display:flex;flex-wrap:wrap;gap:0 12px;align-items:baseline}.ah .mono{overflow-wrap:anywhere}.ad,.am{overflow-wrap:anywhere}.am{color:var(--mut);font-size:14px;line-height:20px}.agent{padding:8px 0;border-top:1px solid var(--line)}.det>summary{font-size:14px;line-height:20px}
+.sid{white-space:nowrap}details.sid{display:inline-block;vertical-align:top;max-width:100%}details.sid>summary{color:inherit;list-style:none;text-decoration:underline dotted;text-underline-offset:3px}details.sid>summary::-webkit-details-marker{display:none}label.go+.sid{margin-left:8px;color:var(--mut)}.fid{display:inline-flex;flex-wrap:wrap;align-items:center;gap:0 8px;white-space:normal}.fid code{font:inherit;color:var(--ink);overflow-wrap:anywhere;user-select:all;-webkit-user-select:all}.fid button{min-height:28px;padding:0 8px;border-radius:8px 4px 8px 8px;color:var(--acc2);font-weight:600}
 .feed td:last-child{overflow-wrap:anywhere;min-width:200px}.feed td.mono,.feed td:nth-child(-n+4){white-space:nowrap}li.session:target{background:var(--tint)}
 /* the served page's script: zoom, choice, full screen, connection */
 .tl[data-k] .ns{display:none!important}.tl[data-k="all"] .ns-all,.tl[data-k="3h"] .ns-3h,.tl[data-k="12h"] .ns-12h,.tl[data-k="24h"] .ns-24h,.tl[data-k="3d"] .ns-3d{display:block!important}.tl.nar[data-k=all] .axis .ns-all span:not(:nth-child(3n+1)){visibility:hidden}.tl[data-k]:not(.nar) .rs label{background:none!important;color:var(--sec)!important;font-weight:400!important}
@@ -5992,28 +6105,30 @@ html.lock{overflow:hidden}.tl.fs{display:block!important;position:fixed;inset:0;
 .runs.fsd{position:fixed;z-index:41;left:0;right:0;bottom:0;margin:0!important;border-radius:0;max-height:40vh;overflow:auto;display:block}.runs.fsd>:not(:has(.sel),.sel),.runs.fsd .rd:not(.sel){display:none}
 #ban{position:sticky;top:0;z-index:20;display:flex;flex-wrap:wrap;gap:4px 16px;padding:12px 40px;background:var(--wt);color:#231a04}#ban[hidden],#tip[hidden]{display:none}#ban button{font-weight:600;text-decoration:underline}
 .brand button{margin-left:auto;width:32px;height:32px;display:grid;place-items:center;border-radius:8px;color:var(--ondm)}.brand button:hover{background:var(--deep2)}.brand button .g{color:inherit}.rh1 button{display:none}
-@media (min-width:1101px){.slim{grid-template-columns:72px minmax(0,1fr)}.slim .brand{flex-direction:column;padding:0 0 16px}.slim .brand b,.slim .nav span:not(.badge),.slim .pj,.slim .foot>:not(.conn),.slim .conn span{display:none}.slim .brand button{margin:0}.slim .nav{justify-content:center;padding:0}.slim .badge{position:absolute;top:2px;right:4px;font-size:12px;line-height:16px}.slim .conn{justify-content:center}}
+@media (min-width:1101px){#v-more,.mb0{display:none}.slim{grid-template-columns:72px minmax(0,1fr)}.slim .brand{flex-direction:column;padding:0 0 16px}.slim .brand b,.slim .nav span:not(.badge),.slim .pj,.slim .foot>:not(.conn),.slim .conn span{display:none}.slim .brand button{margin:0}.slim .nav{justify-content:center;padding:0}.slim .badge{position:absolute;top:2px;right:4px;font-size:12px;line-height:16px}.slim .conn{justify-content:center}}
 @media (max-width:1300px){.ctl{margin-left:0}.rdb .kv{grid-template-columns:96px minmax(0,1fr)!important}}
-@media (max-width:1100px){.app{grid-template-columns:minmax(0,1fr)}.side{position:fixed;inset:auto 0 0;height:auto;z-index:30;flex-direction:row;overflow-x:auto;padding:4px 8px}.side .brand,.pj,.foot label.go,.foot .conn{display:none}.foot{margin:0;padding:0;flex:none;line-height:20px}.foot .theme{margin:0}.foot .theme label{padding:14px 12px}.nav{height:48px;padding:0 12px;gap:6px}.nav svg{display:none}.badge{margin:0}.main{padding-bottom:88px}
+@media (max-width:1100px){.app{grid-template-columns:minmax(0,1fr)}.side{position:fixed;inset:auto 0 0;height:auto;z-index:30;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:4px;overflow:hidden;padding:4px 8px calc(4px + env(safe-area-inset-bottom,0px))}.side .brand,.pj,.foot,.side .mo{display:none}.side .nav{flex-direction:column;justify-content:center;height:52px;padding:0;gap:2px;font-size:13px;line-height:18px}.side .nav svg{width:20px;height:20px}.side .badge{position:absolute;top:2px;left:calc(50% + 12px);margin:0;font-size:12px;line-height:16px}.main{padding-bottom:calc(88px + env(safe-area-inset-bottom,0px))}
 .view>*,.asks,.more0>*,.note{margin-left:24px;margin-right:24px}.head,.vh{padding:20px 24px}.an{grid-template-columns:minmax(0,1fr)}.tl.many{--lab:128px}.many .ts .sx{display:none}.many .tn i{display:none}.many .ln{grid-template-columns:18px minmax(0,1fr)}}
 @media (max-width:900px){.low{grid-template-columns:minmax(0,1fr)}.inbox{display:block}.il{border:0;padding:20px 8px}.idt{padding:16px 20px;min-height:100vh}.bk{display:flex;align-items:center;min-height:44px;color:var(--acc2);cursor:pointer}.prow>label.go{grid-template-columns:16px minmax(0,1fr)}.prow .mb,.prow .pt0{grid-column:2}}
 @media (max-width:700px){.uwh .ur{margin-left:0;flex-basis:100%}.uaff table,.uaff tbody{display:block}.uaff thead{display:none}
 .uaff tr{display:flex;flex-wrap:wrap;gap:4px 12px;padding:8px 0;border-bottom:1px solid var(--line)}.uaff td{border:0;padding:0;overflow-wrap:anywhere;min-width:0}.uaff td:first-child{flex-basis:100%;font-weight:600}
 .uaff td:nth-child(3)::before{content:"task "}.uaff td:nth-child(4)::before{content:"lane "}.uaff td:nth-child(5)::before{content:"usage guard: "}.uaff td:nth-child(6)::before{content:"now: "}
-.uaff td:nth-child(n+3)::before{color:var(--mut)}.item>summary{flex-wrap:wrap}.it{flex-basis:60%}.item>summary .r{flex-basis:100%;padding-left:24px}.item .item{margin-left:4px;padding-left:8px}.rh1{display:flex!important;justify-content:space-between}.rh1 button{display:block;min-height:44px;margin:-8px 0;font:600 14px/20px var(--ui);color:var(--acc2)}.tl.fs{--lab:104px;--pad:36px;padding:12px}.tl.fs .brush .ts,.tl.fs .lgd{display:none}.tl.fs .seg button,.tl.fs .seg label{min-height:44px;min-width:44px;justify-content:center}.runs.fsd{padding:12px 16px}#ban{padding:12px 16px}.view>*,.asks,.more0>*,.note{margin-left:16px;margin-right:16px}.head,.vh{padding:16px;gap:16px}h1{font-size:28px;line-height:34px}h1.long{font-size:24px;line-height:30px}.prm{padding:0;border:0}.panel,.box,.who{padding:16px}
+.uaff td:nth-child(n+3)::before{color:var(--mut)}.item>summary{flex-wrap:wrap}.it{flex-basis:60%}.item>summary .r{flex-basis:100%;padding-left:24px}.item .item{margin-left:4px;padding-left:8px}.rh1{display:flex!important;justify-content:space-between}.rh1 button{display:block;min-height:44px;margin:-8px 0;font:600 14px/20px var(--ui);color:var(--acc2)}.tl.fs{--lab:104px;--pad:36px;padding:12px}.tl.fs .brush .ts,.tl.fs .lgd{display:none}.tl.fs .seg button,.tl.fs .seg label{min-height:44px;min-width:44px;justify-content:center}.runs.fsd{padding:12px 16px}#ban{padding:12px 16px}.view>*,.asks,.more0>*,.note{margin-left:16px;margin-right:16px}.head,.vh{padding:16px;gap:16px}h1{font-size:28px;line-height:34px}h1.long{font-size:24px;line-height:30px}.prm{padding:0;border:0}.fh{gap:12px}.fh .twig{gap:2px 8px}.fh .tg0{gap:2px}.fh .twig .lf{width:12px;height:12px}.fh .pt{margin-top:4px}.fh .big{font-size:24px;line-height:32px}.panel,.box,.who{padding:16px}
 .al{grid-template-columns:minmax(0,1fr);gap:8px}.al label.go{padding:14px 16px}.tl{display:none}.runs>h3{font:700 19px/28px var(--dis);margin:0 0 4px}.runs>.rh2{display:flex;justify-content:space-between;align-items:baseline;margin-top:20px}.rd>summary{display:grid;grid-template-columns:minmax(0,1fr);min-height:44px;padding:8px 0;list-style:none;position:relative}.rd>summary:has(.hg){grid-template-columns:var(--gut) minmax(0,1fr);padding:0}.rd>summary:has(.hg) .rb{padding:8px 0}
 .hg{position:relative}.hg i{position:absolute;top:0;bottom:0;width:2px;margin-left:-1px;background:var(--acc);opacity:.4}.hg .hm{left:10px;width:5px;margin-left:-2px;background:var(--trunk);opacity:1}.hg svg{position:absolute;left:0;top:0}.hc{fill:none;stroke:var(--acc);stroke-width:2.4}.hn{fill:var(--acc);stroke:var(--surface);stroke-width:2}.rdb{padding:4px 0 16px}.rt{display:none}.older>summary{display:flex;align-items:center;justify-content:center;gap:8px;min-height:44px;margin-top:8px;font-weight:600;background:var(--sunk);border-radius:14px 4px 14px 14px}
-.sw label,.filters label,.per label{min-height:44px}.filters:not(.two),.two>div{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none}.filters label,.fl{flex:none}.afl{margin-bottom:0}.spl li{grid-template-columns:52px minmax(0,1fr)}.spl .v{grid-column:2;text-align:left}.ct{grid-template-columns:72px minmax(0,1fr)}.cx{margin-left:84px}.cx span:nth-child(-n+4):nth-child(n+2){display:none}.need{grid-template-columns:minmax(0,1fr)}
-.feed table,.feed tbody{display:block}.feed thead{display:none}.feed tr{display:flex;flex-wrap:wrap;gap:0 10px;padding:8px 0;border-bottom:1px solid var(--line)}.feed td{border:0;padding:0}.feed td:last-child{flex-basis:100%;min-width:0}.kv{grid-template-columns:88px minmax(0,1fr)}}
+.sw label,.filters label,.per label,.fid button{min-height:44px}.mth{margin:0 16px}details.sid>summary,.det>summary{padding:12px 0;margin:-12px 0}.det>summary{margin:0}label.go+.sid[open]{display:block;margin:8px 0 0}.filters:not(.two),.two>div{flex-wrap:nowrap;overflow-x:auto;scrollbar-width:none}.filters label,.fl{flex:none}.afl{margin-bottom:0}.spl li{grid-template-columns:52px minmax(0,1fr)}.spl .v{grid-column:2;text-align:left}.ct{grid-template-columns:72px minmax(0,1fr)}.cx{margin-left:84px}.cx span:nth-child(-n+4):nth-child(n+2){display:none}.need{grid-template-columns:minmax(0,1fr)}
+.feed table,.feed tbody{display:block}.feed thead{display:none}.feed tr{display:flex;flex-wrap:wrap;gap:0 10px;padding:8px 0;border-bottom:1px solid var(--line)}.feed td{border:0;padding:0}.feed td:last-child{flex-basis:100%;min-width:0}.ses td:nth-child(6)::before{content:"lane ";color:var(--mut)}.kv{grid-template-columns:88px minmax(0,1fr)}}
 @media (prefers-reduced-motion:reduce){*,*:before,*:after{animation:none!important;transition:none!important}}
 """
 
 
 # The served page's one script. It never reloads the page (a reload blinks). When the
 # server says a watched file changed, it fetches the page's own address again (the same URL with
-# its token: connect-src 'self'), parses it (DOMParser, which runs nothing) and swaps the page's
-# #page element (the radios and the whole app) and the filters' <style id="fcss"> for the new
-# ones in one task, then puts back what the reader had: the open state of every <details> with
+# its token: connect-src 'self'), parses it (DOMParser, which runs nothing) and mends the page's
+# #page element (the radios and the whole app) into the new one, node by node, with the filters'
+# <style id="fcss">, in one task: what is equal stays the same element, so the browser works on what
+# changed only (on 50 lanes: 17 ms of style and layout for an event, where new views took 380). Then
+# it puts back what the reader had: the open state of every <details> with
 # an id, every checked radio of class f (view, theme, filters; by id, which names a view, a
 # theme, a project or a state, never a place) and the scroll position. A change that comes while
 # a fetch runs makes one more fetch after it; a failed fetch leaves the page as it is. The theme
@@ -6023,8 +6138,7 @@ html.lock{overflow:hidden}.tl.fs{display:block!important;position:fixed;inset:0;
 # the page loads (a reload by hand, or going back to it); with nothing kept, it opens the view
 # and the <details> around the address's #target, as it does on every hashchange and on every
 # click on an in-page link (the same link twice changes no hash). Also kept across a swap: the
-# focused element when it has an id (the radios) and the sidebar's sideways scroll (the phone's
-# bar). Every <details> on the page has an id from its content (plan rows included), so each one
+# focused element when it has an id (the radios) and the sidebar's scroll. Every <details> on the page has an id from its content (plan rows included), so each one
 # stays as the reader left it - unless the page sets its default from the data (data-o: a plan
 # row opens while a sub-item is open) and the new page's default differs from the one the reader
 # saw: then the new default is applied (a state kept before data-o existed has no default, so
@@ -6067,21 +6181,24 @@ all("details[id]").forEach(function(e){o.push([e.id,e.open,e.dataset.o||""])});
 all("input.f:checked").forEach(function(e){c.push(e.id);if(e.dataset.view)w=[e.id,"v-"+e.dataset.view]});
 return{o:o,c:c,w:w,y:scrollY,f:a&&a.id||"",a:a&&!a.id&&a!=d.body?spot(a):null,r:t?[t.id,n.dataset.n]:null,x:b?[b.scrollLeft,b.scrollTop]:null,
 l:all(".tree,.scroll,.filters,.filters>div").filter(function(e){return e.scrollTop||e.scrollLeft}).map(function(e){return[spot(e),e.scrollTop,e.scrollLeft]}),v:V,s:SORT}}
-function put(s){(s.o||[]).forEach(function(x){var e=d.getElementById(x[0]);if(e&&e.tagName=="DETAILS"&&(x[2]||"")==(e.dataset.o||""))e.open=!!x[1]});
-(s.c||[]).forEach(function(x){var e=d.getElementById(x);if(e&&e.type=="radio")e.checked=true});
+function put(s){(s.o||[]).forEach(function(x){var e=d.getElementById(x[0]);if(e&&e.tagName=="DETAILS"&&(x[2]||"")==(e.dataset.o||"")&&e.open!=!!x[1])e.open=!!x[1]});
+(s.c||[]).forEach(function(x){var e=d.getElementById(x);if(e&&e.type=="radio"&&!e.checked)e.checked=true});
 if(s.w&&!d.getElementById(s.w[0])){var v=d.getElementById(s.w[1]);if(v&&v.type=="radio")v.checked=true}
 V=s.v||V;SORT=s.s||SORT;theme();lay();scrollTo(0,+s.y||0);
 var b=one(".side"),e=s.r?run(d.getElementById(s.r[0]),s.r[1]):s.f?d.getElementById(s.f):find(s.a);
 (s.l||[]).forEach(function(x){var q=find(x[0]);if(q){q.scrollTop=x[1];q.scrollLeft=x[2]}});
 if(b&&s.x){b.scrollLeft=+s.x[0]||0;b.scrollTop=+s.x[1]||0}if(e&&e.focus&&e!=d.activeElement)e.focus({preventScroll:true})}
 
+/* a running bar moves only while it is on the screen */
+var eye=window.IntersectionObserver?new IntersectionObserver(function(l){l.forEach(function(x){x.target.classList.toggle("on",x.isIntersecting)})}):null;
+
 /* time and connection */
 function two(n){return(n<10?"0":"")+n}
 function ago(x){x=Math.max(0,Math.floor(x));return x<60?x+"s":x<3600?Math.floor(x/60)+"m":x<86400?Math.floor(x/3600)+"h"+two(Math.floor(x%3600/60))+"m":Math.floor(x/86400)+"d"+two(Math.floor(x%86400/3600))+"h"}
 function clock(){if(lost)return;var n=Date.now()/1e3;all("time[data-since]").forEach(function(e){var x=ago(n-e.dataset.since);if(e.textContent!=x)e.textContent=x})}
 function say(){var c=one(".conn"),b=d.getElementById("ban"),off=lost&&Date.now()-lost>9e3,t=new Date(at),h=two(t.getUTCHours())+":"+two(t.getUTCMinutes())+" UTC";
-if(c){c.className="conn "+(off?"off":lost?"wait":bad?"off":busy?"wait":"on");var x=c.lastElementChild,w=off?"Disconnected":lost?"Reconnecting":bad?"Error":busy?"Updating":"Live";if(x&&x.textContent!=w)x.textContent=w}
-if(!b)return;b.hidden=!(off||bad);
+if(c){var y="conn "+(off?"off":lost?"wait":bad?"off":busy?"wait":"on"),x;if(c.className!=y)c.className=y;x=c.lastElementChild,w=off?"Disconnected":lost?"Reconnecting":bad?"Error":busy?"Updating":"Live";if(x&&x.textContent!=w)x.textContent=w}
+if(!b)return;if(b.hidden!=!(off||bad))b.hidden=!(off||bad);
 if(!b.hidden){var m=off?"Disconnected. What you see is from "+h+" and no longer changes. If the dashboard was stopped, start it again.":"The page could not be updated ("+bad+"). What you see is from "+h+".";if(b.firstElementChild.textContent!=m)b.firstElementChild.textContent=m}}
 function down(){if(!lost){lost=Date.now();clearTimeout(timer);timer=setTimeout(say,9500)}say()}
 function up(){if(lost){lost=0;clearTimeout(timer);swap()}say()}
@@ -6095,30 +6212,29 @@ es.addEventListener("error",function(){if(es.readyState==2&&!lost)lost=Date.now(
 function st(t){return V[t.id]||(V[t.id]={q:0,t:null,fit:false,act:false,n:null})}
 function run(t,n){return t?one('.run[data-n="'+n+'"]',t):null}
 function geo(t){var b=one(".tls",t),c=getComputedStyle(t),l=parseFloat(c.getPropertyValue("--lab"))||0,p=parseFloat(c.getPropertyValue("--pad"))||0,
-S=+t.dataset.s,E=+t.dataset.e,z=parseFloat(c.getPropertyValue("--z"))||1,B=b.clientWidth-l;return{b:b,l:l,p:p,S:S,E:E,z:z,B:B,G:B*z-p,sl:-b.scrollLeft}}
+S=+t.dataset.s,E=+t.dataset.e,z=parseFloat(getComputedStyle(one(".tlc",t)).getPropertyValue("--z"))||1,B=b.clientWidth-l;return{b:b,l:l,p:p,S:S,E:E,z:z,B:B,G:B*z-p,sl:-b.scrollLeft}}
 function seen(g){var r=1-(g.sl-g.p)/g.G;return[Math.max(0,r-g.B/g.G),Math.min(1,r)]}
 function look(t,a,b){var v=st(t),g=geo(t),q,m=600/(g.E-g.S);if(b-a<m){var c=(a+b)/2;a=c-m/2;b=c+m/2}
 if(a<0){b-=a;a=0}if(b>1){a-=b-1;b=1}a=Math.max(0,a);q=(b-a)*(g.E-g.S);
 v.q=b-a>.995?-1:q;v.t=b>.9985?null:g.S+b*(g.E-g.S);if(v.fit&&v.q!=-1&&FS!=t.id)v.fit=false;lay1(t)}
 function zoom(t,k,f){var g=geo(t),r=seen(g);if(f==null)f=r[1]>.999?1:(r[0]+r[1])/2;look(t,f-(f-r[0])*k,f+(r[1]-f)*k)}
 function follow(t){var v=st(t),g=geo(t),r=seen(g);if(v.t==null&&g.sl<2){v.t=g.S+(r[1]-1e-3)*(g.E-g.S);g.b.scrollLeft=-2}else{v.t=null;g.b.scrollLeft=0}marks(t)}
-/* the phone's bar scrolls to the view that is shown */
-function bar(v){var s=one(".side"),l=v&&one('.nav[for="'+v+'"]');if(s&&l&&s.scrollWidth>s.clientWidth+4)s.scrollLeft=l.offsetLeft-(s.clientWidth-l.offsetWidth)/2}
 function lay(){if(!d.querySelector)return;all(".tl").forEach(function(t){if(t.getClientRects().length)lay1(t)});
 all("table[id]").forEach(function(t){if(SORT[t.id])order(t,SORT[t.id])});var a=one(".app"),m=get(SK)=="1",b=one('[data-do="side"]');
 if(a&&a.classList){a.classList.toggle("slim",m);if(b)b.setAttribute("aria-expanded",!m)}}
-function lay1(t){var v=st(t),span=t.dataset.e-t.dataset.s,g,ls,h,n,k="",up=[],dn=[],tr=one(".trunk",t),past=false,fs=FS==t.id;
+function lay1(t){var v=st(t),span=t.dataset.e-t.dataset.s,g,ls,h,n,k="",up=[],dn=[],tr=one(".trunk",t),c=one(".tlc",t),fs=FS==t.id;
 t.classList.toggle("fs",fs);t.classList.toggle("act",v.act);
-g=geo(t);var nar=g.B<560,rz=v.q?0:parseFloat(getComputedStyle(t).getPropertyValue("--z"))||1;t.classList.toggle("nar",nar);
-if(v.q||nar){if(v.q)t.style.setProperty("--z",v.q<0?1:Math.max(1,span/v.q));else t.style.removeProperty("--z");h=(v.q?v.q<0?span:v.q:span/rz)/3600*Math.max(1,900/g.B);k="all";
+g=geo(t);var nar=g.B<560,rz=v.q?0:g.z;t.classList.toggle("nar",nar);
+if(v.q||nar){if(v.q)c.style.setProperty("--z",v.q<0?1:Math.max(1,span/v.q));else c.style.removeProperty("--z");h=(v.q?v.q<0?span:v.q:span/rz)/3600*Math.max(1,900/g.B);k="all";
 all(".rs label",t).forEach(function(l){var x=l.htmlFor.slice(3),u=x.slice(-1)=="d"?24*parseFloat(x):parseFloat(x);if(u&&h<=u*1.4&&(k=="all"||u<k[1]))k=[x,u]});t.dataset.k=k=="all"?k:k[0]}
-else{t.style.removeProperty("--z");delete t.dataset.k}
+else{c.style.removeProperty("--z");delete t.dataset.k}
 ls=all(".lane",t).filter(function(l){return!(v.act&&l.classList.contains("l-idle"))});
 ls.forEach(function(l){(tr&&tr.compareDocumentPosition(l)&4?dn:up).push(l)});
 up.forEach(function(l,i){l.style.setProperty("--k",up.length-1-i)});dn.forEach(function(l,i){l.style.setProperty("--k",i)});
 t.style.removeProperty("--lh");t.classList.remove("cmp");
-if(v.fit||fs){var box=one(".tlc",t),rest=box.offsetHeight-ls.reduce(function(a,l){return a+l.offsetHeight},0),H=innerHeight-one(".tl-bar",t).offsetHeight-one(".brush",t).offsetHeight-44-rest-(fs?foot(t):0);
+if(v.fit||fs){var rest=c.offsetHeight-ls.reduce(function(a,l){return a+l.offsetHeight},0),H=innerHeight-one(".tl-bar",t).offsetHeight-one(".brush",t).offsetHeight-44-rest-(fs?foot(t):0);
 n=Math.floor(H/Math.max(1,ls.length));n=Math.max(24,Math.min(fs?112:t.classList.contains("many")?56:84,n));t.style.setProperty("--lh",n+"px");t.classList.toggle("cmp",n<38)}
+if(eye)all(".flow",t).forEach(function(e){eye.observe(e)});
 g=geo(t);g.b.scrollLeft=v.t==null?0:-Math.max(0,g.p+(1-(v.t-g.S)/(g.E-g.S))*g.G);
 brush(t);marks(t);pickd(t);
 var f=run(t,v.n)||one(".run.open",t)||one(".run",t);all(".run",t).forEach(function(r){r.tabIndex=r==f?0:-1})}
@@ -6156,10 +6272,12 @@ if(on){v.q0=[v.q,v.t];if(innerWidth<=700&&!v.q&&t.dataset.e-t.dataset.s>43200)v.
 all(".side").forEach(function(e){e.inert=on});if(o||on)lay1(t);if(q&&q.getClientRects().length)q.focus({preventScroll:true})}
 function order(t,o){var b=t.tBodies[0],r=Array.prototype.slice.call(b.rows);r.sort(function(p,q){p=p.cells[o[0]].dataset.v||"";q=q.cells[o[0]].dataset.v||"";var x=p!==""&&q!==""&&!isNaN(p)&&!isNaN(q)?p-q:p.localeCompare(q,"en",{numeric:true});return x*o[1]});
 r.forEach(function(e){b.appendChild(e)});all("th",t).forEach(function(h,i){if(i==o[0])h.setAttribute("aria-sort",o[1]>0?"ascending":"descending");else h.removeAttribute("aria-sort")})}
+function copy(b){var c=b.previousElementSibling,g=getSelection(),r=d.createRange(),ok=function(x){b.textContent=x?"Copied":"Selected";setTimeout(function(){b.textContent="Copy"},2e3)};r.selectNodeContents(c);g.removeAllRanges();g.addRange(r);
+if(navigator.clipboard)navigator.clipboard.writeText(c.textContent).then(function(){ok(1)},function(){ok(0)});else{r=0;try{r=d.execCommand("copy")}catch(e){}ok(r)}}
 function act(b){var t=b.closest(".tl")||d.getElementById(b.dataset.tl||""),k=b.dataset.do,v=t?st(t):null;
 if(k=="follow")follow(t);else if(k=="fit"){v.fit=!v.fit;if(v.fit){v.q=-1;v.t=null}lay1(t);if(v.fit&&!FS)t.scrollIntoView()}
 else if(k=="in")zoom(t,.6);else if(k=="out")zoom(t,1.67);else if(k=="full")full(t,FS!=t.id);else if(k=="active"){v.act=!v.act;lay1(t)}
-else if(k=="side"){set(SK,get(SK)=="1"?"0":"1");lay()}else if(k=="retry"){bad="";connect();swap()}}
+else if(k=="side"){set(SK,get(SK)=="1"?"0":"1");lay()}else if(k=="copy")copy(b);else if(k=="retry"){bad="";connect();swap()}}
 
 if(s)put(s);else{theme();reveal()}
 addEventListener("hashchange",reveal);
@@ -6183,7 +6301,7 @@ else if(k=="+"||k=="=")zoom(t,.6);else if(k=="-")zoom(t,1.67);else if(k=="0")loo
 function into(t,r){var g=geo(t),a=(r.dataset.a-g.S)/(g.E-g.S),b=((r.dataset.b||g.E)-g.S)/(g.E-g.S),q=seen(g),w=q[1]-q[0];if(b<q[0]||a>q[1])look(t,Math.max(0,b-w*.6),Math.max(0,b-w*.6)+w);var y=r.getBoundingClientRect();if(y.top<0||y.bottom>innerHeight)r.scrollIntoView({block:"center",inline:"nearest"})}
 d.addEventListener("change",function(e){var x=e.target;if(!x)return;if(x.name=="theme")set(TK,x.id);
 if(x.name=="tr"){all(".tl").forEach(function(t){var v=st(t);v.q=0;v.t=null;v.fit=false})}
-if(x.name=="view"&&FS)full(d.getElementById(FS),false);if(x.name=="view"){scrollTo(0,0);bar(x.id)}if(x.name=="tr"||x.name=="nt"||x.name=="view")lay()});
+if(x.name=="view"&&FS)full(d.getElementById(FS),false);if(x.name=="view")scrollTo(0,0);if(x.name=="tr"||x.name=="nt"||x.name=="view")lay()});
 /* a click on the range that is already chosen puts it back after a zoom */
 d.addEventListener("click",function(e){var l=e.target&&e.target.closest?e.target.closest(".rs label"):null,t;if(l&&(t=l.closest(".tl"))){var v=st(t);v.q=0;v.t=null;v.fit=false;setTimeout(lay,0)}});
 d.addEventListener("scroll",function(e){var b=e.target,t,g,v;if(!b||!b.classList||!b.classList.contains("tls"))return;t=b.closest(".tl");v=st(t);g=geo(t);v.t=g.sl<2?null:g.S+seen(g)[1]*(g.E-g.S);marks(t)},true);
@@ -6204,13 +6322,26 @@ d.addEventListener("fullscreenchange",function(){if(!d.fullscreenElement&&FS)ful
 var rz=0;addEventListener("resize",function(){cancelAnimationFrame(rz);rz=requestAnimationFrame(lay)});
 addEventListener("pagehide",function(){try{sessionStorage.setItem(K,JSON.stringify(keep()))}catch(e){}});
 
-/* an update: the parts whose data-h changed are put in place of the old ones, the rest stays as it is */
-function patch(o,n){var a=one(".app",o),b=one(".app",n),m,x;if(!a||!b||!a.classList){o.replaceWith(d.adoptNode(n));return}
-all("input.f",o).forEach(function(e){e.remove()});all("input.f",n).forEach(function(e){o.insertBefore(d.adoptNode(e),a)});
-x=one(".side",b);if(x)one(".side",a).replaceWith(d.adoptNode(x));m=one(".main",a);
-var old={},p=null;all(".main>section,.main>.note",a).forEach(function(e){old[e.id||"note"]=e});
-all(".main>section,.main>.note",b).forEach(function(e){var k=e.id||"note",q=old[k];delete old[k];if(!q||q.dataset.h!=e.dataset.h){e=d.adoptNode(e);if(q)q.replaceWith(e);else m.insertBefore(e,p?p.nextSibling:m.firstChild);q=e}p=q});
-for(var k in old)old[k].remove()}
+/* an update: the page is mended in place, node by node; what is equal is left alone (a part with the
+   same data-h unread), so the browser lays out only what changed */
+function mend(o,n){var x=o.dataset||{},y=n.dataset||{},k;if(x.h&&x.h==y.h||o.className=="flow"||o.className=="flow on")return o;
+if(o.nodeType==3&&n.nodeType==3){if(o.data!=n.data)o.data=n.data;return o}
+if(o.nodeType!=1||o.nodeName!=n.nodeName||(o.id||"")!=(n.id||"")){n=d.adoptNode(n);o.replaceWith(n);return n}
+if(!o.classList.contains("app")){k=o.nodeName=="DETAILS"&&x.o==y.o;
+o.getAttributeNames().forEach(function(a){if(!n.hasAttribute(a)&&!(k&&a=="open"))o.removeAttribute(a)});
+n.getAttributeNames().forEach(function(a){if(o.getAttribute(a)!==n.getAttribute(a)&&!(k&&a=="open"))o.setAttribute(a,n.getAttribute(a))})}
+kids(o,n);return o}
+function kids(o,n){var a=Array.prototype.slice.call(o.childNodes),b=Array.prototype.slice.call(n.childNodes),at,by={},free=[];
+function same(p,q){return p.dataset&&p.dataset.h&&p.id==q.id?p.dataset.h==q.dataset.h:p.isEqualNode(q)}
+while(a.length&&b.length&&same(a[0],b[0])){a.shift();b.shift()}
+while(a.length&&b.length&&same(a[a.length-1],b[b.length-1])){at=a.pop();b.pop()}
+a.forEach(function(e){if(e.id)by["#"+e.id]=e;else free.push(e)});at=a[0]||at||null;
+b.forEach(function(e){var q=e.id?by["#"+e.id]:free[0]&&free[0].nodeName==e.nodeName?free.shift():null;
+if(!q){o.insertBefore(d.adoptNode(e),at);return}
+delete by["#"+e.id];if(q==at)at=at.nextSibling;else o.insertBefore(q,at);mend(q,e)});
+free.forEach(function(e){e.remove()});for(var k in by)by[k].remove()}
+/* a group of radios whose chosen one is gone takes the page's own choice */
+function patch(o,n){mend(o,n);var on={};all("input.f:checked",o).forEach(function(e){on[e.name]=1});all("input.f[checked]",o).forEach(function(e){if(!on[e.name])e.checked=true})}
 function done(){busy=0;say();if(again){again=0;swap()}}
 function swap(){var got=0;if(busy){again=1;return}busy=1;setTimeout(function(){if(busy)say()},400);
 fetch(location.href,{cache:"no-store",credentials:"same-origin"})
@@ -6246,6 +6377,11 @@ VIEWS = (
     ("projects", "Projects", '<path d="M3 6h7l2 3h9v11H3z"/>'),
     ("resources", "Resources", '<path d="M6 6h12v12H6zM9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/>'),
 )
+# The bar of a narrow window: these four and More, a view of its own (a radio as the others: it works
+# with no script, and closes when a view is chosen) with the rest of them and the theme.
+BAR = ("now", "inbox", "tasks", "agents")
+MORE = {"analytics": "Run times, waits and the machine", "activity": "The newest events of every task",
+        "projects": "Every project with its tasks", "resources": "This computer, the hub and the subscription"}
 # The themes, in the switch's order: system (the default: the system's colour scheme), dark, light.
 THEMES = (("system", "System"), ("dark", "Dark"), ("light", "Light"))
 CSS = page_css()
@@ -6253,6 +6389,14 @@ CSS = page_css()
 
 def icon(paths):
     return f'<svg viewbox="0 0 24 24" aria-hidden="true">{paths}</svg>'
+
+
+def more_html():
+    """The More view: a row per view that is not in the bar (a label, as the sidebar's), then the theme."""
+    rows = "".join(f'<label class="nav mrow" for="v-{k}">{icon(p)}<span><b>{esc(label)}</b><span class="s">{esc(MORE[k])}</span></span></label>'
+                   for k, label, p in VIEWS if k in MORE)
+    return ('<div class="vh"><h1>More</h1></div><div class="panel mlist">' + rows + '</div><h2>Theme</h2><div class="theme mth">'
+            + "".join(f'<label for="th-{k}">{esc(label)}</label>' for k, label in THEMES) + "</div>")
 
 
 def short_ts(v):
@@ -6347,6 +6491,7 @@ def activity_html(rec, names, where=None):
         types[ty] = types.get(ty, 0) + 1
         task = (go(esc(r["task"]), r["href"], where[r["href"]]) if r["href"] in where else esc(r["task"]))
         what = long_text(r["what"], lambda r=r: text_id("ac", r["project"], r["task"], r["ts"], r["event"], r["what"]), ids)
+        what = sids_in(what)
         body.append(f'<tr class="ar ap-{esc(k)} at-{esc(r["href"])} aa-{esc(anchor(ag))} ay-{esc(ty)}">'
                     f'<td class="mono">{esc(day_hm(parse_ts(None, r["ts"])) if parse_ts(None, r["ts"]) is not None else r["ts"] or "-")}</td><td>{esc(n)}</td><td>{task}</td>'
                     f'<td>{event_pill(r["event"] or "")}</td><td>{esc(r["agent"] or "-")}</td><td>{what}</td></tr>')
@@ -6380,7 +6525,7 @@ def activity_html(rec, names, where=None):
     marked = radios + ["v-activity"] + [f"v-act-{a}" for a, _ in tasks]
     if tasks:
         css += [",".join(f"#v-act-{sel(a)}:checked~.app #view-activity" for a, _ in tasks) + "{display:block}",
-                ",".join(f"#v-act-{sel(a)}:checked~.app .nav[for=v-activity]" for a, _ in tasks)
+                ",".join(f"#v-act-{sel(a)}:checked~.app .nav:is([for=v-activity],[for=v-more])" for a, _ in tasks)
                 + "{background:var(--deep2);color:var(--ond);font-weight:600}"]
     # ids from anchor and state_key ([A-Za-z0-9_.-]): written into the quoted attribute as they are
     css += [",".join(f'#{sel(x)}:checked~.app .afl label[for="{x}"]' for x in marked)
@@ -6407,9 +6552,10 @@ ROLE_NAME = {"manager": "Manager", "worker": "Worker", "executor": "Executor"}
 
 
 def agent_html(t, n, ids, place="ag"):
-    """One node of t["agents"] (agents_model): role (and lane), who, its state's pill and, when it
-    waits, the kind's pill (alone when the state is waiting); what it does, how long (duration_s, else since), its last activity,
-    and why - each "no data" where the model has none, never a guess. `place` starts the ids of
+    """One node of t["agents"] (agents_model): role (and lane), who (a session's id short: sid), its
+    state's pill and, when it waits, the kind's pill (alone when the state is waiting); what it does,
+    how long (duration_s, else since), its last activity; under Details, closed, the whole session id
+    and where the state was read from (its why) - each "no data" where the model has none, never a guess. `place` starts the ids of
     its folded texts (the Agents view "ag", a task view's "Who is working" "tw")."""
     role = ROLE_NAME.get(n["role"], n["role"] or "?")
     if n["role"] != "manager":
@@ -6417,7 +6563,7 @@ def agent_html(t, n, ids, place="ag"):
     wait = WAIT_PILL.get(n["waiting"])
     # a waiting agent shows the kind it waits for (its state says no more); any other state keeps
     # its own pill beside the kind (a lost worker whose lane still waits on CI)
-    head = (f'<div class="ah"><b>{esc(role)}</b><span class="mono">{esc(n["who"] or "no one named")}</span>'
+    head = (f'<div class="ah"><b>{esc(role)}</b><span class="mono">{sid(n["who"], False) if n["who"] else "no one named"}</span>'
             + (f'<span class="pill {AGENT_PILL.get(n["state"], "p-nd")}">{esc(n["state"] or "no data")}</span>'
                if n["state"] != "waiting" or not wait else "")
             + (f'<span class="pill {wait[1]}">{esc(wait[0])}</span>' if wait else "") + "</div>")
@@ -6427,10 +6573,13 @@ def agent_html(t, n, ids, place="ag"):
             else f"last activity {n['last_activity']}" if n["last_activity"] else "last activity no data")
     def lt(s, part):
         return long_text(s, lambda: text_id(place, t["folder"], t["id"], n["role"], n["who"], part, s), ids)
+    whole = SID_RE.fullmatch(n["who"] or "")
     known = [x for x in (for_, since_, seen) if not x.endswith("no data")]
     return (head + f'<div class="ad">{lt(re.sub(r"^[a-z]+\.[a-z_]+(?= |$)", lambda e: event_text(e[0]), n["doing"] or "no data"), "d")}</div>'
             f'<div class="am">{esc(", ".join(known) if known else "No data on its times")}</div>'
-            + (f'<div class="am">{lt(n["why"], "w")}</div>' if n["why"] else ""))
+            + (f'<details class="tech det" id="{esc(ids(text_id(place, t["folder"], t["id"], n["role"], n["lane"], "det", n["who"])))}"><summary>Details</summary>'
+               + (f'<div class="am">Session \x05{n["who"]}\x03</div>' if whole else "")
+               + (f'<div class="am">State read from: {lt(n["why"], "w")}</div>' if n["why"] else "") + "</details>" if whole or n["why"] else ""))
 
 
 def agents_html(rec, names, where=None):
@@ -6494,7 +6643,7 @@ def watcher_box_html(w):
     for x in w["rows"]:
         tick = NA if x["last_tick"] is None else (
             f"{ago(x['age'])} ago" if x["age"] is not None else x["last_tick"])
-        rows.append((x["id"] or NA, " ".join(v for v in (x["project"], x["task"]) if v) or NA, x["session"] or NA,
+        rows.append((x["id"] or NA, " ".join(v for v in (x["project"], x["task"]) if v) or NA, sid(x["session"]) if x["session"] else NA,
                      Raw(f'<span class="pill {WATCHER_PILL.get(x["state"], "p-idle")}">{esc(x["state"])}</span>'),
                      tick, NA if x["rss_bytes"] is None else mb(x["rss_bytes"]),
                      NA if x["cpu_s"] is None else f"{round(x['cpu_s'], 1)} s",
@@ -6605,7 +6754,7 @@ def page(rec, live=False, gen=0):
     def radio(name, ident, on=False):
         return f'<input class="f" type="radio" name="{name}" id="{esc(ident)}"' + (' checked=""' if on else "") + ">"
     radios = "".join(radio("theme", f"th-{k}", k == "system") for k, _ in THEMES)
-    radios += "".join(radio("view", f"v-{k}", k == "now") for k, _, _ in VIEWS) + "".join(radio("view", f"v-{k}") for k, _ in tviews)
+    radios += "".join(radio("view", f"v-{k}", k == "now") for k, _, _ in VIEWS) + radio("view", "v-more") + "".join(radio("view", f"v-{k}") for k, _ in tviews)
     series = ((m.get("resources") or {}).get("series") or {})
     radios += "".join(radio("period", f'pe-{p["key"]}', p["key"] == series.get("default")) for p in series.get("periods", ()) if p.get("offered"))
     radios += act_inputs + ib_inputs + "".join(radio("nt", f'nt-{t["anchor"]}', i == 0) for i, (_, t) in enumerate(focus))
@@ -6624,8 +6773,9 @@ def page(rec, live=False, gen=0):
            + ('<button type="button" data-do="side" aria-label="Sidebar" aria-expanded="true">' + '<svg class="g" viewbox="0 0 16 16" aria-hidden="true"><path d="M2.500 3h11v10h-11zM6 3v10"/></svg></button>' if live else "") + "</div>"]
     badges = {"inbox": waits, "tasks": nopen}
     for k, label, paths in VIEWS:
-        nav.append(f'<label class="nav" for="v-{k}">{icon(paths)}<span>{esc(label)}</span>'
+        nav.append(f'<label class="nav{"" if k in BAR else " mo"}" for="v-{k}">{icon(paths)}<span>{esc(label)}</span>'
                    + (f'<span class="badge">{esc(badges[k])}</span>' if badges.get(k) else "") + "</label>")
+    nav.append('<label class="nav mb0" for="v-more">' + icon('<path d="M5 12h.010M12 12h.010M19 12h.010" stroke-width="3"/>') + "<span>More</span></label>")
     pj = []
     for p, n in zip(rec["projects"], names):
         opened = [t for t in p["tasks"] if t["state"] != "Completed" and t["anchor"] not in failed]
@@ -6639,7 +6789,8 @@ def page(rec, live=False, gen=0):
                + f'</div><div class="conn{" on" if live else ""}" role="status"><i></i><span>' + ("Live" if live else f'Saved {esc(day_hm(now))} UTC') + "</span></div></div></nav>")
     def section(k, v):   # data-h: the served page's script leaves a part that has not changed alone
         return f'<section class="view" id="view-{esc(k)}"' + (f' data-h="{zlib.crc32(v.encode("utf-8")):x}"' if live else "") + f">{v}</section>"
-    views = "".join(section(k, "\n".join(x for x in body[k] if x)) for k, _, _ in VIEWS) + "".join(section(k, v) for k, v in tviews)
+    parts = [(k, "\n".join(x for x in body[k] if x)) for k, _, _ in VIEWS] + [("more", more_html())] + tviews
+    views = "".join(section(k, v) for k, v in short_sids(parts, live))
     note = (f'<div class="note"{" data-h=" + chr(34) + esc(rec["t"]) + chr(34) if live else ""}>Built {esc(rec["t"])} from {esc(rec["home"])}. Read-only: nothing here changes a task.'
             + ("" if live else " A saved page: it does not refresh.") + "</div>")
     return ("<!doctype html>\n<html lang=\"en\""
