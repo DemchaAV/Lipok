@@ -177,6 +177,10 @@ async function live(b) {
     await m.goto(`http://127.0.0.1:${port}/${u.search}`); await m.locator("[data-do=full][data-tl]:visible").first().click(); await m.waitForTimeout(300);
     const bad = await m.evaluate(audit, true); ok("live: the phone's full timeline", !bad.filter(x => !/h1 shown/.test(x)).length && await m.locator(".tl.fs").count() === 1, bad.join("; "));
     ok("live: nothing moves with reduced motion", await m.evaluate(() => document.getAnimations().filter(a => a.playState === "running").length) === 0);
+    if (await m.locator(".tl.fs").count()) await m.keyboard.press("Escape");
+    await m.evaluate(() => document.getElementById("v-activity").click());
+    ok("live: the phone's bar shows the chosen view", await m.evaluate(() => { const r = document.querySelector('.nav[for="v-activity"]').getBoundingClientRect(); return r.left >= 0 && r.right <= innerWidth; }));
+    ok("live: a filter is one line on the phone", await m.evaluate(() => [...document.querySelectorAll("#view-activity .filters")].every(f => f.getBoundingClientRect().height < 60)));
     ok("live: no page error on the phone", !errs.length, errs[0]);
   } finally { srv.kill(); if (front) front.close(); socks.forEach(k => k.destroy()); }
 }

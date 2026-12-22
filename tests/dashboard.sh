@@ -6364,6 +6364,11 @@ with open(day, "a", encoding="utf-8", newline="\n") as f:
 r = m.build(str(h), later)
 bars = m.tracks_html(r["projects"][0]["tasks"][0], r["machine"], "big")
 assert bars and "99%" not in bars and "99.7" not in bars, re.findall("[0-9.]+%</span>", bars)
+# a live task's CPU and memory figures are the newest sample's, the same as the sidebar's
+h, _ = home("figures", "--samples")
+r = m.build(str(h), NOW)
+said = re.findall(r'class="mv">([0-9.]+)%', m.tracks_html(r["projects"][0]["tasks"][0], r["machine"]))
+assert len(said) == 2 and f"<b>{said[0]}%</b>" in m.foot_html(r), (said, m.foot_html(r))
 # a run known only from its report: no measured work
 t = {"flow": [(100.0, "chunk.handed_out", None, "1", "K1", None, None, None, None), (5000.0, "pr.merged", None, None, None, None, 7, "abc1234", None)],
      "flow_total": 2, "merged_prs": 1, "chips": [], "repo": None, "status": "closed", "tree": [], "lanes": [],
