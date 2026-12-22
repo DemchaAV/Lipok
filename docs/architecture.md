@@ -515,20 +515,28 @@ then (`verify-pr --lane` fails while the lane state is still `BLOCKED`).
 the machine under `~/.lipok` on one page, from the state files. Its contract in full is the
 script's docstring.
 
-**Views.** A sidebar (a bar across the top under 760 px, for a phone) switches between five views,
+**Views.** A sidebar (under 1100 px a bar at the bottom: Now, Inbox, Tasks, Agents and More, a
+view that leads to the other four and holds the theme) switches between eight views,
 one shown at a time; views, filters and the theme (dark, light, or System, which follows the
 system) are radio inputs and CSS, so the static page works with no script.
 
-- **Overview**: the counts (tasks running, waiting review, ready to close, agents working, PRs in
-  progress, ready to merge, need you); "Needs you"; a short machine strip (CPU, memory, disk,
-  Lipok's overhead, the sample's age, "stale" past 10 minutes); a tile per open task.
+- **Now**: one task at a time (the active ones to choose from): its state, its active lanes counted
+  by state and listed on demand (one lane is named at once), plan items done and PRs
+  merged as two figures, the first three decisions, one line on the subscription limits when they
+  need a look, the timeline, the chosen run, the plan tree and the newest events.
+- **Inbox**: what waits for the user, and the inactive tasks apart; the chosen entry beside the list.
+- **Analytics**: a task's counts, the machine over its time with the full gates shaded, the longest
+  waits, time per lane and a sortable row per run; then every task.
+- **Tasks**: every open task as a row with its state, "Now:" and progress, the completed ones folded.
 - **Projects**: a block per repository, the one with an active session first: its open tasks, each
   with its state, "Now:" and progress, and its completed ones folded under History.
 - **Agents**: per open task the Manager, a worker per lane and its executors, each with its state
   (working, waiting, idle, paused, lost, ended, or "no data" when the files cannot tell: silence
   is never read as finished) and what it waits for (CI, resources, review, the Manager's GO,
   blocked, a decision, stalled) as pills of their own, its current work, duration and last
-  activity. The Unified Watcher apart, then the sessions (active, paused, lost, ended).
+  activity; under Details its whole session id and where the state was read from. Ids are shown
+  as the first 8 characters of the uuid, or, where two share them, its first 4 and as many of its
+  last as tell them apart. The Unified Watcher apart, then the sessions (active, paused, lost, ended).
 - **Activity**: the newest 200 events across the tasks, filtered by project, task, agent and type;
   the type is item, plan, pr, gate, chunk, task, session, lane or watch, else other.
 - **Resources**: the sample's state (live, stale with its age, or "awaiting telemetry"); CPU,
@@ -539,14 +547,25 @@ system) are radio inputs and CSS, so the static page works with no script.
   sample (CPU "not measured" where the sample has none); the hub's builds by project; free space
   per local drive; the build queue and limits; the watchers and the hub's jobs, folded. The
   series come from the hub's `read_series` ([resource-hub](resource-hub/architecture.md)).
-- **A view per task**, opened from its tile, row or "Needs you" line: its state, lane chips with
-  their PRs, "Now:", the whole plan tree (each item with its sub-items' progress, deps, PR, working
+- **A view per task**, opened from its row, the sidebar or Inbox: its state, lane chips with
+  their PRs, "Now:", its timeline, the whole plan tree (each item with its sub-items' progress, deps, PR, working
   time, attempts and events), who is working, its durations, recent events, executor attempts and
   history.
 
 A share above 0 never reads 0 and one below 100 never 100: a tile shows "<1" and ">99", and its
-bar agrees. A filter choice that leaves a view (Overview, Projects, Activity) with nothing shows one
+bar agrees. A filter choice that leaves a view (Tasks, Projects, Activity) with nothing shows one
 "nothing matches this filter" line.
+
+**The timeline** is drawn from the event log (`timeline_model`), with the lanes' state for what is
+still open and the chunk reports for a merge the log ties to no item (such a run's start is not
+recorded, and its time is not counted as work); at most the newest events and runs of a task, and
+the page says how many older ones it leaves out. A run is one plan item on one lane, from its first `item.started` to its merge, its
+drop or now; the waits inside it are its decisions, blocks and time ready for the merge. Lanes that
+wait for the user come first, then the working ones; the idle ones are under `main`. Merges closer
+than a leaf's width share one leaf with their count. With no script the range (3 h, 12 h, 24 h, 3 d,
+all) is a radio and a run's name is a link to its details; the served page's script adds zoom,
+follow, fit, full screen, hover details, dependency lines and keys. Under 700 px the runs are a
+list, and the drawing opens over the whole screen.
 
 **Task states.** Each task has one, with the rule that gave it: Running, Waiting for CI, Waiting
 for resources, Waiting for review, Blocked, Stalled (a lane that `stall-check`'s rule calls stalled),
@@ -555,12 +574,12 @@ Idle, Completed, else Unknown when the files cannot tell. They fall in five grou
 filters (running, waiting, attention, idle, done), and the seven a reader tells apart (Running,
 Waiting, Blocked, Stalled, Idle, Ready to close, Completed) have their own pill colour.
 
-**Needs you** lists what waits for the user, each entry with the answer it waits for: plan items in
+**Inbox** lists what waits for the user, each entry with the answer it waits for: plan items in
 decision or blocked, chunks and lanes that say `DECISION` or `BLOCKED`, stalled lanes, lost
 sessions, finished tasks (ready to close) and idle ones (items left, no lane holding a chunk, no
 session active). Entries are grouped by project and task. A task quiet for more than 72 hours (no
-event, lane line, chunk turn or session seen) folds into one "abandoned task? close it or resume
-it" line with the count and the quiet time; a task with activity inside that window folds nothing,
+event, lane line, chunk turn or session seen) moves under "Inactive" as one row with the quiet
+time and the answer "close the task, or resume it?"; a task with activity inside that window folds nothing,
 so an unanswered `DECISION` or `BLOCKED` stays visible at any age: the fold is per task, not per
 entry.
 
@@ -582,8 +601,11 @@ Agents never talk to it, and a task runs the same with it running, stopped or ki
   random token, and the Host header must be 127.0.0.1:<port> or localhost:<port>, or a name given with
   `--allow-host NAME` (repeatable) for a proxy on the same machine, such as `tailscale serve`
   (README, "Phone through Tailscale"). The page updates in place: its one script holds an event
-  stream, and on a change it fetches the page again and swaps the content, keeping the view, the
-  theme, the filters, the open folds and the scroll (never a reload, which blinks). It writes its URL
+  stream, and on a change it fetches the page again and mends the one on the screen into it, node
+  by node (`mend`): what is equal stays the same element, so the browser works on what changed
+  only. It keeps the view, the theme, the filters, the open folds, the scroll and the
+  timeline's zoom, place and chosen run (never a reload, which blinks). A failed update, a lost
+  connection and the way back are said in the sidebar and in a line above the page. It writes its URL
   to a port file (`<LIPOK_HOME>/dashboard/serve[-<owner>+<name>][@t<n>].url`, or
   `--port-file FILE`); a second `--serve` of the same port file that finds the first answering
   starts nothing, prints its `DASHBOARD SERVE` line and `DASHBOARD LIVE <port file>`, exit 0 —
@@ -604,7 +626,7 @@ Agents never talk to it, and a task runs the same with it running, stopped or ki
 
 ### What the served page costs
 
-Measured with `tests/acceptance/overhead.sh <dir> --parts served` (stages of 60 s, the machine
+Measured on 1.3 with `tests/acceptance/overhead.sh <dir> --parts served` (stages of 60 s, the machine
 sample at its default 15 s) on a laptop with a 6-core, 12-thread x86-64 CPU from 2019, 32 GB of
 memory, Windows 11 and Python 3.14, over a world of 10 projects. The server process alone:
 
@@ -614,6 +636,60 @@ memory, Windows 11 and Python 3.14, over a world of 10 projects. The server proc
 | one tab, its first minute (60 s) | 55 / 45 MB | 4.3 % | 8 | 224 | 4 |
 | three tabs (60 s) | 56 / 46 MB | 5.7 % | 10 | 234 | 4 |
 | tabs closed, after the sampler's grace (20 s) | 55 / 45 MB | 0.2 % | 4 | 211 | 0 |
+
+What the eight views and the timeline of 1.5 cost against 1.4, on the same data one after the other
+(`tests/bench/dashboard.cjs`; same laptop, Chromium, an event every 5 s; a copy of a home with a long
+history over 60 s, and 12 made-up lanes over 120 s):
+
+| | long history, 1.4 | 1.5 | 12 lanes, 1.4 | 1.5 |
+|---|---|---|---|---|
+| model and page written | 1089 ms | 810 ms | 95 ms | 88 ms |
+| page | 2.2 MB | 2.8 MB | 0.4 MB | 0.7 MB |
+| page ready | 1151 ms | 928 ms | 163 ms | 259 ms |
+| event to screen | 1651 ms | 1413 ms | 706 ms | 777 ms |
+| server CPU, share of one core | 21.7 % | 17.4 % | 2.5 % | 2.5 % |
+| server CPU, no event | 3.9 % | 4.4 % | 1.1 % | 0.8 % |
+| tab CPU | 4.7 % | 5.7 % | 0.8 % | 4.1 % |
+| server memory at the end | 65 MB | 78 MB | 57 MB | 65 MB |
+| tab heap at the end | 1.2 MB | 1.5 MB | 1.1 MB | 1.8 MB |
+
+The timeline by number of lanes (`tests/bench/timeline.cjs`, Chromium at 1440x900; a frame of
+16.7 ms is a full 60 a second), before and after the updates in place:
+
+| lanes | 1 | 5 | 12 | 20 | 50 |
+|---|---|---|---|---|---|
+| page ready, ms | 94 → 92 | 124 → 122 | 186 → 165 | 232 → 212 | 387 → 348 |
+| timeline laid out, ms | 127 → 125 | 164 → 158 | 213 → 202 | 270 → 238 | 462 → 389 |
+| frame while panning, P50/P95/P99 ms | 17/17/17 | 17/17/17 | 17/17/17 | 17/17/17 | 17/33/33 → 17/17/17 |
+| frame while pointing at runs, P50/P95/P99 ms | 17/17/17 | 17/17/17 | 17/17/17 | 17/33/33 → 17/17/17 | 33/67/83 → 17/17/33 |
+| page scroll, P50/P95/P99 ms | 17/17/17 | 17/17/17 | 17/17/17 | 17/17/17 | 17/17/17 |
+| zoom, median (worst) ms | 33 (34) | 33 (34) → 34 (35) | 34 (51) → 34 (34) | 50 (51) → 33 (34) | 99 (111) → 48 (53) |
+| event to screen, ms | 576 → 572 | 422 → 569 | 638 → 543 | 746 → 616 | 1561 → 1326 |
+| style and layout for one update, ms | 13 → 3.1 | 41 → 8.1 | 84 → 13 | 151 → 17 | 383 → 51 |
+| longest task after loading, ms | 0.0 | 78 → 79 | 152 → 92 | 259 → 120 | 608 → 324 |
+| DOM nodes, page | 6351 → 6689 | 19429 → 20366 | 36183 → 37556 | 53302 → 55205 | 116599 → 120640 |
+| JS heap, MB | 0.7 | 0.7 | 0.8 | 0.8 | 0.9 |
+
+What made it slow, each measured before it was changed:
+
+- An update put whole new views in place, so the browser styled and laid out everything again. Now
+  the page is mended node by node, and the reader's zoom is on the new timeline before it is.
+- Asking each scrollable box for its scroll laid out the hundreds in closed folds. They are skipped.
+- `:has()` on `<body>` for the theme, and the zoom as an inherited variable, restyled every run on
+  each hover and zoom step. The theme is a radio's sibling rule, the zoom does not inherit.
+- The filters' `:has()` rules made each change of the page cost about 5 ms in WebKit, 7.5 s for one
+  update of 12 lanes. The live page's script takes them out and asks them itself, once an update.
+- A running bar moved off the screen too. It moves only while it is seen.
+
+What is left of an update on 50 lanes is mostly reading the new page (about 90 ms), and one update
+restyles the whole page when an agent drops out of Activity's filters.
+
+Nothing grows: with an event every 2 s for 300 s the tab's heap went from 1.9 to 2.0 MB on 12 lanes and
+from 1.8 to 2.1 MB on 50, its DOM nodes and listeners stayed. On a processor four times slower
+(`--throttle 4`) up to 20 lanes pan at a median of 33 ms a frame; 50 lanes drop frames (67 ms) and
+show an event after 3.6 s.
+
+Of 1.3:
 
 - At most one sample per period: three tabs write the same 4 samples a minute as one (the hub's
   14 s floor holds it whoever samples). After the last tab the sampler takes 3 more in its grace
