@@ -7528,7 +7528,9 @@ class Handler(http.server.BaseHTTPRequestHandler):
             given = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query).get("g", [])
             seen = int(given[0]) if len(given) == 1 and re.fullmatch(r"[0-9]{1,18}", given[0]) else gen
             quiet = time.monotonic()
-            self.wfile.write(b"retry: 3000\n: ready\n\n"
+            # 2 KB of comment first: WebKit holds back the first bytes of a stream, and with them
+            # the first change (seen: 16 s, until the keep-alives had filled its buffer)
+            self.wfile.write(b"retry: 3000\n:" + b" " * 2048 + b"\n: ready\n\n"
                              + (b"event: changed\ndata: changed\n\n" if seen != gen else b""))
             self.wfile.flush()
             while True:

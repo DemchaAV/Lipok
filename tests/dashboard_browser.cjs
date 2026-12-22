@@ -146,9 +146,9 @@ async function live(b) {
     ok("live: connected", await conn("Live"));
     // Now shows the chosen task's own view: the one whose timeline is laid out
     const V = await p.evaluate(() => [...document.querySelectorAll(".view")].find(v => { const t = v.querySelector(".tl"); return t && t.getClientRects().length; }).id);
-    const tl = p.locator(`[id="${V}"] .tl`), pos = () => tl.evaluate(t => ({ z: +getComputedStyle(t).getPropertyValue("--z") || 1, at: t.querySelector(".tls").scrollLeft, follow: t.querySelector("[data-do=follow]").getAttribute("aria-pressed") === "true", sel: (t.querySelector(".run.sel") || { dataset: {} }).dataset.n || null }));
-    ok("live: follows from the start", (await pos()).follow);
-    await tl.locator("[data-do=in]").click(); await tl.locator("[data-do=in]").click();
+    const tl = p.locator(`[id="${V}"] .tl`), pos = () => tl.evaluate(t => ({ z: +getComputedStyle(t.querySelector(".tlc")).getPropertyValue("--z"), at: t.querySelector(".tls").scrollLeft, follow: t.querySelector("[data-do=follow]").getAttribute("aria-pressed") === "true", sel: (t.querySelector(".run.sel") || { dataset: {} }).dataset.n || null }));
+    const z0 = await pos(); ok("live: follows from the start", z0.follow);
+    await tl.locator("[data-do=in]").click(); await tl.locator("[data-do=in]").click(); ok("live: zoomed in", (await pos()).z > z0.z * 1.5, [z0, await pos()]);
     await tl.locator(".tls").evaluate(e => { e.scrollLeft = -400; }); await p.waitForTimeout(100);
     // a run that needs another one: chosen, its line to that one is drawn and the rest steps back
     const dep = await p.evaluate(V => { const d = [...document.getElementById(V).querySelectorAll(".rd dt")].find(x => x.textContent === "Needs" && x.nextElementSibling.querySelector("a")); return d && d.closest(".rd").id.split("-").pop(); }, V);
@@ -164,7 +164,8 @@ async function live(b) {
     const was = await pos(), fold = await p.evaluate(V => document.getElementById(V).querySelector("details.item").id, V), t0 = Date.now();
     fs.appendFileSync(log, JSON.stringify({ schema: 1, ts: new Date().toISOString().slice(0, 19) + "Z", event: "gate.passed", task: "t1", session: null, role: "worker", id: "1.1", sha: "abc1234def", verdict: "PASS", key: "gate:browser" }) + "\n");
     ok("live: an appended event appears", await p.waitForFunction(() => /abc1234/.test(document.getElementById("view-activity").textContent), null, { timeout: 15000 }).then(() => true, () => false));
-    console.log(`update latency ${Date.now() - t0} ms`);
+    // the first event too: a browser may hold back the first bytes of a quiet stream
+    const late = Date.now() - t0; console.log(`update latency ${late} ms`); ok("live: within 5 s", late < 5000, late);
     const now = await pos();
     ok("live: zoom, place and choice kept", Math.abs(now.z - was.z) < was.z * .02 && Math.abs(now.at - was.at) < 12 && now.sel === was.sel && !now.follow, [was, now]);
     ok("live: filter, fold and scroll kept", await p.evaluate(f => (!document.getElementById("fs-blocked") || document.getElementById("fs-blocked").checked) && document.getElementById(f).open && scrollY === 150, fold));
@@ -209,6 +210,8 @@ async function live(b) {
     await open(port); ok("live: connected again by itself", await conn("Live") && await p.locator("#ban").isHidden());
     ok("live: no page error", !errs.length, errs[0]);
     const m = await b.newPage({ viewport: { width: 390, height: 844 }, hasTouch: true, reducedMotion: "reduce" }); m.on("pageerror", e => errs.push(e.stack));
+    // no real full screen, as on an iPhone: headless Firefox would make the window the size of its screen
+    await m.addInitScript(() => { delete Element.prototype.requestFullscreen; });
     await m.goto(`http://127.0.0.1:${port}/${u.search}`); await m.locator("[data-do=full][data-tl]:visible").first().click(); await m.waitForTimeout(300);
     const bad = await m.evaluate(audit, true); ok("live: the phone's full timeline", !bad.filter(x => !/h1 shown/.test(x)).length && await m.locator(".tl.fs").count() === 1, bad.join("; "));
     ok("live: nothing moves with reduced motion", await m.evaluate(() => document.getAnimations().filter(a => a.playState === "running").length) === 0);
