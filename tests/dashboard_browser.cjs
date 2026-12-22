@@ -206,6 +206,16 @@ async function live(b) {
     const fresh = await q.evaluate(() => ["now", "inbox", "agents", "activity", "tasks", "projects"].map(v => document.getElementById("view-" + v).textContent.replace(/\d+[smhd]\d*[mh]?/g, "~").replace(/Cop(y|ied)|Selected/g, "")).join("\n")); await q.close();
     ok("live: a mended page equals a new one", mended === fresh, [...mended].findIndex((c, i) => c !== fresh[i]) + ": " + mended.slice(Math.max(0, [...mended].findIndex((c, i) => c !== fresh[i]) - 40)).slice(0, 120));
     await p.evaluate(() => document.getElementById("v-now").click());
+    // a filter that leaves nothing says so, also after an update and with no :has() rule in the way of one
+    await p.evaluate(() => document.getElementById("v-activity").click());
+    const nm = () => p.locator("#view-activity .nm").isVisible(), pick = i => p.evaluate(i => document.getElementById(i).click(), i);
+    const two = await p.evaluate(() => { const ids = k => [...document.querySelectorAll(`input[name=${k}]`)].map(e => e.id).filter(i => i !== k), rows = [...document.querySelectorAll("#view-activity .ar")];
+      for (const a of ids("aa")) for (const y of ids("ay")) if (!rows.some(e => e.classList.contains(a) && e.classList.contains(y))) return [a, y]; return null; });
+    ok("live: two filters with nothing in common", !!two && !await nm()); await pick(two[0]); ok("live: one filter leaves rows", !await nm()); await pick(two[1]); ok("live: nothing matches", await nm());
+    fs.appendFileSync(log, JSON.stringify({ schema: 1, ts: new Date().toISOString().slice(0, 19) + "Z", event: "gate.passed", task: "t1", session: null, role: "worker", id: "1.1", sha: "eda4321fed", verdict: "PASS", key: "gate:browser3" }) + "\n");
+    await p.waitForFunction(() => /eda4321/.test(document.getElementById("view-activity").textContent), null, { timeout: 15000 }); ok("live: nothing matches after an update", await nm());
+    await pick("ay"); await pick("aa"); ok("live: all again", !await nm() && await p.evaluate(() => ![...document.getElementById("fcss").sheet.cssRules].some(r => /:has\(/.test(r.selectorText))));
+    await p.evaluate(() => document.getElementById("v-now").click());
     // the page cannot be updated: said so, what is shown stays, and the way back
     broken = true; fs.appendFileSync(log, "\n"); fs.utimesSync(log, new Date(), new Date());
     ok("live: an error is said", await conn("Error") && /could not be updated/.test(await p.locator("#ban").innerText()));

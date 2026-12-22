@@ -6066,7 +6066,7 @@ h3{font-weight:600;margin:0 0 8px}h4{font-weight:600;color:var(--sec);margin:12p
 ul.ev li{display:grid;grid-template-columns:92px minmax(0,1fr);gap:12px;padding:6px 0;overflow-wrap:anywhere}
 /* lists, tables, states */
 p,li,dd,td{overflow-wrap:anywhere}.pill,.sc{color:var(--mut);white-space:nowrap}:is(.pill,.sc):is(.p-idle,.p-done,.p-nd){color:var(--mut)}:is(.pill,.sc):is(.p-run,.p-close,.p-task){color:var(--acc2);font-weight:600}:is(.pill,.sc):is(.p-wait,.p-warn,.w-ci,.w-res,.w-rev,.w-mgr,.w-dec,.w-stl){color:var(--ask)}:is(.pill,.sc):is(.p-stop,.w-blk){color:var(--bad);font-weight:600}
-.filters{display:flex;flex-wrap:wrap;align-items:center;gap:0 4px;margin-bottom:8px}.two>div{display:flex;flex-wrap:wrap;align-items:center;gap:0 4px;width:100%}.fl{color:var(--mut);margin:0 4px 0 12px}.fl:first-child{margin-left:0}.filters .c{color:var(--mut)}.nm{display:none}
+.filters{display:flex;flex-wrap:wrap;align-items:center;gap:0 4px;margin-bottom:8px}.two>div{display:flex;flex-wrap:wrap;align-items:center;gap:0 4px;width:100%}.fl{color:var(--mut);margin:0 4px 0 12px}.fl:first-child{margin-left:0}.filters .c{color:var(--mut)}.nm{display:none}.nm.on{display:block}
 .repo{padding:0;margin-bottom:16px;overflow:hidden}.rh{padding:12px 20px;border-bottom:1px solid var(--line)}.rh:has(+.hist){border-bottom:0}.prow+.prow{border-top:1px solid var(--line)}.prow>label.go{display:grid;grid-template-columns:16px minmax(0,1fr) 140px 200px;gap:4px 16px;align-items:center;padding:12px 20px;color:var(--ink)}.prow>label.go:hover{background:var(--hov);text-decoration:none}.prow>div{padding:12px 20px}
 .prow .rt0{min-width:0;display:flex;flex-direction:column;overflow-wrap:anywhere}.title{font-weight:600}.mb{display:flex;align-items:center;gap:12px}.mb .bar{flex:1}.mb .pt{margin:0;white-space:nowrap}
 details>summary{cursor:pointer}details.hist,details.more,details.tech{color:var(--ink)}.repo .hist{border-top:1px solid var(--line);padding:10px 20px}.repo .hist .scroll{margin-top:8px}
@@ -6301,7 +6301,7 @@ if(!t)return;r=g.closest(".run");
 if(r&&k.slice(0,5)=="Arrow"){e.preventDefault();n=near(t,r,k);if(n){r.tabIndex=-1;n.tabIndex=0;n.focus({preventScroll:true});into(t,n)}}
 else if(k=="+"||k=="=")zoom(t,.6);else if(k=="-")zoom(t,1.67);else if(k=="0")look(t,0,1);else if(k=="f"||k=="F")full(t,FS!=t.id);else if(k=="l"||k=="L")follow(t)});
 function into(t,r){var g=geo(t),a=(r.dataset.a-g.S)/(g.E-g.S),b=((r.dataset.b||g.E)-g.S)/(g.E-g.S),q=seen(g),w=q[1]-q[0];if(b<q[0]||a>q[1])look(t,Math.max(0,b-w*.6),Math.max(0,b-w*.6)+w);var y=r.getBoundingClientRect();if(y.top<0||y.bottom>innerHeight)r.scrollIntoView({block:"center",inline:"nearest"})}
-d.addEventListener("change",function(e){var x=e.target;if(!x)return;if(x.name=="theme")set(TK,x.id);
+d.addEventListener("change",function(e){var x=e.target;if(!x)return;none();if(x.name=="theme")set(TK,x.id);
 if(x.name=="tr"){all(".tl").forEach(function(t){var v=st(t);v.q=0;v.t=null;v.fit=false})}
 if(x.name=="view"&&FS)full(d.getElementById(FS),false);if(x.name=="view")scrollTo(0,0);if(x.name=="tr"||x.name=="nt"||x.name=="view")lay()});
 /* a click on the range that is already chosen puts it back after a zoom */
@@ -6342,6 +6342,12 @@ b.forEach(function(e){var q=e.id?by["#"+e.id]:free[0]&&free[0].nodeName==e.nodeN
 if(!q){o.insertBefore(d.adoptNode(e),at);return}
 delete by["#"+e.id];if(q==at)at=at.nextSibling;else o.insertBefore(q,at);mend(q,e)});
 free.forEach(function(e){e.remove()});for(var k in by)by[k].remove()}
+/* the filters' :has() rules (a view's "nothing matches" line) are taken out of the style sheet and
+   asked here, on a choice and after an update: with them WebKit needs about 5 ms for every change
+   of the page, 7.5 s for one update of 12 lanes */
+var NM=[];
+function rules(){var c=d.getElementById("fcss"),s=c&&c.sheet,i,r;NM=[];if(!s)return;for(i=s.cssRules.length-1;i>=0;i--){r=s.cssRules[i].selectorText;if(r&&r.indexOf(":has(")>0){NM.push(r);s.deleteRule(i)}}}
+function none(){if(NM.length)all(".nm").forEach(function(e){var x=NM.some(function(s){return e.matches(s)});if(x!=e.classList.contains("on"))e.classList.toggle("on",x)})}
 /* what the reader chose in a timeline is put on the new page's before it is mended: taken off and
    put back, it would lay every run out twice */
 function dress(o,n){all(".tl",o).forEach(function(t){var u=n.querySelector('.tl[id="'+t.id+'"]'),v=V[t.id],c,z,a,b;if(!u||!v)return;
@@ -6356,10 +6362,10 @@ function swap(){var got=0;if(busy){again=1;return}busy=1;setTimeout(function(){i
 fetch(location.href,{cache:"no-store",credentials:"same-origin"})
 .then(function(r){if(!r.ok)throw r.status;return r.text()})
 .then(function(h){got=1;if(drag){again=1;drag=null}var n=new DOMParser().parseFromString(h,"text/html"),p=n.getElementById("page"),f=n.getElementById("fcss"),o=d.getElementById("page"),c=d.getElementById("fcss"),s;
-if(!p||!o)return;s=keep();hov=null;patch(o,p);if(f&&c&&c.textContent!=f.textContent)c.textContent=f.textContent;at=Date.now();bad="";put(s);tip();
+if(!p||!o)return;s=keep();hov=null;patch(o,p);if(f&&c&&c.textContent!=f.textContent){c.textContent=f.textContent;rules()}at=Date.now();bad="";put(s);none();tip();
 if(FS){if(d.getElementById(FS))all(".side").forEach(function(e){e.inert=true});else{FS=null;d.documentElement.classList.remove("lock")}}clock()})
 .then(done,function(e){if(typeof e=="number")bad="error "+e;else if(got)bad="its content could not be shown";done()})}
-connect();say();setInterval(function(){clock();say()},1e3)})();"""
+rules();none();connect();say();setInterval(function(){clock();say()},1e3)})();"""
 LIVE_HASH = base64.b64encode(hashlib.sha256(LIVE_JS.encode("ascii")).digest()).decode("ascii")
 
 
