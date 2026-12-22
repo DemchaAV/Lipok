@@ -15,7 +15,7 @@
 # behaviour fails it.
 #
 # `chunk`, `item` and `bump` read the real clock, so the main flow publishes on it: the reset of
-# its short window is 45 s after the first reading, and the reading that confirms the reset is
+# its short window is 55 s after the first reading, and the reading that confirms the reset is
 # published with `--now` one second after it (resume_delay_minutes 0), less than the 60 s that
 # a gate may be ahead of the clock. Nothing waits for a clock.
 . "$(dirname "$0")/../lib.sh"
@@ -105,7 +105,7 @@ eq one-config '{"enabled": true, "five_hour_limit": 90, "weekly_limit": 95, "pro
 t unknown-warns 0 "WARNING usage-guard: the usage is not known" -- launch bump
 
 # --- readings rise -----------------------------------------------------------------------------------
-T0=$(date -u +%s); RESET=$((T0+45)); LONG_RESET=$((T0+300000)); AT() { date -u +%s; }
+T0=$(date -u +%s); RESET=$((T0+55)); LONG_RESET=$((T0+300000)); AT() { date -u +%s; }
 OTHER=$(pub "$(reading "$(AT)" y1 20 "$LONG_RESET" 30 second-account)" | sed 's/.*"account": "\([0-9a-f]*\)".*/\1/')
 eq other-account-normal '"NORMAL"' "$(gate "$OTHER" state)"
 pub "$(reading "$(AT)" m1 10 "$RESET" 40)" >/dev/null
@@ -122,6 +122,8 @@ done
 for p in $BG; do wait "$p"; done; BG=
 eq concurrent-all-published "3" "$(grep -l '"ok": true' "$CASE_DIR"/con-*.out | wc -l | tr -d ' ')"
 eq concurrent-warning '"WARNING"' "$(state)"
+eq concurrent-none-lost '["script", "source-60", "source-70", "source-85"]' "$(python -I -c 'import json, sys
+print(json.dumps(sorted(json.load(open(sys.argv[1], encoding="utf-8"))["windows"]["short"]["readings"])))' "$LIPOK_HOME/usage/simulated/default/state.json")"
 eq concurrent-highest '"Short window: 85% used, limit 90%"' "$(gate default reason)"
 goes warning-goes bump
 t draining 0 '"state": "DRAINING"' -- pub "$(reading "$(AT)" w1 88 "$RESET" 40)"   # 88 = 90 - stop_new_agents_margin
@@ -256,6 +258,8 @@ python -I -c 'import json, sys; p = sys.argv[1]; c = json.load(open(p, encoding=
 c["usage_guard"]["providers"]["openai"] = {"limits": {"five": 90}}; open(p, "w", encoding="utf-8").write(json.dumps(c))' "$LIPOK_HOME/config.json"
 t unsupported-status 0 "not supported, its settings do nothing: provider openai (no adapter for openai)" -- LP usage-guard status
 t unsupported-json 0 '"unsupported": [["openai", "no adapter for openai"]]' -- LP usage-guard status --json
-eq unsupported-no-account "" "$(LP usage-guard status --json | grep -o '"provider": "openai"')"
+# no account of it and no figure: only the simulated account is listed
+eq unsupported-no-account '["simulated"]' "$(LP usage-guard status --json | python -I -c 'import json, sys
+print(json.dumps([a["provider"] for a in json.load(sys.stdin)["accounts"]]))')"
 
 done_case
