@@ -9,6 +9,7 @@ bash tests/hub.sh    "$PWD/skills/lipok/scripts/lipok_hub.py"    /tmp/lipok-hub-
 bash tests/hub_report.sh "$PWD/skills/lipok/scripts/lipok_hub_report.py" /tmp/lipok-hub-report-tests
 bash tests/state.sh  "$PWD/skills/lipok/scripts/lipok_state.py"  /tmp/lipok-state-tests
 bash tests/dashboard.sh "$PWD/skills/lipok/scripts/lipok_dashboard.py" /tmp/lipok-dashboard-tests
+node tests/dashboard_browser.cjs skills/lipok/scripts/lipok_dashboard.py /tmp/lipok-dashboard-browser
 bash tests/watch.sh  "$PWD/skills/lipok/scripts/lipok_watch.py"  /tmp/lipok-watch-tests
 bash tests/bench/run.sh --self-test
 bash tests/bench/run.sh --smoke
@@ -22,6 +23,12 @@ Each one works under a temporary `LIPOK_HOME` inside its test folder and never t
 machine with a fake `gh`, in a temporary folder: `--self-test` tests the bench itself (seconds),
 `--smoke` runs the watcher's scripted timeline alone (about a minute), and with no flag it runs
 the full comparison (about 20 minutes).
+
+`dashboard_browser.cjs` checks the dashboard's views in Chromium and needs Playwright, which Lipok
+itself never uses (`npm i playwright && npx playwright install chromium`, or `PLAYWRIGHT_DIR` at an
+installed one). With `--baseline DIR --update` it keeps pictures of every view, and a later run
+with `--baseline DIR` on the same machine compares them; fonts differ between systems, so none are
+committed. `tests/bench/dashboard.cjs OLD NEW DIR` measures two versions of the dashboard.
 
 On Windows (Git Bash) pass Windows-form paths, as CI does:
 
