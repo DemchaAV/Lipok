@@ -288,9 +288,10 @@ Manager "set the limits to 90/95", or type `lipok.py usage-guard set --5h 90 --w
 to a limit, `chunk`, `item` and `bump` start no new work; at the limit the mod `lipok-guard` stops
 the requests of the sessions Lipok runs; after a reset that a reading confirms, each stopped session
 is told once to go on, but for a lane you paused by hand, a session whose last turn you stopped
-(Stop, Esc), which waits for you to write in it, and, with `auto_resume` off, every session until
-`usage-guard resume`. Checking the usage calls no model. The Resources view of the dashboard shows
-each window, its limit, the state and the sessions a suspension holds.
+(Stop, Esc), which its mod does not wake (you write in it, or a task's watcher has the Manager tell
+it 10 minutes later), and, with `auto_resume` off, every session until `usage-guard resume`.
+Checking the usage calls no model. The Resources view of the dashboard shows each window, its
+limit, the state and the sessions a suspension holds.
 
 - **Off until you set a limit.** An install or an update never turns it on.
 - **Not strict.** A request already sent when a limit is reached is still finished, so the use can

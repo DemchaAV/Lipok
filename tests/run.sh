@@ -1372,15 +1372,17 @@ ok phrase-docs-commands-resume has 'A live session'"'"'s mod resumes it within a
 ok phrase-docs-mod-installed hasnt 'does not install this folder yet' "$RF/../../lipok-guard/README.md"
 # a lane paused by hand is not resumed by a timer's or a wait's exit; Resume acts on what they left,
 # and starts no second wait; who is not told to go on (each check fails on the texts before)
-ok phrase-pause-limit-timer has 'On the timer: a lane with `paused: yes` gets no `RESUME`, its `pending` stays for the user'"'"'s "resume"' "$RF/lane.md"
+ok phrase-pause-limit-timer has 'a lane with `paused: yes` gets no `RESUME`, its `pending` stays for the user'"'"'s "resume"' "$RF/lane.md"
 ok phrase-pause-usage-resume has '"usage limit lifted, continue" (a lane with `paused: yes` by now gets none: the user'"'"'s "resume" sends it)' "$RF/lane.md"
 ok phrase-pause-stall-timer has 'as a dead turn (`RESUME`; none to a lane with `paused: yes` by then: the user'"'"'s "resume" sends it)' "$RF/lane.md"
 ok phrase-resume-limit-pending has 'A lane whose `pending` is `limit <timer id>`: the timer still runs → its exit sends the `RESUME`; it is gone and the reset has passed → `RESUME <key>`' "$RF/manager.md"
 ok phrase-resume-one-wait has 'but only when the background task its `pending` names no longer runs (a pause without a restart leaves it running: never two waits)' "$RF/manager.md"
 ok phrase-resume-old-timer hasnt '`pending` names a timer that is gone → act as on its exit' "$RF/manager.md"
 for f in "$HERE/../README.md" "$HERE/../CHANGELOG.md" "$DG/commands.md"; do
-  ok "phrase-told-once-but-$(basename "$f" .md)" has 'a session whose last turn you stopped (Stop, Esc), which waits for you to write in it, and, with `auto_resume` off, every session until `usage-guard resume`' "$f"
+  ok "phrase-told-once-but-$(basename "$f" .md)" has 'a session whose last turn you stopped (Stop, Esc), which its mod does not wake (you write in it, or a task'"'"'s watcher has the Manager tell it 10 minutes later), and, with `auto_resume` off, every session until `usage-guard resume`' "$f"
 done
+ok phrase-resume-limit-note has 'A `RESUME` that a lane skipped in step 4 gets later carries step 4'"'"'s note too.' "$RF/manager.md"
+ok phrase-pause-limit-own-timer has 'On the timer, while `pending` still names it: a lane with `paused: yes`' "$RF/lane.md"
 ok phrase-told-once-limit has '**Not every stopped session is told to go on:** a lane paused by hand stays paused' "$HERE/../CHANGELOG.md"
 # end instruction phrases
 

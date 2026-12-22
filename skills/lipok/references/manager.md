@@ -121,7 +121,8 @@ Read the state and answer in a few lines, one per lane, then what waits on the u
      `SESSION-LIMIT`). On the wait's exit a lane among them with no chunk on it (its `chunk` of yours
      was refused) gets the next chunk; the others as "Usage limits" says. Acted on after `paused=no`,
      a wait or a timer cannot end while a lane still reads `paused: yes`, so no lane is skipped.
-     Every step is safe to repeat (`booked`, `last-line`).
+     A `RESUME` that a lane skipped in step 4 gets later carries step 4's note too. Every step is
+     safe to repeat (`booked`, `last-line`).
 
   The usage guard's automatic message to this session after a reset is not "resume": look at the
   lanes ("Usage limits"), and leave `paused` as it is.

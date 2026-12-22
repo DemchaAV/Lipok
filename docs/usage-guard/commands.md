@@ -9,7 +9,8 @@ copies beside the skills, reports the usage after the model's answers and stops 
 at a limit ([its README](../../skills/lipok-guard/README.md)). `lipok.py chunk`, `item` and `bump` start
 no new work from DRAINING on. After a reset that a reading confirms, each stopped session is told once
 to go on, but for a lane paused by hand, a session whose last turn you stopped (Stop, Esc), which
-waits for you to write in it, and, with `auto_resume` off, every session until `usage-guard resume`.
+its mod does not wake (you write in it, or a task's watcher has the Manager tell it 10 minutes
+later), and, with `auto_resume` off, every session until `usage-guard resume`.
 Where nothing reports the usage, the limits are kept and `status` says "no reading yet". A
 request already on its way when a limit is reached is still finished, so the use can go a little over
 the limit.

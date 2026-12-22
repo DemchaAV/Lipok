@@ -6,7 +6,8 @@ The usage guard: one set of usage limits for every Lipok project and session, ke
 `~/.lipok/config.json`. Near a limit Lipok starts no new work; at the limit the sessions it runs make
 no new model requests; after a reset that a newer reading confirms, each stopped session is told once
 to go on, but for a lane paused by hand, a session whose last turn you stopped (Stop, Esc), which
-waits for you to write in it, and, with `auto_resume` off, every session until `usage-guard resume`.
+its mod does not wake (you write in it, or a task's watcher has the Manager tell it 10 minutes
+later), and, with `auto_resume` off, every session until `usage-guard resume`.
 **It is off until you set a limit**, and an install or an update never turns it on.
 Watching the usage calls no model. **It is not strict:** a request already sent when a limit is
 reached is still finished, so the use can pass a limit a little. Contract:
@@ -74,7 +75,10 @@ reached is still finished, so the use can pass a limit a little. Contract:
   background with no model call; "pause" writes `paused=yes` before `PAUSE`, and the guard never
   resumes such a lane; when no live mod publishes after a reset, only `usage-guard resume` ends the
   suspension, which the Manager tells the user. After a restart a held lane's wait starts again
-  only once `paused` is cleared, and a free lane among them gets the next chunk on its exit.
+  only once `paused` is cleared, never as a second wait, and a free lane among them gets the next
+  chunk on its exit.
+- lane.md and manager.md, "Resume": a lane paused by hand gets no `RESUME` when a limit timer, a
+  stall timer or a `USAGE-RESUME` comes; the user's "resume" acts on what they left.
 - lane.md, worker.md, item.md, lipok-task: what each role does on a refusal, on `USAGE-RESUME` and
   during the watcher's silence; the phrases for limits ("set the limits to 90/95", "usage status").
 
@@ -103,8 +107,9 @@ reached is still finished, so the use can pass a limit a little. Contract:
 - **A turn that fails at the provider's own limit** before the guard has a reading was not stopped
   by the guard, so nothing wakes it.
 - **Not every stopped session is told to go on:** a lane paused by hand stays paused; a session
-  whose last turn you stopped (Stop, Esc) waits until you write in it; with `auto_resume` off nothing
-  goes on until `lipok.py usage-guard resume`.
+  whose last turn you stopped (Stop, Esc) is not woken by its mod: it waits until you write in it, or
+  in a task until the Manager tells it 10 minutes later; with `auto_resume` off nothing goes on after
+  a reset until `lipok.py usage-guard resume`.
 - **No live mod after a reset** (a terminal, a switch of accounts): the suspension does not end by
   itself; `lipok.py usage-guard resume` ends it.
 - **A `lipok-guard` folder that is not Lipok's, or one that is empty,** in the skills folder stops an
