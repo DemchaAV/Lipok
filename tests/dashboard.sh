@@ -3745,6 +3745,7 @@ try:
             print("rc", r.returncode, clean(r.stdout.decode("utf-8", "replace")).replace(WORK, "<WORK>")
                   .replace(str(pathlib.Path(WORK)), "<WORK>"))
         m = load()
+        homes += tuple(m.clean(h) for h in homes)   # as the page writes it: ~ for the user's folder
         print("page", hashlib.sha256(clean(m.render(HOME, 1796000000)).encode()).hexdigest())
         print("\n".join(files(HOME)))
 
