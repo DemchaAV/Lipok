@@ -561,9 +561,9 @@ t views-unchanged 0 "" -- test "$before" = "$(snap "$V")"
 t views-order 0 "OK" -- python -I -c "
 import sys; p = open(sys.argv[1], encoding='utf-8').read()
 at = [p.index(x) for x in ('<section class=\"view\" id=\"view-now\">', '<div class=\"asks\">', '<section class=\"view\" id=\"view-inbox\">', '<h2 id=\"needs\">',
-                           '<section class=\"view\" id=\"view-analytics\">', '<section class=\"view\" id=\"view-tasks\">', '<div class=\"filters\" id=\"filters\">', '<b id=\"open\">', 'id=\"tasks-done\">',
+                           '<section class=\"view\" id=\"view-analytics\">', '<section class=\"view\" id=\"view-tasks\">', '<div class=\"filters two\" id=\"filters\">', '<b id=\"open\">', 'id=\"tasks-done\">',
                            '<section class=\"view\" id=\"view-agents\">', '<h2 id=\"sessions\">', '<section class=\"view\" id=\"view-activity\">', '<h2 id=\"activity\">',
-                           '<section class=\"view\" id=\"view-projects\">', '<div class=\"filters\">',
+                           '<section class=\"view\" id=\"view-projects\">', '<div class=\"filters two\">',
                            '<div class=\"repo rp p-z.2d.busy fg fgp-z.2d.busy fgq-z.2d.busy-blocked fgq-z.2d.busy-completed fgs-blocked fgs-completed\" id=\"repo-z.2d.busy\">',
                            '<details class=\"hist fg fgp-z.2d.busy fgq-z.2d.busy-completed fgs-completed\" id=\"hist-z.2d.busy\">', '<div class=\"repo rp p-a.2d.quiet fg fgp-a.2d.quiet fgq-a.2d.quiet-idle fgs-idle\" id=\"repo-a.2d.quiet\">',
                            '<section class=\"view\" id=\"view-resources\">', '<div class=\"rstate\" id=\"machine\">',
@@ -583,7 +583,7 @@ t views-needs 0 "OK" -- "${C[@]}" has "$T/out/views.html" \
   '<div class="need"><div class="why"><span class="pill p-warn">Decision</span> item 2 Waits on a decision · since 1d19h ago</div><div class="act">your decision</div></div>' \
   '<div class="need"><div class="why"><span class="pill p-stop">Blocked</span> item 3 Blocked one · since' \
   '<span class="pill p-warn">Decision</span> chunk K2, z/L2/K2/b#1 (report) · since' '<span class="pill p-stop">Blocked</span> lane 3, chunk K3 · since 2h00m ago' \
-  '<h1><label class="go" for="v-task-a.2d.quiet-t1" data-to="task-a.2d.quiet-t1" tabindex="0" role="link">Quiet</label></h1>' \
+  '<h2 class="h1"><label class="go" for="v-task-a.2d.quiet-t1" data-to="task-a.2d.quiet-t1" tabindex="0" role="link">Quiet</label></h2>' \
   '<div class="need"><div class="why"><span class="pill p-idle">Idle</span> 0 of 1 done; no lane holds a chunk and no session of the task is active</div><div class="act">hand out the next chunk, or close the task?</div></div>' \
   '<span class="pill p-warn">Stalled</span> lane 1, chunk K1: no progress line for 5h' '<span class="pill p-warn">Stalled</span> lane 4, chunk K4: a loop: z/L4/K4/d#5 is at attempt 5, past 4 · since' \
   '<span class="pill p-stop">Lost</span> worker local_w9, lane 9: no sign of life for more than 360 minutes · since 8h00m ago. <label class="go" for="v-task-z.2d.busy-t1" data-to="s-z.2d.busy-t1-local_w9" tabindex="0" role="link">Open the session</label>'
@@ -5590,7 +5590,7 @@ if check == "states":   # each fixture a minute after it was written: every stat
         if line:
             assert f"claude default: {LABEL[state]}" in ov and 'for="v-resources" data-to="resources-usage"' in ov, ov
             pill = {"RESUME_PENDING": "p-wait", "WARNING": "p-warn", "UNKNOWN": "p-warn"}.get(name, "p-stop")
-            assert f'id="usage-line"><span class="pill {pill}">usage</span>' in ov, (name, ov)
+            assert f'id="usage-line"><span class="pill {pill}">Subscription limits</span>' in ov, (name, ov)
         rows = {w["id"]: w for w in a["windows"]}
         txt = plain(sec)
         if name == "DISABLED":
@@ -5778,7 +5778,7 @@ elif check == "sleeping":   # sessions still to resume on an account that is NOR
     r, p = built(h, now)
     assert 'id="usage-line"' in p, "no line for sessions still to resume"
     line = overview(p)[overview(p).index('id="usage-line"'):]
-    assert '<span class="pill p-wait">usage</span>' in line and "claude default: normal, 1 session in 1 project still to resume Subscription usage →" in plain(line), plain(line)
+    assert '<span class="pill p-wait">Subscription limits</span>' in line and "claude default: normal, 1 session in 1 project still to resume Open Resources" in plain(line), plain(line)
     um.set_config({"usage_guard.enabled": False}, now, h)
     r, p = built(h, now)
     assert r["usage"]["accounts"][0]["state"] == "DISABLED" and "claude default: off, 1 session in 1 project still to resume" in plain(overview(p)), plain(overview(p))
@@ -5789,7 +5789,7 @@ elif check == "sleeping":   # sessions still to resume on an account that is NOR
         open(os.path.join(d, f), "w", encoding="utf-8").write(text.replace('"account": "default"', '"account": "0123456789ab"'))
     r, p = built(h, T0 + 60)
     line = overview(p)[overview(p).index('id="usage-line"'):]
-    assert '<span class="pill p-warn">usage</span>' in line and "0123456789ab: warning; claude default: " in plain(line), plain(line)
+    assert '<span class="pill p-warn">Subscription limits</span>' in line and "0123456789ab: warning; claude default: " in plain(line), plain(line)
     # each of them sent its resume: nobody sleeps, no line
     h = home_of("sleep-none", "90-95", "RESUME_PENDING")
     for f in ("state.json", "gate.json"):
@@ -5883,7 +5883,7 @@ elif check == "gone":   # a session left to resume that has ended since: listed,
     assert txt.index("s-ended owner/s-ended t1 2 ended") > txt.index("s-open owner/s-open t1 2 to resume active"), "the ended are not last"
     assert "3 of its sessions still to resume, 1 ended since" in txt and "s-none owner/repo t1 2 to resume not in the registry" in txt, txt
     assert "s-broken owner/repo t1 2 to resume its file cannot be read" in txt, txt
-    assert "claude default: normal, 3 sessions in 2 projects still to resume Subscription" in plain(overview(p)), plain(overview(p))
+    assert "claude default: normal, 3 sessions in 2 projects still to resume Open Resources" in plain(overview(p)), plain(overview(p))
     # one that has worked since without its resume, here or on another account, sleeps no more: listed, not counted
     def turn(h, at, used, session, account=None, worked=None, reset="2026-03-01T16:00:00Z"):
         um.publish("claude", "a", at, {"rateLimits": [{"kind": "five_hour", "percentUsed": used, "resetsAt": reset},
