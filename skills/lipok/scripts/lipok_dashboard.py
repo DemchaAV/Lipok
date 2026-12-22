@@ -5583,12 +5583,13 @@ def analytics_html(rec, name, t, m, now, live):
     for ln in sorted(v["lanes"], key=lambda x: natural(x["lane"])):
         mine = [r for r in runs if r["lane"] == ln["lane"]]
         w, wk = sum(r["waited_s"] for r in mine), sum(r["worked_s"] for r in mine)
+        est = sum(r["est"] for r in mine)   # their start is not in the log: said, never counted as no work
         if span >= 60:
             bars.append(f'<li><span>Lane {esc(ln["lane"])}</span><span class="sb"><i class="s1" style="flex:{wk:.0f}"></i><i class="s2" style="flex:{w:.0f}"></i>'
-                        f'<i class="s3" style="flex:{max(0, span - wk - w):.0f}"></i></span><span class="v">{esc(ago(wk))} work{esc(f", {ago(w)} waiting") if w >= 60 else ""}</span></li>')
+                        f'<i class="s3" style="flex:{max(0, span - wk - w):.0f}"></i></span><span class="v">{esc(ago(wk))} work{esc(f", {ago(w)} waiting") if w >= 60 else ""}{f", {est} not timed" if est else ""}</span></li>')
     if bars:
         out.append(f'<div class="panel big"><h3 class="ph">Time per lane</h3><ul class="spl">{"".join(bars)}</ul></div>')
-    top = max((r["worked_s"] + r["waited_s"] for r in runs), default=0) or 1
+    top, untimed = max((r["worked_s"] + r["waited_s"] for r in runs), default=0) or 1, sum(r["est"] for r in runs)
     cols = (("Run", ""), ("Lane", ""), ("Attempts", "n"), ("Full gates", ""), ("Work and waiting", "tb"), ("Took", "n"), ("PR", "n"), ("Ended", "n"))
     th = "".join(f'<th{" class=" + chr(34) + c + chr(34) if c else ""}>' + (f'<button type="button" data-sort="{i}">{n}</button>' if live and i not in (3, 4) else n) + "</th>" for i, (n, c) in enumerate(cols))
     trs = []
@@ -5601,7 +5602,7 @@ def analytics_html(rec, name, t, m, now, live):
                    f'<td class="tb"><span class="sb" style="width:{full / top * 100:.1f}%"><i class="s1" style="flex:{r["worked_s"]:.0f}"></i><i class="s2" style="flex:{r["waited_s"]:.0f}"></i></span></td>'
                    f'<td class="n" data-v="{full:.0f}">{esc(ago(full)) if not r["est"] else "not recorded"}</td><td class="n" data-v="{r["pr"] or 0}">{link(r["pr_url"], "#%d" % r["pr"]) if r["pr_url"] else "-"}</td>'
                    f'<td class="n" data-v="{r["end"] or now + 1:.0f}">{day_hm(r["end"]) if r["end"] is not None else esc(RUN_WORD.get(r["state"], r["state"]))}</td></tr>')
-    out.append(f'<div class="panel wide"><h3 class="ph">Runs <span class="v">{len(runs)}</span></h3><div class="scroll"><table class="rtab" id="rt-{k}"><thead><tr>{th}</tr></thead><tbody>'
+    out.append(f'<div class="panel wide"><h3 class="ph">Runs <span class="v">{len(runs)}{f", {untimed} without a recorded start" if untimed else ""}</span></h3><div class="scroll"><table class="rtab" id="rt-{k}"><thead><tr>{th}</tr></thead><tbody>'
                + "".join(trs) + "</tbody></table></div></div></div></div>")
     return "".join(out)
 
