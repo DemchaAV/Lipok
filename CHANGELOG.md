@@ -1,6 +1,6 @@
 # Changelog
 
-## 1.5.0 — unreleased
+## 1.5.0 — 2026-12-22
 
 The dashboard redesigned around the work in progress: an execution timeline where every lane runs
 beside `main` and each merge is a leaf on it. Design: [docs/architecture.md](docs/architecture.md),
@@ -26,6 +26,9 @@ beside `main` and each merge is a leaf on it. Design: [docs/architecture.md](doc
   read from is under Details.
 - A new look in both themes, with text contrast of WCAG AA, 44 px targets on a phone and no motion
   when the system asks for less.
+- No absolute path of the computer on the page or in the saved file: the user's folder is written
+  `~`, of another path the last name stays. The page's note says when it was built and that it is
+  read-only.
 - Unchanged: `--html` is one file with no script and no request; `--serve` listens on 127.0.0.1 with
   a token and only reads; no dependency.
 

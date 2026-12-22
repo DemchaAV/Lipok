@@ -7,11 +7,10 @@ splits it into chunks that never touch the same files, runs each chunk in its ow
 with a worker session, and brings you only what needs a human: the cut to approve, decisions to
 answer, and pull requests to merge. Nothing is merged without you.
 
-> **Status — 1.4.0.** This release adds the usage guard: one set of usage limits for every project
-> and session, which stops new work near a limit and the sessions at it, and resumes them after the
-> reset. It is off until you set a limit. The resource hub is off for a repository until its
-> `hub.json` turns it on. Developed on Windows with Git Bash; CI runs on Ubuntu and Windows; macOS
-> and Node 18 are untested.
+> **Status — 1.5.0.** This release redesigns the dashboard around an execution timeline: every lane
+> beside `main`, each merge a leaf on it. The usage guard is off until you set a limit, the resource
+> hub is off for a repository until its `hub.json` turns it on. Developed on Windows with Git Bash;
+> CI runs on Ubuntu and Windows; macOS and Node 18 are untested.
 
 Lipok is a set of Claude Code skills plus a few scripts. There is no daemon, and no server but the
 optional dashboard: sessions talk to each other with one-line messages, and the state lives in

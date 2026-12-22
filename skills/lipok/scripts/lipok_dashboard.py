@@ -631,6 +631,26 @@ def redact(s):
     return SECRET_RE.sub(one, s)
 
 
+# An absolute path of this computer in a file's text (a report's gate folder, a note): never on the
+# page, which people send to each other. The user's folder, in any spelling, is written ~; of any
+# other absolute path the last name stays. A drive alone (C:, Resources) and a URL are left alone.
+_SEG = r"""[^\\/\s"'`<>|:*?,;()\[\]{}]+"""
+HOME_RE = re.compile(r"(?:(?<![A-Za-z0-9])(?:[\\/]{2}\?[\\/])?[A-Za-z]:[\\/]+Users|(?<![\w.~/:-])(?:(?:/mnt)?/[A-Za-z]/Users|/home|/Users))[\\/]+"
+                     + _SEG + r"|(?<![\w-])[A-Za-z]--Users-[^-\s\\/]+", re.I)
+ABS_RE = re.compile(r"(?:(?<![A-Za-z0-9])(?:[\\/]{2}\?[\\/])?[A-Za-z]:[\\/]+|(?<![\w.~/:\\-])(?:\\\\|/mnt/|/[A-Za-z]/|/(?=(?:tmp|var|opt|root|private|etc|usr|srv)/)))(?:"
+                    + _SEG + r"[\\/]+)*(?=" + _SEG + ")")
+OWN_HOME_RE = re.compile("|".join(r"[\\/]+".join(re.escape(x) for x in re.split(r"[\\/]+", h)) for h in {str(pathlib.Path.home())} if len(h) > 3)
+                         or r"(?!)", re.I)   # a name with a space in it, or a home elsewhere
+
+
+def clean(s):
+    """`s` as the page may show it: secrets redacted (redact), no absolute path of this computer."""
+    s = redact(s)
+    if "/" in s or "\\" in s or "--" in s:
+        s = ABS_RE.sub("\u2026/", HOME_RE.sub("~", OWN_HOME_RE.sub("~", s)))
+    return s
+
+
 def anchor(*parts):
     """An id attribute built from file names and ids, joined by '-': each character outside
     [A-Za-z0-9_] ('-' included) written as .xx. (its code point in hex), so the parts of two
@@ -3560,14 +3580,14 @@ def summary_model(tasks, sessions, groups):
 # --- the page --------------------------------------------------------------------------------
 
 def esc(v):
-    """HTML-escaped text with what looks like a secret redacted (redact); a lone surrogate (a
+    """HTML-escaped text with no secret and no absolute local path (clean); a lone surrogate (a
     non-UTF-8 name on POSIX) becomes "?". Every value the page shows passes here."""
     return esc_text("" if v is None else str(v))
 
 
 @functools.lru_cache(maxsize=1 << 15)   # three values in four repeat on one page, nearly all on the next one
 def esc_text(s):
-    return html.escape(redact(s.encode("utf-8", "replace").decode("utf-8")), quote=True)
+    return html.escape(clean(s.encode("utf-8", "replace").decode("utf-8")), quote=True)
 
 
 def go(inner, target, view=None):
@@ -4534,7 +4554,7 @@ def long_text(s, ident, ids):
     folded - a <details class="lt"> (id `ident()`, made unique on the page by `ids`; built only
     for a folded text) whose summary shows its first LONG_CUT characters and whose body the whole. The text is redacted before it
     is cut, so a cut never leaves part of a secret that the whole would have hidden."""
-    s = "" if s is None else redact(str(s).encode("utf-8", "replace").decode("utf-8"))
+    s = "" if s is None else clean(str(s).encode("utf-8", "replace").decode("utf-8"))
     if len(s) <= LONG_TEXT:
         return esc(s)
     return (f'<details class="lt" id="{esc(ids(ident()))}"><summary>{esc(s[:LONG_CUT].rstrip())}…</summary>'
@@ -4661,7 +4681,7 @@ def tree_view_html(t, items, ids):
             out.append("</div></details>")
         i, k, st_ = by_id.get(node["id"], {}), node["id"], node["status"] or "?"
         m, ch = MARK.get(node["status"], ("o", "○"))
-        title = redact(text(node["title"]) or "")   # before the cut: a cut never leaves part of a secret
+        title = clean(text(node["title"]) or "")   # before the cut: a cut never leaves part of a secret
         name = re.split(r" (?:—|–|--) ", title)[0] if len(title) > 90 else title
         name = cut_text(name, LONG_CUT)
         cut = name != title
@@ -5364,7 +5384,7 @@ def about(name, title):
 
 
 def cut_text(s, n):
-    s = redact(text(s) or "")
+    s = clean(text(s) or "")
     if len(s) <= n:
         return s
     i = s.rfind("[redacted]", 0, n + 9)   # a redaction is never cut through
@@ -6806,7 +6826,7 @@ def page(rec, live=False, gen=0):
         return f'<section class="view" id="view-{esc(k)}"' + (f' data-h="{zlib.crc32(v.encode("utf-8")):x}"' if live else "") + f">{v}</section>"
     parts = [(k, "\n".join(x for x in body[k] if x)) for k, _, _ in VIEWS] + [("more", more_html())] + tviews
     views = "".join(section(k, v) for k, v in short_sids(parts, live))
-    note = (f'<div class="note"{" data-h=" + chr(34) + esc(rec["t"]) + chr(34) if live else ""}>Built {esc(rec["t"])} from {esc(rec["home"])}. Read-only: nothing here changes a task.'
+    note = (f'<div class="note"{" data-h=" + chr(34) + esc(rec["t"]) + chr(34) if live else ""}>Built {esc(rec["t"])}. Read-only: nothing here changes a task.'
             + ("" if live else " A saved page: it does not refresh.") + "</div>")
     return ("<!doctype html>\n<html lang=\"en\""
             + (f' data-g="{int(gen)}"' if live else "") + "><head><meta charset=\"utf-8\">"

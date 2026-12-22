@@ -6321,6 +6321,28 @@ assert a in h and 'data-do' not in h and h.count('<details') == 1 and '\x04' not
 assert 'data-do=\"copy\"' in m.short_sids([('x', m.sid(a))], True)[0][1]
 t = m.sids_in(m.esc('owner ' + a + ', sha ' + 'ab' * 20)); assert t.startswith('owner \x02') and t.endswith('ab' * 20), t
 print('OK')" "$PY"
+# no absolute path of the computer on the page: the user's folder is ~, of another path the last name
+# stays; a URL, a relative path and a drive alone are left alone. Then a whole page, saved and live
+t local-paths 0 "OK" -- python -X utf8 -I - "$PY" "$T/lp" "$FX" <<'PYEOF'
+import importlib.util, json, pathlib, re, shutil, sys, time
+s = importlib.util.spec_from_file_location("d", sys.argv[1]); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)
+E = "\u2026/"
+for a, b in [(r"gate C:/Users/ann/.lipok/x/gate.txt, ok", "gate ~/.lipok/x/gate.txt, ok"), (r"in C:\Users\ann\.lipok.", r"in ~\.lipok."), (r"\\?\C:\Users\ann\a", r"~\a"),
+             ("/c/Users/ann/x", "~/x"), ("/mnt/c/Users/ann/x", "~/x"), ("(/home/ann/x)", "(~/x)"), ("/Users/ann/x", "~/x"), ("C--Users-ann-proj/a", "~-proj/a"),
+             (r"D:\work\plan.md", E + "plan.md"), ("/c/Dev/Lipok/a.py:12", E + "a.py:12"), ("/tmp/x/y.log", E + "y.log"), (r"\\srv\share\f.txt", E + "f.txt"),
+             (str(pathlib.Path.home() / "a b" / "c"), None), *((x, x) for x in ("C:\\", "https://github.com/home/x/tmp/y", "src/home/a", "~/.lipok/x", "a/b and 1/2", "/index.html", "feat/x--y"))]:
+    g = m.clean(a)
+    assert (g == b if b is not None else g.startswith("~") and str(pathlib.Path.home()) not in g) and m.clean(g) == g, (a, g)
+h = pathlib.Path(sys.argv[2]); shutil.copytree(sys.argv[3], h); planted = ["C:/Users/ann/gate-1/log.txt", "C:\\Users\\ann\\x.md", "/home/ann/y.md", "/c/Dev/secretdir/z.md"]
+for f in h.rglob("*.json*"):   # as the task's title, wherever it is read from
+    f.write_text(f.read_text(encoding="utf-8").replace("Widgets 2.0", json.dumps("Paths " + " ".join(planted))[1:-1]), encoding="utf-8")
+for live in (False, True):
+    p = m.render(str(h), time.time(), live=live)
+    assert "~/gate-1/log.txt" in p and not re.search(r"ann\b|secretdir|[A-Za-z]:[\\/]+Users", p) and str(h) not in p and h.as_posix() not in p, live
+    n = re.search(r'<div class="note"[^>]*>(.*?)</div>', p)[1]
+    assert re.fullmatch(r"Built [0-9T:Z-]+\. Read-only: nothing here changes a task\." + ("" if live else " A saved page: it does not refresh."), n), n
+print("OK")
+PYEOF
 # the head: one open run named, several counted by state (what waits for the user first), all of them listed closed
 t head-lanes 0 "OK" -- python -I -c "
 import importlib.util, sys
