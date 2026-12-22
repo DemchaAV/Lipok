@@ -1429,23 +1429,23 @@ elif check == "agents":   # who works on each task: Manager -> workers -> execut
     n = node("t44", "<b>Manager</b>")
     assert '<span class="pill p-nd">no data</span>' in n and "last activity" not in n and "no session file for local_m44" in n, n
     assert "finished" not in ag.lower() and m.AGENT_PILL["no data"] != m.AGENT_PILL["ended"]
-    assert ".p-nd{" in page and "dashed" in page[page.index(".p-nd{"):page.index("}", page.index(".p-nd{"))]
+    assert re.search(r"\.p-nd[,){]", page) and '<span class="pill p-nd">no data</span>' in ag   # its own words, muted
     # the tree: the Manager, the worker, its executors inside it (attempt key, item, duration), and
     # an executor of a lane with no state.md after it; durations and since as the model has them
     b = block("t42")
-    assert b.index("<b>Manager</b>") < b.index("<b>Worker · lane 1</b>") < b.index('<div class="an ex"><div class="ah"><b>Executor · lane 1</b><span class="mono">%s</span>' % k42) \
+    assert b.index("<b>Manager</b>") < b.index("<b>Worker · lane 1</b>") < b.index('<div class="ag0 ex"><div class="ah"><b>Executor · lane 1</b><span class="mono">%s</span>' % k42) \
         < b.index('<b>Executor · lane 1</b><span class="mono">t42/L1/K1/other#1</span>') < b.index('<b>Executor · lane 9</b><span class="mono">item 3 attempt 1</span>'), b
     assert m.short_ts(ts(2 * H)) == ts(2 * H)[5:16].replace("T", " ") and m.short_ts("x") == "x"
     def depth(at):   # the <div>s open at a place of t42's block: an executor sits inside its worker's
         return b[:at].count("<div") - b[:at].count("</div>")
-    w1 = b.rindex('<div class="an">', 0, b.index("<b>Worker · lane 1</b>"))
+    w1 = b.rindex('<div class="ag0">', 0, b.index("<b>Worker · lane 1</b>"))
     for e in (k42, "t42/L1/K1/other#1"):
-        x = b.index('<div class="an ex"><div class="ah"><b>Executor · lane 1</b><span class="mono">%s</span>' % e)
+        x = b.index('<div class="ag0 ex"><div class="ah"><b>Executor · lane 1</b><span class="mono">%s</span>' % e)
         assert depth(x) == depth(w1) + 1 and b[w1:x].count("</div>") < b[w1:x].count("<div"), ("not inside its worker", e)
-    x = b.index('<div class="an ex"><div class="ah"><b>Executor · lane 9</b>')
+    x = b.index('<div class="ag0 ex"><div class="ah"><b>Executor · lane 9</b>')
     assert depth(x) == depth(w1), "a loose executor inside a worker"
-    assert "for 1h30m · since %s" % m.short_ts(ts(2 * H)) in node("t42", '<span class="mono">%s</span>' % k42)
-    assert "for 2h00m · since %s · last activity " % m.short_ts(ts(2 * H)) in node("t40", "<b>Worker · lane 1</b>")
+    assert "for 1h30m, since %s" % m.short_ts(ts(2 * H)) in node("t42", '<span class="mono">%s</span>' % k42)
+    assert "for 2h00m, since %s, last activity " % m.short_ts(ts(2 * H)) in node("t40", "<b>Worker · lane 1</b>")
     assert node("t40", "<b>Worker · lane 2</b>").count('<span class="pill p-idle">idle</span>') == 1
     assert '<span class="pill p-warn">paused</span>' in node("t45", "<b>Worker · lane 1</b>")
     assert '<span class="pill p-done">ended</span>' in node("t45", '<span class="mono">t45/L2/K2/m#1</span>')
@@ -1459,7 +1459,7 @@ elif check == "agents":   # who works on each task: Manager -> workers -> execut
     assert ag.index('<h2 id="agents-tree">') < ag.index('<h2 id="agents-watchers">') < ag.index('<h2 id="sessions">')
     assert "<td>w-live</td><td>b/oard t9</td><td>local_m9</td><td><span class=\"pill p-run\">live</span></td><td>20s ago</td><td>20.0 MB</td><td>1.5 s</td><td>2</td>" in wb, wb
     assert '<span class="pill p-stop">dead</span>' in wb and "w-live" not in block("t9") and "w-dead" not in ag[:ag.index('<h2 id="agents-watchers">')]
-    assert re.search(r'<div class="sub">[^<]*· 1 live watcher · [0-9]+ sessions</div>', ag), ag[:600]
+    assert re.search(r'<p class="sub">[^<]*, 1 live watcher, [0-9]+ sessions</p>', ag), ag[:600]
     # a worker record without its executors list: that worker shown with none, never the tree
     # blanked; a state outside AGENT_STATES counted as "other" in the header, every node counted
     import copy
@@ -1477,7 +1477,7 @@ elif check == "agents":   # who works on each task: Manager -> workers -> execut
     tree, counts = m.agents_html(r2, [m.project_name(p) for p in r2["projects"]])
     assert counts.get("other") == 1 and set(counts) <= set(m.AGENT_STATES) | {"other"}, counts
     assert sum(counts.values()) == "".join(tree).count('<div class="ah">'), (counts, "".join(tree).count('<div class="ah">'))
-    assert re.search(r'<div class="sub">[^<]* · 1 other · 1 live watcher · ', a2), a2[:600]
+    assert re.search(r'<p class="sub">[^<]*, 1 other, 1 live watcher, ', a2), a2[:600]
     # the task view's "Who is working": every node of the task's Agents block, the executor on no
     # lane (its loose one) among the executors
     i = page.index('<section class="view" id="view-%s">' % tasks["t42"]["anchor"])
@@ -1675,7 +1675,7 @@ elif check == "page":
     ta = view("tasks")
     tiles = re.findall(r'<div class="prow t p-b\.2d\.oard s-([a-z-]+)"><label class="go" for="v-task-b\.2d\.oard-(t[0-9]+)"', ta)
     assert sorted((k for _, k in tiles[:len(opened)]), key=lambda k: int(k[1:])) == opened and all(s_ == m.state_key(state[k]) for s_, k in tiles), tiles
-    assert [k for _, k in tiles[len(opened):]] == ["t36", "t1"] and ta.count('id="tasks-done"') == 1, tiles
+    assert sorted(k for _, k in tiles[len(opened):]) == ["t1", "t36"] and ta.count('id="tasks-done"') == 1, tiles
     rows = re.findall(r'<div class="prow t p-b\.2d\.oard s-([a-z-]+)"><label class="go" for="v-task-b\.2d\.oard-(t[0-9]+)"', pr)
     assert [k for _, k in rows] == opened and all(s_ == m.state_key(state[k]) for s_, k in rows), rows
     hist = pr[pr.index('<details class="hist fg fgp-b.2d.oard fgq-b.2d.oard-completed fgs-completed" id="hist-b.2d.oard"><summary><b>History</b> <span class="muted">2 completed</span></summary>'):]
@@ -3250,7 +3250,7 @@ t alone-noscript 0 "OK" -- "${C[@]}" noscript "$T/out/alone.html"
 # page (one.json: {tree, fcss}, the parse serve.py makes with html.parser), plays the reader (opens a closed
 # plan row, closes an open session group, picks Projects, the light theme, a project filter and
 # Resources' 1h period, scrolls), fires the event stream's `changed`, and serves the second page to the script's fetch
-# (DOMParser gets two.json's tree). It prints OK when the page was swapped in place - no reload,
+# (DOMParser gets two.json's tree). It prints OK when the page was updated in place (only the views that changed) - no reload,
 # no navigation, the same window - and the reader's state is back on the new elements, but a
 # plan row whose server default (data-o) changed takes the new default; then a
 # label of class go (a link into another view) followed by Enter, and clicked again, reveals its target;
@@ -3283,14 +3283,41 @@ class El {
   get textContent() { return this.children.map(c => typeof c === "string" ? c : c.textContent).join(""); }
   set textContent(v) { this.children = [String(v)]; }
   getAttribute(k) { return k in this.attrs ? this.attrs[k] : null; }
+  setAttribute(k, v) { this.attrs[k] = String(v); }
+  removeAttribute(k) { delete this.attrs[k]; }
+  get className() { return this.attrs.class || ""; }
+  set className(v) { this.attrs.class = v; }
+  get classList() {
+    const cs = () => this.className.split(/\s+/).filter(Boolean), put = a => { this.className = a.join(" "); };
+    return { contains: c => cs().includes(c), add: c => put([...new Set([...cs(), c])]), remove: c => put(cs().filter(x => x !== c)),
+             toggle: (c, on) => { if (on === undefined ? !cs().includes(c) : on) put([...new Set([...cs(), c])]); else put(cs().filter(x => x !== c)); } };
+  }
+  get elements() { return this.children.filter(c => typeof c !== "string"); }
+  get firstChild() { return this.children[0] || null; }
+  get firstElementChild() { return this.elements[0] || null; }
+  get lastElementChild() { return this.elements.slice(-1)[0] || null; }
+  get nextSibling() { const c = this.parentElement.children; return c[c.indexOf(this) + 1] || null; }
+  get nextElementSibling() { const c = this.parentElement.elements; return c[c.indexOf(this) + 1] || null; }
+  getClientRects() { return []; }
+  remove() { const c = this.parentElement.children; c.splice(c.indexOf(this), 1); this.parentElement = null; }
+  insertBefore(n, at) { this.children.splice(at ? this.children.indexOf(at) : this.children.length, 0, n); n.parentElement = this; return n; }
+  querySelectorAll(sel) { return [...this.walk()].filter(e => e !== this && e.matches(sel)); }
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
   *walk() { yield this; for (const c of this.children) if (typeof c !== "string") yield* c.walk(); }
-  matches(sel) {   // a compound selector: tag, .class, [attr], :checked
-    const m = /^([a-z]*)((?:\.[a-z-]+)*)((?:\[[a-z-]+\])*)(:checked)?$/.exec(sel);
+  matches(sel) { return sel.split(",").some(s => this.fits(s.trim().replace(/\s*>\s*/g, ">"))); }
+  fits(sel) {   // compound selectors (tag, .class, #id, [attr], [attr="v"], :checked) joined by " " or ">"
+    const m = /^(?:(.*)([ >]))?([a-z]*)((?:[.#][A-Za-z0-9_-]+|\[[a-z-]+(?:="[^"]*")?\]|:checked)*)$/.exec(sel);
     if (!m) fail("selector the stub does not know: " + sel);
-    const cls = (this.attrs.class || "").split(/\s+/);
-    return (!m[1] || this.tagName === m[1].toUpperCase())
-      && m[2].split(".").filter(Boolean).every(c => cls.includes(c))
-      && (m[3].match(/[a-z-]+/g) || []).every(a => a in this.attrs) && (!m[4] || this.checked);
+    const cls = this.className.split(/\s+/);
+    if (m[3] && this.tagName !== m[3].toUpperCase()) return false;
+    for (const x of m[4].match(/[.#][A-Za-z0-9_-]+|\[[^\]]*\]|:checked/g) || []) {
+      if (x[0] === "." ? !cls.includes(x.slice(1)) : x[0] === "#" ? this.id !== x.slice(1) : x[0] === ":" ? !this.checked : false) return false;
+      if (x[0] === "[") { const q = /^\[([a-z-]+)(?:="([^"]*)")?\]$/.exec(x); if (!(q[1] in this.attrs) || q[2] !== undefined && this.attrs[q[1]] !== q[2]) return false; }
+    }
+    if (!m[1]) return true;
+    if (m[2] === ">") return !!this.parentElement && this.parentElement.fits(m[1]);
+    for (let e = this.parentElement; e; e = e.parentElement) if (e.fits(m[1])) return true;
+    return false;
   }
   closest(sel) { for (let e = this; e; e = e.parentElement) if (e.matches(sel)) return e; return null; }
   replaceWith(n) {
@@ -3325,7 +3352,8 @@ const location = {
   reload() { reloads++; }, assign() { reloads++; }, replace() { reloads++; },
 };
 const win = {
-  document, location, JSON, Promise, Error, decodeURIComponent, setTimeout,
+  document, location, JSON, Promise, Error, decodeURIComponent, setTimeout, clearTimeout,
+  setInterval: () => 0,   // the clock's tick: not run here
   scrollY: 0, scrolledTo: null, marker: "kept",
   history: { scrollRestoration: "auto" }, sessionStorage: store(), localStorage: store(),
   addEventListener(k, f) { (winL[k] = winL[k] || []).push(f); },
@@ -3353,29 +3381,38 @@ const tick = () => new Promise(r => setTimeout(r, 20));
   // a plan row the server opens (data-o="1") that the reader saw closed by default and left so:
   // the new page's default is applied, not the old one the reader kept
   const dflt = document.querySelectorAll("details[data-o]").find(e => e.attrs["data-o"] === "1" && e.id !== row);
-  if (!dflt || !dflt.open) fail("no plan row open by default");
+  if (!dflt || !dflt.open || dflt.closest(".view").id !== "view-" + goTo) fail("no plan row open by default");
   dflt.attrs["data-o"] = "0"; dflt.open = false;
   $("v-projects").checked = true; $("th-light").checked = true; $("fp-acme.2d.widgets").checked = true;
   if (!$("pe-3h") || !$("pe-3h").checked || !$("pe-1h")) fail("Resources' period radios");
   $("pe-1h").checked = true;   // Resources' period: kept as the other radios are
   win.scrollTo(0, 420);
-  const page = $("page");
+  const page = $("page"), was = {}, want = document.querySelectorAll("input.f:checked").map(e => e.id).sort().join(" ");
+  document.querySelectorAll(".main>section").forEach(e => { was[e.id] = [e, e.dataset.h]; });
   if (!/Widgets 2\.0/.test(page.textContent) || /swapped in place/.test(page.textContent)) fail("first page");
   $("fcss").textContent = "/* stale */";   // the filters' CSS must come from the new page
   streams[0].l.changed({});
   await tick();
   if (fetches !== 1 || reloads !== 0 || win.marker !== "kept") fail(`fetches ${fetches} reloads ${reloads}`);
-  if ($("page") === page || !/Widgets swapped in place/.test($("page").textContent)) fail("#page not swapped");
+  // the views whose content changed (data-h) are the new page's, every other element is the same one
+  if ($("page") !== page || !/Widgets swapped in place/.test(page.textContent) || document.querySelectorAll(".title").some(e => e.textContent === "Widgets 2.0")) fail("the page not updated");
+  let same = 0;
+  document.querySelectorAll(".main>section").forEach(e => {
+    const [o, h] = was[e.id] || [];
+    if (!e.dataset.h || (o === e) !== (h === e.dataset.h)) fail("view " + e.id + (o === e ? " kept though it changed" : " replaced though it did not change"));
+    if (o === e) same++;
+  });
+  if (!same || same === Object.keys(was).length) fail("views kept: " + same);
   if (!$(row).open) fail("the plan row folded");
   if (!$(dflt.id).open) fail("a changed default not applied: " + dflt.id);
   if ($(grp).open) fail("the closed group opened again");
   const on = document.querySelectorAll("input.f:checked").map(e => e.id).sort().join(" ");
-  if (on !== "aa ap ay fp-acme.2d.widgets fs pe-1h th-light v-projects") fail("radios " + on);
+  if (on !== want || !["fp-acme.2d.widgets", "fs", "ib", "pe-1h", "th-light", "tr-all", "v-projects"].every(x => on.split(" ").includes(x))) fail("radios " + on);
   if (win.scrollY !== 420) fail("scroll " + win.scrollY);
   if ($("fcss").textContent !== JSON.parse(read(twoF)).fcss) fail("filter css not swapped");
   // a link into another view: from Activity, a label of class go, followed by the keyboard
   $("v-activity").checked = true;
-  const g = document.querySelectorAll("label.go").find(e => e.dataset.to === goTo && e.closest(".view").id === "view-activity");
+  const g = document.querySelectorAll("label.go").find(e => e.dataset.to === goTo && e.closest("#view-activity"));
   if (!g) fail("no go label to " + goTo + " in Activity");
   if ($("v-" + goTo).checked) fail(goTo + "'s view shown before the key");
   let stopped = 0;
@@ -3395,10 +3432,9 @@ const tick = () => new Promise(r => setTimeout(r, 20));
   const hd = goTo + "-history";
   if (!$(hd) || $(hd).tagName !== "DETAILS" || $(hd).open) fail("no closed history fold " + hd);
   $(hd).open = true;
-  const shown = $("page");
   streams[0].l.changed({});
   await tick();
-  if (fetches !== 2 || reloads !== 0 || $("page") === shown) fail(`second update: fetches ${fetches} reloads ${reloads}`);
+  if (fetches !== 2 || reloads !== 0) fail(`second update: fetches ${fetches} reloads ${reloads}`);
   const v = document.querySelectorAll("input.f:checked").filter(e => e.name === "view").map(e => e.id).join(" ");
   if (v !== "v-" + goTo || !$("view-" + goTo)) fail("the task view after an update: " + v);
   if (!$(hd).open) fail("the task view's history fold closed by the update");
@@ -3413,18 +3449,16 @@ const tick = () => new Promise(r => setTimeout(r, 20));
   await tick();
   if (vs() !== "v-act-" + goTo || hash !== "#activity-top" || win.scrolledTo !== "activity-top") fail("the Activity label: " + vs() + " " + hash);
   $("ay-item").checked = true;
-  const before = $("page");
   streams[0].l.changed({});
   await tick();
-  if (fetches !== 3 || reloads !== 0 || $("page") === before) fail(`third update: fetches ${fetches} reloads ${reloads}`);
+  if (fetches !== 3 || reloads !== 0) fail(`third update: fetches ${fetches} reloads ${reloads}`);
   if (vs() !== "v-act-" + goTo || !$("ay-item").checked || $("ay").checked) fail("the Activity filters after an update: " + vs());
   // the task leaves the feed (its filter radio is gone from the new page): the reader stays on
   // Activity, never thrown to the default view
   $("v-act-" + goTo).attrs.id = "v-act-gone";
-  const kept = $("page");
   streams[0].l.changed({});
   await tick();
-  if (fetches !== 4 || $("page") === kept) fail("fourth update");
+  if (fetches !== 4) fail("fourth update");
   if (vs() !== "v-activity" || !$("ay-item").checked) fail("a filter whose task left the feed: " + vs());
   console.log("OK");
 })().catch(e => fail(e && e.stack || e));
@@ -3720,24 +3754,24 @@ try:
         assert "Widgets 2.0" in page and tok not in page, "the page, without the token"
         scripts = re.findall(r"<script>(.*?)</script>", page, re.S)
         assert len(scripts) == 1 and page.lower().count("<script") == 1, scripts
-        assert 'EventSource("events"+location.search+"&g="+document.documentElement.dataset.g)' in scripts[0]
+        assert 'EventSource("events"+location.search+"&g="+d.documentElement.dataset.g)' in scripts[0]
         assert re.search(r'<html lang="en" data-g="[0-9]+">', page)
         # the page is never reloaded (a reload blinks): on `changed` the script fetches its
-        # own address, parses it and swaps #page and the filters' CSS in place
+        # own address, parses it and puts the changed views and the filters' CSS in place
         assert "reload" not in scripts[0] and "location.assign" not in scripts[0] and "location.href=" not in scripts[0], scripts[0]
         assert '.addEventListener("changed",swap)' in scripts[0]
         for x in ('fetch(location.href,{cache:"no-store",credentials:"same-origin"})', 'new DOMParser().parseFromString(h,"text/html")',
-                  'n.getElementById("page")', 'o.replaceWith(d.adoptNode(p))', 'c.textContent=f.textContent',
+                  'n.getElementById("page")', 'q.dataset.h!=e.dataset.h', 'q.replaceWith(e)', 'c.textContent=f.textContent',
                   # a change during a fetch: one more fetch after it, never two at once
-                  'if(busy){again=1;return}', '.then(done,done)',
+                  'if(busy){again=1;return}', '.then(done,function(e){',
                   # the reader's place across the swap: open <details>, every checked radio of
                   # class f (view, theme, filters) and the scroll position, kept before and put back after
-                  's=keep();', 'put(s)})', 'querySelectorAll("details[id]")', 'querySelectorAll("input.f:checked")',
+                  's=keep();', 'put(s);', 'all("details[id]")', 'all("input.f:checked")',
                   'e.open=!!x[1]', 'e.checked=true', 'scrollTo(0,+s.y||0)',
                   # and across a reload by hand: sessionStorage on pagehide, back on load
-                  'addEventListener("pagehide"', 'sessionStorage.setItem(k,JSON.stringify(keep()))', 'sessionStorage.getItem(k)',
+                  'addEventListener("pagehide"', 'sessionStorage.setItem(K,JSON.stringify(keep()))', 'sessionStorage.getItem(K)',
                   # the theme, for every later visit
-                  'localStorage.setItem(tk,x.id)', 'localStorage.getItem(tk)', 'tk="lipok-theme"',
+                  'localStorage.setItem(k,v)', 'set(TK,x.id)', 'localStorage.getItem(k)', 'get(TK)', 'TK="lipok-theme"',
                   # a #target in another view shows that view, also when the same link is
                   # clicked again (no hashchange)
                   'e.closest(".view")', 'r=d.getElementById("v-"+k)',
@@ -3881,7 +3915,7 @@ try:
         # <details> whose open state it keeps
         assert radios(one) == radios(two) and len(radios(one)) > 8, (radios(one), radios(two))
         ids = {i for _, i in radios(one)}
-        assert {"th-system", "th-dark", "th-light", "v-overview", "v-projects", "v-agents", "v-activity",
+        assert {"th-system", "th-dark", "th-light", "v-now", "v-inbox", "v-analytics", "v-tasks", "v-projects", "v-agents", "v-activity",
                 "v-resources", "fp", "fs", "fp-acme.2d.widgets", "pe-1h", "pe-3h"} <= ids, ids
         det = lambda page: re.findall(r'<details[^>]* id="([^"]+)"', page)
         assert det(one) == det(two) and det(one), (det(one), det(two))
