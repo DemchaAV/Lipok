@@ -87,6 +87,11 @@ that these phrases go to the Manager session (name it), and stop.
    1. `$A item $LS --chunk <K> --slug <slug> --item-file <file with the plan line>` → `REPORT`,
       `KEY`; with `--attempts <n>` when the plan line says `· attempts: <n>` — the Manager's stall
       rule then counts a loop only past those planned attempts. A FIX, SYNC or re-brief of the same item is `$A bump $LS` instead.
+      The plan line names its plan item right after the slug, by the item's whole title or by its id
+      (`<slug> — 5.1: …`; an id with no dot needs a mark, `2: …`); a brief of one item links
+      whatever the line says. Of several, two ids, or an id against a title, link nothing, and its PR would leave the brief's item unmerged. A `STATE item.started:`
+      line from `item` says so and lists what would link: rewrite the line (`$A set $LS
+      item="<slug> — <id>: …"`) before its PR's `verify-pr`; never let it stand.
       **Exit 5** (`REFUSED usage-guard: …`, nothing written): the usage guard holds new work. Start
       nothing — no executor, and no FIX or SYNC of an open PR either; write the line into
       `<task>/chunks/<K>/notes/usage-<n>.md` and send `BLOCKED <key> — <note>` (after `item`
