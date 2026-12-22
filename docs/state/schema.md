@@ -859,6 +859,11 @@ one only in case (the ids Lipok sees, `local_<uuid>`, are lower case).
 | `last_seen` | string | when it was last heard from |
 | `ended` | string or null | when it ended; null while it runs |
 
+One field outside the table is read: `provider` (string), the usage provider the session runs on,
+for the usage guard ([docs/usage-guard/core.md](../usage-guard/core.md), "Suspension";
+`session_provider` in `lipok_usage.py`). It is optional: missing or empty means `claude`. No Lipok
+command writes it today; `lipok_state.py`, the registry's own reader, ignores it.
+
 A reader lists every `*.json` in `sessions/`, uses the schema-1 records whose `id` is their file
 name and that have every field of the table with its type, ended ones included, and reports every
 other file (another schema, not JSON, a mismatched id, a missing field, or one that is not a

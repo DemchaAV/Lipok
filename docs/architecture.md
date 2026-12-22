@@ -8,8 +8,9 @@ document is the map.
 Lipok is a multi-agent development harness for Claude Code. It takes a task too big for one
 session — a plan of many items — and runs it as **chunks** on parallel **lanes**. Each lane is a
 worker session in its own git worktree; every item ends as a pull request that a human merged.
-Lipok is two skills and a few scripts: no daemon, no database, and no server but an optional
-dashboard, which reads the state and, while a tab is open, samples the machine. State is plain
+Lipok is two skills, a Claude Code mod and a few scripts: no daemon, no database, and no server
+but an optional dashboard, which reads the state and, while a tab is open, samples the machine.
+The mod, `lipok-guard`, installed beside the skills, is the usage guard's ("Usage guard"). State is plain
 files under `~/.lipok`; sessions coordinate through one-line messages and background watches.
 
 The human keeps three things: approving the cut, answering decisions, and merging. **Nothing
@@ -690,6 +691,22 @@ new sample), the server process read every 5 minutes (144 readings, the last at 
 - The tab, to the last reading: 2826 pages for 2825 `changed`, no error and no reconnect. The
   server stopped at its lifetime (`DASHBOARD STOPPED lifetime`, exit 0) and removed its port
   file.
+
+## Usage guard
+
+One set of usage limits for every project and session (the plan's 5-hour and weekly windows for
+Claude), kept in `~/.lipok/config.json` and off until the user sets a limit. Its core,
+`lipok_usage.py`, is provider-neutral: it keeps the readings of each provider account under
+`~/.lipok/usage/<provider>/<account>/`, judges a state from them (NORMAL, WARNING, DRAINING,
+PAUSED_USAGE, WAITING_RESET, UNKNOWN, DISABLED) and writes the gate that callers read. Three
+callers act on it: the mod `skills/lipok-guard` publishes readings in the sessions Lipok runs, stops
+their requests at a limit and resumes each of them once after a confirmed reset; `chunk`, `item`
+and `bump` start no new work from DRAINING on; the Manager's watcher holds its batches while the
+Manager's account is suspended and resumes the sessions nobody else resumed. A suspension is the
+guard's own record, apart from a lane's `paused`, so a lane paused by hand is never resumed by it.
+Monitoring calls no model. A request already sent can pass a limit. The contract:
+[docs/usage-guard/core.md](usage-guard/core.md); the commands:
+[docs/usage-guard/commands.md](usage-guard/commands.md).
 
 ## Cost
 

@@ -49,8 +49,10 @@ absolute path. Always pass absolute paths: a worktree has none of the main check
 
 - `lipok.py` — task folders, both lane states, keys, locks, checks. `$A` alone prints every
   command with its flags. Exit codes: 0 done, 1 a file unreadable, 2 usage, 3 not found, 4
-  refused. Paths it prints use forward slashes (`C:/…` on Windows, which Git Bash accepts) — quote
-  them. Writers of one file are serialised; values are one line. A `STATE <what>: <reason>` line
+  refused, 5 held by the usage guard (`chunk`, `item`, `bump` only: one line `REFUSED usage-guard:
+  …` naming the windows and their resets where known, nothing written, `--force` does not pass it; `hub run`'s
+  own 5 is `TIMEOUT`). Paths it prints use forward slashes (`C:/…` on Windows, which Git Bash
+  accepts) — quote them. Writers of one file are serialised; values are one line. A `STATE <what>: <reason>` line
   on stderr is the task log's complaint; the command's result and exit code stand.
   - `chunk` — the Manager starts a chunk on a lane: `BRIEF`, `PLAN`, `LANE-STATE`, `CHUNK-KEY`;
     refuses a lane whose chunk is not finished.
@@ -75,6 +77,9 @@ absolute path. Always pass absolute paths: a worktree has none of the main check
     `#<attempt>`; `lock run` holds them only while one command runs.
   - `cut-check` — `CUT OK lanes=<n>` or `CUT FAIL <reasons>` (exit 4).
   - `usage` — who spent the tokens, read from the transcripts (no model call).
+  - `usage-guard set|enable|disable|status [--json]|resume`, `config show|set` — the usage guard's
+    limits and state, one set for every project (docs/usage-guard/commands.md in the Lipok
+    repository); the Manager's alone (`references/manager.md`, "Usage limits").
   - `hub …` — forwards to the resource hub (`lipok_hub.py`), off unless a repo's `hub.json`
     turns it on; when it does, long builds go through `hub run` (`references/item.md`, "Long
     builds through the hub").
@@ -83,8 +88,9 @@ absolute path. Always pass absolute paths: a worktree has none of the main check
   --session <the Manager's id> [--lanes 1,2] [--resume [--ack <seq>]] [--adopt]` starts nothing
   while a live watcher of the task runs (`WATCH RUNNING <id> pid=<pid> session=<s>`, exit 0);
   otherwise it ends on the first poll with something to act on: `WATCH <seq> <subject>:<EVENT>
-  <ref> [report=<path>] · …` (exit 0); or `WATCH END stopped | hours <H> | once | closed` (exit 0;
-  `hours` only when no lane works and no PR waits to be booked); or `ERROR <reason>` (exit 2).
+  <ref> [report=<path>] · …` (exit 0; `USAGE-RESUME <session>` among them after a usage limit);
+  or `WATCH END stopped | hours <H> | once | closed` (exit 0; `hours` only when no lane works and
+  no PR waits to be booked); or `ERROR <reason>` (exit 2).
   `list` — `WATCHERS <n> live=<a> dead=<d>`; `stop --repo R --task T` — `STOPPED <n>
   reclaimed=<m>` (exit 4 when one could not be stopped). `lipok.py task-close` stops the task's
   watchers, and a watcher ends by itself once its task is closed.
@@ -126,18 +132,21 @@ Item (the worker's `lane-state.md` `status`, the report's `STATUS`): `WORKING`, 
 Chunk (the Manager's `chunk-status`): `none`, `BRIEFED`, `PLAN`, `WORKING`, `DECISION`, `BLOCKED`,
 `PAUSED`, `DONE`, `DROPPED`.
 
-Plan marks — the task's checklist: `[ ]` pending, `[~]` handed out or in work (blocked and
-decision too), `[>]` READY, `[x]` merged. Nobody sets them: every command that changes an item's
-status renders them from plan.json, `$A plan render --repo <repo>` on demand, and a mark set by
-hand is put back. A brief's item turns `[x]` at `CHUNK_DONE`, once its sub-items are merged or
-dropped, one at least merged with a PR. A new item goes through `plan add`, which writes its line
+Plan marks — the task's checklist: `[ ]` pending, `[~]` handed out or in work (blocked and decision
+too), `[>]` READY, `[x]` merged. Nobody sets them: every command that changes an item's status
+renders them from plan.json, `$A plan render --repo <repo>` on demand, and a mark set by hand is put
+back. A brief's item turns `[x]` at `CHUNK_DONE`, once its sub-items are merged or dropped, one at
+least merged with a PR; in a brief of several items a lane item counts as a sub-item only when its
+line names one of them, by whole title or by its id right after the slug (`references/worker.md`,
+step 3). A checklist line no brief names (a stage) is merged with its last sub-item, and is final
+then: `plan add` under it is refused. A new item goes through `plan add`, which writes its line
 itself: under its parent, after the sub-items with lower ids, in its siblings' form, mark `[ ]`
 (when it cannot, one `STATE marks: <file>: no line written for <id>: <reason>` line says why). A
 status no command sets goes through `plan set`. Never add or edit an item's line by hand: a line
-whose title is not its item's keeps its mark (a `STATE marks:` line names it), and a line added
-by hand can move the ids of the lines after it. A note on an item (its PR, sha, date, a
-decision; a drop, since a dropped item keeps its mark) is a line of its own under it, with no checkbox. A chunk's `plan.md` is the
-worker's, marked by hand.
+whose title is not its item's keeps its mark (a `STATE marks:` line names it), and a line added by
+hand can move the ids of the lines after it. A note on an item (its PR, sha, date, a decision; a
+drop, since a dropped item keeps its mark) is a line of its own under it, with no checkbox. A
+chunk's `plan.md` is the worker's, marked by hand.
 
 ### The report header
 

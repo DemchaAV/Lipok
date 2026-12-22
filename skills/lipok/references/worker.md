@@ -63,7 +63,7 @@ By `SendMessage` to the Manager's `local_…` id. Send nothing else upward: not 
 | `MERGED <key>` | your READY PR is merged and booked: step 5, "After READY" |
 | `PING <key>` | answer `ALIVE` in one line, change nothing |
 | `PAUSE <ck>` / `STOP <ck>` | step 6 |
-| `RESUME <key> — <note>` | first make the tree safe (below), then go on from `$LS` and the report |
+| `RESUME <key> — <note>` | first make the tree safe (below), then go on from `$LS` and the report. The usage guard's automatic message after a limit's reset counts as one with no note, unless you are at work or wait for an answer (`PLAN`, `DECISION`, `BLOCKED`): then change nothing |
 
 **Make the tree safe** (on `RESUME`, after a dead turn): if `<work>/<slug>/sabotage-originals/`
 holds files that differ from the tree, a sabotage was cut off — restore them and confirm the
@@ -87,6 +87,18 @@ that these phrases go to the Manager session (name it), and stop.
    1. `$A item $LS --chunk <K> --slug <slug> --item-file <file with the plan line>` → `REPORT`,
       `KEY`; with `--attempts <n>` when the plan line says `· attempts: <n>` — the Manager's stall
       rule then counts a loop only past those planned attempts. A FIX, SYNC or re-brief of the same item is `$A bump $LS` instead.
+      The plan line names its plan item right after the slug, by the item's whole title or by its id
+      (`<slug> — 5.1: …`; an id with no dot needs a mark, `2: …`); a brief of one item links
+      whatever the line says. Of several, two ids, or an id against a title, link nothing, and its PR would leave the brief's item unmerged. A `STATE item.started:`
+      line from `item` says so and lists what would link: rewrite the line (`$A set $LS
+      item="<slug> — <id>: …"`) before its PR's `verify-pr`; never let it stand.
+      **Exit 5** (`REFUSED usage-guard: …`, nothing written): the usage guard holds new work. Start
+      nothing — no executor, and no FIX or SYNC of an open PR either; write the line into
+      `<task>/chunks/<K>/notes/usage-<n>.md` and send `BLOCKED <key> — <note>` (after `item`
+      there is no new key: `BLOCKED <ck> — <note>`; after READY, the files first, step 5); end the
+      turn. An executor the guard does not start is held the same way, with the guard's words.
+      The Manager sends `RESUME` once launching is allowed again. Finished work needs no launch
+      and is still reported: the gate, `verify-pr`, `READY`, `MERGED`, `CHUNK_DONE`.
    2. The brief, `<task>/chunks/<K>/briefs/<slug>-<attempt>.md` (a quoted heredoc):
 
       ```text

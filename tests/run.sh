@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Tests for lipok.py and the watch scripts. Usage: bash tests/run.sh <path to lipok.py> <test dir>
-# The test dir is created if missing. A used one is cleared of this script's own paths first; a
-# non-empty folder without the marker .lipok-tests (never used by this script) is refused.
+# On Windows give lipok.py in drive-letter form (`cygpath -w`), and a test dir that no link leads to
+# (gc-job compares `pwd -W` with the path it was given). The test dir is created if missing. A used
+# one is cleared of this script's own paths first; a non-empty folder without the marker .lipok-tests (never used by this script) is refused.
 set -u
 # A second safety net under the check-only exit below: a run nested more than one deep stops at
 # once, so even with that exit broken the script never starts itself without end.
@@ -1127,7 +1128,7 @@ ok phrase-no-bare-gate test "$(flat "$RF/worker.md" | grep -cE 'gate-(<pr>|pre)\
 # executors take shared resources with lock run, holder <key>; acquire only across several commands
 ok phrase-lock-run has '$A lock run <res>[,<res>...] --holder <key> --repo <repo> -- <cmd...>' "$RF/item.md"
 ok phrase-acquire-scope has '`lock acquire` / `lock release` only to hold a resource across several commands, with the same holder `<key>`' "$RF/item.md"
-ok phrase-no-poll-loop test "$(for f in "$RF"/*.md "$RF/../SKILL.md"; do flat "$f"; echo; done | grep -cE 'until [^;]*lock acquire[^;]*; *do|do sleep')" = 0
+ok phrase-no-poll-loop test "$(for f in "$RF"/*.md "$RF/../SKILL.md"; do flat "$f"; echo; done | grep -cE 'until [^;]*lock acquire[^;]*; *do|do sleep|sleep[^;]*lock acquire')" = 0
 # a dead executor: the worker releases only lock acquire locks; a lock run lock frees itself
 ok phrase-worker-release has 'you release only the `lock acquire` locks its key holds' "$RF/worker.md"
 ok phrase-worker-hands-off has 'never released or broken by hand while its owner is alive or unknown' "$RF/worker.md"
@@ -1300,6 +1301,89 @@ blocked_ready_again() {
   has 'lane-state status is {st}, not REVIEWED' "$LP"
 }
 ok phrase-blocked-ready-again blocked_ready_again
+# the usage guard: exit 5, the Manager's commands and wait, the watcher's USAGE-RESUME, what each role does when held
+TK="$RF/../../lipok-task/SKILL.md"
+ok phrase-guard-exit5 has '5 held by the usage guard (`chunk`, `item`, `bump` only: one line `REFUSED usage-guard: …`' "$SK1"
+ok phrase-guard-hub-timeout has '`hub run`'"'"'s own 5 is `TIMEOUT`' "$SK1"
+ok phrase-guard-cmds has '`usage-guard set|enable|disable|status [--json]|resume`, `config show|set`' "$SK1"
+ok phrase-guard-watch-part has '`USAGE-RESUME <session>` among them after a usage limit' "$SK1"
+ok phrase-guard-set has '`$A usage-guard set --5h 90 --weekly 95` (`90`, never `90%`). One limit named → only its option (`--weekly 85`); the other stays.' "$RF/manager.md"
+ok phrase-guard-enable has '`$A usage-guard enable`: typing the 90/95 again would replace their numbers' "$RF/manager.md"
+ok phrase-guard-readback has 'After each change, show what the command printed back, in the user'"'"'s language: both limits, on or off (its last line `GUARD …`), automatic resume (`auto_resume`)' "$RF/manager.md"
+ok phrase-guard-cannot has 'a request already sent passes the limit a little, and 100 leaves no reserve' "$RF/manager.md"
+ok phrase-guard-cannot-wake has 'nor is a session of which only a subagent was stopped' "$RF/manager.md"
+ok phrase-guard-status has '"usage status" → `$A usage-guard status --json`' "$RF/manager.md"
+ok phrase-guard-wait has "while sleep 60 && \$A usage-guard status --json | grep -qE '\"ok\": false|\"state\": \"(DRAINING|PAUSED_USAGE|WAITING_RESET)\"'; do :; done" "$RF/manager.md"
+# the wait in manager.md, as written there, matches a held account in `usage-guard status --json` and lets go once it is not
+guard_wait_grep() {
+  local h re rc=1; h=$(mktemp -d) || return 1
+  re=$(grep -o "status --json | grep -qE '[^']*'" "$RF/manager.md" | head -1 | sed "s/^status --json | grep -qE '//; s/'\$//")
+  if [ -n "$re" ] && LIPOK_HOME="$h" $A usage-guard set --5h 90 --weekly 95 --now 2030-01-01T10:00:00Z > /dev/null &&
+     printf '%s' '{"provider":"claude","source":"usage","measured_at":"2030-01-01T10:00:00Z","raw":{"rateLimits":[{"kind":"five_hour","percentUsed":89,"resetsAt":"2030-01-01T12:00:00Z"},{"kind":"seven_day","percentUsed":10,"resetsAt":"2030-01-05T10:00:00Z"}]}}' |
+       LIPOK_HOME="$h" $A usage-guard publish --now 2030-01-01T10:00:00Z > /dev/null &&
+     LIPOK_HOME="$h" $A usage-guard status --json --now 2030-01-01T10:01:00Z | grep -qE "$re" &&
+     ! LIPOK_HOME="$h" $A usage-guard status --json --now 2030-01-01T10:16:00Z | grep -qE "$re"; then rc=0; fi
+  rm -rf "$h"; return $rc
+}
+ok phrase-guard-wait-works guard_wait_grep
+ok phrase-guard-wait-pending has '`$A set $L pending="usage <background task id>"`' "$RF/manager.md"
+ok phrase-guard-by-hand has 'and only `$A usage-guard resume` ends it' "$RF/manager.md"
+ok phrase-guard-pause-first has '`$A set $L paused=yes` first (the usage guard then wakes none of its sessions), then `PAUSE <ck>`' "$RF/manager.md"
+ok phrase-guard-pause-old hasnt '(`lane.md`, "Stopping the watcher"); `set paused=yes`' "$RF/manager.md"
+ok phrase-guard-pending-resume has 'A lane whose `pending` is `usage …` or `limit …` gets no `RESUME` now: step 6 acts on it.' "$RF/manager.md"
+ok phrase-guard-worker-own-msg has 'unless you are at work or wait for an answer (`PLAN`, `DECISION`, `BLOCKED`): then change nothing' "$RF/worker.md"
+ok phrase-guard-resume-last has '`set paused=no`, last.' "$RF/manager.md"
+ok phrase-guard-exit-paused has 'On its exit, a lane with `paused: yes` gets neither `chunk` nor `RESUME`: its `pending` stays for the user'"'"'s "resume".' "$RF/manager.md"
+ok phrase-guard-exit-others has 'The other lanes it holds: `pending=none`' "$RF/manager.md"
+ok phrase-guard-auto-resume-off has 'With `auto_resume` off the same after a confirmed reset: the account stays suspended (`WAITING_RESET`, or `PAUSED_USAGE` while a session is still stopping; `by_hand`).' "$RF/manager.md"
+ok phrase-guard-raised-limit has 'a limit raised above the last reading at once while that reading is fresh, else at the next one' "$RF/manager.md"
+ok phrase-guard-pause-suspended has 'A lane whose worker'"'"'s account is suspended (`usage-guard status`): its stopped worker cannot answer, so `paused=yes` is enough for it; the others get `PAUSE` as above; then stop the watcher.' "$RF/manager.md"
+ok phrase-guard-not-resume has 'The usage guard'"'"'s automatic message to this session after a reset is not "resume"' "$RF/manager.md"
+ok phrase-guard-usage-resume has '| `lane<N>:USAGE-RESUME <session>`, `usage:USAGE-RESUME <session>` |' "$RF/lane.md"
+ok phrase-guard-no-claim has 'so no `usage-guard claim` or `take` of yours' "$RF/lane.md"
+ok phrase-guard-silence has 'Its stderr lines that start with `WATCH usage-guard:` name a fault of the guard' "$RF/lane.md"
+ok phrase-guard-limit-row has 'the provider'"'"'s own limit: the usage guard did not stop this turn, so it does not wake it either' "$RF/lane.md"
+ok phrase-guard-blocked-row has 'One held by the usage guard (it quotes `REFUSED usage-guard`, or a subagent the guard did not start)' "$RF/lane.md"
+ok phrase-guard-chunk-refused has 'exit 5 (`REFUSED usage-guard: …`) → `manager.md`, "Usage limits"' "$RF/lane.md"
+ok phrase-guard-worker-held has '**Exit 5** (`REFUSED usage-guard: …`, nothing written): the usage guard holds new work.' "$RF/worker.md"
+ok phrase-guard-worker-fix has 'no executor, and no FIX or SYNC of an open PR either' "$RF/worker.md"
+ok phrase-guard-worker-line has '(after `item` there is no new key: `BLOCKED <ck> — <note>`' "$RF/worker.md"
+ok phrase-guard-worker-executor has 'An executor the guard does not start is held the same way, with the guard'"'"'s words' "$RF/worker.md"
+ok phrase-guard-worker-finished has 'Finished work needs no launch and is still reported' "$RF/worker.md"
+ok phrase-guard-item-agent has 'An `Agent` call that the usage guard denies' "$RF/item.md"
+ok phrase-item-wsl-bash has 'From Python on Windows a bare `bash` in `subprocess` is WSL'"'"'s' "$RF/item.md"
+ok phrase-guard-task has '("set the limits to 90/95", "usage status", the guard on or off)' "$TK"
+# the plan links of a lane item; Resume restarts a usage wait only after paused=no; the guard's docs
+# as merged (each check fails on the texts before)
+ok phrase-plan-link-worker has 'The plan line names its plan item right after the slug, by the item'"'"'s whole title or by its id' "$RF/worker.md"
+ok phrase-plan-link-rewrite has 'rewrite the line (`$A set $LS item="<slug> — <id>: …"`) before its PR'"'"'s `verify-pr`' "$RF/worker.md"
+ok phrase-plan-stage-final has 'is merged with its last sub-item, and is final then: `plan add` under it is refused' "$RF/../SKILL.md"
+ok phrase-chunk-done-unmerged has 'its end, `UNMERGED in the plan: …`, lists them: act on each' "$RF/lane.md"
+ok phrase-guard-wait-after-unpause has 'Only then, if a lane'"'"'s `pending` is `usage …`, start the wait again ("Usage limits"), one for all such lanes' "$RF/manager.md"
+ok phrase-guard-restart-chunk has 'a lane among them with no chunk on it (its `chunk` of yours was refused) gets the next chunk' "$RF/manager.md"
+ok phrase-guard-one-wait has 'a wait already running takes a newly held lane too' "$RF/manager.md"
+ok phrase-guard-denied-windows has 'it may give no figures or reset times: read them from `status --json`' "$RF/manager.md"
+DG="$HERE/../docs/usage-guard"
+ok phrase-docs-core-callers has 'with `claim` and `take` under the holder `lipok-watch <watcher id>`' "$DG/core.md"
+ok phrase-docs-core-draining-ages has 'A DRAINING gate holds only while its reading is fresh (`fresh_until`)' "$DG/core.md"
+ok phrase-docs-core-old hasnt 'Nothing in Lipok does either yet' "$DG/core.md"
+ok phrase-docs-commands-old hasnt 'Nothing stops a session yet' "$DG/commands.md"
+ok phrase-docs-commands-resume has 'A live session'"'"'s mod resumes it within about 30 seconds' "$DG/commands.md"
+ok phrase-docs-mod-installed hasnt 'does not install this folder yet' "$RF/../../lipok-guard/README.md"
+# a lane paused by hand is not resumed by a timer's or a wait's exit; Resume acts on what they left,
+# and starts no second wait; who is not told to go on (each check fails on the texts before)
+ok phrase-pause-limit-timer has 'a lane with `paused: yes` gets no `RESUME`, its `pending` stays for the user'"'"'s "resume"' "$RF/lane.md"
+ok phrase-pause-usage-resume has '"usage limit lifted, continue" (a lane with `paused: yes` by now gets none: the user'"'"'s "resume" sends it)' "$RF/lane.md"
+ok phrase-pause-stall-timer has 'as a dead turn (`RESUME`; none to a lane with `paused: yes` by then: the user'"'"'s "resume" sends it)' "$RF/lane.md"
+ok phrase-resume-limit-pending has 'A lane whose `pending` is `limit <timer id>`: the timer still runs → its exit sends the `RESUME`; it is gone and the reset has passed → `RESUME <key>`' "$RF/manager.md"
+ok phrase-resume-one-wait has 'but only when the background task its `pending` names no longer runs (a pause without a restart leaves it running: never two waits)' "$RF/manager.md"
+ok phrase-resume-old-timer hasnt '`pending` names a timer that is gone → act as on its exit' "$RF/manager.md"
+for f in "$HERE/../README.md" "$HERE/../CHANGELOG.md" "$DG/commands.md"; do
+  ok "phrase-told-once-but-$(basename "$f" .md)" has 'a session whose last turn you stopped (Stop, Esc), which its mod does not wake (you write in it, or a task'"'"'s watcher has the Manager tell it 10 minutes later), and, with `auto_resume` off, every session until `usage-guard resume`' "$f"
+done
+ok phrase-resume-limit-note has 'A `RESUME` that a lane skipped in step 4 gets later carries step 4'"'"'s note too.' "$RF/manager.md"
+ok phrase-pause-limit-own-timer has 'On the timer, while `pending` still names it: a lane with `paused: yes`' "$RF/lane.md"
+ok phrase-told-once-limit has '**Not every stopped session is told to go on:** a lane paused by hand stays paused' "$HERE/../CHANGELOG.md"
 # end instruction phrases
 
 # lipok.py hub: the arguments go to lipok_hub.py beside lipok.py unchanged; its stdout, stderr,

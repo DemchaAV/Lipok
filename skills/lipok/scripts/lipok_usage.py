@@ -1986,8 +1986,9 @@ def _guard_line(s, not_read):
 
 _NO_MESSAGE = "This command sent them no message. "
 _BY_YOU = "tell each one yourself to go on, but for those marked as paused by hand or ended."
-_WHO_RESUMES = (_NO_MESSAGE + "The part of Lipok that resumes sessions takes them with `usage-guard claim`; where "
-                "none is installed, " + _BY_YOU)
+_WHO_RESUMES = (_NO_MESSAGE + "A session's lipok-guard mod resumes it; the task's watcher takes those still "
+                "waiting 10 minutes later and has the Manager tell them (both through `usage-guard claim`); "
+                "where neither runs, " + _BY_YOU)
 
 
 def _who_resumes(name, now, home):
