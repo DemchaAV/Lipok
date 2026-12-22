@@ -3330,7 +3330,9 @@ class El {
   querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
   *walk() { yield this; for (const c of this.children) if (!isT(c)) yield* c.walk(); }
   matches(sel) { return sel.split(",").some(s => this.fits(s.trim().replace(/\s*>\s*/g, ">"))); }
-  fits(sel) {   // compound selectors (tag, .class, #id, [attr], [attr="v"], :checked) joined by " " or ">"
+  fits(sel) {
+    if (sel.endsWith(":not([open])")) return !this.hasAttribute("open") && this.fits(sel.slice(0, -12));
+    // compound selectors (tag, .class, #id, [attr], [attr="v"], :checked) joined by " " or ">"
     const m = /^(?:(.*)([ >]))?([a-z]*)((?:[.#][A-Za-z0-9_-]+|\[[a-z-]+(?:="[^"]*")?\]|:checked)*)$/.exec(sel);
     if (!m) fail("selector the stub does not know: " + sel);
     const cls = this.className.split(/\s+/);

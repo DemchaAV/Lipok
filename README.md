@@ -182,10 +182,11 @@ hand, gives an older task its log, and renders the marks on demand.
 
 `lipok.py hub dashboard --html --out FILE` writes one page of every project's tasks, plans,
 agents and the machine; `--serve` serves it live on 127.0.0.1 with a token. The page has eight
-views in a sidebar (a bar at the bottom on a phone), a dark, a light and a System theme, and
-works with no script:
+views in a sidebar (on a phone a bar at the bottom: Now, Inbox, Tasks, Agents and More, which leads
+to the rest), a dark, a light and a System theme, and works with no script:
 
-- **Now** — the working task: its state, plan items done and, apart, PRs merged; the first
+- **Now** — the working task: its state, the active lanes counted by state with the list one click
+  away, plan items done and, apart, PRs merged; the first
   decisions that wait for you; the execution timeline, where every lane runs beside `main` and each
   merge is a leaf on it, with waits, full gates and the machine's CPU and memory; the chosen run
   with what it needs and unblocks; the plan and the newest events.
@@ -198,7 +199,8 @@ works with no script:
   attempts, who is working, its events and history.
 - **Agents** — per open task the Manager, its workers and their executors, each with its state
   and what it waits for; "no data" where the files cannot tell, never shown as finished. The
-  watcher apart, then the sessions.
+  whole session id, with a copy button on the served page, and where the state was read from are
+  under Details. The watcher apart, then the sessions.
 - **Activity** — the newest events across the tasks, filtered by project, task, agent and type.
 - **Resources** — CPU, memory, disk and Lipok's own overhead, CPU and memory charts for 1 h, 3 h,
   24 h and 7 days (only the periods the samples cover; a stretch with no sample is a gap, never
@@ -216,7 +218,7 @@ To open it now, run the dashboard from the installed skill and open the link it 
 python -I ~/.claude/skills/lipok/scripts/lipok_dashboard.py --serve
 ```
 
-On a phone the sidebar becomes a bar at the bottom (right); "Phone through Tailscale" below
+On a phone the sidebar becomes a bar of five at the bottom (right); "Phone through Tailscale" below
 shows how to reach it from one. The screenshots show a made-up project.
 
 <br clear="right">
