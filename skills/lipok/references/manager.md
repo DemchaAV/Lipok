@@ -101,15 +101,23 @@ Read the state and answer in a few lines, one per lane, then what waits on the u
      closed → ask; open → `verify-pr` again, unless its `chunk-status` is `BLOCKED` or `DECISION`
      (the answer decides).
   4. A lane whose `stall-watch` or `worker-watch` is not `none` still names an older watch:
-     `TaskStop` it (an id already gone is fine) and set both to `none`. Then arm the watcher (`lane.md`, "Supervision"; `--resume`: a batch it printed and you never
-     acknowledged comes again). For each lane whose chunk is not `DONE`/`DROPPED`: send
-     `RESUME <key>` with a note "restart: re-arm your PR watch if your item waits on CI before READY, check the PR against GitHub, continue from lane-state". `pending` names a timer that is gone → act as on its exit, but `pending="usage …"` → start the wait again ("Usage limits"), name the new one in `pending`, and send no `RESUME` to a lane it holds.
+     `TaskStop` it (an id already gone is fine) and set both to `none`. Then arm the watcher
+     (`lane.md`, "Supervision"; `--resume`: a batch it printed and you never acknowledged comes
+     again). For each lane whose chunk is not `DONE`/`DROPPED`: send `RESUME <key>` with a note
+     "restart: re-arm your PR watch if your item waits on CI before READY, check the PR against
+     GitHub, continue from lane-state". `pending` names a timer that is gone → act as on its exit,
+     but a lane with `pending="usage …"` gets no `RESUME` now: its wait starts again in step 6.
   5. `lipok.py lock show`. `lock run`'s self-reclaim on proof of death wins: `lock break
      <resource> --by manager` only on a lock with no meta.json (taken by `lock acquire`; `lock
      show` prints no `pid=` for it) held by a key of this task whose worker is not running. A
      lock that `lock show` marks `alive` or `unknown` is left alone; a `STALE` one is left to
      reclaim itself (the next `lock run` or `lock acquire` on it removes it).
-  6. `set paused=no`, last. Every step is safe to repeat (`booked`, `last-line`).
+  6. `set paused=no`, last. Only then, if a lane's `pending` is `usage …`, start the wait again
+     ("Usage limits"), one for all such lanes, and name it in each one's `pending`. On its exit a
+     lane among them with no chunk on it (its `chunk` of yours was refused) gets the next chunk;
+     the others as "Usage limits" says. Started after `paused=no`, the wait cannot end while a
+     lane still reads `paused: yes`, so no lane is skipped. Every step is safe to repeat
+     (`booked`, `last-line`).
 
   The usage guard's automatic message to this session after a reset is not "resume": look at the
   lanes ("Usage limits"), and leave `paused` as it is.
@@ -156,9 +164,11 @@ Lipok repository). The user's words, in any language, go in as numbers:
 on is `DRAINING` (near a limit) or suspended (`PAUSED_USAGE`, `WAITING_RESET`): exit 5, `REFUSED
 usage-guard: …`, nothing written. Your `chunk` refused → hand nothing out. A worker's `BLOCKED`
 that quotes such a line, or a subagent the guard did not start ("Lipok usage guard (automatic, not
-the user): no new subagent is started now") → no question for the user. Either way, one wait in
-the background, which calls no model while it waits, named by `$A set $L pending="usage
-<background task id>"` on each lane it holds:
+the user): no new subagent is started now"; it may give no figures or reset times: read them from
+`status --json`)
+→ no question for the user. Either way, one wait in the background, which calls no model while
+it waits, named by `$A set $L pending="usage <background task id>"` on each lane it holds; a
+wait already running takes a newly held lane too (its id into that lane's `pending`):
 
 ```bash
 while sleep 60 && $A usage-guard status --json | grep -qE '"ok": false|"state": "(DRAINING|PAUSED_USAGE|WAITING_RESET)"'; do :; done
@@ -168,17 +178,20 @@ It ends once no account is held (it waits on every account, so an old one left s
 switch of accounts holds it too: `usage-guard resume <account>`): `DRAINING` by itself, when its
 reading is too old (`claude`: 15 minutes) or its window resets, or a lower reading comes; a
 suspension by a reading after the reset, or by the user (a limit raised above the last reading at
-once while that reading is fresh, else at the next one; `disable` at once). On its exit, a lane with `paused: yes`
-gets neither `chunk` nor `RESUME`: its `pending` stays for the user's "resume". The other lanes it
-holds: `pending=none`; a `chunk` of yours that was refused, again (refused again → the wait again); and to
-each lane whose `BLOCKED` it answers `RESUME <key or ck>` "usage limit lifted, start it again", sent as the answer to a `BLOCKED` is ("Decisions", step
-4: `chunk-status=WORKING`, `$A line $L ANSWERED`). Where no live mod publishes readings (a terminal, a switch of accounts), a
-suspension never ends by itself: `status --json` shows `by_hand` from the reset plus
-`resume_delay_minutes` on, and only `$A usage-guard resume` ends it. With `auto_resume` off the
-same after a confirmed reset: the state stays `WAITING_RESET` (`by_hand`). So at each refusal, your
-`chunk`'s or a worker's `BLOCKED`, tell the user the windows and resets, and that if nothing moves by the reset plus `resume_delay_minutes`
-(`config show`), `usage-guard resume` is theirs to ask for: while the account is suspended your own
-turns are stopped too, but for the ones the user starts.
+once while that reading is fresh, else at the next one; `disable` at once). On its exit, a lane
+with `paused: yes` gets neither `chunk` nor `RESUME`: its `pending` stays for the user's
+"resume". The other lanes it holds: `pending=none`; a `chunk` of yours that was refused, again
+(refused again → the wait again); and to each lane whose `BLOCKED` it answers `RESUME <key or
+ck>` "usage limit lifted, start it again", sent as the answer to a `BLOCKED` is ("Decisions",
+step 4: `chunk-status=WORKING`, `$A line $L ANSWERED`). Where no live mod publishes readings (a
+terminal, a switch of accounts), a suspension never ends by itself: `status --json` shows
+`by_hand` from the reset plus `resume_delay_minutes` on, and only `$A usage-guard resume` ends
+it. With `auto_resume` off the same after a confirmed reset: the account stays suspended
+(`WAITING_RESET`, or `PAUSED_USAGE` while a session is still stopping; `by_hand`). So at each
+refusal, your `chunk`'s or a worker's `BLOCKED`, tell the user the windows and resets, and that
+if nothing moves by the reset plus `resume_delay_minutes` (`config show`), `usage-guard resume`
+is theirs to ask for: while the account is suspended your own turns are stopped too, but for the
+ones the user starts.
 
 ## When something breaks
 

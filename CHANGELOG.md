@@ -1,5 +1,132 @@
 # Changelog
 
+## 1.4.0 — 2026-12-22
+
+The usage guard: one set of usage limits for every Lipok project and session, kept in
+`~/.lipok/config.json`. Near a limit Lipok starts no new work; at the limit the sessions it runs make
+no new model requests; after a reset that a newer reading confirms, each stopped session is told once
+to go on. **It is off until you set a limit**, and an install or an update never turns it on.
+Watching the usage calls no model. **It is not strict:** a request already sent when a limit is
+reached is still finished, so the use can pass a limit a little. Contract:
+[docs/usage-guard/core.md](docs/usage-guard/core.md); the commands:
+[docs/usage-guard/commands.md](docs/usage-guard/commands.md); the mod:
+[skills/lipok-guard/README.md](skills/lipok-guard/README.md).
+
+### Usage guard: the core and its commands
+- `lipok_usage.py` (standard library only), provider-neutral: settings in `config.json`'s
+  `usage_guard` object (no file is off; unknown fields are kept; a file that cannot be used is an
+  error, never "off"), readings per provider account under `~/.lipok/usage/<provider>/<account>/`
+  (the account only as a hash), seven states (NORMAL, WARNING, DRAINING, PAUSED_USAGE,
+  WAITING_RESET, UNKNOWN, DISABLED) and `gate.json`, what a caller may do now. Providers are
+  declared records: `claude`, and `simulated` for tests; any other is "not supported" and never a
+  number. A new one is one file beside the module.
+- Readings: the newest of each source, never summed, the highest fresh one counts; a later reset
+  starts a new window. A suspension ends by a reset that a newer reading confirms (after
+  `resume_delay_minutes`, 5 by default), a raised or removed limit, `disable`, or a resume by hand;
+  never by time, stale data or a broken file. One caller at a time hands out the resumes
+  (`resume_claim`, `resume_take`); a session whose lane is paused by hand is left alone.
+- `lipok.py config show|set` and `lipok.py usage-guard set|enable|disable|status [--json]|resume`
+  for people: `usage-guard set --5h 90 --weekly 95` sets the limits and, the first time, turns the
+  guard on (not after an explicit `disable`); `status` only reads and never shows an old figure as
+  today's; `resume` ends a suspension by hand and is refused while a fresh reading is at a limit.
+- `lipok.py usage-guard publish|stopped|claim|take` for callers outside Python: one JSON object in,
+  one JSON line out; a busy lock is waited for 2 seconds, then refused `locked`.
+
+### Usage guard: the mod
+- `skills/lipok-guard`, a Claude Code mod (plain JavaScript, no npm): in the sessions Lipok runs it
+  publishes readings after the model's answers and from an idle timer (the desktop app's
+  `get_usage`), starts no new subagent from DRAINING on, and at a limit answers each request of the
+  session and of its subagents itself, so none is sent. Only a turn the user starts in the
+  Manager's session passes. It reports the session stopped and wakes it once after the reset.
+  `/lipok-usage` shows the state from files alone. Sessions Lipok does not run are never touched.
+- Tried live once, in a Manager's session in the desktop app on Windows; the README lists what was
+  seen and what was not.
+
+### Launch gates and the Manager's watcher
+- `lipok.py chunk`, `item` and `bump` ask for the gate of the account the lane's worker runs on and
+  refuse new work from DRAINING on: one `REFUSED usage-guard: …` line, exit code 5, nothing
+  written; `--force` does not pass it. Usage not known, or a fault of the guard: one `WARNING
+  usage-guard: …` line on stderr, and the command goes on. No other command asks, so finished work
+  is still reported and merged.
+- `lipok_watch.py` holds its batches while the Manager's account is suspended, then sends one batch,
+  with `USAGE-RESUME <session>` for each session of the task that nobody resumed within 10 minutes
+  of the end. The quiet and stall clocks start again at the end of a suspension.
+
+### Installer
+- `install`, an update, `doctor` and `uninstall` handle the third folder, `lipok-guard`: copied
+  last, removed first, each folder recognized by its own mark. A `lipok-guard` folder that is not
+  Lipok's stops them before they change anything. `doctor` says whether the `claude` command is new
+  enough for mods, whether the mod is installed and its files are there, and that an open session
+  loads it after a restart or `/reload-plugins`. No command writes the user's settings, hooks,
+  plugins, status line or `CLAUDE_CODE_PLUGIN_DIRS`, and `config.json` and `usage/` are kept.
+- Both installers recognize the package's own folder through links, junctions, short names and
+  letter case, before they create or remove anything, and `uninstall` refuses it too. An update
+  makes the new copy first and puts the old skill back when a step fails; on Windows it is refused
+  while a bash script of the installed skill runs (#113).
+
+### Role texts
+- SKILL.md: exit code 5 of `chunk`, `item` and `bump` (`hub run`'s own 5 stays `TIMEOUT`), the
+  usage guard's commands, `USAGE-RESUME`; a lane item's line names its plan item by whole title or
+  by id right after the slug, and a stage no brief names is merged with its last sub-item.
+- manager.md, "Usage limits": the user's limits go in as numbers; a held launch waits in the
+  background with no model call; "pause" writes `paused=yes` before `PAUSE`, and the guard never
+  resumes such a lane; when no live mod publishes after a reset, only `usage-guard resume` ends the
+  suspension, which the Manager tells the user. After a restart a held lane's wait starts again
+  only once `paused` is cleared, and a free lane among them gets the next chunk on its exit.
+- lane.md, worker.md, item.md, lipok-task: what each role does on a refusal, on `USAGE-RESUME` and
+  during the watcher's silence; the phrases for limits ("set the limits to 90/95", "usage status").
+
+### Dashboard
+- A Subscription usage section on the Resources view: one panel per account with its state and
+  reason, each window's use, limit, thresholds and reset countdown (a figure only from a fresh
+  reading), the suspension and the sessions still to resume; one Overview line while an account is
+  not NORMAL or DISABLED (#106).
+- The sessions and projects a suspension affects, each session's state from the registry, and the
+  history of suspensions and resumes (#107).
+- The turn-on hint (`usage-guard set …` when never set, `enable` after a `disable`), a passed reset
+  time read as passed, sessions to resume also on a normal or disabled account, and ended sessions
+  not counted (#110).
+
+### Fixes
+- `wait-pr.sh` reports CI events again with gh 2.106.0: gh's stderr hint no longer becomes the PR's
+  state (#116).
+- A lane item led by its plan item's id (`5.1: …`) now links to it, so its PR merges it in the plan;
+  `item` and `CHUNK_DONE` say what would link and what stays unmerged; a stage no brief names is
+  merged with its last sub-item (#117).
+
+### Known limits
+- **The guard is off until you set a limit.** Upgrading leaves it off.
+- **Requests already in flight** when a limit is reached are finished, so the use can pass a limit
+  a little. Do not set a limit at 100.
+- **A turn that fails at the provider's own limit** before the guard has a reading was not stopped
+  by the guard, so nothing wakes it.
+- **No live mod after a reset** (a terminal, a switch of accounts): the suspension does not end by
+  itself; `lipok.py usage-guard resume` ends it.
+- **A `lipok-guard` folder that is not Lipok's, or one that is empty,** in the skills folder stops an
+  update and an uninstall of the two skills as well. Move it out of the skills folder, or delete it
+  if you do not need it, then run the command again.
+- **Untested:** macOS, Node 18, and a live session that loads the mod after an install.
+
+### Documentation
+- `docs/usage-guard/`: `core.md` (the contract, its callers in Lipok, known limits),
+  `commands.md` (the commands people type) and `spike.md` (what a live session showed of the mod
+  API).
+- README: the usage guard's status line, "Usage limits", the Install section for the mod, and the
+  Layout with `skills/lipok-guard`, `lipok_usage.py` and `docs/usage-guard/`. CONTRIBUTING:
+  `usage.sh`, `guard.sh` and the acceptance cases in the test list. `docs/architecture.md`: two
+  skills and a mod, and a "Usage guard" section. `docs/state/schema.md`: a session record's optional
+  `provider`.
+
+### Tests
+- `tests/usage.sh`: the core, the commands for callers and for people, with the examples in
+  `tests/fixtures/usage/`. `tests/guard.sh`: the mod in a stand-in of Claude Code.
+- `tests/acceptance/cases/usage-guard.sh`: the whole flow with the simulated provider, from the
+  limits set as numbers to the launches allowed again after one resume per session; and in homes
+  of their own, the delay after a reset, no reading after it, `auto_resume` off, `disable` and a
+  provider with no adapter. `install-links.sh` and `install-guard.sh`: the installers.
+- `tests/run.sh`: the launch gates, and phrase checks of the role texts and the guard's docs.
+  `tests/watch.sh`: the watcher's hold and resume on a simulated clock.
+
 ## 1.3.0 — 2026-12-14
 
 The dashboard rebuilt as five views with themes, a phone layout and a page that updates in place,

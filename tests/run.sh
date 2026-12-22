@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Tests for lipok.py and the watch scripts. Usage: bash tests/run.sh <path to lipok.py> <test dir>
-# The test dir is created if missing. A used one is cleared of this script's own paths first; a
-# non-empty folder without the marker .lipok-tests (never used by this script) is refused.
+# On Windows give lipok.py in drive-letter form (`cygpath -w`), and a test dir that no link leads to
+# (gc-job compares `pwd -W` with the path it was given). The test dir is created if missing. A used
+# one is cleared of this script's own paths first; a non-empty folder without the marker .lipok-tests (never used by this script) is refused.
 set -u
 # A second safety net under the check-only exit below: a run nested more than one deep stops at
 # once, so even with that exit broken the script never starts itself without end.
@@ -1127,7 +1128,7 @@ ok phrase-no-bare-gate test "$(flat "$RF/worker.md" | grep -cE 'gate-(<pr>|pre)\
 # executors take shared resources with lock run, holder <key>; acquire only across several commands
 ok phrase-lock-run has '$A lock run <res>[,<res>...] --holder <key> --repo <repo> -- <cmd...>' "$RF/item.md"
 ok phrase-acquire-scope has '`lock acquire` / `lock release` only to hold a resource across several commands, with the same holder `<key>`' "$RF/item.md"
-ok phrase-no-poll-loop test "$(for f in "$RF"/*.md "$RF/../SKILL.md"; do flat "$f"; echo; done | grep -cE 'until [^;]*lock acquire[^;]*; *do|do sleep')" = 0
+ok phrase-no-poll-loop test "$(for f in "$RF"/*.md "$RF/../SKILL.md"; do flat "$f"; echo; done | grep -cE 'until [^;]*lock acquire[^;]*; *do|do sleep|sleep[^;]*lock acquire')" = 0
 # a dead executor: the worker releases only lock acquire locks; a lock run lock frees itself
 ok phrase-worker-release has 'you release only the `lock acquire` locks its key holds' "$RF/worker.md"
 ok phrase-worker-hands-off has 'never released or broken by hand while its owner is alive or unknown' "$RF/worker.md"
@@ -1329,12 +1330,12 @@ ok phrase-guard-wait-pending has '`$A set $L pending="usage <background task id>
 ok phrase-guard-by-hand has 'and only `$A usage-guard resume` ends it' "$RF/manager.md"
 ok phrase-guard-pause-first has '`$A set $L paused=yes` first (the usage guard then wakes none of its sessions), then `PAUSE <ck>`' "$RF/manager.md"
 ok phrase-guard-pause-old hasnt '(`lane.md`, "Stopping the watcher"); `set paused=yes`' "$RF/manager.md"
-ok phrase-guard-pending-resume has 'but `pending="usage …"` → start the wait again ("Usage limits"), name the new one in `pending`, and send no `RESUME` to a lane it holds' "$RF/manager.md"
+ok phrase-guard-pending-resume has 'but a lane with `pending="usage …"` gets no `RESUME` now: its wait starts again in step 6' "$RF/manager.md"
 ok phrase-guard-worker-own-msg has 'unless you are at work or wait for an answer (`PLAN`, `DECISION`, `BLOCKED`): then change nothing' "$RF/worker.md"
 ok phrase-guard-resume-last has '`set paused=no`, last.' "$RF/manager.md"
 ok phrase-guard-exit-paused has 'On its exit, a lane with `paused: yes` gets neither `chunk` nor `RESUME`: its `pending` stays for the user'"'"'s "resume".' "$RF/manager.md"
 ok phrase-guard-exit-others has 'The other lanes it holds: `pending=none`' "$RF/manager.md"
-ok phrase-guard-auto-resume-off has 'With `auto_resume` off the same after a confirmed reset: the state stays `WAITING_RESET` (`by_hand`).' "$RF/manager.md"
+ok phrase-guard-auto-resume-off has 'With `auto_resume` off the same after a confirmed reset: the account stays suspended (`WAITING_RESET`, or `PAUSED_USAGE` while a session is still stopping; `by_hand`).' "$RF/manager.md"
 ok phrase-guard-raised-limit has 'a limit raised above the last reading at once while that reading is fresh, else at the next one' "$RF/manager.md"
 ok phrase-guard-pause-suspended has 'A lane whose worker'"'"'s account is suspended (`usage-guard status`): its stopped worker cannot answer, so `paused=yes` is enough for it; the others get `PAUSE` as above; then stop the watcher.' "$RF/manager.md"
 ok phrase-guard-not-resume has 'The usage guard'"'"'s automatic message to this session after a reset is not "resume"' "$RF/manager.md"
@@ -1352,6 +1353,23 @@ ok phrase-guard-worker-finished has 'Finished work needs no launch and is still 
 ok phrase-guard-item-agent has 'An `Agent` call that the usage guard denies' "$RF/item.md"
 ok phrase-item-wsl-bash has 'From Python on Windows a bare `bash` in `subprocess` is WSL'"'"'s' "$RF/item.md"
 ok phrase-guard-task has '("set the limits to 90/95", "usage status", the guard on or off)' "$TK"
+# the plan links of a lane item; Resume restarts a usage wait only after paused=no; the guard's docs
+# as merged (each check fails on the texts before)
+ok phrase-plan-link-worker has 'The plan line names its plan item right after the slug, by the item'"'"'s whole title or by its id' "$RF/worker.md"
+ok phrase-plan-link-rewrite has 'rewrite the line (`$A set $LS item="<slug> — <id>: …"`) before its PR'"'"'s `verify-pr`' "$RF/worker.md"
+ok phrase-plan-stage-final has 'is merged with its last sub-item, and is final then: `plan add` under it is refused' "$RF/../SKILL.md"
+ok phrase-chunk-done-unmerged has 'its end, `UNMERGED in the plan: …`, lists them: act on each' "$RF/lane.md"
+ok phrase-guard-wait-after-unpause has 'Only then, if a lane'"'"'s `pending` is `usage …`, start the wait again ("Usage limits"), one for all such lanes' "$RF/manager.md"
+ok phrase-guard-restart-chunk has 'a lane among them with no chunk on it (its `chunk` of yours was refused) gets the next chunk' "$RF/manager.md"
+ok phrase-guard-one-wait has 'a wait already running takes a newly held lane too' "$RF/manager.md"
+ok phrase-guard-denied-windows has 'it may give no figures or reset times: read them from `status --json`' "$RF/manager.md"
+DG="$HERE/../docs/usage-guard"
+ok phrase-docs-core-callers has 'with `claim` and `take` under the holder `lipok-watch <watcher id>`' "$DG/core.md"
+ok phrase-docs-core-draining-ages has 'A DRAINING gate holds only while its reading is fresh (`fresh_until`)' "$DG/core.md"
+ok phrase-docs-core-old hasnt 'Nothing in Lipok does either yet' "$DG/core.md"
+ok phrase-docs-commands-old hasnt 'Nothing stops a session yet' "$DG/commands.md"
+ok phrase-docs-commands-resume has 'A live session'"'"'s mod resumes it within about 30 seconds' "$DG/commands.md"
+ok phrase-docs-mod-installed hasnt 'does not install this folder yet' "$RF/../../lipok-guard/README.md"
 # end instruction phrases
 
 # lipok.py hub: the arguments go to lipok_hub.py beside lipok.py unchanged; its stdout, stderr,

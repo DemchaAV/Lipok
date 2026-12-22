@@ -132,18 +132,21 @@ Item (the worker's `lane-state.md` `status`, the report's `STATUS`): `WORKING`, 
 Chunk (the Manager's `chunk-status`): `none`, `BRIEFED`, `PLAN`, `WORKING`, `DECISION`, `BLOCKED`,
 `PAUSED`, `DONE`, `DROPPED`.
 
-Plan marks — the task's checklist: `[ ]` pending, `[~]` handed out or in work (blocked and
-decision too), `[>]` READY, `[x]` merged. Nobody sets them: every command that changes an item's
-status renders them from plan.json, `$A plan render --repo <repo>` on demand, and a mark set by
-hand is put back. A brief's item turns `[x]` at `CHUNK_DONE`, once its sub-items are merged or
-dropped, one at least merged with a PR. A new item goes through `plan add`, which writes its line
+Plan marks — the task's checklist: `[ ]` pending, `[~]` handed out or in work (blocked and decision
+too), `[>]` READY, `[x]` merged. Nobody sets them: every command that changes an item's status
+renders them from plan.json, `$A plan render --repo <repo>` on demand, and a mark set by hand is put
+back. A brief's item turns `[x]` at `CHUNK_DONE`, once its sub-items are merged or dropped, one at
+least merged with a PR; in a brief of several items a lane item counts as a sub-item only when its
+line names one of them, by whole title or by its id right after the slug (`references/worker.md`,
+step 3). A checklist line no brief names (a stage) is merged with its last sub-item, and is final
+then: `plan add` under it is refused. A new item goes through `plan add`, which writes its line
 itself: under its parent, after the sub-items with lower ids, in its siblings' form, mark `[ ]`
 (when it cannot, one `STATE marks: <file>: no line written for <id>: <reason>` line says why). A
 status no command sets goes through `plan set`. Never add or edit an item's line by hand: a line
-whose title is not its item's keeps its mark (a `STATE marks:` line names it), and a line added
-by hand can move the ids of the lines after it. A note on an item (its PR, sha, date, a
-decision; a drop, since a dropped item keeps its mark) is a line of its own under it, with no checkbox. A chunk's `plan.md` is the
-worker's, marked by hand.
+whose title is not its item's keeps its mark (a `STATE marks:` line names it), and a line added by
+hand can move the ids of the lines after it. A note on an item (its PR, sha, date, a decision; a
+drop, since a dropped item keeps its mark) is a line of its own under it, with no checkbox. A
+chunk's `plan.md` is the worker's, marked by hand.
 
 ### The report header
 

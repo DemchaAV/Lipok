@@ -4,12 +4,15 @@ The usage guard holds one set of limits for how much of a provider's usage allow
 for every project and session. These commands set the limits and show where things stand. They call no
 model and spend nothing.
 
-**Nothing stops a session yet.** The part that reads the usage and holds sessions at a limit is not in
-Lipok so far. Until it is, the limits are kept and `status` says "no reading yet". With it, a
+**What holds the work.** In the sessions Lipok runs, the mod `skills/lipok-guard`, which the installer
+copies beside the skills, reports the usage after the model's answers and stops the session's requests
+at a limit ([its README](../../skills/lipok-guard/README.md)). `lipok.py chunk`, `item` and `bump` start
+no new work from DRAINING on. After a reset that a reading confirms, each stopped session is told once
+to go on. Where nothing reports the usage, the limits are kept and `status` says "no reading yet". A
 request already on its way when a limit is reached is still finished, so the use can go a little over
 the limit.
 
-The guard is off until you turn it on, and an upgrade does not turn it on.
+The guard is off until you set a limit or turn it on, and an upgrade does not turn it on.
 
 `lipok.py` stands for `python -I <path of lipok.py>` (`python3` where there is no `python`).
 
@@ -96,9 +99,11 @@ After a switch of accounts neither is needed: the answer names the time from whi
 reading is too old to count (`claude`: 15 minutes after it), and the command works then. It ends the
 suspension for every session, so also for one that is still on the old account.
 
-It lists the sessions that wait to be resumed and sends them no message: the part of Lipok that resumes
-sessions does that, and it is not there yet, so tell them yourself to go on. A session whose lane you
-paused by hand is marked as such, and the guard does not resume it.
+It lists the sessions that wait to be resumed and sends them no message. A live session's mod resumes
+it within about 30 seconds; the task's watcher takes those still waiting 10 minutes after the end and
+has the Manager tell them (`USAGE-RESUME`). Where neither runs, as with no live session, tell them
+yourself to go on. A session whose lane you paused by hand is marked as such, and the guard does not
+resume it, also once you resume the lane: the Manager's `RESUME` does that.
 
 ## All settings
 

@@ -177,7 +177,8 @@ a `PLAN`, `READY`, `MERGED` or `CHUNK_DONE`), clears `death-turn`, opens the dec
 - **`CHUNK_DONE <ck> — <done.md>`** — read `done.md`; `$A set $L chunk-status=DONE` (the
   watcher keeps the lane, but reports no session event and no stall for a done chunk). `$A line`
   merged in the plan each brief item whose sub-items are all merged or dropped; a `STATE
-  item.merged: <id> stays …` line names one that is not. Sub-items open → once they are finished
+  item.merged: <id> stays …` line names one that is not, and its end, `UNMERGED in the plan: …`,
+  lists them: act on each. Sub-items open → once they are finished
   (one the user drops: `$A plan set --repo <repo> <sub> dropped`), `$A line $L CHUNK_DONE <ck>`
   again, before the lane's next `chunk`; no merged sub-item with a PR → ask the user: drop it or
   hand it out again. Tell the user in three to five lines (what was done, PRs, decisions, `P1:` found);

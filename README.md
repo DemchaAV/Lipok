@@ -7,10 +7,11 @@ splits it into chunks that never touch the same files, runs each chunk in its ow
 with a worker session, and brings you only what needs a human: the cut to approve, decisions to
 answer, and pull requests to merge. Nothing is merged without you.
 
-> **Status — 1.3.0.** Lipok built this release's dashboard itself: one task, two lanes, 40 plan
-> items in 19 pull requests, and a 12-hour run of the served page (3 MB of memory growth, no
-> errors). The resource hub is off for a repository until its `hub.json` turns it on. Developed on
-> Windows with Git Bash; CI runs on Ubuntu and Windows; macOS is untested.
+> **Status — 1.4.0.** This release adds the usage guard: one set of usage limits for every project
+> and session, which stops new work near a limit and the sessions at it, and resumes them after the
+> reset. It is off until you set a limit. The resource hub is off for a repository until its
+> `hub.json` turns it on. Developed on Windows with Git Bash; CI runs on Ubuntu and Windows; macOS
+> and Node 18 are untested.
 
 Lipok is a set of Claude Code skills plus a few scripts. There is no daemon, and no server but the
 optional dashboard: sessions talk to each other with one-line messages, and the state lives in
@@ -79,10 +80,10 @@ npx github:DemchaAV/Lipok doctor
 npx github:DemchaAV/Lipok uninstall
 ```
 
-`doctor` only checks; it also says whether the mod is installed and whole, and whether the `claude`
-command is new enough for it. `uninstall` removes the three folders and keeps `~/.lipok`. From a
-clone, `bash install.sh` does the same copy without Node. For another skills folder, pass
-`--dir <folder>` to any of the three commands or set `CLAUDE_SKILLS_DIR`.
+`doctor` only checks; it also says whether the mod is installed and its files are there, and whether
+the `claude` command is new enough for it. `uninstall` removes the three folders and keeps
+`~/.lipok`. From a clone, `bash install.sh` does the same copy without Node. For another skills
+folder, pass `--dir <folder>` to any of the three commands or set `CLAUDE_SKILLS_DIR`.
 
 **Check it worked:** open any project in the Claude Code app and type `/lipok-task`. With no task
 yet, it answers that there is none and how to start one.
@@ -280,6 +281,26 @@ The executors do most of the work and spend most of the tokens; on the single-la
 Manager and the worker's own turns took about 15%. `lipok.py usage` prints this split for any task,
 read from the transcripts on disk.
 
+### Usage limits
+
+One set of limits for every project and session, for your plan's 5-hour and weekly usage. Tell the
+Manager "set the limits to 90/95", or type `lipok.py usage-guard set --5h 90 --weekly 95`. Close
+to a limit, `chunk`, `item` and `bump` start no new work; at the limit the mod `lipok-guard` stops
+the requests of the sessions Lipok runs; after a reset that a reading confirms, each stopped session
+is told once to go on. A lane you paused by hand is never resumed by it. Checking the usage calls no
+model. The Resources view of the dashboard shows each window, its limit, the state and the sessions a
+suspension holds.
+
+- **Off until you set a limit.** An install or an update never turns it on.
+- **Not strict.** A request already sent when a limit is reached is still finished, so the use can
+  pass the limit a little. Do not set a limit at 100.
+- **Where no live session reports the usage** (a terminal, a switch of accounts), a suspension does
+  not end by itself: `lipok.py usage-guard resume` ends it.
+
+The commands: [docs/usage-guard/commands.md](docs/usage-guard/commands.md); the contract:
+[docs/usage-guard/core.md](docs/usage-guard/core.md); the mod:
+[skills/lipok-guard/README.md](skills/lipok-guard/README.md).
+
 ### Resource hub (optional)
 
 On a machine that runs several projects' gates, emulators, containers and agent sessions at once,
@@ -331,9 +352,10 @@ skills/lipok/                    the core: SKILL.md, a reference per role, scrip
   references/item.md             the executor
   references/project-profile.md  the project profile's fields
   scripts/lipok.py               state, keys, verify-pr, stall-check, cut-check, usage, locks,
-                                 lock run, gate-run, the live plan (`plan`), and the `hub`
-                                 entry
+                                 lock run, gate-run, the live plan (`plan`), the usage guard's
+                                 commands (`config`, `usage-guard`), and the `hub` entry
   scripts/lipok_state.py         the task log, its plan.json snapshot, session files
+  scripts/lipok_usage.py         the usage guard's core: settings, readings, states, the gate
   scripts/lipok_watch.py         the Manager's watcher: lanes, PRs, its registry
   scripts/lipok_dashboard.py     the dashboard page (`hub dashboard`)
   scripts/lipok_runner.py        the job runner: owned process trees, the gate result record
@@ -343,13 +365,17 @@ skills/lipok/                    the core: SKILL.md, a reference per role, scrip
   scripts/watch-session.sh       the 1.1.0 worker liveness watch (no longer armed)
   scripts/crlf-replace.py        exact edits to files with CRLF line ends
 skills/lipok-task/               the /lipok-task command
+skills/lipok-guard/              the Claude Code mod of the usage guard
 bin/lipok.js, install.sh         installers
 tests/run.sh                     script tests (runner.sh: the job runner; hub.sh: the hub;
                                  hub_report.sh: the report page; state.sh: the task log;
-                                 watch.sh: the watcher; dashboard.sh: the dashboard)
+                                 watch.sh: the watcher; dashboard.sh: the dashboard;
+                                 usage.sh: the usage guard's core; guard.sh: the mod)
+tests/acceptance/                whole flows of the roles, one case per file
 tests/bench/                     the watcher against the 1.1.0 watches
 docs/architecture.md             how Lipok works
 docs/state/schema.md             the task log, plan.json and session files
+docs/usage-guard/                the usage guard: its contract, the commands, the live spike
 docs/resource-hub/               the resource hub: architecture, plan, spikes, the cloud-first
                                  decision record
 docs/design-history.md           how it got there
